@@ -17,24 +17,80 @@ pub(crate) fn build_self_update_transient_unit_name(command: &str, channel: &str
     )
 }
 
-static SAFE_SELF_UPDATE_UNIT_NAME: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"^aetherflow-self-update-[a-z0-9-]+-[a-z0-9-]+-[a-f0-9]{8,32}\.service$").unwrap()
-});
+const SELF_UPDATE_UNIT_PREFIX: &str = "aetherflow-self-update-";
+const SELF_UPDATE_UNIT_SUFFIX: &str = ".service";
+/// systemd refuses longer unit names.
+const MAX_SYSTEMD_UNIT_NAME_BYTES: usize = 255;
+
+/// The part between the fixed prefix and suffix: `<command>-<channel>-<hex id>`.
+static SAFE_SELF_UPDATE_UNIT_ID: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"^[a-z0-9-]+-[a-z0-9-]+-[a-f0-9]{8,32}$").unwrap());
+
+fn self_update_unit_id_char(byte: u8) -> Option<char> {
+    (byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-').then(|| char::from(byte))
+}
+
+/// Rebuilds a unit name from the fixed prefix and suffix and an id made only of
+/// allowed characters. Returns `None` for anything that is not an updater unit.
+fn canonical_self_update_unit_name(unit_name: &str) -> Option<String> {
+    if unit_name.len() > MAX_SYSTEMD_UNIT_NAME_BYTES {
+        return None;
+    }
+    let id = unit_name
+        .strip_prefix(SELF_UPDATE_UNIT_PREFIX)?
+        .strip_suffix(SELF_UPDATE_UNIT_SUFFIX)?;
+    if !SAFE_SELF_UPDATE_UNIT_ID.is_match(id) {
+        return None;
+    }
+    let id = id
+        .bytes()
+        .map(self_update_unit_id_char)
+        .collect::<Option<String>>()?;
+    Some(format!(
+        "{SELF_UPDATE_UNIT_PREFIX}{id}{SELF_UPDATE_UNIT_SUFFIX}"
+    ))
+}
 
 pub fn validate_self_update_job_unit_name(unit_name: &str) -> Result<String, (StatusCode, String)> {
-    let trimmed = unit_name.trim();
-    if trimmed.is_empty()
-        || trimmed.contains("..")
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || !SAFE_SELF_UPDATE_UNIT_NAME.is_match(trimmed)
-    {
-        return Err((
+    canonical_self_update_unit_name(unit_name.trim()).ok_or_else(|| {
+        (
             StatusCode::BAD_REQUEST,
             format!("invalid self-update job_unit identifier: {:?}", unit_name),
-        ));
+        )
+    })
+}
+
+/// The `systemctl` used for status probes.
+///
+/// `AETHERFLOW_SYSTEMCTL_BIN` is a test override. As root it must pass the same
+/// ownership checks as every other program the runner executes.
+fn resolve_status_systemctl(
+    explicit: Option<&str>,
+    running_as_root: bool,
+) -> Result<PathBuf, (StatusCode, String)> {
+    let Some(explicit) = explicit else {
+        return Ok(PathBuf::from("systemctl"));
+    };
+    let program = PathBuf::from(explicit);
+    if is_trusted_runner_target(&program, running_as_root) {
+        return Ok(program);
     }
-    Ok(trimmed.to_string())
+    Err((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "AETHERFLOW_SYSTEMCTL_BIN does not name a trusted executable; systemd state was not checked"
+            .to_string(),
+    ))
+}
+
+/// `systemctl show`, with options ended before the unit name.
+fn systemctl_show_command(program: &Path, properties: &str, unit: &str) -> Command {
+    let mut command = Command::new(program);
+    command
+        .arg("show")
+        .arg(format!("--property={properties}"))
+        .arg("--")
+        .arg(unit);
+    command
 }
 
 pub(crate) fn resolve_self_update_isolated_root_from_env() -> Result<Option<PathBuf>, String> {
@@ -1195,6 +1251,8 @@ pub(crate) async fn query_self_update_job_in(
     status_path: &Path,
     directory: &job_receipts::ReceiptDirectory,
 ) -> Result<SelfUpdateJobStatus, (StatusCode, String)> {
+    let canonical_unit = validate_self_update_job_unit_name(valid_unit)?;
+    let valid_unit = canonical_unit.as_str();
     let name = status_path.file_name().ok_or_else(|| {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1237,13 +1295,12 @@ pub(crate) async fn query_self_update_job_in(
             .map(|val| val.trim().to_string())
             .filter(|val| !val.is_empty());
         if cfg!(target_os = "linux") && (!custom_systemd_run || systemctl_bin.is_some()) {
-            let ctl_prog = systemctl_bin.as_deref().unwrap_or("systemctl");
-            let mut ctl_cmd = Command::new(ctl_prog);
-            ctl_cmd.args([
-                "show",
-                "--property=LoadState,ActiveState,SubState,Result,ExecMainStatus",
+            let ctl_prog = resolve_status_systemctl(systemctl_bin.as_deref(), runner_is_root())?;
+            let ctl_cmd = systemctl_show_command(
+                &ctl_prog,
+                "LoadState,ActiveState,SubState,Result,ExecMainStatus",
                 valid_unit,
-            ]);
+            );
             if let Ok(out) =
                 bounded_command::output(ctl_cmd, Duration::from_secs(5), 64 * 1024).await
             {
@@ -1272,7 +1329,7 @@ pub(crate) async fn query_self_update_job_in(
                             && matches!(active_state, "failed" | "inactive");
                     if unit_no_longer_running {
                         if valid_unit.contains("-restart-")
-                            && core_restart_timer_pending(ctl_prog, valid_unit).await?
+                            && core_restart_timer_pending(&ctl_prog, valid_unit).await?
                         {
                             return Ok(parsed);
                         }
@@ -1345,12 +1402,11 @@ pub(crate) async fn query_self_update_job_in(
 }
 
 pub(crate) async fn core_restart_timer_pending(
-    program: &str,
+    program: &Path,
     unit: &str,
 ) -> Result<bool, (StatusCode, String)> {
     let timer = format!("{}.timer", unit.trim_end_matches(".service"));
-    let mut timer_cmd = Command::new(program);
-    timer_cmd.args(["show", "--property=LoadState,ActiveState,SubState", &timer]);
+    let timer_cmd = systemctl_show_command(program, "LoadState,ActiveState,SubState", &timer);
     let output = bounded_command::output(timer_cmd, Duration::from_secs(5), 64 * 1024)
         .await
         .map_err(|error| {
@@ -1426,5 +1482,110 @@ pub(crate) async fn handle_self_update_status(
                 error: err_msg,
             }),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn updater_unit_names_are_rebuilt_and_everything_else_is_refused() {
+        let generated = build_self_update_transient_unit_name("deploy", "nightly");
+        for unit in [
+            generated.as_str(),
+            "aetherflow-self-update-deploy-stable-12345678.service",
+            "aetherflow-self-update-restart-aetherflow-api-1234567890abcdef1234567890abcdef.service",
+        ] {
+            assert_eq!(validate_self_update_job_unit_name(unit).unwrap(), unit);
+            assert_eq!(
+                validate_self_update_job_unit_name(&format!(" {unit}\n")).unwrap(),
+                unit
+            );
+        }
+        let too_long = format!(
+            "aetherflow-self-update-{}-stable-12345678.service",
+            "a".repeat(255)
+        );
+        for unit in [
+            "",
+            "--version",
+            "-H",
+            "sshd.service",
+            "aetherflow-self-update-.service",
+            "aetherflow-self-update-deploy-stable-1234567.service",
+            "aetherflow-self-update-deploy-stable-1234567g.service",
+            "aetherflow-self-update-Deploy-stable-12345678.service",
+            "aetherflow-self-update-deploy-stable-12345678.timer",
+            "aetherflow-self-update-deploy-stable-12345678.service.service",
+            "aetherflow-self-update-deploy-stable-12345678.service sshd.service",
+            "aetherflow-self-update-deploy-*-12345678.service",
+            "aetherflow-self-update-../../x-stable-12345678.service",
+            "aetherflow-self-update-a/b-stable-12345678.service",
+            "aetherflow-self-update-a\\b-stable-12345678.service",
+            "aetherflow-self-update-deploy-stable-12345678\0.service",
+            "aetherflow-self-update-deploy-stable-\u{661}2345678.service",
+            too_long.as_str(),
+        ] {
+            assert_eq!(
+                validate_self_update_job_unit_name(unit).unwrap_err().0,
+                StatusCode::BAD_REQUEST,
+                "{unit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_probes_end_options_before_the_unit_name() {
+        let command = systemctl_show_command(
+            Path::new("systemctl"),
+            "LoadState,ActiveState",
+            "aetherflow-self-update-deploy-stable-12345678.service",
+        );
+        let args: Vec<_> = command.as_std().get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "show",
+                "--property=LoadState,ActiveState",
+                "--",
+                "aetherflow-self-update-deploy-stable-12345678.service"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_systemctl_override_must_be_a_trusted_executable() {
+        let dir = env::temp_dir().join(format!("af-systemctl-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let program = dir.join("systemctl");
+        fs::write(&program, "#!/bin/sh\n").unwrap();
+        let program = program.to_str().unwrap();
+
+        assert_eq!(
+            resolve_status_systemctl(None, true).unwrap(),
+            Path::new("systemctl")
+        );
+        assert_eq!(
+            resolve_status_systemctl(Some(program), false).unwrap(),
+            Path::new(program)
+        );
+        let missing = dir.join("missing");
+        for (explicit, running_as_root) in [
+            // Below a world-writable directory, so root must not run it.
+            (program, true),
+            ("systemctl", true),
+            (missing.to_str().unwrap(), false),
+            (dir.to_str().unwrap(), false),
+        ] {
+            assert_eq!(
+                resolve_status_systemctl(Some(explicit), running_as_root)
+                    .unwrap_err()
+                    .0,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{explicit} {running_as_root}"
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 }

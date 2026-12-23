@@ -745,10 +745,11 @@ mod tests {
         ] {
             let error = config.check_home(&home).unwrap_err();
             assert_eq!(error.kind, CliErrorKind::Failed, "{}", home.display());
+            // The message holds the protected paths, so name only the case.
             assert!(
                 error.message.contains("AF_AI_CLI_HOME"),
-                "{}",
-                error.message
+                "the refusal for {} must name the setting to change",
+                home.display()
             );
         }
         std::fs::remove_dir_all(root).unwrap();

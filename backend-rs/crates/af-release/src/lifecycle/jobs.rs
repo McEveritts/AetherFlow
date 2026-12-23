@@ -264,6 +264,38 @@ pub fn reconcile_jobs(conn: &Connection, database: &Path) -> Result<()> {
     reconcile_jobs_with_options(conn, database, true)
 }
 
+/// Longest package, service, job or action identity accepted: the longest unit
+/// name systemd allows, since a service is looked up by its unit name.
+const MAX_IDENTITY_BYTES: usize = 255;
+
+/// Returns `byte` as a character if it may appear in a lifecycle identity:
+/// what catalog names, systemd unit names and job ids are made of.
+fn identity_char(byte: u8) -> Option<char> {
+    match byte {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' => Some(char::from(byte)),
+        b'@' | b'.' | b'_' | b'-' | b':' | b'+' | b'\\' => Some(char::from(byte)),
+        _ => None,
+    }
+}
+
+/// Checks that a caller-supplied identity is a plain token and returns it
+/// rebuilt from the allowed characters.
+///
+/// Identities can come from a request. The log sanitizer below parses anything
+/// that looks like JSON, so an identity must never reach it as free text. An
+/// empty identity is allowed and means "no job". The error does not repeat the
+/// rejected value, because it may hold a secret.
+fn lifecycle_identity(kind: &str, raw: &str) -> Result<String> {
+    anyhow::ensure!(
+        raw.len() <= MAX_IDENTITY_BYTES,
+        "Lifecycle {kind} identity is too long"
+    );
+    raw.bytes()
+        .map(identity_char)
+        .collect::<Option<String>>()
+        .with_context(|| format!("Lifecycle {kind} identity is invalid"))
+}
+
 pub fn check_package_reservation(
     conn: &Connection,
     package: &str,
@@ -271,9 +303,14 @@ pub fn check_package_reservation(
     job_id: &str,
     action: Option<&str>,
 ) -> Result<()> {
-    let package_sanitized = sanitize_persisted_text(package);
-    let job_id_sanitized = sanitize_persisted_text(job_id);
-    let action_sanitized = action.map(sanitize_persisted_text);
+    let package = lifecycle_identity("package", package)?;
+    let job_id = lifecycle_identity("job", job_id)?;
+    let action = action
+        .map(|action| lifecycle_identity("action", action))
+        .transpose()?;
+    let package_sanitized = sanitize_persisted_text(&package);
+    let job_id_sanitized = sanitize_persisted_text(&job_id);
+    let action_sanitized = action.as_deref().map(sanitize_persisted_text);
     let sanitized_units: Vec<String> = units
         .iter()
         .map(|unit| sanitize_persisted_text(unit))
@@ -319,9 +356,14 @@ pub fn admit_job_with_target(
         !package.is_empty() && !job_id.is_empty(),
         "lifecycle identity is required"
     );
-    let package_sanitized = sanitize_persisted_text(package);
-    let job_id_sanitized = sanitize_persisted_text(job_id);
-    let action_sanitized = sanitize_persisted_text(action);
+    // The same rule as the reservation checks, so that every job admitted here
+    // can also be matched there.
+    let package = lifecycle_identity("package", package)?;
+    let job_id = lifecycle_identity("job", job_id)?;
+    let action = lifecycle_identity("action", action)?;
+    let package_sanitized = sanitize_persisted_text(&package);
+    let job_id_sanitized = sanitize_persisted_text(&job_id);
+    let action_sanitized = sanitize_persisted_text(&action);
     anyhow::ensure!(
         !package_sanitized.is_empty() && !job_id_sanitized.is_empty(),
         "lifecycle identity is required"
@@ -339,7 +381,7 @@ pub fn admit_job_with_target(
     );
     let _ = retire_finished_owners(conn, &database);
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    check_package_reservation(&tx, &package_sanitized, units, "", Some(&action_sanitized))?;
+    check_package_reservation(&tx, &package, units, "", Some(&action))?;
     let lease = OwnerLease::create(&database)?;
     let sanitized_units: Vec<String> = units
         .iter()
@@ -690,8 +732,9 @@ pub fn query_package_retention_history(
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let lock_alias = af_models::resolve_package_lock_name(trimmed);
-    let sanitized_trimmed = sanitize_persisted_text(trimmed);
+    let trimmed = lifecycle_identity("package", trimmed)?;
+    let lock_alias = af_models::resolve_package_lock_name(&trimmed);
+    let sanitized_trimmed = sanitize_persisted_text(&trimmed);
     let sanitized_lock_alias = af_models::resolve_package_lock_name(&sanitized_trimmed);
 
     let jobs_exists: bool = conn.query_row(
@@ -888,7 +931,7 @@ pub fn sanitize_persisted_text(raw: &str) -> String {
     }
     let trimmed = raw.trim();
     if trimmed.starts_with(['{', '[']) {
-        match serde_json::from_str::<serde_json::Value>(trimmed) {
+        match serde_json::from_str::<serde::de::IgnoredAny>(trimmed) {
             Ok(_) => return super::diagnostic_projection::redact_secrets(raw),
             Err(err) if err.to_string().contains("recursion limit") => {
                 return super::diagnostic_projection::redact_balanced_structured_secrets(raw);
@@ -938,8 +981,9 @@ pub fn get_lifecycle_history(
     package_id: &str,
     limit: usize,
 ) -> Result<Vec<af_models::PackageLifecycleRecord>> {
-    let sanitized_pkg = sanitize_persisted_text(package_id);
-    let projected_pkg = sanitize_history_text_field(package_id.to_string());
+    let package_id = lifecycle_identity("package", package_id)?;
+    let sanitized_pkg = sanitize_persisted_text(&package_id);
+    let projected_pkg = sanitize_history_text_field(package_id.clone());
     let mut stmt = conn.prepare(
         "SELECT package_id, job_id, action, status, started_at, finished_at, owner_id, service_units,
                 failure_category, failed_stage, exit_code, sanitized_summary, expected_target_version, achieved_version
@@ -992,11 +1036,16 @@ pub fn check_reservation(
     job_id: &str,
     action: Option<&str>,
 ) -> Result<()> {
-    let job_id_sanitized = sanitize_persisted_text(job_id);
-    let action_sanitized = action.map(sanitize_persisted_text);
+    let job_id = lifecycle_identity("job", job_id)?;
+    let action = action
+        .map(|action| lifecycle_identity("action", action))
+        .transpose()?;
+    let job_id_sanitized = sanitize_persisted_text(&job_id);
+    let action_sanitized = action.as_deref().map(sanitize_persisted_text);
     let resources = match target {
         ReservationTarget::Package(package) => {
-            let package_sanitized = sanitize_persisted_text(package);
+            let package = lifecycle_identity("package", package)?;
+            let package_sanitized = sanitize_persisted_text(&package);
             let mut units = Vec::new();
             if !job_id_sanitized.is_empty() {
                 let table: bool = conn.query_row(
@@ -1013,16 +1062,11 @@ pub fn check_reservation(
                     }
                 }
             }
-            return check_package_reservation(
-                conn,
-                package,
-                &units,
-                job_id,
-                action_sanitized.as_deref(),
-            );
+            return check_package_reservation(conn, &package, &units, &job_id, action.as_deref());
         }
         ReservationTarget::Service(service) => {
-            let service_sanitized = sanitize_persisted_text(service);
+            let service = lifecycle_identity("service", service)?;
+            let service_sanitized = sanitize_persisted_text(&service);
             Some(package_resources(&service_sanitized, &[]))
         }
         ReservationTarget::System => None,
@@ -1120,6 +1164,171 @@ fn check_resources(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Values that must never be accepted as an identity: JSON (which the log
+    /// sanitizer would parse), whitespace, control characters and shell syntax.
+    const NOT_IDENTITIES: [&str; 9] = [
+        r#"{"job":"queued-job"}"#,
+        "[1,2,3]",
+        "queued job",
+        " ",
+        "queued-job\n",
+        "queued-job\0",
+        "queued/job",
+        "queued'job",
+        "caf\u{e9}",
+    ];
+
+    #[test]
+    fn lifecycle_identity_accepts_only_plain_tokens() {
+        for valid in [
+            "",
+            "sonarr",
+            "transmission-daemon",
+            "rtorrent@user_1.service",
+            "app-data\\x2dbackup.timer",
+            "6f0c2f0e-6a53-4d0c-8f0f-0d6c5f6a7b8c",
+            "libfoo+bar:1",
+        ] {
+            assert_eq!(lifecycle_identity("job", valid).unwrap(), valid);
+        }
+        for invalid in NOT_IDENTITIES {
+            assert!(lifecycle_identity("job", invalid).is_err(), "{invalid:?}");
+        }
+
+        let longest = "j".repeat(MAX_IDENTITY_BYTES);
+        assert_eq!(lifecycle_identity("job", &longest).unwrap(), longest);
+        assert!(lifecycle_identity("job", &format!("{longest}j")).is_err());
+
+        // Deep nesting is refused before anything tries to parse it.
+        assert!(lifecycle_identity("job", &"[".repeat(100_000)).is_err());
+    }
+
+    #[test]
+    fn a_rejected_identity_is_not_repeated_in_the_error() {
+        let error = lifecycle_identity("job", r#"{"canary":"IDENTITY_CANARY"}"#).unwrap_err();
+        assert_eq!(format!("{error:#}"), "Lifecycle job identity is invalid");
+    }
+
+    #[test]
+    fn reservation_checks_reject_identities_that_are_not_plain_tokens() {
+        let conn = Connection::open_in_memory().unwrap();
+        initialize_schema(&conn).unwrap();
+        for invalid in NOT_IDENTITIES {
+            // The row matches exactly, so only the identity rule can refuse it.
+            conn.execute("DELETE FROM package_lifecycle_jobs", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO package_lifecycle_jobs (package_id,job_id,action,status,started_at)
+                 VALUES ('fixture',?1,'update','updating','now')",
+                params![invalid],
+            )
+            .unwrap();
+            let message = |result: Result<()>| result.unwrap_err().to_string();
+
+            assert_eq!(
+                message(check_package_reservation(
+                    &conn,
+                    "fixture",
+                    &[],
+                    invalid,
+                    None
+                )),
+                "Lifecycle job identity is invalid"
+            );
+            assert_eq!(
+                message(check_package_reservation(&conn, invalid, &[], "", None)),
+                "Lifecycle package identity is invalid"
+            );
+            assert_eq!(
+                message(check_package_reservation(
+                    &conn,
+                    "fixture",
+                    &[],
+                    "",
+                    Some(invalid)
+                )),
+                "Lifecycle action identity is invalid"
+            );
+            for target in [
+                ReservationTarget::Package("fixture"),
+                ReservationTarget::Service("fixture.service"),
+                ReservationTarget::System,
+            ] {
+                assert_eq!(
+                    message(check_reservation(&conn, target, invalid, None)),
+                    "Lifecycle job identity is invalid"
+                );
+            }
+            assert_eq!(
+                message(check_reservation(
+                    &conn,
+                    ReservationTarget::Package(invalid),
+                    "",
+                    None
+                )),
+                "Lifecycle package identity is invalid"
+            );
+            assert_eq!(
+                message(check_reservation(
+                    &conn,
+                    ReservationTarget::Service(invalid),
+                    "",
+                    None
+                )),
+                "Lifecycle service identity is invalid"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plain_job_identity_still_owns_only_its_own_reservation() {
+        let conn = Connection::open_in_memory().unwrap();
+        initialize_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO package_lifecycle_jobs (package_id,job_id,action,status,started_at,service_units)
+             VALUES ('fixture','6f0c2f0e-6a53','update','updating','now','[\"fixture.timer\"]')",
+            [],
+        )
+        .unwrap();
+
+        check_package_reservation(&conn, "fixture", &[], "6f0c2f0e-6a53", Some("update")).unwrap();
+        check_reservation(
+            &conn,
+            ReservationTarget::Service("fixture.timer"),
+            "6f0c2f0e-6a53",
+            None,
+        )
+        .unwrap();
+        check_package_reservation(&conn, "other", &[], "", None).unwrap();
+
+        assert!(check_package_reservation(&conn, "fixture", &[], "", None).is_err());
+        assert!(check_package_reservation(&conn, "fixture", &[], "someone-else", None).is_err());
+        assert!(
+            check_package_reservation(&conn, "fixture", &[], "6f0c2f0e-6a53", Some("remove"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn admission_rejects_identities_that_are_not_plain_tokens() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        initialize_schema(&conn).unwrap();
+        for invalid in NOT_IDENTITIES {
+            for (package, job_id) in [(invalid, "job-1"), ("fixture", invalid)] {
+                let error = admit_job(&mut conn, package, job_id, "update", "now", &[])
+                    .err()
+                    .expect("an invalid identity must not be admitted");
+                assert!(error.to_string().ends_with("identity is invalid"));
+            }
+        }
+        let admitted: i64 = conn
+            .query_row("SELECT COUNT(*) FROM package_lifecycle_jobs", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(admitted, 0);
+    }
 
     #[test]
     fn get_lifecycle_history_resanitizes_tampered_and_legacy_rows_on_read() {
