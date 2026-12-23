@@ -103,8 +103,8 @@ def _write_executable(path: Path, body: str) -> None:
     path.chmod(0o755)
 
 
-MOCK_BINARY_TEMPLATE = """#!{python}
-import fnmatch, json, os, re, shutil, subprocess, sys
+MOCK_BINARY_TEMPLATE = """#!{python} -IS
+import fnmatch, json, os, re, sys
 from pathlib import Path
 
 ROOT = Path({root!r})
@@ -131,6 +131,8 @@ if CMD == "dpkg":
         print(os.environ.get("TEST_ARCH", "amd64"))
         sys.exit(0)
     if "--compare-versions" in ARGS:
+        if os.path.exists("/usr/bin/dpkg"):
+            os.execv("/usr/bin/dpkg", ["dpkg", *ARGS])
         sys.path.insert(0, {tests_dir!r})
         from installer_test_helpers import dpkg_compare_versions_exit_code
         sys.exit(dpkg_compare_versions_exit_code(ARGS))
@@ -629,6 +631,7 @@ if CMD == "apt-get":
             if subcmd == "purge":
                 apt["packages"].pop(pkg, None)
                 if pkg == "coolwsd":
+                    import shutil
                     shutil.rmtree(ROOT / "etc/coolwsd", ignore_errors=True)
             else:
                 # coolwsd has conffiles -> config-files; code-brand has no conffiles -> removed completely.
@@ -639,12 +642,6 @@ if CMD == "apt-get":
         save_json("apt-state.json", apt)
         sys.exit(0)
 
-    sys.exit(0)
-
-if CMD == "flock":
-    real_flock = shutil.which("flock", path="/usr/bin:/bin")
-    if real_flock:
-        os.execv(real_flock, [real_flock, *ARGS])
     sys.exit(0)
 
 sys.stderr.write(f"Unhandled mock command: {{CMD}} {{ARGS!r}}\\n")

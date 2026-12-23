@@ -165,7 +165,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "frontend-rs -> target"
-          cache-targets: "false"
+          shared-key: "fe-checks"
+          cache-targets: "true"
+          save-if: "true"
 
       - name: Install cargo-audit and cargo-deny
         uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
@@ -238,7 +240,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "backend-rs -> target"
-          cache-targets: "false"
+          shared-key: "be-checks"
+          cache-targets: "true"
+          save-if: "true"
 
       - name: Verify Zero-Go Repository Hygiene
         working-directory: .
@@ -302,7 +306,9 @@ jobs:
 
   build-wasm:
     name: Build & Stage External WASM Frontend
-    needs: [validate-release, security-gate]
+    # The build jobs run beside the security gates. release-build and release-publish need every gate,
+    # so a failed gate still stops the bundle from being assembled or published.
+    needs: [validate-release]
     runs-on: ubuntu-22.04
     permissions:
       contents: read
@@ -325,7 +331,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "frontend-rs -> target"
-          cache-targets: "false"
+          shared-key: "fe-wasm-release"
+          cache-targets: "true"
+          save-if: "true"
 
       - name: Install Pinned WASM Build Tools (SHA-256 Verified)
         run: |
@@ -348,7 +356,7 @@ jobs:
 
   package-amd64:
     name: Build AMD64 Release Binaries
-    needs: [validate-release, security-gate]
+    needs: [validate-release]
     runs-on: ubuntu-22.04
     permissions:
       contents: read
@@ -378,7 +386,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "backend-rs -> target"
-          cache-targets: "false"
+          shared-key: "be-release-amd64"
+          cache-targets: "true"
+          save-if: "true"
 
       - name: Build AMD64 Release Binaries
         run: |
@@ -400,7 +410,7 @@ jobs:
 
   package-arm64:
     name: Build ARM64 Release Binaries
-    needs: [validate-release, security-gate]
+    needs: [validate-release]
     runs-on: ubuntu-22.04
     permissions:
       contents: read
@@ -431,7 +441,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "backend-rs -> target"
-          cache-targets: "false"
+          shared-key: "be-release-arm64"
+          cache-targets: "true"
+          save-if: "true"
 
       - name: Build ARM64 Release Binaries
         run: |
@@ -453,7 +465,7 @@ jobs:
 
   package-armv7-speedtest:
     name: Build ARMv7 Standalone Rust LibreSpeed
-    needs: [validate-release, security-gate]
+    needs: [validate-release]
     runs-on: ubuntu-22.04
     permissions:
       contents: read
@@ -482,7 +494,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "backend-rs -> target"
-          cache-targets: "false"
+          shared-key: "be-release-armv7"
+          cache-targets: "true"
+          save-if: "true"
 
       - name: Build ARMv7 Rust LibreSpeed Binary
         run: |
@@ -673,13 +687,25 @@ jobs:
           name: release-dist
           path: release-dist
 
+      - name: Cache Playwright Browser Engine
+        id: playwright-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-22.04-${{ runner.arch }}-${{ matrix.browser }}-${{ hashFiles('package-lock.json') }}
+
       - name: Install Playwright Browser Engines for Release Verification
         env:
           PLAYWRIGHT_BROWSER: ${{ matrix.browser }}
+          PLAYWRIGHT_CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
         run: |
           npm ci
           cd e2e
-          npx playwright install --with-deps "${PLAYWRIGHT_BROWSER}"
+          if [[ "${PLAYWRIGHT_CACHE_HIT}" == "true" ]]; then
+            npx playwright install-deps "${PLAYWRIGHT_BROWSER}"
+          else
+            npx playwright install --with-deps "${PLAYWRIGHT_BROWSER}"
+          fi
 
       - name: Execute Live E2E Against Extracted Release Artifact
         env:
@@ -735,13 +761,26 @@ jobs:
           cache: npm
           cache-dependency-path: package-lock.json
 
+      - name: Cache Playwright Browser Engine
+        id: playwright-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-22.04-${{ runner.arch }}-chromium-${{ hashFiles('package-lock.json') }}
+
       - name: Install Python YAML & Chromium Playwright Dependencies
+        env:
+          PLAYWRIGHT_CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends python3-yaml
           npm ci
           cd e2e
-          npx playwright install --with-deps chromium
+          if [[ "${PLAYWRIGHT_CACHE_HIT}" == "true" ]]; then
+            npx playwright install-deps chromium
+          else
+            npx playwright install --with-deps chromium
+          fi
 
       - name: Download Release Bundle Artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8

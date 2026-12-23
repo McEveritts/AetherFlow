@@ -187,8 +187,8 @@ class DispatcharrLiveStreamTests(unittest.TestCase):
         self.assertTrue(closed.wait(5))
 
 
-UPGRADE_MOCK = r'''#!/usr/bin/python3
-import os, pathlib, shutil, subprocess, sys
+UPGRADE_MOCK = r'''#!/usr/bin/python3 -IS
+import os, pathlib, shutil, sys
 root = pathlib.Path(os.environ["TEST_ROOT"])
 command, args = pathlib.Path(sys.argv[0]).name, sys.argv[1:]
 failure = os.environ.get("FAIL_STAGE", "")
@@ -197,7 +197,7 @@ with (root / "commands").open("a") as log:
 if command == "git":
     if failure == "clone":
         sys.exit(1)
-    sys.exit(subprocess.run(["/usr/bin/git", *args]).returncode)
+    os.execv("/usr/bin/git", ["git", *args])
 elif command == "python3.13":
     if args[:2] == ["-m", "venv"]:
         if failure == "venv":
@@ -251,34 +251,40 @@ elif command == "su":
         elif "pg_restore" in args[-1]:
             (root / "database").write_text(sys.stdin.read())
     else:
-        sys.exit(subprocess.run(["bash", "-ec", args[-1]]).returncode)
-elif command == "systemctl":
-    units = [arg for arg in args[1:] if arg.endswith(".service")]
-    if args[0] == "is-active":
-        is_up = (root / ("active-" + units[0])).exists()
-        if "--quiet" not in args:
-            print("active" if is_up else "inactive")
-        sys.exit(0 if is_up else 3)
-    elif args[0] == "show":
-        is_up = (root / ("active-" + units[0])).exists()
-        print(f"LoadState=loaded\nActiveState={'active' if is_up else 'inactive'}\nMainPID={1234 if is_up else 0}\nUnitFileState={'enabled' if is_up else 'disabled'}")
-        sys.exit(0)
-    elif args[0] == "stop":
-        for unit in units:
-            (root / ("active-" + unit)).unlink(missing_ok=True)
-    elif args[0] in ("start", "enable"):
-        if failure == "systemctl" and args[0] == "enable" and "dispatcharr.service" in units:
-            sys.exit(1)
-        for unit in units:
-            (root / ("active-" + unit)).touch()
+        os.execvp("bash", ["bash", "-ec", args[-1]])
 elif command == "curl":
     if failure == "readiness":
         sys.exit(22)
     print('{"version":"0.33.0","timestamp":null}')
-elif command == "sleep":
-    pass
-elif command not in ("apt-get", "chown", "id", "useradd"):
+else:
     raise RuntimeError((command, args))
+'''
+
+# The service and no-op commands make up half of all mock calls, so they are shell, not Python.
+UPGRADE_SHELL_MOCK = r'''#!/bin/sh
+command=${0##*/}
+echo "$command $*" >> "$TEST_ROOT/commands"
+[ "$command" = systemctl ] || exit 0
+action=$1
+shift
+for unit; do
+    case $unit in *.service) ;; *) continue ;; esac
+    active=$TEST_ROOT/active-$unit
+    case $action in
+        is-active)
+            [ -e "$active" ] && state=active code=0 || state=inactive code=3
+            case " $* " in *' --quiet '*) ;; *) echo "$state" ;; esac
+            exit "$code" ;;
+        show)
+            [ -e "$active" ] && set -- active 1234 enabled || set -- inactive 0 disabled
+            printf 'LoadState=loaded\nActiveState=%s\nMainPID=%s\nUnitFileState=%s\n' "$@"
+            exit 0 ;;
+        stop) /usr/bin/rm -f -- "$active" ;;
+        start | enable)
+            [ "${FAIL_STAGE:-}/$action/$unit" != systemctl/enable/dispatcharr.service ] || exit 1
+            : > "$active" ;;
+    esac
+done
 '''
 
 
@@ -302,10 +308,14 @@ class DispatcharrUpgradeTests(unittest.TestCase):
         self.target = self.git(self.upstream, "rev-parse", "HEAD").stdout.strip()
         commands = self.root / "bin"
         commands.mkdir()
-        for name in ("git", "python3.13", "su", "runuser", "npm", "systemctl", "curl", "sleep", "apt-get", "chown", "id", "useradd"):
-            binary = commands / name
-            binary.write_text(UPGRADE_MOCK)
-            binary.chmod(0o755)
+        for source, names in (
+            (UPGRADE_MOCK, ("git", "python3.13", "su", "runuser", "npm", "curl")),
+            (UPGRADE_SHELL_MOCK, ("systemctl", "sleep", "apt-get", "chown", "id", "useradd")),
+        ):
+            for name in names:
+                binary = commands / name
+                binary.write_text(source)
+                binary.chmod(0o755)
         common = self.root / "opt/AetherFlow/packages/common.sh"
         common.parent.mkdir(parents=True)
         common.write_text('''require_root() { :; }

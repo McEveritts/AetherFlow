@@ -36,8 +36,7 @@ REAL_TOOLS = (
     "install", "cmp",
 )
 
-CURL_MOCK = r'''#!/usr/bin/python3
-import hashlib
+CURL_MOCK = r'''#!/usr/bin/python3 -IS
 import os
 from pathlib import Path
 import shutil
@@ -98,34 +97,25 @@ sys.stderr.write("unexpected curl " + url + "\n")
 sys.exit(1)
 '''
 
-SYSTEMCTL_MOCK = r'''#!/usr/bin/python3
-import os
-import sys
-
-root_commands = os.environ["TEST_ROOT"] + "/commands"
-arguments = sys.argv[1:]
-with open(root_commands, "a") as output:
-    output.write("systemctl " + " ".join(arguments) + "\n")
-if arguments and arguments[0] == "show":
-    if "User" in arguments:
-        import pwd
-        print(os.environ.get("TEST_SERVICE_USER", pwd.getpwuid(os.getuid()).pw_name))
-    else:
-        print(os.environ.get("TEST_UNIT_ENV", "Environment="))
-if arguments == ["stop", "aetherflow-api.service", "aetherflow-runner.service"] and os.environ.get("TEST_FAIL_DATABASE_STOP") == "1":
-    sys.exit(1)
-if arguments == ["is-active", "--quiet", "af-transcode-worker.service"]:
-    sys.exit(0 if os.environ.get("TEST_TRANSCODE_WORKER_ACTIVE") == "1" else 3)
-if arguments == ["is-enabled", "af-transcode-worker.service"]:
-    state = os.environ.get("TEST_TRANSCODE_WORKER_ENABLED_STATE") or (
-        "enabled" if os.environ.get("TEST_TRANSCODE_WORKER_ENABLED") == "1" else "disabled"
-    )
-    print(state)
-    # Like systemd: exit 0 for enabled, enabled-runtime, static, alias, indirect, generated, transient.
-    sys.exit(1 if state in ("disabled", "masked", "linked", "linked-runtime") else 0)
-if arguments == ["restart", "af-transcode-worker.service"] and os.environ.get("TEST_FAIL_WORKER_RESTART") == "1":
-    sys.exit(1)
-sys.exit(0)
+# A deploy makes about a dozen systemctl calls, so this mock is shell rather than Python.
+SYSTEMCTL_MOCK = r'''#!/bin/sh
+printf 'systemctl %s\n' "$*" >> "$TEST_ROOT/commands"
+case "$*" in
+    show*)
+        for word; do
+            [ "$word" != User ] || { echo "${TEST_SERVICE_USER:-$(/usr/bin/id -un)}"; exit 0; }
+        done
+        echo "${TEST_UNIT_ENV-Environment=}" ;;
+    'stop aetherflow-api.service aetherflow-runner.service') [ "${TEST_FAIL_DATABASE_STOP:-}" != 1 ] ;;
+    'is-active --quiet af-transcode-worker.service') [ "${TEST_TRANSCODE_WORKER_ACTIVE:-}" = 1 ] || exit 3 ;;
+    'is-enabled af-transcode-worker.service')
+        [ "${TEST_TRANSCODE_WORKER_ENABLED:-}" = 1 ] && state=enabled || state=disabled
+        state=${TEST_TRANSCODE_WORKER_ENABLED_STATE:-$state}
+        echo "$state"
+        # Like systemd: exit 0 for enabled, enabled-runtime, static, alias, indirect, generated, transient.
+        case $state in disabled | masked | linked | linked-runtime) exit 1 ;; esac ;;
+    'restart af-transcode-worker.service') [ "${TEST_FAIL_WORKER_RESTART:-}" != 1 ] ;;
+esac
 '''
 
 SQLITE_WRAPPER = r'''#!/usr/bin/python3
@@ -181,7 +171,7 @@ class ReleaseManagerTests(unittest.TestCase):
         self.write_executable(self.mock / "systemctl", SYSTEMCTL_MOCK)
         self.write_executable(self.mock / "chown", "#!/bin/sh\nexit 0\n")
         if os.geteuid() != 0:
-            self.write_executable(self.mock / "runuser", r'''#!/usr/bin/python3
+            self.write_executable(self.mock / "runuser", r'''#!/usr/bin/python3 -IS
 import os
 from pathlib import Path
 import sys

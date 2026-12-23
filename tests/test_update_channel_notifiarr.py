@@ -20,6 +20,7 @@ from tests.installer_test_helpers import (
     find_unrebased_host_paths,
     read_common_sh_source,
     rebase_host_paths,
+    shell_mock,
 )
 
 
@@ -193,7 +194,7 @@ class NotifiarrUpdateChannelTests(unittest.TestCase):
             "https://packagecloud.io/golift/unstable/ubuntu/pool/focal/main/n/notifiarr/notifiarr_0.10.2~3769_amd64.deb": str(deb_old_path),
             "https://packagecloud.io/golift/unstable/ubuntu/pool/focal/main/n/notifiarr/notifiarr_0.10.2~3770_amd64.deb": str(deb_new_path),
         }
-        (root / "url-map.json").write_text(json.dumps(url_map), encoding="utf-8")
+        (root / "url-map").write_text("".join(f"{url} {path}\n" for url, path in url_map.items()), encoding="utf-8")
 
         # Install shims (note: gpg, gpgv, dpkg-deb, tar, gzip, sha256sum use REAL host binaries!)
         def write_shim(name, body):
@@ -201,97 +202,67 @@ class NotifiarrUpdateChannelTests(unittest.TestCase):
             p.write_text(body, encoding="utf-8")
             p.chmod(0o755)
 
+        log_call = f'CALL_LOG="{root}/commands.jsonl"\nlog_call "${{0##*/}}" "$@"\n'
         write_shim(
             "curl",
-            f"""#!/usr/bin/env python3
-import json, sys
-from pathlib import Path
-args = sys.argv[1:]
-url_map = json.loads(Path("{root}/url-map.json").read_text())
-url = next((a for a in reversed(args) if a.startswith("http://") or a.startswith("https://")), "")
-with Path("{root}/commands.jsonl").open("a") as fh:
-    fh.write(json.dumps(["curl", *args]) + "\\n")
-if "127.0.0.1" in url or "localhost" in url:
-    if "-w" in args:
-        sys.stdout.write("200")
-    sys.exit(0)
-if url not in url_map:
-    sys.stderr.write(f"404 for {{url}}\\n")
-    sys.exit(22)
-data = Path(url_map[url]).read_bytes()
-if "-o" in args:
-    out = Path(args[args.index("-o") + 1])
-    out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(data)
-else:
-    sys.stdout.buffer.write(data)
-sys.exit(0)
-""",
+            shell_mock(
+                log_call
+                + f"""
+parse_curl_args "$@"
+case $url in
+    *127.0.0.1* | *localhost*) [ -z "$write_out" ] || printf 200; exit 0 ;;
+esac
+while read -r known path; do
+    [ "$known" != "$url" ] || {{ send_body "$path"; exit; }}
+done < "{root}/url-map"
+echo "404 for $url" >&2
+exit 22
+"""
+            ),
         )
-        write_shim(
-            "apt-get",
-            f"""#!/usr/bin/env python3
-import json, sys
-from pathlib import Path
-with Path("{root}/commands.jsonl").open("a") as fh:
-    fh.write(json.dumps(["apt-get", *sys.argv[1:]]) + "\\n")
-sys.exit(0)
-""",
-        )
+        write_shim("apt-get", shell_mock(log_call))
         write_shim(
             "dpkg",
-            """#!/usr/bin/env python3
-import os, subprocess, sys
-if len(sys.argv) >= 2 and sys.argv[1] == "--print-architecture":
-    print("amd64")
-    sys.exit(0)
-if os.path.exists("/usr/bin/dpkg"):
-    sys.exit(subprocess.run(["/usr/bin/dpkg", *sys.argv[1:]]).returncode)
-sys.exit(0)
+            """#!/bin/sh
+[ "${1:-}" != --print-architecture ] || { echo amd64; exit 0; }
+[ ! -x /usr/bin/dpkg ] || exec /usr/bin/dpkg "$@"
 """,
         )
+        # A unit is active while svc-active/<unit> exists.
+        (root / "svc-active").mkdir()
         write_shim(
             "systemctl",
-            f"""#!/usr/bin/env python3
-import json, sys
-from pathlib import Path
-svc_path = Path("{root}/svc-state.json")
-svc = json.loads(svc_path.read_text()) if svc_path.exists() else {{}}
-args = sys.argv[1:]
-cmd = args[0] if args else ""
-units = [a.removesuffix(".service") for a in args[1:] if not a.startswith("-") and a != "--"]
-if cmd == "is-active":
-    active = bool(units) and all(svc.get(u, False) for u in units)
-    if "--quiet" not in args:
-        print("active" if active else "inactive")
-    sys.exit(0 if active else 3)
-if cmd == "show":
-    active = bool(units) and all(svc.get(u, False) for u in units)
-    joined = " ".join(args)
-    if "LoadState" in joined and "ActiveState" in joined:
-        print("LoadState=loaded")
-        print("ActiveState=" + ("active" if active else "inactive"))
-        print("MainPID=" + ("1" if active else "0"))
-    elif "LoadState" in joined:
-        print("loaded")
-    elif "SubState" in joined:
-        print("running" if active else "dead")
-    elif "MainPID" in joined:
-        print("1" if active else "0")
-    else:
-        print("active" if active else "inactive")
-    sys.exit(0)
-if cmd == "stop":
-    for u in units:
-        svc[u] = False
-    svc_path.write_text(json.dumps(svc))
-    sys.exit(0)
-if cmd in ("restart", "start") or (cmd == "enable" and "--now" in args):
-    for u in units:
-        svc[u] = True
-    svc_path.write_text(json.dumps(svc))
-    sys.exit(0)
-sys.exit(0)
+            f"""#!/bin/sh
+command=${{1:-}} quiet= now= units= active=1
+[ $# -eq 0 ] || shift
+for arg; do
+    case $arg in
+        --quiet) quiet=1 ;;
+        --now) now=1 ;;
+        -*) ;;
+        *) units="$units ${{arg%.service}}"; [ -e "{root}/svc-active/${{arg%.service}}" ] || active= ;;
+    esac
+done
+[ -n "$units" ] || active=
+[ -n "$active" ] && state=active substate=running pid=1 || state=inactive substate=dead pid=0
+case $command in
+    is-active)
+        [ -n "$quiet" ] || echo "$state"
+        [ -n "$active" ] || exit 3 ;;
+    show)
+        case "$*" in
+            *LoadState*ActiveState* | *ActiveState*LoadState*)
+                printf 'LoadState=loaded\\nActiveState=%s\\nMainPID=%s\\n' "$state" "$pid" ;;
+            *LoadState*) echo loaded ;;
+            *SubState*) echo "$substate" ;;
+            *MainPID*) echo "$pid" ;;
+            *) echo "$state" ;;
+        esac ;;
+    stop) for unit in $units; do /usr/bin/rm -f -- "{root}/svc-active/$unit"; done ;;
+    start | restart | enable)
+        [ "$command" != enable ] || [ -n "$now" ] || exit 0
+        for unit in $units; do : > "{root}/svc-active/$unit"; done ;;
+esac
 """,
         )
         write_shim("id", "#!/bin/bash\nif [[ \"${1:-}\" == \"-u\" ]]; then echo 0; fi\nexit 0\n")

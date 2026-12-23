@@ -148,7 +148,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "frontend-rs -> target"
-          cache-targets: "false"
+          shared-key: "fe-checks"
+          cache-targets: "true"
+          save-if: "true"
 
       - name: Install cargo-audit and cargo-deny
         uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
@@ -167,13 +169,16 @@ jobs:
 
   frontend-rs:
     name: Frontend (Rust WASM Build)
-    # Skipped on push to nightly/Nightly because frontend-rs-checks is skipped (release.yml owns nightly builds & E2E).
-    needs: [frontend-rs-checks]
+    # Runs beside frontend-rs-checks. Skipped on push to nightly/Nightly, which also skips the embedded E2E and
+    # contract jobs that need it (release.yml owns nightly builds & E2E).
+    if: ${{ !(github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || github.ref == 'refs/heads/Nightly')) }}
     runs-on: ubuntu-22.04
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_RELEASE_LTO: "off"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      # CI assets are only served to tests. release.yml keeps the default (maximum) Brotli quality.
+      AF_BROTLI_QUALITY: "6"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -190,7 +195,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "frontend-rs -> target"
-          cache-targets: "false"
+          shared-key: "fe-wasm-ci"
+          cache-targets: "true"
+          save-if: "true"
 
       - name: Install Pinned WASM Build Tools (SHA-256 Verified)
         working-directory: .
@@ -239,7 +246,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "backend-rs -> target"
-          cache-targets: "false"
+          shared-key: "be-checks"
+          cache-targets: "true"
+          save-if: "true"
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
@@ -285,8 +294,9 @@ jobs:
 
   backend-rs:
     name: Backend, CLI & LibreSpeed (Rust Build)
-    # Skipped on push to nightly/Nightly because backend-rs-checks is skipped (release.yml owns nightly builds & E2E).
-    needs: [backend-rs-checks]
+    # Runs beside backend-rs-checks. Skipped on push to nightly/Nightly, which also skips the embedded E2E and
+    # contract jobs that need it (release.yml owns nightly builds & E2E).
+    if: ${{ !(github.event_name == 'push' && (github.ref == 'refs/heads/nightly' || github.ref == 'refs/heads/Nightly')) }}
     runs-on: ubuntu-22.04
     env:
       CARGO_INCREMENTAL: "0"
@@ -316,7 +326,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "backend-rs -> target"
-          cache-targets: "false"
+          shared-key: "be-build-ci"
+          cache-targets: "true"
+          save-if: "true"
 
       - name: Verify Zero-Go Repository Hygiene
         working-directory: .
@@ -383,13 +395,25 @@ jobs:
         run: |
           chmod +x backend-rs/target/release/{aetherflow-api,af,speedtest-backend}
 
+      - name: Cache Playwright Browser Engine
+        id: playwright-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-22.04-${{ runner.arch }}-${{ matrix.browser }}-${{ hashFiles('package-lock.json') }}
+
       - name: Install Playwright Browser Engines
         env:
           PLAYWRIGHT_BROWSER: ${{ matrix.browser }}
+          PLAYWRIGHT_CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
         run: |
           npm ci
           cd e2e
-          npx playwright install --with-deps "${PLAYWRIGHT_BROWSER}"
+          if [[ "${PLAYWRIGHT_CACHE_HIT}" == "true" ]]; then
+            npx playwright install-deps "${PLAYWRIGHT_BROWSER}"
+          else
+            npx playwright install --with-deps "${PLAYWRIGHT_BROWSER}"
+          fi
 
       - name: Typecheck Playwright E2E Suite
         run: |
@@ -442,13 +466,25 @@ jobs:
         run: |
           chmod +x backend-rs/target/release/{aetherflow-api,af,speedtest-backend}
 
+      - name: Cache Playwright Browser Engine
+        id: playwright-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-22.04-${{ runner.arch }}-${{ matrix.browser }}-${{ hashFiles('package-lock.json') }}
+
       - name: Install Playwright Browser Engines
         env:
           PLAYWRIGHT_BROWSER: ${{ matrix.browser }}
+          PLAYWRIGHT_CACHE_HIT: ${{ steps.playwright-cache.outputs.cache-hit }}
         run: |
           npm ci
           cd e2e
-          npx playwright install --with-deps "${PLAYWRIGHT_BROWSER}"
+          if [[ "${PLAYWRIGHT_CACHE_HIT}" == "true" ]]; then
+            npx playwright install-deps "${PLAYWRIGHT_BROWSER}"
+          else
+            npx playwright install --with-deps "${PLAYWRIGHT_BROWSER}"
+          fi
 
       - name: Execute All Playwright Contract Specs Against Isolated API
         env:

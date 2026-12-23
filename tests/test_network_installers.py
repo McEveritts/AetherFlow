@@ -4,11 +4,20 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-MOCK = r'''#!/usr/bin/python3
+sys.path.insert(0, str(ROOT / "tests"))
+from installer_test_helpers import (  # noqa: E402
+    installer_common_functions as common_functions,
+    replace_paths_once,
+    shell_mock,
+)
+
+# Commands with generated keys or file contents to check. Everything else is in SHELL_MOCK.
+MOCK = r"""#!/usr/bin/python3 -IS
 import base64,hashlib,json,os
 from pathlib import Path
 import sys
@@ -18,11 +27,7 @@ args=sys.argv[1:]
 failure=os.environ.get('TEST_FAILURE','')
 with (root/'commands').open('a') as log:
     log.write(json.dumps([name]+args)+'\n')
-if name in ('apt-get','flock'):
-    pass
-elif name=='dpkg-query':
-    sys.exit(1)
-elif name=='wg':
+if name=='wg':
     if args==['genkey']:
         counter=root/'key-count'
         value=int(counter.read_text())+1 if counter.exists() else 1
@@ -35,30 +40,12 @@ elif name=='wg':
         if failure=='wgshow':sys.exit(1)
         print('synthetic-public-key')
     else:raise RuntimeError(args)
-elif name=='ip':
-    if args[:3]==['route','show','default']:
-        print('default via 192.0.2.1 dev eth0')
-    elif args==['-o','link','show','dev','wg0']:
-        print('4: wg0: <POINTOPOINT,NOARP'+('' if failure=='linkdown' else ',UP,LOWER_UP')+'> mtu 1420')
-    else:raise RuntimeError(args)
 elif name=='curl':
     if '-o' in args:
         target = Path(args[args.index('-o')+1])
         target.write_text('synthetic-repository-key')
         Path(str(target) + '.sha256').write_text(hashlib.sha256(target.read_bytes()).hexdigest() + '\n')
     else:print('192.0.2.25')
-elif name=='hostname':print('192.0.2.25')
-elif name=='sysctl':
-    if failure=='forwarding':sys.exit(1)
-elif name=='systemctl':
-    if args[0] in ('start','enable') and failure==args[0]:sys.exit(1)
-    if args[0]=='restart':raise RuntimeError('Installer must preserve live sessions with start')
-    active=root/('active-'+args[-1].removesuffix('.service'))
-    if args[0]=='start':active.touch()
-    if args[0]=='stop':active.unlink(missing_ok=True)
-    if args[0]=='is-active':sys.exit(0 if active.exists() and failure!='inactive' else 3)
-    if args[0]=='show':
-        print('LoadState=loaded\nActiveState='+('active' if active.exists() else 'inactive')+'\nMainPID='+('1' if active.exists() else '0')+'\nUnitFileState=enabled')
 elif name=='tailscale':
     if args==['set','--auto-update=false']:
         pass
@@ -75,7 +62,46 @@ elif name=='tailscale':
             print('upstream error with sensitive key '+key,file=sys.stderr)
             sys.exit(1)
 else:raise RuntimeError(name)
-'''
+"""
+
+# One tailscale install takes and releases the log lock about 25 times.
+SHELL_MOCK = shell_mock(r"""
+name=${0##*/}
+CALL_LOG=$TEST_ROOT/commands
+log_call "$name" "$@"
+unexpected() { echo "unexpected $name call: $*" >&2; exit 1; }
+case $name in
+    apt-get | flock) ;;
+    dpkg-query) exit 1 ;;
+    hostname) echo 192.0.2.25 ;;
+    sysctl) [ "${TEST_FAILURE:-}" != forwarding ] ;;
+    ip)
+        case "$*" in
+            'route show default'*) echo 'default via 192.0.2.1 dev eth0' ;;
+            '-o link show dev wg0')
+                [ "${TEST_FAILURE:-}" = linkdown ] && up= || up=,UP,LOWER_UP
+                echo "4: wg0: <POINTOPOINT,NOARP$up> mtu 1420" ;;
+            *) unexpected "$@" ;;
+        esac ;;
+    systemctl)
+        for unit; do :; done
+        active=$TEST_ROOT/active-${unit%.service}
+        case $1 in
+            start | enable) [ "${TEST_FAILURE:-}" != "$1" ] || exit 1 ;;
+            restart) echo 'Installer must preserve live sessions with start' >&2; exit 1 ;;
+        esac
+        case $1 in
+            start) : > "$active" ;;
+            stop) /usr/bin/rm -f -- "$active" ;;
+            is-active) [ -e "$active" ] && [ "${TEST_FAILURE:-}" != inactive ] || exit 3 ;;
+            show)
+                state=inactive pid=0
+                [ ! -e "$active" ] || state=active pid=1
+                printf 'LoadState=loaded\nActiveState=%s\nMainPID=%s\nUnitFileState=enabled\n' "$state" "$pid" ;;
+        esac ;;
+    *) unexpected "$@" ;;
+esac
+""")
 
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "Linux Bash is required")
@@ -88,9 +114,6 @@ class NetworkInstallerTests(unittest.TestCase):
         for name in ("bin", "opt/AetherFlow/packages", "etc/apt/sources.list.d", "run", "var/log/aetherflow", "install", "tmp"):
             (self.root / name).mkdir(parents=True, exist_ok=True)
         (self.root / "etc/os-release").write_text("ID=debian\nVERSION_CODENAME=bookworm\n")
-        import sys
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        from installer_test_helpers import installer_common_functions as common_functions
         (self.root / "opt/AetherFlow/packages/common.sh").write_text(r'''
 require_root() { :; }
 log_info() { printf '%s\n' "$*"; }
@@ -106,15 +129,18 @@ print_error() { printf '%s\n' "$*" >&2; }
             "af_adguard_dns_ready_for_vpn", "af_wireguard_server_ipv4", "af_sync_wireguard_client_dns",
             "af_adguard_ensure_bind_host", "af_tailscale_ipv4", "af_adguard_log_tailscale_dns_note",
         )))
-        for command in ("apt-get", "dpkg-query", "flock", "wg", "ip", "curl", "hostname", "sysctl", "systemctl", "tailscale"):
-            path = self.root / "bin" / command
-            path.write_text(MOCK)
-            path.chmod(0o700)
+        for source, commands in (
+            (MOCK, ("wg", "curl", "tailscale")),
+            (SHELL_MOCK, ("apt-get", "dpkg-query", "flock", "ip", "hostname", "sysctl", "systemctl")),
+        ):
+            for command in commands:
+                path = self.root / "bin" / command
+                path.write_text(source)
+                path.chmod(0o700)
         self.env = {**os.environ, "PATH": f"{self.root}/bin:{os.environ['PATH']}", "TEST_ROOT": str(self.root),
                     "AF_TRUSTED_KEY_SHA256": hashlib.sha256(b"synthetic-repository-key").hexdigest()}
 
     def rewrite(self, source):
-        from installer_test_helpers import replace_paths_once
         prefixes = ("/opt/", "/var/", "/etc/", "/run/", "/usr/bin/", "/usr/sbin/", "/usr/share/", "/tmp/")
         rewritten = replace_paths_once(source, [(prefix, str(self.root) + prefix) for prefix in prefixes])
         return rewritten.replace(" /install", " " + str(self.root) + "/install")

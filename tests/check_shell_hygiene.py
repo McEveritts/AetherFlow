@@ -11,6 +11,7 @@ import os
 import sys
 import subprocess
 import re
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
@@ -43,6 +44,11 @@ def discover_scripts():
                     scripts.append(p)
     return sorted(list(set(scripts)))
 
+def bash_syntax_error(script):
+    """Return the `bash -n` error text for a script, or None when it parses."""
+    res = subprocess.run(["bash", "-n", script], capture_output=True, text=True)
+    return res.stderr.strip() if res.returncode != 0 else None
+
 def main():
     print("=" * 80)
     print("       AETHERFLOW SHELL SCRIPT HYGIENE VERIFIER")
@@ -53,55 +59,42 @@ def main():
     print("-" * 80)
 
     # 1. bash -n syntax check
-    syntax_fails = []
-    for s in scripts:
-        rel = os.path.relpath(s, ROOT_DIR)
-        res = subprocess.run(["bash", "-n", s], capture_output=True, text=True)
-        if res.returncode != 0:
-            syntax_fails.append((rel, res.stderr.strip()))
+    with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
+        results = list(pool.map(bash_syntax_error, scripts))
+    syntax_fails = [
+        (os.path.relpath(s, ROOT_DIR), err) for s, err in zip(scripts, results) if err is not None
+    ]
 
     print(f" [bash -n] Checked {len(scripts)} scripts. Failures: {len(syntax_fails)}")
     for rel, err in syntax_fails:
         print(f"   ✗ FAIL: {rel}: {err}")
 
-    # 2. Check for active apt-key calls
-    apt_key_pattern = re.compile(r"^\s*apt-key\s+", re.MULTILINE)
+    # 2 & 3. Check for active apt-key calls and NOPASSWD: ALL rules, reading each script once
     apt_key_violations = []
-    for s in scripts:
-        rel = os.path.relpath(s, ROOT_DIR)
-        try:
-            with open(s, "r", encoding="utf-8", errors="ignore") as f:
-                content = f.read()
-                for line_no, line in enumerate(content.splitlines(), 1):
-                    line_clean = line.strip()
-                    if line_clean.startswith("#"):
-                        continue
-                    if "apt-key " in line_clean or "apt-key\t" in line_clean:
-                        # verify not in a harmless echo/comment
-                        if re.search(r"\bapt-key\s+(add|adv|del|list|export)", line_clean):
-                            apt_key_violations.append((rel, line_no, line_clean))
-        except Exception as e:
-            print(f"   Error reading {rel}: {e}")
-
-    print(f" [apt-key] Active invocations found: {len(apt_key_violations)}")
-    for rel, lno, line in apt_key_violations:
-        print(f"   ✗ VIOLATION: {rel}:{lno} -> {line}")
-
-    # 3. Check for NOPASSWD: ALL in sudoers/scripts
     sudoers_violations = []
     for s in scripts:
         rel = os.path.relpath(s, ROOT_DIR)
         try:
             with open(s, "r", encoding="utf-8", errors="ignore") as f:
                 content = f.read()
-                for line_no, line in enumerate(content.splitlines(), 1):
-                    line_clean = line.strip()
-                    if line_clean.startswith("#"):
-                        continue
-                    if "NOPASSWD: ALL" in line or "NOPASSWD:ALL" in line:
-                        sudoers_violations.append((rel, line_no, line_clean))
         except Exception as e:
-            pass
+            print(f"   Error reading {rel}: {e}")
+            continue
+        if "apt-key" not in content and "NOPASSWD:" not in content:
+            continue
+        for line_no, line in enumerate(content.splitlines(), 1):
+            line_clean = line.strip()
+            if line_clean.startswith("#"):
+                continue
+            # Requiring a subcommand keeps harmless mentions in echoes from matching
+            if re.search(r"\bapt-key\s+(add|adv|del|list|export)", line_clean):
+                apt_key_violations.append((rel, line_no, line_clean))
+            if "NOPASSWD: ALL" in line or "NOPASSWD:ALL" in line:
+                sudoers_violations.append((rel, line_no, line_clean))
+
+    print(f" [apt-key] Active invocations found: {len(apt_key_violations)}")
+    for rel, lno, line in apt_key_violations:
+        print(f"   ✗ VIOLATION: {rel}:{lno} -> {line}")
 
     print(f" [sudoers] NOPASSWD: ALL rules found: {len(sudoers_violations)}")
     for rel, lno, line in sudoers_violations:

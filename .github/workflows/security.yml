@@ -47,8 +47,6 @@ jobs:
 
   rust-security:
     name: Rust Control Plane SAST & Advisory Gate
-    needs: [secret-scan]
-    if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -74,7 +72,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "backend-rs -> target"
-          cache-targets: "false"
+          shared-key: "be-security"
+          cache-targets: "true"
+          save-if: "true"
 
       - name: Verify Zero-Go Repository Hygiene
         working-directory: .
@@ -145,8 +145,6 @@ jobs:
 
   frontend-rs-security:
     name: Rust WASM Frontend SAST & Advisory Gate
-    needs: [npm-security]
-    if: ${{ always() && !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -164,7 +162,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "frontend-rs -> target"
-          cache-targets: "false"
+          shared-key: "fe-security"
+          cache-targets: "true"
+          save-if: "true"
 
       - name: Install cargo-audit and cargo-deny
         uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2

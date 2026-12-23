@@ -53,6 +53,9 @@ class PackageLockHelperTests(unittest.TestCase):
                 "LOGFILE": str(root / "var/log/aetherflow/test-lock.log"),
                 "AETHERFLOW_SKIP_ENV_FILES": "1",
                 "AF_TEST_DISABLE_DETACHED_HELPERS": "1",
+                # Without these, every run generates and stores a new set of credentials.
+                "MASTER_USER": "fixture-user",
+                "MASTER_PASS": "fixture-password",
             }
         )
         env.update(extra)

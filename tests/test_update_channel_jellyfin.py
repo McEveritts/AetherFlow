@@ -17,18 +17,7 @@ class JellyfinUpdateChannelTests(unittest.TestCase):
             "<NetworkConfiguration><InternalHttpPort>8096</InternalHttpPort></NetworkConfiguration>\n",
             encoding="utf-8",
         )
-        env.write_executable(
-            env.bin_dir / "dpkg",
-            f"""#!/usr/bin/env python3
-import os, subprocess, sys
-if len(sys.argv) >= 2 and sys.argv[1] == "--print-architecture":
-    print("{arch}")
-    sys.exit(0)
-if os.path.exists("/usr/bin/dpkg"):
-    sys.exit(subprocess.run(["/usr/bin/dpkg", *sys.argv[1:]]).returncode)
-sys.exit(0)
-""",
-        )
+        env.write_dpkg_shim(arch)
 
     def _run_jellyfin_install(self, env, extra_env=None, use_real_key_helper=False):
         raw = (ROOT / "packages/package/install/installpackage-jellyfin").read_text(encoding="utf-8")
