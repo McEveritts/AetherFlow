@@ -1,6 +1,4 @@
-#![allow(clippy::await_holding_lock)]
-
-use super::{init_isolated_streaming_db, TEST_STREAMING_DB_LOCK};
+use super::init_isolated_streaming_db;
 use crate::streaming_ext::config::persist_verified_monitor_source;
 use crate::streaming_ext::monitor::record_live_sessions_snapshot_for_source;
 use crate::streaming_ext::{
@@ -11,9 +9,9 @@ use rusqlite::params;
 
 #[test]
 fn test_streaming_distinct_elapsed_accounting_and_disable() {
-    let _guard = TEST_STREAMING_DB_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     let path = init_isolated_streaming_db("elapsed_accounting");
     let session = ActiveStreamSession {
         session_id: "elapsed".into(),
@@ -100,9 +98,9 @@ fn test_streaming_distinct_elapsed_accounting_and_disable() {
 
 #[test]
 fn test_monitor_identity_cold_start_and_stale_source_refuse_writes() {
-    let _guard = TEST_STREAMING_DB_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     let path = init_isolated_streaming_db("monitor_identity");
     let conn = af_db::get_conn().unwrap();
     conn.execute(
@@ -225,9 +223,9 @@ fn test_monitor_identity_cold_start_and_stale_source_refuse_writes() {
 
 #[test]
 fn test_observed_session_identity_generations_reconnect_server_and_legacy_isolation() {
-    let _guard = TEST_STREAMING_DB_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     let db_path = init_isolated_streaming_db("observed_identity_generations");
 
     let colliding_key_g1 =

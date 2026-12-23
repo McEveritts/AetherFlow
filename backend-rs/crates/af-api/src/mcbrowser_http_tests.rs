@@ -5,9 +5,11 @@ use tower::ServiceExt;
 
 #[tokio::test]
 async fn mounted_media_aliases_enforce_requested_intermediate_and_target_read_policy() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     use std::os::unix::fs::symlink;
 
-    let _guard = TEST_DATABASE_LOCK.lock().await;
     let fixture = HttpFixture::new();
     let initialized = request_json(
         fixture.router(),
@@ -255,8 +257,10 @@ async fn disposable_mcbrowser_transport_server() {
 
 #[tokio::test]
 async fn real_http_upload_survives_process_crash() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     use base64::Engine;
-    let _guard = TEST_DATABASE_LOCK.lock().await;
     let fixture = HttpFixture::new();
     {
         let connection = af_db::get_conn().unwrap();
@@ -579,9 +583,11 @@ async fn request_json(
 
 #[tokio::test]
 async fn host_filesystem_listing_rejects_nonadmins_before_disclosing_service_backup_metadata() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     use std::os::unix::fs::{symlink, PermissionsExt};
 
-    let _guard = TEST_DATABASE_LOCK.lock().await;
     let fixture = HttpFixture::new();
     struct AllowedFsRootsGuard(Option<std::ffi::OsString>);
     impl Drop for AllowedFsRootsGuard {
@@ -704,7 +710,9 @@ async fn host_filesystem_listing_rejects_nonadmins_before_disclosing_service_bac
 
 #[tokio::test]
 async fn account_deletion_serializes_cleanup_through_configured_storage_alias_and_revokes_access() {
-    let _guard = TEST_DATABASE_LOCK.lock().await;
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     let fixture = HttpFixture::new();
     let storage_alias = fixture.directory.join("storage-alias");
     std::os::unix::fs::symlink(&fixture.directory, &storage_alias).unwrap();
@@ -853,9 +861,11 @@ async fn account_deletion_serializes_cleanup_through_configured_storage_alias_an
 
 #[tokio::test]
 async fn internal_symlink_http_reads_check_alias_and_target_and_leaf_mutations_preserve_targets() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     use std::os::unix::fs::symlink;
 
-    let _guard = TEST_DATABASE_LOCK.lock().await;
     let fixture = HttpFixture::new();
     let initial = request_json(
         fixture.router(),

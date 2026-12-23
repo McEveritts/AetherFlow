@@ -1,6 +1,6 @@
-#![allow(clippy::await_holding_lock, clippy::type_complexity)]
+#![allow(clippy::type_complexity)]
 
-use super::{init_isolated_streaming_db, TEST_STREAMING_DB_LOCK};
+use super::init_isolated_streaming_db;
 use crate::auth::AuthUser;
 use crate::streaming_ext::dashboard::cached_provider_telemetry;
 use crate::streaming_ext::monitor::record_live_sessions_snapshot_for_source;
@@ -18,13 +18,13 @@ use std::collections::HashMap;
 
 #[tokio::test]
 async fn test_streaming_pinned_cached_degraded_telemetry_and_artwork_denial() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
-    let _guard = TEST_STREAMING_DB_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let path = init_isolated_streaming_db("pinned_degraded");
     let count = Arc::new(AtomicUsize::new(0));
     let observed = count.clone();
@@ -104,9 +104,9 @@ async fn test_streaming_pinned_cached_degraded_telemetry_and_artwork_denial() {
 
 #[tokio::test]
 async fn test_watch_history_sync_does_not_fabricate_metadata_bytes_or_now_timestamps() {
-    let _guard = TEST_STREAMING_DB_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     let db_path = init_isolated_streaming_db("sync_truth");
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -445,9 +445,9 @@ async fn test_watch_history_sync_does_not_fabricate_metadata_bytes_or_now_timest
 
 #[tokio::test]
 async fn test_emby_server_config_save_guards_and_identity_reset() {
-    let _guard = TEST_STREAMING_DB_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     let db_path = init_isolated_streaming_db("emby_config_guards");
 
     // 1. Invalid URL rejected
@@ -574,12 +574,12 @@ async fn test_emby_server_config_save_guards_and_identity_reset() {
 
 #[tokio::test]
 async fn test_plex_live_telemetry_canonical_history_and_server_probe() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    let _guard = TEST_STREAMING_DB_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let db_path = init_isolated_streaming_db("plex_live_telemetry");
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

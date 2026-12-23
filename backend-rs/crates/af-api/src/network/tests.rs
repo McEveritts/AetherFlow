@@ -13,8 +13,6 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::net::UnixListener;
 use tower::ServiceExt;
 
-static ENVIRONMENT: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
-
 struct FakeRunner {
     path: PathBuf,
     previous: Option<std::ffi::OsString>,
@@ -202,7 +200,9 @@ async fn call(router: Router, method: &str, uri: &str, body: Value) -> (StatusCo
 
 #[tokio::test]
 async fn http_round_trip_uses_runner_and_preserves_empty_routes_and_private_handoff() {
-    let _environment = ENVIRONMENT.lock().await;
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     let runner = FakeRunner::new().await;
     let (code, status, cache) = call(router(), "GET", "/status", Value::Null).await;
     assert_eq!(code, StatusCode::OK);
@@ -303,7 +303,9 @@ async fn http_round_trip_uses_runner_and_preserves_empty_routes_and_private_hand
 
 #[tokio::test]
 async fn http_errors_keep_messages_and_reject_unknown_arguments_before_dispatch() {
-    let _environment = ENVIRONMENT.lock().await;
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     let runner = FakeRunner::new().await;
     let (code, error, _) = call(
         router(),
@@ -344,7 +346,9 @@ async fn http_errors_keep_messages_and_reject_unknown_arguments_before_dispatch(
 
 #[tokio::test]
 async fn actual_admin_router_blocks_unauthenticated_network_operations() {
-    let _environment = ENVIRONMENT.lock().await;
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     let runner = FakeRunner::new().await;
     for (method, path, body) in [
         ("GET", "/api/v1/admin/network/status", Value::Null),

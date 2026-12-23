@@ -2,7 +2,9 @@ use super::*;
 
 #[test]
 fn test_candidate_receipt_snapshot_and_restoration_with_target_certification_failure() {
-    let _env_lock = RECEIPT_TEST_MUTEX.lock().unwrap();
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     let temp_dir = std::env::temp_dir().join(format!("af-test-receipt-{}", uuid::Uuid::new_v4()));
     let _ = std::fs::create_dir_all(&temp_dir);
     let orig_root = std::env::var("AETHERFLOW_FS_ROOT").ok();
@@ -88,7 +90,9 @@ fn test_candidate_receipt_snapshot_and_restoration_with_target_certification_fai
 
 #[test]
 fn test_candidate_receipt_symlink_swap_restoration_does_not_overwrite_victim() {
-    let _env_lock = RECEIPT_TEST_MUTEX.lock().unwrap();
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     let temp_dir =
         std::env::temp_dir().join(format!("af-test-symlink-swap-{}", uuid::Uuid::new_v4()));
     let _ = std::fs::create_dir_all(&temp_dir);
@@ -147,7 +151,9 @@ fn test_candidate_receipt_symlink_swap_restoration_does_not_overwrite_victim() {
 
 #[test]
 fn test_candidate_receipt_snapshot_fails_closed_on_symlink_fifo_or_oversized() {
-    let _env_lock = RECEIPT_TEST_MUTEX.lock().unwrap();
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     let temp_dir =
         std::env::temp_dir().join(format!("af-test-bad-receipt-{}", uuid::Uuid::new_v4()));
     let _ = std::fs::create_dir_all(&temp_dir);

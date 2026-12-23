@@ -344,7 +344,9 @@ fn durable_two_phase_intent_atomic_queue_and_idempotent_finalization() {
 
 #[tokio::test]
 async fn admin_http_routes_enforce_live_lifecycle_no_store_bounds_and_prevent_owner_leaks() {
-    let _guard = super::super::TEST_DATABASE_LOCK.lock().await;
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     let _db = IsolatedTestDb::new();
 
     {

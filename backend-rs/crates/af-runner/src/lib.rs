@@ -1317,6 +1317,94 @@ use systemctl_handlers::{
 pub(crate) static ENV_TEST_MUTEX: Lazy<tokio::sync::Mutex<()>> =
     Lazy::new(|| tokio::sync::Mutex::new(()));
 
+/// Environment every `af-runner` test process starts with unless the caller already chose a value.
+///
+/// Without it a test that sets no overrides can fall through to a live AetherFlow install on the
+/// machine running the suite (`/etc/aetherflow` env files, `/opt/AetherFlow/config/*.json`, or the
+/// running privileged runner and transcode worker sockets).
+#[cfg(all(test, target_os = "linux"))]
+fn host_isolation_entries() -> [(&'static str, String); 6] {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::parent)
+        .expect("resolve workspace root from CARGO_MANIFEST_DIR");
+    let config_dir = repo_root
+        .join("config")
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.join("config"));
+    [
+        ("AETHERFLOW_DISABLE_HOST_ENV_FILE", "1".to_string()),
+        ("AETHERFLOW_SKIP_ENV_FILES", "1".to_string()),
+        (
+            "AETHERFLOW_PACKAGES_CONFIG",
+            config_dir
+                .join("packages.json")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        (
+            "AETHERFLOW_PACKAGE_AUTOMATION_CONFIG",
+            config_dir
+                .join("package_automation.json")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        (
+            "AETHERFLOW_RUNNER_SOCK",
+            "/nonexistent/aetherflow-test/runner.sock".to_string(),
+        ),
+        (
+            "AF_TRANSCODE_WORKER_SOCK",
+            "/nonexistent/aetherflow-test/worker.sock".to_string(),
+        ),
+    ]
+}
+
+/// Applies [`host_isolation_entries`] before `main`, while the process still has a single thread.
+#[cfg(all(test, target_os = "linux"))]
+extern "C" fn pin_host_isolation() {
+    for (key, value) in host_isolation_entries() {
+        if env::var_os(key).is_none() {
+            env::set_var(key, value);
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[used]
+#[link_section = ".init_array"]
+static PIN_HOST_ISOLATION: extern "C" fn() = pin_host_isolation;
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn every_test_process_starts_isolated_from_the_live_host() {
+    let entries = host_isolation_entries();
+    if env::var_os("AF_RUNNER_HOST_ISOLATION_CHILD").is_none() {
+        let exe = env::current_exe().expect("resolve current test executable");
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args([
+            "--exact",
+            "every_test_process_starts_isolated_from_the_live_host",
+        ])
+        .env("AF_RUNNER_HOST_ISOLATION_CHILD", "1");
+        for (key, _) in &entries {
+            cmd.env_remove(key);
+        }
+        let output = cmd.output().expect("spawn host isolation baseline child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "host isolation baseline failed ({}):\n{stdout}",
+            output.status
+        );
+        return;
+    }
+    for (key, value) in &entries {
+        assert_eq!(env::var(key).as_deref(), Ok(value.as_str()), "{key}");
+    }
+}
+
 #[cfg(test)]
 pub(crate) struct RepoCatalogEnvGuard {
     saved: Vec<(&'static str, Option<std::ffi::OsString>)>,

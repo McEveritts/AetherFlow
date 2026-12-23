@@ -108,14 +108,10 @@ fn read_verified_backup_checksum_never_regenerates_missing_or_mismatched_sidecar
 }
 
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn test_oauth_only_admin_backup_stepup_against_current_schema() {
     if crate::plugins::tests::run_plugin_test_in_subprocess() {
         return;
     }
-    let _db_env_guard = crate::streaming_ext::tests::TEST_STREAMING_DB_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let tmp_dir =
         std::env::temp_dir().join(format!("af-oauth-backup-stepup-{}", uuid::Uuid::new_v4()));
     fs::create_dir_all(&tmp_dir).unwrap();

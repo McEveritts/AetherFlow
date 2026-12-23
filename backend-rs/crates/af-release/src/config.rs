@@ -209,6 +209,18 @@ fn default_cli_bin_dir() -> PathBuf {
     PathBuf::from("/usr/local/bin")
 }
 
+/// Installed transcode shim path used unless `TRANSCODE_SHIM_PATH` overrides it.
+const DEFAULT_TRANSCODE_SHIM_PATH: &str = "/usr/lib/aetherflow/transcode/ffmpeg";
+
+fn default_transcode_shim_path() -> PathBuf {
+    PathBuf::from(DEFAULT_TRANSCODE_SHIM_PATH)
+}
+
+/// The default transcode shim path rebased under `root`.
+fn default_transcode_shim_path_under(root: &Path) -> PathBuf {
+    root.join(DEFAULT_TRANSCODE_SHIM_PATH.trim_start_matches('/'))
+}
+
 /// Maps a Rust `std::env::consts::ARCH` architecture identifier to the canonical
 /// AetherFlow release tarball filename, defaulting to `aetherflow-linux-amd64.tar.gz`.
 pub fn default_release_asset_for_arch(arch: &str) -> &'static str {
@@ -281,6 +293,10 @@ pub struct ReleaseConfig {
     pub isolated_root: Option<PathBuf>,
     #[serde(default = "default_cli_bin_dir")]
     pub cli_bin_dir: PathBuf,
+    /// Installed transcode shim (`TRANSCODE_SHIM_PATH`). `af-transcode` only acts as the shim
+    /// when its file name is `ffmpeg`, so an override should keep that name.
+    #[serde(default = "default_transcode_shim_path")]
+    pub transcode_shim_path: PathBuf,
     #[serde(skip)]
     pub github_auth_token: Option<RedactedSecret>,
     #[serde(skip)]
@@ -322,6 +338,7 @@ impl Default for ReleaseConfig {
             stage_conf_path: None,
             isolated_root: None,
             cli_bin_dir: default_cli_bin_dir(),
+            transcode_shim_path: default_transcode_shim_path(),
             github_auth_token: None,
             skip_provenance_verify: false,
         }
@@ -470,6 +487,7 @@ impl ReleaseConfig {
             host_data_dir: data_dir,
             isolated_root: Some(root_path.to_path_buf()),
             cli_bin_dir: root_path.join("usr/local/bin"),
+            transcode_shim_path: default_transcode_shim_path_under(root_path),
             ..Self::default()
         }
     }
@@ -670,6 +688,9 @@ impl ReleaseConfig {
         if let Some(val) = get_var("CLI_BIN_DIR", true) {
             cfg.cli_bin_dir = PathBuf::from(val);
         }
+        if let Some(val) = get_var("TRANSCODE_SHIM_PATH", true) {
+            cfg.transcode_shim_path = PathBuf::from(val);
+        }
 
         let mut db_env_overrides: Vec<(&str, PathBuf)> = Vec::new();
         for key in ["AF_DB_PATH", "DB_PATH", "AETHERFLOW_DB_PATH"] {
@@ -825,7 +846,7 @@ impl ReleaseConfig {
 
     pub fn validate_within_root(&self, root: &Path) -> ReleaseResult<()> {
         validate_no_parent_traversal(root, "isolated release root")?;
-        let checked_paths: [(&str, &Path); 12] = [
+        let checked_paths: [(&str, &Path); 13] = [
             ("releases_dir", &self.releases_dir),
             ("current_link", &self.current_link),
             ("repo_dir", &self.repo_dir),
@@ -838,6 +859,7 @@ impl ReleaseConfig {
             ("systemd_units_src", &self.systemd_units_src),
             ("systemd_units_dst", &self.systemd_units_dst),
             ("cli_bin_dir", &self.cli_bin_dir),
+            ("transcode_shim_path", &self.transcode_shim_path),
         ];
         for (label, path) in checked_paths {
             if !path_is_within_root(path, root) {
@@ -936,6 +958,10 @@ impl ReleaseConfig {
                 "CLI_BIN_DIR=\"{}\"",
                 escape_conf_value(&self.cli_bin_dir.to_string_lossy())
             ),
+            format!(
+                "TRANSCODE_SHIM_PATH=\"{}\"",
+                escape_conf_value(&self.transcode_shim_path.to_string_lossy())
+            ),
         ];
         if let Some(ref root_path) = self.isolated_root {
             lines.push(format!(
@@ -973,8 +999,71 @@ impl ReleaseConfig {
             out.env_file = self.dry_run_root.join("etc/aetherflow.env");
             out.log_file = self.dry_run_root.join("deploy.log");
             out.cli_bin_dir = self.dry_run_root.join("usr/local/bin");
+            out.transcode_shim_path = default_transcode_shim_path_under(&self.dry_run_root);
         }
         out
+    }
+
+    /// Returns `true` when `TRANSCODE_SHIM_PATH` points somewhere other than the default location
+    /// (rebased under `isolated_root` when isolated).
+    pub(crate) fn has_custom_transcode_shim_path(&self) -> bool {
+        let default_path = match self.isolated_root {
+            Some(ref root) => default_transcode_shim_path_under(root),
+            None => default_transcode_shim_path(),
+        };
+        self.transcode_shim_path != default_path
+    }
+
+    /// Validates `transcode_shim_path` before anything is written to it or rendered from it.
+    ///
+    /// The path (relative to `isolated_root` when isolated) ends up unquoted in systemd
+    /// `Environment=` lines, `EnvironmentFile=` entries, and the word-split `JELLYFIN_FFMPEG_OPT`,
+    /// so whitespace, control characters, quotes, and backslashes are refused.
+    pub(crate) fn validate_transcode_shim_path(&self) -> ReleaseResult<()> {
+        let path = &self.transcode_shim_path;
+        let refuse = |reason: String| ReleaseError::PathValidation {
+            path: path.clone(),
+            reason,
+        };
+        validate_no_parent_traversal(path, "TRANSCODE_SHIM_PATH")?;
+
+        let logical = match self.isolated_root {
+            Some(ref root) => {
+                let rel = path.strip_prefix(root).map_err(|_| {
+                    refuse(format!(
+                        "TRANSCODE_SHIM_PATH escapes isolated release root '{}'",
+                        root.display()
+                    ))
+                })?;
+                Path::new("/").join(rel)
+            }
+            None => path.clone(),
+        };
+        if !logical.is_absolute() {
+            return Err(refuse(
+                "TRANSCODE_SHIM_PATH must be an absolute path".to_string(),
+            ));
+        }
+        let logical = logical
+            .to_str()
+            .ok_or_else(|| refuse("TRANSCODE_SHIM_PATH must be valid UTF-8".to_string()))?;
+        if logical
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\'))
+        {
+            return Err(refuse(
+                "TRANSCODE_SHIM_PATH must not contain whitespace, control characters, quotes, or backslashes"
+                    .to_string(),
+            ));
+        }
+        // `Path` drops a trailing `/` or `/.`, so check the raw text for a directory-only path.
+        let raw = path.to_string_lossy();
+        if raw.ends_with('/') || raw.ends_with("/.") || Path::new(logical).file_name().is_none() {
+            return Err(refuse(
+                "TRANSCODE_SHIM_PATH must name a file, not a directory".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn is_dry_run_config(&self) -> bool {
@@ -993,6 +1082,7 @@ impl ReleaseConfig {
         validate_no_parent_traversal(&self.log_file, "log_file")?;
         validate_no_parent_traversal(&self.systemd_units_dst, "systemd_units_dst")?;
         validate_no_parent_traversal(&self.cli_bin_dir, "cli_bin_dir")?;
+        self.validate_transcode_shim_path()?;
         if let Some(ref db_override) = self.af_db_path_override {
             validate_no_parent_traversal(db_override, "af_db_path_override")?;
         }

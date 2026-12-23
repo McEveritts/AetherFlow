@@ -391,3 +391,201 @@ fn test_unified_env_file_precedence_redaction_and_root_only_provenance_bypass() 
         "group-writable env file must not enable AETHERFLOW_SKIP_PROVENANCE_VERIFY"
     );
 }
+
+/// Loads a non-isolated config without reading any host configuration file.
+fn load_host_layout_config(
+    sandbox: &TempSandbox,
+    conf_path: Option<&std::path::Path>,
+    extra_env: &[(&str, &str)],
+) -> ReleaseResult<ReleaseConfig> {
+    let mut env: HashMap<String, String> = extra_env
+        .iter()
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect();
+    env.insert("AETHERFLOW_SKIP_ENV_FILES".to_string(), "1".to_string());
+    for (key, rel) in [("ENV_FILE", "etc/absent.env"), ("DATA_DIR", "data")] {
+        env.insert(
+            key.to_string(),
+            sandbox.path().join(rel).to_string_lossy().into_owned(),
+        );
+    }
+    ReleaseConfig::load_with_env(conf_path, &env)
+}
+
+#[test]
+fn transcode_shim_path_defaults_and_honors_env_over_config_file() {
+    const DEFAULT_SHIM: &str = "/usr/lib/aetherflow/transcode/ffmpeg";
+    let sb = TempSandbox::new("shim-path-precedence");
+    let root = sb.path();
+
+    // Default: the fixed host path, rebased under the isolated root when there is one.
+    assert_eq!(
+        ReleaseConfig::default().transcode_shim_path,
+        PathBuf::from(DEFAULT_SHIM)
+    );
+    let host_cfg = load_host_layout_config(&sb, None, &[]).unwrap();
+    assert_eq!(
+        resolve_transcode_shim_path(&host_cfg),
+        PathBuf::from(DEFAULT_SHIM)
+    );
+    let rebased = root.join("usr/lib/aetherflow/transcode/ffmpeg");
+    let isolated =
+        ReleaseConfig::load_for_root_with_env(Some(root), None, &HashMap::new()).unwrap();
+    assert_eq!(resolve_transcode_shim_path(&isolated), rebased);
+
+    // `--config` assignment, then process env winning over it.
+    let conf = root.join("shim.conf");
+    fs::write(&conf, "TRANSCODE_SHIM_PATH=\"/opt/from-conf/ffmpeg\"\n").unwrap();
+    let from_conf = load_host_layout_config(&sb, Some(&conf), &[]).unwrap();
+    assert_eq!(
+        resolve_transcode_shim_path(&from_conf),
+        PathBuf::from("/opt/from-conf/ffmpeg")
+    );
+    let from_env = load_host_layout_config(
+        &sb,
+        Some(&conf),
+        &[("TRANSCODE_SHIM_PATH", "/opt/from-env/ffmpeg")],
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_transcode_shim_path(&from_env),
+        PathBuf::from("/opt/from-env/ffmpeg")
+    );
+
+    // A shipped `${KEY:-default}` host path does not leak out of an isolated root.
+    fs::write(
+        &conf,
+        format!("TRANSCODE_SHIM_PATH=\"${{TRANSCODE_SHIM_PATH:-{DEFAULT_SHIM}}}\"\n"),
+    )
+    .unwrap();
+    let isolated_fallback =
+        ReleaseConfig::load_for_root_with_env(Some(root), Some(&conf), &HashMap::new()).unwrap();
+    assert_eq!(resolve_transcode_shim_path(&isolated_fallback), rebased);
+
+    // Dry runs never point at the installed shim.
+    assert_eq!(
+        from_env.with_dry_run(true).transcode_shim_path,
+        from_env
+            .dry_run_root
+            .join("usr/lib/aetherflow/transcode/ffmpeg")
+    );
+}
+
+#[test]
+fn transcode_shim_path_survives_serialized_job_config_round_trip() {
+    let sb = TempSandbox::new("shim-path-round-trip");
+    let root = sb.path();
+    let custom = root.join("opt/media-tools/100%/ffmpeg");
+    let env = HashMap::from([(
+        "TRANSCODE_SHIM_PATH".to_string(),
+        custom.to_string_lossy().into_owned(),
+    )]);
+    let cfg = ReleaseConfig::load_for_root_with_env(Some(root), None, &env).unwrap();
+    let conf = root.join("job.conf");
+    cfg.write_protected_config_file(&conf).unwrap();
+
+    let reloaded =
+        ReleaseConfig::load_for_root_with_env(Some(root), Some(&conf), &HashMap::new()).unwrap();
+    assert_eq!(resolve_transcode_shim_path(&reloaded), custom);
+}
+
+#[test]
+fn transcode_shim_path_rejects_unsafe_values_from_env_and_config_file() {
+    let sb = TempSandbox::new("shim-path-reject");
+    let root = sb.path();
+    let conf = root.join("shim.conf");
+
+    let assert_rejected = |value: &str, reason: &str| {
+        let env_err = load_host_layout_config(&sb, None, &[("TRANSCODE_SHIM_PATH", value)])
+            .expect_err(&format!("env value {value:?} must be rejected"))
+            .to_string();
+        assert!(env_err.contains(reason), "{value:?}: {env_err}");
+
+        fs::write(
+            &conf,
+            format!(
+                "TRANSCODE_SHIM_PATH=\"{}\"\n",
+                crate::config::escape_conf_value(value)
+            ),
+        )
+        .unwrap();
+        let conf_err = load_host_layout_config(&sb, Some(&conf), &[])
+            .expect_err(&format!("conf value {value:?} must be rejected"))
+            .to_string();
+        assert!(conf_err.contains(reason), "{value:?}: {conf_err}");
+    };
+
+    for relative in ["ffmpeg", "usr/lib/ffmpeg", "./ffmpeg"] {
+        assert_rejected(relative, "must be an absolute path");
+    }
+    for traversal in ["/opt/../etc/ffmpeg", "/opt/tools/..", "../ffmpeg"] {
+        assert_rejected(traversal, "must not contain parent traversal");
+    }
+    for unsafe_text in [
+        "/opt/x/ffmpeg\nExecStartPre=/bin/evil",
+        "/opt/x\r/ffmpeg",
+        "/opt/x\t/ffmpeg",
+        "/opt/x\u{1b}[0m/ffmpeg",
+        "/opt/x\u{7f}/ffmpeg",
+        "/opt/x y/ffmpeg",
+        "/opt/x\u{2028}/ffmpeg",
+        "/opt/\"x\"/ffmpeg",
+        "/opt/'x'/ffmpeg",
+        "/opt/x\\n/ffmpeg",
+    ] {
+        assert_rejected(unsafe_text, "must not contain whitespace");
+    }
+    for directory in ["/", "/opt/tools/", "/opt/tools/."] {
+        assert_rejected(directory, "must name a file");
+    }
+    let nul_err = load_host_layout_config(&sb, None, &[("TRANSCODE_SHIM_PATH", "/opt/x\0/ffmpeg")])
+        .unwrap_err();
+    assert!(nul_err.to_string().contains("contains NUL byte"));
+}
+
+#[test]
+fn transcode_shim_path_must_stay_inside_isolated_root() {
+    let sb = TempSandbox::new("shim-path-containment");
+    let root = sb.path();
+    let sibling = format!("{}-sibling/ffmpeg", root.display());
+    let traversal = format!("{}/../escaped/ffmpeg", root.display());
+    for escaping in [
+        "/usr/lib/aetherflow/transcode/ffmpeg",
+        sibling.as_str(),
+        traversal.as_str(),
+        "usr/lib/aetherflow/transcode/ffmpeg",
+        root.to_str().unwrap(),
+    ] {
+        let env = HashMap::from([("TRANSCODE_SHIM_PATH".to_string(), escaping.to_string())]);
+        ReleaseConfig::load_for_root_with_env(Some(root), None, &env)
+            .expect_err(&format!("env value {escaping:?} must be rejected"));
+
+        let conf = root.join("shim.conf");
+        fs::write(&conf, format!("TRANSCODE_SHIM_PATH=\"{escaping}\"\n")).unwrap();
+        ReleaseConfig::load_for_root_with_env(Some(root), Some(&conf), &HashMap::new())
+            .expect_err(&format!("conf value {escaping:?} must be rejected"));
+    }
+
+    // Every consumer re-checks containment, so a config assembled in code cannot bypass it.
+    let outside = TempSandbox::new("shim-path-outside");
+    let outside_shim = outside.path().join("ffmpeg");
+    fs::write(&outside_shim, b"OUTSIDE").unwrap();
+    let mut cfg = ReleaseConfig::for_root(root);
+    cfg.transcode_shim_path = outside_shim.clone();
+    for (label, result) in [
+        ("validate", cfg.validate().map(|()| false)),
+        ("dirs", ensure_transcode_shim_dirs_traversable(&cfg)),
+        ("refresh", refresh_installed_transcode_shim(&cfg)),
+        (
+            "reconcile",
+            crate::health::reconcile_peer_transcode_state(&cfg).map(|report| report.any_changes()),
+        ),
+    ] {
+        let err = result.expect_err(label);
+        assert!(
+            err.to_string().contains("escapes isolated release root"),
+            "{label}: {err}"
+        );
+    }
+    assert_eq!(fs::read(&outside_shim).unwrap(), b"OUTSIDE");
+}

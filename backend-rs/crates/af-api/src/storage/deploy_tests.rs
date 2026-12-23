@@ -70,16 +70,12 @@ async fn test_handle_deploy_stream_requires_admin_and_redacts_secrets() {
 
 #[cfg(unix)]
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn test_deploy_snapshot_distinguishes_absent_from_eacces_and_preserves_unreadable_files() {
     if crate::plugins::tests::run_plugin_test_in_subprocess() {
         return;
     }
     use std::os::unix::fs::PermissionsExt;
 
-    let _db_env_guard = crate::streaming_ext::tests::TEST_STREAMING_DB_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let tmp_dir = std::env::temp_dir().join(format!("af-deploy-l02-snap-{}", uuid::Uuid::new_v4()));
     let cfg_root = tmp_dir.join("cfg_root");
     let app_dir = cfg_root.join("var/lib/sonarr");
@@ -226,7 +222,6 @@ async fn test_deploy_snapshot_distinguishes_absent_from_eacces_and_preserves_unr
 
 #[cfg(unix)]
 #[tokio::test]
-#[allow(clippy::await_holding_lock)]
 async fn test_deploy_rollback_surfaces_write_failures_and_keeps_ingress_consistent() {
     if crate::plugins::tests::run_plugin_test_in_subprocess() {
         return;
@@ -234,9 +229,6 @@ async fn test_deploy_rollback_surfaces_write_failures_and_keeps_ingress_consiste
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let _db_env_guard = crate::streaming_ext::tests::TEST_STREAMING_DB_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let tmp_dir = std::env::temp_dir().join(format!("af-deploy-l02-ing-{}", uuid::Uuid::new_v4()));
     let cfg_root = tmp_dir.join("cfg_root");
     let vhost_dir = cfg_root.join("etc/apache2/sites-available");

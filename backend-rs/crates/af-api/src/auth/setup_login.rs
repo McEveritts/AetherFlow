@@ -105,9 +105,13 @@ fn setup_bootstrap_token_paths() -> Vec<std::path::PathBuf> {
             }
         }
     }
-    let default_path = std::path::PathBuf::from("/var/lib/aetherflow/.setup-bootstrap-token");
-    if !paths.contains(&default_path) {
-        paths.push(default_path);
+    // Tests exercise reading and unlinking these files, so they must never see the live one.
+    #[cfg(not(test))]
+    {
+        let default_path = std::path::PathBuf::from("/var/lib/aetherflow/.setup-bootstrap-token");
+        if !paths.contains(&default_path) {
+            paths.push(default_path);
+        }
     }
     paths
 }
