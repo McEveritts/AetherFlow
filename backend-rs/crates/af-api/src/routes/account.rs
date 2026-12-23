@@ -1,7 +1,5 @@
 use crate::auth::{api_error, AuthUser};
 use crate::ws::extract_client_ip;
-#[cfg(test)]
-use crate::ws::PeerIp;
 use af_models::User;
 use axum::extract::{Extension, Path};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -9,16 +7,6 @@ use axum::response::{IntoResponse, Json, Response};
 use chrono::Utc;
 use rusqlite::params;
 use serde::Deserialize;
-
-#[cfg(test)]
-pub(super) async fn issue_ws_ticket(
-    Extension(auth_user): Extension<AuthUser>,
-    PeerIp(peer_ip): PeerIp,
-    headers: HeaderMap,
-) -> Response {
-    crate::ws::handle_issue_ws_ticket(Extension(auth_user), None, None, PeerIp(peer_ip), headers)
-        .await
-}
 
 #[derive(Deserialize)]
 pub(super) struct UpdateProfileReq {

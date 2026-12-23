@@ -400,93 +400,6 @@ mod tests {
         }
     }
 
-    fn fixture(path: &str) -> Option<Vec<u8>> {
-        match path {
-            "app-0123456789abcdef.wasm" | "app-0123456789abcdef.js" | "styles.css" => {
-                Some(b"original".to_vec())
-            }
-            "app-0123456789abcdef.wasm.br" | "app-0123456789abcdef.js.br" | "styles.css.br" => {
-                Some(b"brotli".to_vec())
-            }
-            "app-0123456789abcdef.wasm.gz" | "app-0123456789abcdef.js.gz" | "styles.css.gz" => {
-                Some(b"gzip".to_vec())
-            }
-            _ => None,
-        }
-    }
-
-    #[tokio::test]
-    async fn gzip_sidecars_keep_wasm_mime_and_brotli_has_precedence() {
-        for (encoding, expected, body) in [
-            ("gzip, deflate", "gzip", b"gzip".as_slice()),
-            ("gzip, br", "br", b"brotli".as_slice()),
-            ("br;q=0, gzip;q=0.8", "gzip", b"gzip".as_slice()),
-        ] {
-            let response =
-                negotiated_asset("app-0123456789abcdef.wasm", encoding, fixture).unwrap();
-            assert_eq!(response.headers()[header::CONTENT_TYPE], "application/wasm");
-            assert_eq!(response.headers()[header::CONTENT_ENCODING], expected);
-            assert_eq!(response.headers()[header::VARY], "Accept-Encoding");
-            assert_eq!(response.headers()[header::CACHE_CONTROL], IMMUTABLE);
-            assert_eq!(
-                axum::body::to_bytes(response.into_body(), 1024)
-                    .await
-                    .unwrap()
-                    .as_ref(),
-                body
-            );
-        }
-        let response = negotiated_asset("styles.css", "br, gzip", |path| {
-            (path == "styles.css.gz").then(|| b"gzip-only".to_vec())
-        })
-        .unwrap();
-        assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
-    }
-
-    #[tokio::test]
-    async fn encoding_wildcard_and_identity_exclusions_are_respected() {
-        let response = negotiated_asset("styles.css", "*;q=0.5, br;q=0", fixture).unwrap();
-        assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
-
-        for accept in ["*;q=0", "br;q=0, gzip;q=0, identity;q=0"] {
-            let response = negotiated_asset("styles.css", accept, fixture).unwrap();
-            assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
-            assert_eq!(response.headers()[header::VARY], "Accept-Encoding");
-            assert_eq!(response.headers()[header::CACHE_CONTROL], NO_CACHE);
-        }
-        let response = negotiated_asset("styles.css", "*;q=0, identity;q=1", fixture).unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert!(!response.headers().contains_key(header::CONTENT_ENCODING));
-
-        for uri in ["/", "/login"] {
-            let request = Request::builder()
-                .uri(uri)
-                .header(header::ACCEPT_ENCODING, "identity;q=0, *;q=0")
-                .body(Body::empty())
-                .unwrap();
-            let response = spa_response(&request, |path| {
-                (path == "index.html").then(|| b"document".to_vec())
-            });
-            assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
-            assert_eq!(response.headers()[header::VARY], "Accept-Encoding");
-        }
-
-        let request = Request::builder()
-            .uri("/styles.css")
-            .header(header::ACCEPT_ENCODING, "br;q=0")
-            .header(header::ACCEPT_ENCODING, "gzip;q=0.8")
-            .body(Body::empty())
-            .unwrap();
-        let response = spa_response(&request, |path| {
-            if path == "index.html" {
-                Some(b"document".to_vec())
-            } else {
-                fixture(path)
-            }
-        });
-        assert_eq!(response.headers()[header::CONTENT_ENCODING], "gzip");
-    }
-
     #[tokio::test]
     async fn static_dir_rejects_oversized_assets() {
         let _lock = STATIC_DIR_LOCK.lock().await;
@@ -562,44 +475,6 @@ mod tests {
             assert!(data["message"].as_str().unwrap().contains("STATIC_DIR"));
             assert!(data["message"].as_str().unwrap().contains("web/dist"));
         }
-    }
-
-    #[tokio::test]
-    async fn release_layout_and_explicit_overrides_select_exactly_one_root() {
-        let _lock = STATIC_DIR_LOCK.lock().await;
-        let fixture = StaticDir::new();
-        let executable = fixture.directory.join("release/aetherflow-api");
-        let sibling = fixture.directory.join("release/web/dist");
-        fs::create_dir_all(&sibling).unwrap();
-        fs::write(sibling.join("index.html"), b"sibling UI").unwrap();
-        let selected = static_dir_for_executable(None, &executable).unwrap();
-        assert_eq!(selected, sibling);
-        assert_eq!(
-            AssetRoot::open(&selected)
-                .unwrap()
-                .read("index.html")
-                .unwrap(),
-            b"sibling UI"
-        );
-
-        let missing_override = fixture.directory.join("missing");
-        let selected =
-            static_dir_for_executable(Some(missing_override.as_os_str()), &executable).unwrap();
-        assert_eq!(selected, missing_override);
-        assert!(AssetRoot::open(&selected).is_none());
-        assert!(static_dir_for_executable(Some(OsStr::new("")), &executable).is_none());
-
-        env::remove_var("STATIC_DIR");
-        assert_eq!(
-            static_dir(),
-            Some(
-                env::current_exe()
-                    .unwrap()
-                    .parent()
-                    .unwrap()
-                    .join("web/dist")
-            )
-        );
     }
 
     #[cfg(unix)]

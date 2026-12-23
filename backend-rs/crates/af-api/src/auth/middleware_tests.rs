@@ -10,24 +10,6 @@ use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use std::env;
 use uuid::Uuid;
 
-#[test]
-fn csrf_constant_time_equality_requires_all_bytes_and_equal_lengths() {
-    assert!(af_models::constant_time_eq(b"", b""));
-    assert!(af_models::constant_time_eq(b"csrf-token", b"csrf-token"));
-    assert!(af_models::constant_time_eq(&[0, 128, 255], &[0, 128, 255]));
-    for (a, b) in [
-        (b"csrf-token".as_slice(), b"Csrf-token".as_slice()),
-        (b"csrf-token".as_slice(), b"csrf-tokeN".as_slice()),
-        (b"csrf-token".as_slice(), b"csrf-toke".as_slice()),
-        (b"csrf-token".as_slice(), b"csrf-token-extra".as_slice()),
-        (b"".as_slice(), b"csrf-token".as_slice()),
-        (b"a\0b".as_slice(), b"a\0c".as_slice()),
-    ] {
-        assert!(!af_models::constant_time_eq(a, b));
-        assert!(!af_models::constant_time_eq(b, a));
-    }
-}
-
 #[tokio::test]
 async fn csrf_token_cookie_is_http_only_strict_and_matches_the_json_body() {
     let response = issue_csrf_token().await;

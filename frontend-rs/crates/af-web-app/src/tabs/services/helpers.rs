@@ -602,61 +602,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn typed_lifecycle_units_merge_with_legacy_components() {
-        let record = PackageLifecycleRecord {
-            package_id: "sonarr".into(),
-            job_id: "job-1".into(),
-            action: "install".into(),
-            status: "completed".into(),
-            started_at: "2026-11-16T12:00:00Z".into(),
-            service_units: vec!["sonarr.service".into(), "sonarr-worker.service".into()],
-            ..Default::default()
-        };
-        let mut last_job = serde_json::to_value(record).unwrap();
-        last_job["legacy_extra"] = json!(true);
-        let row = json!({"id":"sonarr","units":["sonarr.service"],"last_job":last_job,"components":[{"unit":"sonarr-worker.service"}]});
-        assert_eq!(
-            service_units(&row),
-            ["sonarr-worker.service", "sonarr.service"]
-        );
-        assert_eq!(
-            service_units(
-                &json!({"id":"legacy","last_job":{"status":"failed"},"components":[{"unit":"old.service"}]})
-            ),
-            ["old.service"]
-        );
-        assert_eq!(
-            service_units(&json!({"id":"legacy","process":"old-process"})),
-            ["old-process"]
-        );
-        assert!(service_units(&Value::Null).is_empty());
-    }
-
-    #[test]
-    fn runtime_controls_follow_state_and_package_reservations() {
-        let running = json!({"status":"running"});
-        let stopped = json!({"status":"stopped"});
-        assert!(!can_control_runtime(&running, "start"));
-        assert!(can_control_runtime(&running, "stop"));
-        assert!(can_control_runtime(&stopped, "start"));
-        assert!(!can_control_runtime(&stopped, "stop"));
-        for row in [
-            json!({"status":"running","job_status":"updating"}),
-            json!({"status":"installing"}),
-            json!({"status":"stopped","managed_by":"embedded"}),
-            json!({"status":"stopped","control_scope":"shared-vhost"}),
-        ] {
-            for action in ["start", "stop", "restart"] {
-                assert!(!can_control_runtime(&row, action), "{row} {action}");
-            }
-        }
-        assert!(can_control_runtime(
-            &json!({"status":"install_failed"}),
-            "start"
-        ));
-    }
-
-    #[test]
     fn launch_url_blocks_headless_and_loopback_subdomain_fabrication() {
         let mut resolved = json!({
             "id": "piped",

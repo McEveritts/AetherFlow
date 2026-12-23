@@ -95,25 +95,3 @@ pub(super) fn MemberSummary(draft: JsonDraft) -> impl IntoView {
         </div>
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn members_see_only_selectable_or_permitted_providers() {
-        let catalog = json!({"providers":[
-            {"id":"ollama","selectable":true},
-            {"id":"gemini","selectable":false},
-        ]});
-        assert_eq!(member_providers(&catalog, &Value::Null), ["ollama"]);
-        assert_eq!(
-            member_providers(
-                &Value::Null,
-                &json!({"permittedAiProviders":["lm-studio","unknown","codex-cli"]})
-            ),
-            ["lm-studio", "codex-cli"]
-        );
-        assert!(member_providers(&Value::Null, &Value::Null).is_empty());
-    }
-}

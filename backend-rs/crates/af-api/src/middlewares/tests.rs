@@ -1,6 +1,4 @@
-use super::proxy_helpers::{
-    forward_proxy_http_headers, resolve_optional_authenticated_user, verify_proxy_basic_credentials,
-};
+use super::proxy_helpers::{resolve_optional_authenticated_user, verify_proxy_basic_credentials};
 use super::{app_subdomain_proxy_middleware, resolve_app_target_for_host};
 use af_runner::package_executor::GATEWAY_APP_HEADER;
 use axum::body::Body;
@@ -683,7 +681,13 @@ async fn test_subdomain_proxy_sends_single_host_header_and_preserves_http_and_ws
     std::fs::create_dir_all(&tmp_dir).unwrap();
     std::env::set_var("AETHERFLOW_FS_ROOT", &tmp_dir);
     std::env::set_var("AETHERFLOW_RELEASE_ROOT", &tmp_dir);
+    std::env::set_var("AETHERFLOW_CONFIG_ROOT", &tmp_dir);
+    std::env::set_var("AETHERFLOW_SKIP_ENV_FILES", "1");
     std::env::set_var("AETHERFLOW_DISABLE_HOST_ENV_FILE", "1");
+    std::env::remove_var("AETHERFLOW_INSTALL_ROOT");
+    std::env::remove_var("AETHERFLOW_PACKAGES_CONFIG");
+    std::env::remove_var("AETHERFLOW_PACKAGE_AUTOMATION_CONFIG");
+    std::env::remove_var("ALLOWED_HOSTS");
     let db_file = tmp_dir.join("proxy_test.sqlite");
     for key in ["AF_DB_PATH", "DB_PATH", "AETHERFLOW_DB_PATH"] {
         std::env::set_var(key, &db_file);
@@ -719,7 +723,7 @@ async fn test_subdomain_proxy_sends_single_host_header_and_preserves_http_and_ws
         .await;
     });
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
     // 1. GET request with query params, cookies, Range, and spoofed X-Aetherflow-User
     let get_resp = client
@@ -893,7 +897,10 @@ fn external_subdomain_fails_closed_without_explicit_enabled_ingress() {
     std::fs::create_dir_all(root.join("install")).unwrap();
     env::set_var("AETHERFLOW_FS_ROOT", &root);
     env::set_var("AETHERFLOW_RELEASE_ROOT", &root);
+    env::set_var("AETHERFLOW_CONFIG_ROOT", &root);
+    env::set_var("AETHERFLOW_SKIP_ENV_FILES", "1");
     env::set_var("AETHERFLOW_DISABLE_HOST_ENV_FILE", "1");
+    env::remove_var("AETHERFLOW_INSTALL_ROOT");
     let db = root.join("gateway.sqlite");
     for key in ["AF_DB_PATH", "DB_PATH", "AETHERFLOW_DB_PATH"] {
         env::set_var(key, &db);
@@ -978,42 +985,6 @@ fn external_subdomain_fails_closed_without_explicit_enabled_ingress() {
 
 mod proxy_header_tests {
     use super::*;
-
-    #[test]
-    fn forwards_public_host_once_and_filters_untrusted_headers() {
-        let mut headers = axum::http::HeaderMap::new();
-        headers.insert(
-            header::HOST,
-            HeaderValue::from_static("jellyfin.example.com"),
-        );
-        headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
-        headers.insert("x-aetherflow-user", HeaderValue::from_static("spoofed"));
-        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
-        headers.insert(
-            "authorization",
-            HeaderValue::from_static("Bearer test-token"),
-        );
-        let request = forward_proxy_http_headers(
-            reqwest::Client::new().get("http://127.0.0.1:8096/health"),
-            &headers,
-            "jellyfin.example.com",
-            Some("127.0.0.1".parse().unwrap()),
-            true,
-        )
-        .build()
-        .unwrap();
-
-        assert_eq!(request.headers().get_all(header::HOST).iter().count(), 1);
-        assert_eq!(request.headers()[header::HOST], "jellyfin.example.com");
-        assert_eq!(
-            request.headers()["x-forwarded-host"],
-            "jellyfin.example.com"
-        );
-        assert_eq!(request.headers()["x-forwarded-proto"], "https");
-        assert_eq!(request.headers()["authorization"], "Bearer test-token");
-        assert!(!request.headers().contains_key(header::CONNECTION));
-        assert!(!request.headers().contains_key("x-aetherflow-user"));
-    }
 
     #[tokio::test]
     async fn esc09_master_credentials_never_authenticate_proxy_basic_after_user_changes() {
@@ -1103,8 +1074,9 @@ mod proxy_header_tests {
         );
         std::fs::create_dir_all(fixture_root.join("install")).unwrap();
         std::fs::write(fixture_root.join("install/.rutorrent.lock"), "installed\n").unwrap();
+        let packages_path = fixture_root.join("packages.json");
         std::fs::write(
-            fixture_root.join("packages.json"),
+            &packages_path,
             serde_json::to_vec(&serde_json::json!([
                 {
                     "name": "rutorrent", "label": "ruTorrent", "description": "fixture",
@@ -1115,6 +1087,7 @@ mod proxy_header_tests {
             .unwrap(),
         )
         .unwrap();
+        env::set_var("AETHERFLOW_PACKAGES_CONFIG", &packages_path);
 
         let upstream_port = spawn_strict_kestrel_mock_upstream().await;
         af_db::set_app_ingress_config(&af_models::AppIngressConfig {

@@ -27,8 +27,6 @@ pub use subdomain_proxy::app_subdomain_proxy_middleware;
 pub(crate) use subdomain_proxy::stream_proxy;
 
 #[cfg(test)]
-use host_resolution::PROXY_RESOLVE_LIMIT;
-#[cfg(test)]
 use host_validation::is_host_trusted;
 #[cfg(test)]
 use proxy_helpers::{

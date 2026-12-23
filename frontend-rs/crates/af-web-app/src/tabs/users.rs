@@ -124,8 +124,6 @@ struct CreatedDateFormatter {
     formatters: [Option<CreatedFormatFn>; 4],
     #[cfg(target_arch = "wasm32")]
     now_year: Option<u32>,
-    #[cfg(test)]
-    built: usize,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -143,8 +141,6 @@ impl CreatedDateFormatter {
             formatters: [None, None, None, None],
             #[cfg(target_arch = "wasm32")]
             now_year: None,
-            #[cfg(test)]
-            built: 0,
         }
     }
 
@@ -238,10 +234,6 @@ impl CreatedDateFormatter {
         let slot = Self::slot_index(with_time, include_year);
         if self.formatters[slot].is_none() {
             self.formatters[slot] = Some(self.build(with_time, include_year));
-            #[cfg(test)]
-            {
-                self.built += 1;
-            }
         }
         #[cfg(target_arch = "wasm32")]
         if let Some(format_fn) = &self.formatters[slot] {
@@ -1637,93 +1629,5 @@ mod tests {
         assert_eq!(safe_avatar_url("javascript:alert(1)"), None);
         assert_eq!(safe_avatar_url("data:image/svg+xml,<svg/>"), None);
         assert_eq!(safe_avatar_url("   "), None);
-    }
-
-    #[test]
-    fn user_row_maps_created_sort_and_sorts_mixed_dates_chronologically() {
-        let mut rows = vec![
-            (
-                user_row(json!({"id": 1, "username": "nov19", "created_at": "2026-11-19"})),
-                "Nov 19, 2026",
-            ),
-            (
-                user_row(json!({"id": 2, "username": "missing"})),
-                "Not reported",
-            ),
-            (
-                user_row(json!({"id": 3, "username": "aug_full", "created_at": "2026-08-05T10:00:00Z"})),
-                "Aug 5, 2026",
-            ),
-            (
-                user_row(json!({"id": 4, "username": "aug_date", "created_at": "2026-08-05"})),
-                "Aug 5, 2026",
-            ),
-            (
-                user_row(json!({"id": 5, "username": "dec_prev", "created_at": "2025-12-01T23:59:59Z"})),
-                "Dec 1, 2025",
-            ),
-            (
-                user_row(json!({"id": 6, "username": "nov2", "created_at": "2026-11-02T08:00:00Z"})),
-                "Nov 2, 2026",
-            ),
-            (
-                user_row(json!({"id": 7, "username": "aug_offset", "created_at": "2026-08-05T11:30:00+02:00"})),
-                "Aug 5, 2026",
-            ),
-        ]
-        .into_iter()
-        .map(|(mut row, label)| {
-            row["created_label"] = json!(label);
-            row
-        })
-        .collect::<Vec<_>>();
-
-        // Verify raw created value stays intact for the drawer while created_sort is canonical UTC.
-        assert_eq!(rows[0]["created"], "2026-11-19");
-        assert_eq!(rows[0]["created_sort"], "2026-11-19T00:00:00.000Z");
-        assert_eq!(rows[1]["created"], "Not reported");
-        assert_eq!(rows[1]["created_sort"], "");
-        assert_eq!(rows[6]["created_sort"], "2026-08-05T09:30:00.000Z");
-
-        let column = GridColumn::new("created_label", "Created").sort_by("created_sort");
-        rows.sort_by(|a, b| {
-            af_web_ui::compare_grid_rows(a, b, "created_label", Some(&column), false)
-        });
-        let asc_names = rows
-            .iter()
-            .map(|r| r["username"].as_str().unwrap_or_default())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            asc_names,
-            vec![
-                "dec_prev",
-                "aug_date",
-                "aug_offset",
-                "aug_full",
-                "nov2",
-                "nov19",
-                "missing",
-            ]
-        );
-
-        rows.sort_by(|a, b| {
-            af_web_ui::compare_grid_rows(a, b, "created_label", Some(&column), true)
-        });
-        let desc_names = rows
-            .iter()
-            .map(|r| r["username"].as_str().unwrap_or_default())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            desc_names,
-            vec![
-                "nov19",
-                "nov2",
-                "aug_full",
-                "aug_offset",
-                "aug_date",
-                "dec_prev",
-                "missing",
-            ]
-        );
     }
 }

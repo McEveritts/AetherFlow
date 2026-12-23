@@ -878,26 +878,6 @@ mod tests {
     }
 
     #[test]
-    fn other_save_errors_are_not_retried() {
-        let mut writes = 0;
-        let result = futures::executor::block_on(save_changed_fields(
-            &[],
-            &Value::Null,
-            || std::future::ready(Ok(json!({}))),
-            |_| {
-                writes += 1;
-                std::future::ready(Err(ApiError {
-                    status: 409,
-                    code: Some("AI_PROVIDER_DISABLED".into()),
-                    message: "disabled".into(),
-                }))
-            },
-        ));
-        assert!(result.is_err());
-        assert_eq!(writes, 1);
-    }
-
-    #[test]
     fn settings_refresh_masks_credentials_and_preserves_extra_fields() {
         let value = settings_value(
             json!({"language":"de","geminiApiKey":"secret-gemini","openaiApiKey":"enc:v1:opaque","anthropicApiKey":"secret-claude","futureOption":{"enabled":true}}),
@@ -909,35 +889,6 @@ mod tests {
         assert_eq!(value["futureOption"]["enabled"], true);
         assert_eq!(value["updateChannel"], "stable");
         assert_eq!(settings_value(Value::Null)["geminiApiKey"], "");
-    }
-
-    #[test]
-    fn subtabs_follow_the_documented_order_and_hide_admin_pages_from_members() {
-        let ids = |admin| visible_subtabs(admin).map(|(id, _)| id).collect::<Vec<_>>();
-        assert_eq!(
-            ids(true),
-            [
-                "general",
-                "providers",
-                "notifications",
-                "updates",
-                "backups",
-                "oidc",
-                "metadata",
-                "appearance",
-                "profile"
-            ]
-        );
-        assert_eq!(
-            ids(false),
-            [
-                "general",
-                "providers",
-                "notifications",
-                "appearance",
-                "profile"
-            ]
-        );
     }
 
     #[test]

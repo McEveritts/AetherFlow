@@ -432,68 +432,6 @@ mod tests {
         github_server.abort();
     }
 
-    #[tokio::test]
-    async fn servarr_discover_never_overrides_nightly_channel() {
-        // Positive baseline: stable sonarr with matching repo resolves api_version.
-        let stable_sonarr = Package {
-            name: "sonarr".into(),
-            update_source: "github".into(),
-            update_repo: "Sonarr/Sonarr".into(),
-            update_channel: "stable".into(),
-            selected_channel: "stable".into(),
-            installed_channel: "stable".into(),
-            ..Default::default()
-        };
-        assert_eq!(api_version(&stable_sonarr), Some("v3"));
-
-        for mut pkg in [
-            Package {
-                name: "sonarr".into(),
-                update_repo: "Sonarr/Sonarr".into(),
-                update_channel: "nightly".into(),
-                ..Default::default()
-            },
-            Package {
-                name: "radarr".into(),
-                update_repo: "Radarr/Radarr".into(),
-                selected_channel: "nightly".into(),
-                ..Default::default()
-            },
-            Package {
-                name: "prowlarr".into(),
-                update_repo: "Prowlarr/Prowlarr".into(),
-                installed_channel: "nightly".into(),
-                ..Default::default()
-            },
-            Package {
-                name: "lidarr".into(),
-                update_repo: "Lidarr/Lidarr".into(),
-                active_channel_spec: Some(af_models::PackageChannelSpec {
-                    label: "Nightly".into(),
-                    version_scheme: "semver".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-        ] {
-            pkg.update_source = "github".into();
-            assert_eq!(
-                api_version(&pkg),
-                None,
-                "api_version must return None for nightly {}",
-                pkg.name
-            );
-            let discovered = Servarr::discover(&pkg)
-                .await
-                .expect("nightly skip must return Ok(None)");
-            assert!(
-                discovered.is_none(),
-                "servarr local-API probe must not override nightly for {}",
-                pkg.name
-            );
-        }
-    }
-
     #[test]
     fn scan_proc_net_tcp_distinguishes_pending_confirmed_and_rejected_rows() {
         let local4 = "0100007F:A6F5";

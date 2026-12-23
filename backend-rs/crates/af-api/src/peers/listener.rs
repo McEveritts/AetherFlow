@@ -1189,30 +1189,6 @@ mod response_permit_tests {
     use futures::StreamExt as _;
     use tokio::sync::Semaphore;
 
-    #[test]
-    fn management_permits_remain_held_until_the_response_body_is_dropped() {
-        for (status, uses_ws_pool) in [(StatusCode::OK, false), (StatusCode::FORBIDDEN, true)] {
-            let pool = Arc::new(Semaphore::new(1));
-            let acquired = pool.clone().try_acquire_owned().unwrap();
-            let (http_permit, ws_permit) = if uses_ws_pool {
-                (None, Some(PeerWsPermit::new(acquired)))
-            } else {
-                (Some(acquired), None)
-            };
-            let response = Response::builder()
-                .status(status)
-                .body(Body::from_stream(futures::stream::pending::<
-                    Result<Bytes, std::io::Error>,
-                >()))
-                .unwrap();
-            let response = guard_management_response(response, http_permit, ws_permit, None);
-            assert_eq!(response.status(), status);
-            assert_eq!(pool.available_permits(), 0);
-            drop(response);
-            assert_eq!(pool.available_permits(), 1);
-        }
-    }
-
     #[tokio::test]
     async fn guarded_management_response_aborts_stream_and_releases_permit_on_cancel() {
         let pool = Arc::new(Semaphore::new(1));

@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Exact Git source revision selection and verification tests using local Git repos."""
-import json
 import os
 from pathlib import Path
 import re
@@ -11,18 +10,12 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from installer_test_helpers import common_functions, mock_rutorrent_backend, read_common_sh_source
+from installer_test_helpers import common_functions, read_common_sh_source
 
 ROOT = Path(__file__).resolve().parents[1]
 REAL_GIT = shutil.which("git") or "/usr/bin/git"
-REAL_PYTHON3 = sys.executable
 
 REBASE_PREFIXES = (
-    "/usr/local",
-    "/usr/bin",
-    "/usr/sbin",
-    "/usr/lib",
-    "/usr/share",
     "/opt",
     "/var",
     "/etc",
@@ -70,243 +63,22 @@ def run_git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> str:
     return result.stdout.strip()
 
 
-MOCK_HOST_BIN = r"""#!/usr/bin/python3
-import json
-import os
-import pathlib
-import subprocess
-import sys
-
-root = pathlib.Path(os.environ["AF_TEST_ROOT"])
-cmd = pathlib.Path(sys.argv[0]).name
-args = sys.argv[1:]
-
-with (root / "commands.jsonl").open("a", encoding="utf-8") as log:
-    log.write(json.dumps([cmd, *args]) + "\n")
-
-if cmd == "git":
-    real_git = os.environ["AF_REAL_GIT"]
-    fault = os.environ.get("AF_GIT_FAULT", "")
-    if fault == "checkout_fail" and "checkout" in args:
-        sys.stderr.write("injected git checkout failure\n")
-        sys.exit(1)
-    if fault == "head_mismatch_after_checkout" and "rev-parse" in args and any("HEAD" in a for a in args):
-        print("0000000000000000000000000000000000000000")
-        sys.exit(0)
-    if fault == "checkout_wrong_commit" and "checkout" in args:
-        wrong_commit = os.environ["AF_GIT_WRONG_COMMIT"]
-        rewritten = [wrong_commit if i == len(args) - 1 else a for i, a in enumerate(args)]
-        res = subprocess.run([real_git, *rewritten])
-        sys.exit(res.returncode)
-    res = subprocess.run([real_git, *args])
-    sys.exit(res.returncode)
-
-if cmd == "systemctl":
-    sub = args[0] if args else ""
-    units = [a.removesuffix(".service") for a in args[1:] if not a.startswith("-")]
-    if sub == "is-active":
-        active = all((root / f"service_active_{u}").exists() for u in units)
-        if "--quiet" not in args and "-q" not in args:
-            print("active" if active else "inactive")
-        sys.exit(0 if active else 3)
-    if sub == "is-enabled":
-        enabled = all((root / f"service_enabled_{u}").exists() for u in units)
-        if "--quiet" not in args and "-q" not in args:
-            print("enabled" if enabled else "disabled")
-        sys.exit(0 if enabled else 1)
-    if sub == "show":
-        unit = units[0] if units else ""
-        is_active = (root / f"service_active_{unit}").exists()
-        is_enabled = (root / f"service_enabled_{unit}").exists()
-        unit_file = root / f"etc/systemd/system/{unit}.service"
-        load_state = "loaded" if (unit_file.exists() or is_active or is_enabled) else "not-found"
-        print(f"LoadState={load_state}")
-        print(f"UnitFileState={'enabled' if is_enabled else 'disabled'}")
-        if is_active:
-            print("ActiveState=active")
-            print("SubState=running")
-            print("MainPID=12345")
-        else:
-            print("ActiveState=inactive")
-            print("SubState=dead")
-            print("MainPID=0")
-        sys.exit(0)
-    if sub == "stop":
-        for u in units:
-            (root / f"service_active_{u}").unlink(missing_ok=True)
-        sys.exit(0)
-    if sub in ("start", "restart", "reload"):
-        if os.environ.get("AF_FAIL_STAGE") == "start":
-            sys.exit(1)
-        for u in units:
-            (root / f"service_active_{u}").touch()
-        sys.exit(0)
-    if sub == "enable":
-        for u in units:
-            (root / f"service_enabled_{u}").touch()
-            if "--now" in args:
-                if os.environ.get("AF_FAIL_STAGE") == "start":
-                    sys.exit(1)
-                (root / f"service_active_{u}").touch()
-        sys.exit(0)
-    if sub == "disable":
-        for u in units:
-            (root / f"service_enabled_{u}").unlink(missing_ok=True)
-            if "--now" in args:
-                (root / f"service_active_{u}").unlink(missing_ok=True)
-        sys.exit(0)
-    sys.exit(0)
-
-if cmd == "python3":
-    if len(args) >= 3 and args[0] == "-m" and args[1] == "venv":
-        venv_dir = pathlib.Path(args[2])
-        bin_dir = venv_dir / "bin"
-        bin_dir.mkdir(parents=True, exist_ok=True)
-        py_bin = bin_dir / "python"
-        py_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        py_bin.chmod(0o755)
-        pip_bin = bin_dir / "pip"
-        pip_bin.write_text(
-            "#!/bin/sh\n"
-            'exec "$AF_TEST_ROOT/mock-bin/pip" "$@"\n',
-            encoding="utf-8",
-        )
-        pip_bin.chmod(0o755)
-        sys.exit(0)
-    python = os.environ["AF_REAL_PYTHON3"]
-    os.execv(python, [python, *args])
-
-if cmd in ("pip", "pip3"):
-    if os.environ.get("AF_FAIL_STAGE") == "pip":
-        sys.stderr.write("injected pip failure\n")
-        sys.exit(1)
-    sys.exit(0)
-
-if cmd == "yarn":
-    if os.environ.get("AF_FAIL_STAGE") == "build" and args and args[0] == "build":
-        sys.stderr.write("injected yarn build failure\n")
-        sys.exit(1)
-    if args and args[0] == "build":
-        cwd = pathlib.Path.cwd()
-        (cwd / "dist").mkdir(parents=True, exist_ok=True)
-        ver = "unknown"
-        pkg_json = cwd / "package.json"
-        if pkg_json.is_file():
-            try:
-                ver = json.loads(pkg_json.read_text(encoding="utf-8")).get("version", "unknown")
-            except Exception:
-                ver = "unknown"
-        (cwd / "dist/index.js").write_text(f"// built overseerr {ver}\n", encoding="utf-8")
-    sys.exit(0)
-
-if cmd == "npm":
-    if os.environ.get("AF_FAIL_STAGE") == "npm":
-        sys.exit(1)
-    sys.exit(0)
-
-if cmd == "node":
-    if args and args[0] in ("-v", "--version"):
-        print("v20.18.0")
-    sys.exit(0)
-
-if cmd == "curl":
-    if any("http_code" in a for a in args):
-        print("200")
-    sys.exit(0)
-
-if cmd == "htpasswd":
-    print(f"{args[-1]}:$2y$05$fixturehash")
-    sys.exit(0)
-
-if cmd == "dpkg":
-    if "--compare-versions" in args:
-        if os.path.exists("/usr/bin/dpkg"):
-            sys.exit(subprocess.run(["/usr/bin/dpkg", *args]).returncode)
-        sys.path.insert(0, os.environ["AF_TESTS_DIR"])
-        from installer_test_helpers import dpkg_compare_versions_exit_code
-        sys.exit(dpkg_compare_versions_exit_code(args))
-    print("amd64")
-    sys.exit(0)
-
-if cmd in (
-    "apt-get",
-    "flock",
-    "id",
-    "useradd",
-    "chown",
-    "chmod",
-    "a2enmod",
-    "a2ensite",
-    "a2dissite",
-    "apache2ctl",
-):
-    if cmd == "chmod":
-        sys.exit(subprocess.run(["/bin/chmod", *args]).returncode)
-    sys.exit(0)
-
-sys.exit(0)
-"""
-
-
 class ExactSourceRevisionFixture:
     def __init__(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="af-exact-rev-")
         self.root = Path(self._tmp.name)
         for rel in (
-            "mock-bin",
             "opt/AetherFlow/packages",
             "var/log/aetherflow",
             "var/backups",
             "var/lib",
-            "var/www",
-            "etc/systemd/system",
-            "etc/apache2/sites-available",
-            "etc/apache2/conf-available",
-            "etc/apache2/AetherFlow",
-            "run/lock",
             "install",
             "tmp",
             "home",
-            "usr/bin",
-            "usr/local/bin",
-            "mnt/local",
-            "mnt/remote",
-            "mnt/unionfs",
-            "srv",
         ):
             (self.root / rel).mkdir(parents=True, exist_ok=True)
 
-        mock_commands = (
-            "git",
-            "systemctl",
-            "python3",
-            "pip",
-            "pip3",
-            "yarn",
-            "npm",
-            "node",
-            "curl",
-            "htpasswd",
-            "dpkg",
-            "apt-get",
-            "flock",
-            "id",
-            "useradd",
-            "chown",
-            "a2enmod",
-            "a2ensite",
-            "a2dissite",
-            "apache2ctl",
-        )
-        for cmd in mock_commands:
-            p = self.root / "mock-bin" / cmd
-            p.write_text(MOCK_HOST_BIN, encoding="utf-8")
-            p.chmod(0o755)
-            for mirror in ("usr/bin", "usr/local/bin"):
-                m = self.root / mirror / cmd
-                shutil.copy2(p, m)
-
-        # Build isolated common.sh with real production helpers + mocked root/readiness stubs
+        # Build isolated common.sh with real production helpers + minimal stubs
         source = read_common_sh_source()
         names = re.findall(r"(?m)^([a-zA-Z_][a-zA-Z0-9_-]*)\(\) [({]$", source)
         helpers = rebase_paths(
@@ -337,16 +109,6 @@ seed_jellyfin_master_user() { :; }
     def cleanup(self):
         self._tmp.cleanup()
 
-    def commands(self) -> list[list[str]]:
-        log = self.root / "commands.jsonl"
-        if not log.exists():
-            return []
-        return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
-
-    def reset_command_log(self):
-        log = self.root / "commands.jsonl"
-        if log.exists():
-            log.unlink()
 
     def make_bare_repo(self, name: str, commits: list[dict], default_branch: str = "main") -> tuple[Path, dict[str, str]]:
         """Create a real local bare Git repository with specified commits, tags, and branches."""
@@ -383,73 +145,14 @@ seed_jellyfin_master_user() { :; }
         run_git(work, "push", "origin", *push_refs, "--tags")
         return origin, recorded
 
-    def run_package(
-        self,
-        package: str,
-        action: str = "install",
-        repo_map: dict[str, Path] | None = None,
-        extra_env: dict[str, str] | None = None,
-    ) -> subprocess.CompletedProcess:
-        prefix = "remove" if action in ("remove", "uninstall") else "install"
-        if package == "rutorrent" and prefix == "install":
-            mock_rutorrent_backend(self.root / "mock-bin")
-        script_path = ROOT / f"packages/package/{prefix}/{prefix}package-{package}"
-        rebased = rebase_paths(script_path.read_text(encoding="utf-8"), self.root)
-        staged_script = self.root / f"run-{prefix}-{package}.sh"
-        staged_script.write_text(rebased, encoding="utf-8")
-        staged_script.chmod(0o755)
-
-        env = {
-            **os.environ,
-            "PATH": f"{self.root}/mock-bin:/usr/bin:/bin",
-            "HOME": str(self.root / "home"),
-            "TMPDIR": str(self.root / "tmp"),
-            "AF_TEST_ROOT": str(self.root),
-            "AF_REAL_GIT": REAL_GIT,
-            "AF_REAL_PYTHON3": REAL_PYTHON3,
-            "AF_TESTS_DIR": str(ROOT / "tests"),
-            "AETHERFLOW_INSTALL_ROOT": str(self.root),
-            "AETHERFLOW_APACHE_ROOT": str(self.root / "etc/apache2"),
-            "AF_LIFECYCLE_ACTION": action,
-            "AF_PACKAGE_ACTION": action,
-            "DELETE_DATA": "false",
-            "AETHERFLOW_SKIP_PROVENANCE_VERIFY": "1",
-        }
-        env.pop("AF_TARGET_VERSION", None)
-        env.pop("AF_ALLOW_DOWNGRADE", None)
-
-        if repo_map:
-            env["GIT_CONFIG_COUNT"] = str(len(repo_map))
-            for idx, (remote_url, local_bare) in enumerate(repo_map.items()):
-                env[f"GIT_CONFIG_KEY_{idx}"] = f"url.file://{local_bare}.insteadOf"
-                env[f"GIT_CONFIG_VALUE_{idx}"] = remote_url
-
-        if extra_env:
-            for k, v in extra_env.items():
-                if v is None:
-                    env.pop(k, None)
-                else:
-                    env[k] = v
-
-        return subprocess.run(
-            ["/bin/bash", str(staged_script)],
-            env=env,
-            stdin=subprocess.DEVNULL,
-            text=True,
-            capture_output=True,
-            timeout=60,
-        )
 
     def run_helper(self, bash_code: str, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
         env = {
             **os.environ,
-            "PATH": f"{self.root}/mock-bin:/usr/bin:/bin",
+            "PATH": "/usr/bin:/bin",
             "HOME": str(self.root / "home"),
             "TMPDIR": str(self.root / "tmp"),
             "AF_TEST_ROOT": str(self.root),
-            "AF_REAL_GIT": REAL_GIT,
-            "AF_REAL_PYTHON3": REAL_PYTHON3,
-            "AF_TESTS_DIR": str(ROOT / "tests"),
             "LOGFILE": str(self.root / "var/log/aetherflow/helper.log"),
         }
         env.pop("AF_TARGET_VERSION", None)

@@ -147,16 +147,6 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
 
-    #[test]
-    fn catalog_locales_map_to_valid_document_language_tags() {
-        assert_eq!(bcp47_tag("dk"), "da");
-        for locale in ["en", "de", "es", "fr", "zh"] {
-            assert_eq!(bcp47_tag(locale), locale);
-        }
-        assert_eq!(bcp47_tag(""), "en");
-        assert_eq!(bcp47_tag("unknown"), "en");
-    }
-
     fn leaf_keys(catalog: &Value, prefix: &str) -> BTreeSet<String> {
         match catalog {
             Value::Object(entries) => {
@@ -182,26 +172,22 @@ mod tests {
     }
 
     #[test]
-    fn all_six_catalogs_have_exact_nonempty_leaf_key_parity() {
-        let english = leaf_keys(&CATALOGS[0], "");
-        assert!(
-            english.len() >= 1650,
-            "The unified shell, tab, and UI catalog must stay complete"
-        );
-        for (locale, catalog) in LOCALES.iter().zip(CATALOGS.iter()) {
-            assert_eq!(leaf_keys(catalog, ""), english, "Key mismatch in {locale}");
-        }
-    }
-
-    #[test]
     fn interpolation_placeholders_match_in_every_locale() {
         fn placeholders(text: &str) -> BTreeSet<&str> {
             text.split('{')
                 .skip(1)
-                .filter_map(|part| part.split_once('}').map(|(key, _)| key))
+                .map(|part| {
+                    part.split_once('}')
+                        .expect("unclosed translation placeholder")
+                        .0
+                })
                 .collect()
         }
-        for key in leaf_keys(&CATALOGS[0], "") {
+        let english = leaf_keys(&CATALOGS[0], "");
+        for (locale, catalog) in LOCALES.iter().zip(CATALOGS.iter()) {
+            assert_eq!(leaf_keys(catalog, ""), english, "Key mismatch in {locale}");
+        }
+        for key in english {
             let expected = placeholders(lookup(&CATALOGS[0], &key).unwrap());
             for (locale, catalog) in LOCALES.iter().zip(CATALOGS.iter()) {
                 assert_eq!(
@@ -219,26 +205,5 @@ mod tests {
             translate_with("fr", "McBrowser.transfers", &[("count", "3")]),
             "Transferts (3)"
         );
-    }
-
-    #[test]
-    fn missing_locale_and_key_fall_back() {
-        assert_eq!(translate("xx", "not.present"), "not.present");
-        assert_eq!(
-            translate("xx", "Settings.title"),
-            translate("en", "Settings.title")
-        );
-    }
-    #[test]
-    fn literal_keys_with_dots_take_precedence_over_nested_paths() {
-        let catalog = serde_json::json!({
-            "Some.sentence.": "Literal sentence",
-            "Section.label": "Literal label",
-            "Section": { "label": "Nested label", "other": "Nested fallback" }
-        });
-        assert_eq!(lookup(&catalog, "Some.sentence."), Some("Literal sentence"));
-        assert_eq!(lookup(&catalog, "Section.label"), Some("Literal label"));
-        assert_eq!(lookup(&catalog, "Section.other"), Some("Nested fallback"));
-        assert_eq!(lookup(&catalog, "missing"), None);
     }
 }

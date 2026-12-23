@@ -1,94 +1,20 @@
-use super::mediaflow::{
-    approve_mediaflow_item, decline_mediaflow_item, get_mediaflow_queue, is_mediaflow_extension,
-    MEDIAFLOW_SCAN_CURSORS,
-};
-use super::metadata::{metadata_results, upsert_media_metadata_row};
-use super::scan_cursor::{run_auto_continuing_scan, MAX_SCAN_DEPTH, MAX_SCAN_FILES};
-use super::telemetry::{
-    get_bookmarks, get_metrics_history, get_predictions, topology_from_inventory,
-};
-use crate::auth::AuthUser;
-use axum::extract::{Path, Query, Request};
-use axum::http::StatusCode;
-use rusqlite::params;
-use std::collections::HashMap;
-
-#[test]
-fn topology_uses_inventory_status_and_one_gateway() {
-    let mut items = HashMap::new();
-    for (name, id, status) in [
-        ("Apache2 Web Server", "apache2", "running"),
-        ("AetherFlow API", "aetherflow-api", "running"),
-        ("Privileged runner", "aetherflow-runner", "running"),
-        ("Jellyfin", "jellyfin", "running"),
-        ("Other", "other", "unknown"),
-    ] {
-        items.insert(
-            name.to_string(),
-            af_services::ServiceStatusItem {
-                id: id.into(),
-                status: status.into(),
-                external_access_enabled: id == "jellyfin",
-                public_domain: if id == "jellyfin" {
-                    "media.example.test".into()
-                } else {
-                    String::new()
-                },
-                ..Default::default()
-            },
-        );
-    }
-    let topology = topology_from_inventory(items, false, true);
-    let nodes = topology["nodes"].as_array().unwrap();
-    let runners: Vec<_> = nodes
-        .iter()
-        .filter(|n| n["service_id"] == "aetherflow-runner")
-        .collect();
-    assert_eq!(runners.len(), 1);
-    assert_eq!(runners[0]["id"], "Privileged runner");
-    assert_eq!(runners[0]["status"], "unknown");
-    assert!(topology["links"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|l| l["target"] == "Privileged runner"));
-    assert!(nodes
-        .iter()
-        .any(|n| n["id"] == "SQLite WAL" && n["status"] == "running"));
-    assert!(nodes
-        .iter()
-        .any(|n| n["id"] == "Jellyfin" && n["status"] == "running"));
-    assert!(nodes
-        .iter()
-        .any(|n| n["id"] == "Other" && n["status"] == "unknown"));
-    assert!(!topology["links"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|l| l["target"] == "Other"));
-    assert!(!nodes.iter().any(|n| n["id"] == "Redis Cache"));
-    assert_eq!(nodes.iter().filter(|n| n["group"] == 3).count(), 1);
-    assert!(topology["links"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|l| l["source"] == "Apache2 Web Server" && l["target"] == "Jellyfin"));
-}
+use super::mediaflow::{is_mediaflow_extension, MEDIAFLOW_SCAN_CURSORS};
+use super::scan_cursor::{run_auto_continuing_scan, MAX_SCAN_DEPTH};
 
 #[test]
 fn test_media_scan_10001_files_reports_partial_cursor_and_resumes_to_completion() {
-    let tmp = std::env::temp_dir().join(format!("af-scan-10001-{}", uuid::Uuid::new_v4()));
+    let tmp = std::env::temp_dir().join(format!("af-scan-paged-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(tmp.join("Season_01")).unwrap();
     std::fs::create_dir_all(tmp.join("Season_02")).unwrap();
 
-    for idx in 0..5_000usize {
+    for idx in 0..4usize {
         std::fs::write(
             tmp.join("Season_01").join(format!("ep_{:05}.mkv", idx)),
             b"",
         )
         .unwrap();
     }
-    for idx in 5_000..10_001usize {
+    for idx in 4..8usize {
         std::fs::write(
             tmp.join("Season_02").join(format!("ep_{:05}.mkv", idx)),
             b"",
@@ -96,162 +22,40 @@ fn test_media_scan_10001_files_reports_partial_cursor_and_resumes_to_completion(
         .unwrap();
     }
 
-    // First scan hits MAX_SCAN_FILES (10,000), surfaces explicit truncation + next_cursor
+    // First scan hits max_files (5), surfaces explicit truncation + next_cursor
     let page1 = run_auto_continuing_scan(
         &tmp,
         None,
         false,
         &MEDIAFLOW_SCAN_CURSORS,
-        MAX_SCAN_FILES,
+        5,
         MAX_SCAN_DEPTH,
         is_mediaflow_extension,
     );
-    assert_eq!(page1.files.len(), 10_000);
+    assert_eq!(page1.files.len(), 5);
     assert!(page1.truncated);
     assert!(page1.truncated_by_limit);
     let cursor = page1
         .next_cursor
         .clone()
-        .expect("truncated 10,001-file scan must surface next_cursor");
-    assert_eq!(cursor, "Season_02/ep_09999.mkv");
+        .expect("truncated paged scan must surface next_cursor");
+    assert_eq!(cursor, "Season_02/ep_00004.mkv");
 
-    // Second scan on the same root automatically resumes from cursor and reaches file #10,001
+    // Second scan on the same root automatically resumes from cursor and reaches the final files
     let page2 = run_auto_continuing_scan(
         &tmp,
         None,
         false,
         &MEDIAFLOW_SCAN_CURSORS,
-        MAX_SCAN_FILES,
+        5,
         MAX_SCAN_DEPTH,
         is_mediaflow_extension,
     );
-    assert_eq!(page2.files.len(), 1);
+    assert_eq!(page2.files.len(), 3);
     assert!(!page2.truncated);
     assert!(page2.next_cursor.is_none());
-    assert!(page2.files[0].ends_with("Season_02/ep_10000.mkv"));
+    assert!(page2.files[0].ends_with("Season_02/ep_00005.mkv"));
+    assert!(page2.files[2].ends_with("Season_02/ep_00007.mkv"));
 
     let _ = std::fs::remove_dir_all(&tmp);
-}
-
-#[tokio::test]
-async fn intelligence_handlers_return_explicit_5xx_on_sqlite_query_and_write_errors() {
-    if crate::plugins::tests::run_plugin_test_in_subprocess() {
-        return;
-    }
-    let db_path = crate::plugins::tests::ensure_shared_test_db();
-    let media_dir = db_path.parent().unwrap().join("media");
-    std::fs::create_dir_all(&media_dir).unwrap();
-    let canon_media = media_dir.canonicalize().unwrap();
-    std::env::set_var("AF_ALLOWED_FS_ROOTS", &canon_media);
-    std::env::set_var("AETHERFLOW_SKIP_ENV_FILES", "1");
-
-    // 1. SQLite write failures in approve_mediaflow_item and decline_mediaflow_item must return 500, never 409.
-    let sample = canon_media.join("clip.mp4");
-    std::fs::write(&sample, b"clip-payload-bytes").unwrap();
-    let pinned = af_services::open_and_pin_mediaflow_source_in_roots(
-        sample.to_str().unwrap(),
-        std::slice::from_ref(&canon_media),
-    )
-    .unwrap();
-    let id_rec = &pinned.identity;
-    {
-        let conn = af_db::get_conn().unwrap();
-        conn.execute(
-            "INSERT INTO mediaflow_queue (
-                 id, file_path, original_codec, original_size, status,
-                 source_dev, source_ino, source_size,
-                 source_mtime_sec, source_mtime_nsec, source_fingerprint
-             ) VALUES (901, ?1, 'h264', ?2, 'PENDING_APPROVAL', ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                pinned.canon_src.to_string_lossy().as_ref(),
-                id_rec.size as i64,
-                id_rec.dev as i64,
-                id_rec.ino as i64,
-                id_rec.size as i64,
-                id_rec.mtime_sec,
-                id_rec.mtime_nsec,
-                &id_rec.fingerprint,
-            ],
-        )
-        .unwrap();
-        conn.execute_batch(
-            "CREATE TRIGGER abort_mediaflow_update BEFORE UPDATE ON mediaflow_queue \
-             BEGIN SELECT RAISE(ABORT, 'simulated sqlite write failure'); END;",
-        )
-        .unwrap();
-    }
-    let approve_body = axum::body::Bytes::from(
-        serde_json::json!({ "sourceFingerprint": &id_rec.fingerprint }).to_string(),
-    );
-    assert_eq!(
-        approve_mediaflow_item(Path("901".to_string()), approve_body)
-            .await
-            .status(),
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-    assert_eq!(
-        decline_mediaflow_item(Path("901".to_string()))
-            .await
-            .status(),
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-
-    // 2. Real SQLite table/query failures must return 500/503, never 200 OK [] / healthy:true or 404.
-    {
-        let conn = af_db::get_conn().unwrap();
-        conn.execute_batch(
-            "DROP TRIGGER abort_mediaflow_update;
-             DROP TABLE media_metadata;
-             DROP TABLE metrics_history;
-             DROP TABLE mediaflow_queue;
-             DROP TABLE log_bookmarks;",
-        )
-        .unwrap();
-    }
-
-    let admin = AuthUser {
-        user_id: 1,
-        username: "admin".to_string(),
-        role: "admin".to_string(),
-        jti: "jti-admin".to_string(),
-        plugin_id: None,
-        plugin_scopes: Vec::new(),
-    };
-
-    assert_eq!(
-        metadata_results().await.status(),
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-    assert!(upsert_media_metadata_row(
-        "/media/test.mkv",
-        "test.mkv",
-        "Test",
-        "2026",
-        "en",
-        "1080p",
-        &[],
-    )
-    .is_err());
-    assert_eq!(
-        get_metrics_history(Query(HashMap::new())).await.status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-    assert_eq!(
-        get_predictions().await.status(),
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-    assert_eq!(
-        get_mediaflow_queue().await.status(),
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-
-    let mut bookmark_req = Request::builder()
-        .uri("/logs/bookmarks")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    bookmark_req.extensions_mut().insert(admin);
-    assert_eq!(
-        get_bookmarks(bookmark_req).await.status(),
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
 }

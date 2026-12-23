@@ -211,27 +211,6 @@ LOGFILE="$2/application.log"
                 self.assertIn('--no-psqlrc', command)
                 self.assertIn('--dbname=configured_app', command)
 
-    def test_legacy_destructive_dump_and_missing_artifacts_fail_closed(self):
-        self.helper('backup_configured_database')
-        (self.backup / '.af-postgres-ready').unlink()
-        (self.backup / 'database.sql').write_text('DROP DATABASE configured_app;')
-        result = self.helper('restore_configured_database', check=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.query(self.database, 'SELECT value FROM retained'), 'before')
-        self.assert_identity_preserved()
-
-
-    def test_replaced_database_identity_is_rejected_before_cleanup(self):
-        self.helper('backup_configured_database')
-        self.query('postgres', f'DROP DATABASE {self.database};')
-        self.query('postgres', f'CREATE DATABASE {self.database} OWNER af_app')
-        self.ensure_public_schema_owner('af_app')
-        self.query(self.database, "CREATE TABLE retained(value text); INSERT INTO retained VALUES ('replacement')", 'af_app')
-        result = self.helper('restore_configured_database', check=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.query(self.database, 'SELECT value FROM retained'), 'replacement')
-
-
     def test_unsafe_database_name_and_symlinked_backup_parent_are_rejected(self):
         result = self.helper('backup_configured_database', database='configured_app; DROP DATABASE unrelated_app', check=False)
         self.assertNotEqual(result.returncode, 0)

@@ -3,18 +3,15 @@
 //! Uses isolated SQLite fixtures, fake privileged runner, fake `journalctl`, and loopback TCP
 //! listeners only. Never touches host WireGuard, NFS, systemd, apt, or host networking.
 
-use super::proxy::{
-    copy_peer_request_headers, rewrite_peer_backup_set_cookie, rewrite_peer_location_header,
-};
+use super::proxy::{rewrite_peer_backup_set_cookie, rewrite_peer_location_header};
 use super::tests::{
     call_admin, fixture_wg_pubkey, open_isolated_peer_db, pair_two_test_runtimes, FakeClock,
     FakePeerRunner, RouterPublicTransport, UnreachablePublicTransport,
 };
 use super::{
     configured_peer_max_ws, is_active_link_state, KeyedAsyncLockPool, PeerDb, PeerRunner,
-    PeerRuntime, PublicPairingTransport, TunnelTransportBinding, DEFAULT_PEER_MAX_WS,
-    HEADER_GRANT_TOKEN, HEADER_LINK_TOKEN, HEADER_ORIGIN_OPERATOR, STATE_ACTIVE, STATE_DOWN,
-    STATE_PENDING, STATE_REVOKED,
+    PeerRuntime, PublicPairingTransport, TunnelTransportBinding, DEFAULT_PEER_MAX_WS, STATE_ACTIVE,
+    STATE_DOWN, STATE_PENDING, STATE_REVOKED,
 };
 use crate::auth::{AuthUser, PeerPrincipal};
 use crate::storage::BACKUP_DOWNLOAD_COOKIE;
@@ -22,7 +19,7 @@ use af_db::peers::{self as db_peers, AccessLevel, AccessMap, PeerIdentity, PeerL
 use af_runner::PeerCredentialSlot;
 use axum::body::{to_bytes, Body};
 use axum::extract::Request;
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::Router;
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -327,6 +324,9 @@ async fn open_raw_ws(
 
 #[test]
 fn peer_request_headers_drop_connection_metadata_before_trusted_headers_are_added() {
+    use super::proxy::copy_peer_request_headers;
+    use super::{HEADER_GRANT_TOKEN, HEADER_LINK_TOKEN, HEADER_ORIGIN_OPERATOR};
+    use axum::http::HeaderName;
     let mut client_headers = HeaderMap::new();
     client_headers.append(header::CONNECTION, HeaderValue::from_static("keep-alive"));
     client_headers.append(

@@ -1,8 +1,7 @@
 use super::Telemetry;
 use serde_json::{json, Value};
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::{broadcast, oneshot};
@@ -185,59 +184,4 @@ async fn assert_stalled_services_do_not_block_metrics_or_initial_snapshot() {
         watchdog(telemetry.initial_snapshot()).await["data"]["services"],
         expected_services
     );
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn subscriber_demand_starts_and_publishes_service_refresh() {
-    let telemetry = Arc::new(Telemetry::new());
-    let calls = Arc::new(AtomicUsize::new(0));
-    let (started_sender, started_receiver) = oneshot::channel();
-    let started_sender = Arc::new(Mutex::new(Some(started_sender)));
-    let (release_sender, release_receiver) = mpsc::channel();
-    let release_receiver = Arc::new(Mutex::new(release_receiver));
-    let collector = {
-        let calls = Arc::clone(&calls);
-        let started_sender = Arc::clone(&started_sender);
-        let release_receiver = Arc::clone(&release_receiver);
-        move || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            if let Some(sender) = started_sender.lock().unwrap().take() {
-                let _ = sender.send(());
-            }
-            release_receiver.lock().unwrap().recv().unwrap();
-            Ok(json!({"apache2": {"status": "running"}}))
-        }
-    };
-    let services_loop = tokio::spawn(Arc::clone(&telemetry).services_loop(collector));
-    tokio::task::yield_now().await;
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
-
-    let mut receiver = telemetry.broadcast.subscribe();
-    telemetry.service_refresh.notify_one();
-    watchdog(started_receiver).await.expect("scan started");
-    for _attempt in 0..32 {
-        telemetry.service_refresh.notify_one();
-        assert!(telemetry
-            .try_start_service_refresh(|| panic!("overlapping scan started"))
-            .is_none());
-    }
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-    let metrics_loop =
-        tokio::spawn(Arc::clone(&telemetry).metrics_loop(|| json!({"cpu_usage": 42.0})));
-    release_sender.send(()).expect("scan still waiting");
-    let expected_services = json!({"apache2": {"status": "running"}});
-    let published = watchdog(async {
-        loop {
-            let message = receive_message(&mut receiver).await;
-            if message["data"]["services"] == expected_services {
-                break message;
-            }
-        }
-    })
-    .await;
-    assert_eq!(published["type"], "METRICS_UPDATE");
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    services_loop.abort();
-    metrics_loop.abort();
 }

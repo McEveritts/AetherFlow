@@ -1,34 +1,31 @@
 """
 AetherFlow v4.0.0 E2E Test Framework
-Provides test case abstractions, assertion helpers, codebase contract inspectors,
-HTTP/socket clients, and mock test servers.
+Provides live test case abstractions, assertion helpers, and the HTTP API client.
 """
 
-import os
-import sys
-import re
-import json
-import time
-import socket
-import urllib.request
-import urllib.parse
-import urllib.error
 import http.cookiejar
-from typing import Dict, List, Any, Optional, Tuple, Callable
+import json
+import os
+import re
+from typing import Any, Dict, Optional, Tuple
+import urllib.error
+import urllib.request
 
 # Project root directory
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
+
 class TestFailure(Exception):
     """Raised when an assertion fails."""
-    pass
+
 
 class TestSkip(Exception):
     """Raised when a test is skipped."""
-    pass
+
 
 class TestCase:
-    """Base class for all E2E test cases."""
+    """Base class for all live E2E test cases."""
+
     def __init__(self, test_id: str, feature_id: str, tier: int, description: str):
         self.test_id = test_id
         self.feature_id = feature_id
@@ -41,7 +38,11 @@ class TestCase:
 
     def assert_equal(self, actual: Any, expected: Any, msg: str = ""):
         if actual != expected:
-            raise TestFailure(f"{msg} Expected '{expected}', got '{actual}'" if msg else f"Expected '{expected}', got '{actual}'")
+            raise TestFailure(
+                f"{msg} Expected '{expected}', got '{actual}'"
+                if msg
+                else f"Expected '{expected}', got '{actual}'"
+            )
 
     def assert_true(self, condition: bool, msg: str = ""):
         if not condition:
@@ -53,171 +54,89 @@ class TestCase:
 
     def assert_in(self, item: Any, container: Any, msg: str = ""):
         if item not in container:
-            raise TestFailure(f"{msg} Item '{item}' not found in container" if msg else f"Item '{item}' not found in container")
+            raise TestFailure(
+                f"{msg} Item '{item}' not found in container"
+                if msg
+                else f"Item '{item}' not found in container"
+            )
 
     def assert_not_in(self, item: Any, container: Any, msg: str = ""):
         if item in container:
-            raise TestFailure(f"{msg} Item '{item}' unexpectedly found in container" if msg else f"Item '{item}' unexpectedly found in container")
+            raise TestFailure(
+                f"{msg} Item '{item}' unexpectedly found in container"
+                if msg
+                else f"Item '{item}' unexpectedly found in container"
+            )
 
     def assert_regex(self, text: str, pattern: str, msg: str = ""):
         if not re.search(pattern, text):
-            raise TestFailure(f"{msg} Text does not match pattern '{pattern}'" if msg else f"Text does not match pattern '{pattern}'")
+            raise TestFailure(
+                f"{msg} Text does not match pattern '{pattern}'"
+                if msg
+                else f"Text does not match pattern '{pattern}'"
+            )
 
     def assert_status_code(self, actual_code: int, expected_code: int, msg: str = ""):
         if actual_code != expected_code:
-            raise TestFailure(f"{msg} Expected HTTP status {expected_code}, got {actual_code}" if msg else f"Expected HTTP status {expected_code}, got {actual_code}")
+            raise TestFailure(
+                f"{msg} Expected HTTP status {expected_code}, got {actual_code}"
+                if msg
+                else f"Expected HTTP status {expected_code}, got {actual_code}"
+            )
 
     def skip(self, reason: str):
         raise TestSkip(reason)
 
-    def run(self, inspector: 'CodebaseInspector', client: 'AetherFlowApiClient', mode: str = "contract"):
+    def run(self, client: "AetherFlowApiClient", mode: str = "live"):
         raise NotImplementedError("Subclasses must implement run()")
 
-class CodebaseInspector:
-    """
-    Analyzes project source files to verify interface contracts, route registrations,
-    design tokens, systemd units, shell script syntax, and migrations.
-    """
-    def __init__(self, root: str = PROJECT_ROOT):
-        self.root = root
-
-    def read_file(self, rel_path: str) -> Optional[str]:
-        full_path = os.path.join(self.root, rel_path)
-        if not os.path.exists(full_path):
-            return None
-        try:
-            chunks = []
-            with open(full_path, "r", encoding="utf-8", errors="replace") as f:
-                chunks.append(f.read())
-            if rel_path.endswith(".rs"):
-                sub_dirs = []
-                if os.path.basename(rel_path) == "lib.rs":
-                    src_dir = os.path.dirname(full_path)
-                    for entry in sorted(os.listdir(src_dir)):
-                        cand = os.path.join(src_dir, entry)
-                        if entry != "lib.rs" and entry.endswith(".rs") and os.path.isfile(cand):
-                            with open(cand, "r", encoding="utf-8", errors="replace") as sf:
-                                chunks.append(sf.read())
-                else:
-                    stem_dir = full_path[:-3]
-                    if os.path.isdir(stem_dir):
-                        sub_dirs.append(stem_dir)
-                for sd in sub_dirs:
-                    for root_d, _, files in os.walk(sd):
-                        for fn in sorted(files):
-                            if fn.endswith(".rs"):
-                                with open(os.path.join(root_d, fn), "r", encoding="utf-8", errors="replace") as sf:
-                                    chunks.append(sf.read())
-            return "\n".join(chunks)
-        except Exception:
-            return None
-
-    def read_bytes(self, rel_path: str) -> Optional[bytes]:
-        full_path = os.path.join(self.root, rel_path)
-        if not os.path.exists(full_path):
-            return None
-        try:
-            with open(full_path, "rb") as f:
-                return f.read()
-        except Exception:
-            return None
-
-    def file_exists(self, rel_path: str) -> bool:
-        return os.path.exists(os.path.join(self.root, rel_path))
-
-    def has_crlf_endings(self, rel_path: str) -> bool:
-        content = self.read_bytes(rel_path)
-        if content is None:
-            return False
-        return b"\r\n" in content
-
-    def check_route_registered(self, method: str, path_pattern: str) -> bool:
-        routes_content = self.read_file("backend-rs/crates/af-api/src/routes.rs")
-        if not routes_content:
-            return False
-        pattern = re.compile(
-            rf'\.route\(\s*"{re.escape(path_pattern)}"\s*,(?:[^;()]*|\([^()]*\))*?\b{method.lower()}\s*\(',
-            re.IGNORECASE,
-        )
-        return bool(pattern.search(routes_content))
-
-    def check_rust_symbol(self, rel_path: str, symbol_pattern: str) -> bool:
-        content = self.read_file(rel_path)
-        if not content:
-            return False
-        return bool(re.search(symbol_pattern, content))
-
-    def check_css_token(self, rel_path: str, token_name: str) -> bool:
-        content = self.read_file(rel_path)
-        if not content:
-            return False
-        return token_name in content
-
-    def check_frontend_component_imported(self, component_name: str, parent_file: str) -> bool:
-        content = self.read_file(parent_file)
-        if not content:
-            return False
-        return component_name in content
-
-    def get_all_shell_scripts(self) -> List[str]:
-        scripts = []
-        for d in ["setup", "deploy", "packages"]:
-            dir_path = os.path.join(self.root, d)
-            if not os.path.exists(dir_path):
-                continue
-            for r, _, files in os.walk(dir_path):
-                for f in files:
-                    if f.endswith(".sh") or "installpackage" in f or "removepackage" in f or f == "updateAetherFlow":
-                        rel_path = os.path.relpath(os.path.join(r, f), self.root)
-                        scripts.append(rel_path)
-        return scripts
 
 class AetherFlowApiClient:
-    """HTTP client for communicating with live or mock AetherFlow API server."""
+    """HTTP client for communicating with a live AetherFlow API server."""
+
     def __init__(self, base_url: str = "http://localhost:8080"):
         self.base_url = base_url.rstrip("/")
         self.cookie_jar = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cookie_jar))
+        self.opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.cookie_jar)
+        )
         self.jwt_token: Optional[str] = None
         self.csrf_token: Optional[str] = None
         self.auth_username: str = "admin"
         self.auth_password: str = "password"
 
     def ensure_live_authenticated(self) -> bool:
-        """Resolves credentials from env or /root/information.info, bootstraps admin if needed, and logs in."""
-        username = os.environ.get("AETHERFLOW_E2E_USER") or os.environ.get("AETHERFLOW_USERNAME")
-        password = os.environ.get("AETHERFLOW_E2E_PASS") or os.environ.get("AETHERFLOW_PASSWORD")
-        if (not username or not password) and os.path.exists("/install/.master.info"):
-            try:
-                with open("/install/.master.info", "r", encoding="utf-8", errors="replace") as f:
-                    first = f.readline().strip()
-                    if first:
-                        username = username or first.split(":", 1)[0].strip()
-            except Exception:
-                pass
-        if (not username or not password) and os.path.exists("/root/information.info"):
-            try:
-                with open("/root/information.info", "r", encoding="utf-8", errors="replace") as f:
-                    for line in f:
-                        if line.startswith("Admin Username:"):
-                            username = username or line.split(":", 1)[1].strip()
-                        elif line.startswith("Admin Password:"):
-                            password = password or line.split(":", 1)[1].strip()
-            except Exception:
-                pass
+        """Resolves credentials from E2E env vars, bootstraps admin if needed, and logs in."""
+        username = (
+            os.environ.get("AETHERFLOW_E2E_USER")
+            or os.environ.get("AETHERFLOW_USERNAME")
+        )
+        password = (
+            os.environ.get("AETHERFLOW_E2E_PASS")
+            or os.environ.get("AETHERFLOW_PASSWORD")
+        )
         self.auth_username = username or "admin"
         self.auth_password = password or "password"
 
         # Seed initial admin if the database has no users yet (returns 409 if already seeded)
-        self.request("POST", "/api/v1/public/auth/setup", {
-            "username": self.auth_username,
-            "password": self.auth_password,
-        })
+        self.request(
+            "POST",
+            "/api/v1/public/auth/setup",
+            {
+                "username": self.auth_username,
+                "password": self.auth_password,
+            },
+        )
 
-        code, resp, _ = self.request("POST", "/api/v1/public/auth/login", {
-            "username": self.auth_username,
-            "password": self.auth_password,
-        }, timeout=15)
+        code, resp, _ = self.request(
+            "POST",
+            "/api/v1/public/auth/login",
+            {
+                "username": self.auth_username,
+                "password": self.auth_password,
+            },
+            timeout=15,
+        )
         if code == 200:
             token = resp.get("token")
             if token:
@@ -234,8 +153,14 @@ class AetherFlowApiClient:
     def set_csrf_token(self, token: str):
         self.csrf_token = token
 
-    def request(self, method: str, path: str, json_body: Optional[Dict[str, Any]] = None,
-                headers: Optional[Dict[str, str]] = None, timeout: float = 5.0) -> Tuple[int, Dict[str, Any], Dict[str, str]]:
+    def request(
+        self,
+        method: str,
+        path: str,
+        json_body: Optional[Dict[str, Any]] = None,
+        headers: Optional[Dict[str, str]] = None,
+        timeout: float = 5.0,
+    ) -> Tuple[int, Dict[str, Any], Dict[str, str]]:
         url = f"{self.base_url}{path}"
         req_headers = {"User-Agent": "AetherFlow-E2E-Harness/4.0.0"}
         if path.endswith("/auth/refresh"):
@@ -253,7 +178,9 @@ class AetherFlowApiClient:
             data = json.dumps(json_body).encode("utf-8")
             req_headers["Content-Type"] = "application/json"
 
-        req = urllib.request.Request(url, data=data, headers=req_headers, method=method.upper())
+        req = urllib.request.Request(
+            url, data=data, headers=req_headers, method=method.upper()
+        )
         try:
             with self.opener.open(req, timeout=timeout) as resp:
                 resp_code = resp.status

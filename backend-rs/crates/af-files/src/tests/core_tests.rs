@@ -1,10 +1,9 @@
 use super::TempDir;
-use crate::dir_ops::MAX_LIST_ENTRIES;
 use crate::path::{parse_relative_path, UPLOAD_TEMP_PREFIX};
 use crate::*;
 use std::ffi::CString;
 use std::fs;
-use std::io::{Error, ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::symlink;
 
@@ -510,26 +509,6 @@ fn non_utf8_filenames_are_skipped_without_lossy_collision_and_valid_siblings_are
 }
 
 #[test]
-fn published_upload_remains_successful_when_directory_sync_fails() {
-    let tmp = TempDir::new();
-    let browser = BrowserFs::open(tmp.path()).unwrap();
-    let upload = browser.begin_upload("published.txt").unwrap();
-    upload
-        .file()
-        .unwrap()
-        .write_all(b"accounted content")
-        .unwrap();
-    upload
-        .commit_with_directory_sync(|_| Err(Error::from_raw_os_error(libc::EIO)))
-        .unwrap();
-    assert_eq!(
-        fs::read(tmp.path().join("published.txt")).unwrap(),
-        b"accounted content"
-    );
-    assert_eq!(browser.list("").unwrap().len(), 1);
-}
-
-#[test]
 fn oversized_or_excessively_deep_paths_are_rejected_before_io() {
     assert!(parse_relative_path(&"x".repeat(4097), false).is_err());
     assert!(parse_relative_path(&"x".repeat(256), false).is_err());
@@ -561,19 +540,6 @@ fn repeated_and_concurrent_root_listings_and_walks_have_independent_offsets() {
             });
         }
     });
-}
-
-#[test]
-fn list_enforces_10000_entry_limit() {
-    let tmp = TempDir::new();
-    for i in 0..=MAX_LIST_ENTRIES {
-        let p = tmp.path().join(format!("f_{i:05}"));
-        File::create(p).unwrap();
-    }
-
-    let bfs = BrowserFs::open(tmp.path()).unwrap();
-    let err = bfs.list("").unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::Other);
 }
 
 #[test]

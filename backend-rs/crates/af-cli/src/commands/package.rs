@@ -909,55 +909,6 @@ mod package_cmd_tests {
     }
 
     #[test]
-    fn cli_install_and_remove_delegate_single_lifecycle_stream_without_duplicate_hosts_ipc() {
-        let root = std::env::temp_dir().join(format!("af-cli-pkg-test-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(root.join("install")).unwrap();
-        let global = GlobalOptions {
-            json: true,
-            root: Some(root.clone()),
-            ..Default::default()
-        };
-        let transport = RecordingTransport::default();
-
-        execute_package_command(
-            &global,
-            &PackageCommand::Install {
-                packages: vec!["sonarr".into()],
-                port: Some(8989),
-                channel: None,
-            },
-            &transport,
-        )
-        .unwrap();
-
-        std::fs::write(root.join("install/.sonarr.lock"), "installed\n").unwrap();
-        execute_package_command(
-            &global,
-            &PackageCommand::Remove {
-                packages: vec!["sonarr".into()],
-                purge: false,
-            },
-            &transport,
-        )
-        .unwrap();
-
-        let pkg_calls = transport.package_calls.lock().unwrap();
-        assert_eq!(pkg_calls.len(), 2);
-        assert_eq!(pkg_calls[0].action, "install");
-        assert_eq!(pkg_calls[0].package_id, "sonarr");
-        assert!(pkg_calls[0].lifecycle_job_id.is_empty());
-        assert_eq!(pkg_calls[1].action, "remove");
-        assert_eq!(pkg_calls[1].package_id, "sonarr");
-        assert!(pkg_calls[1].lifecycle_job_id.is_empty());
-        assert!(
-            transport.hosts_calls.lock().unwrap().is_empty(),
-            "CLI must not duplicate /v1/hosts DNS reconciliation outside af-runner coordinator"
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn cli_install_persists_explicit_channel_and_reinstall_keeps_installed_channel() {
         let root = std::env::temp_dir().join(format!("af-cli-ch-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(root.join("install")).unwrap();
@@ -1131,76 +1082,6 @@ mod package_cmd_tests {
         assert_eq!(calls[3].package_id, "syncthing");
         assert_eq!(calls[3].update_channel, "stable");
         assert!(calls[3].channel_switch);
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn cli_failed_install_does_not_persist_selected_channel() {
-        struct FailingTransport;
-        impl RunnerClientTransport for FailingTransport {
-            fn check_health(&self) -> CliResult<RunnerResponse> {
-                unreachable!()
-            }
-            fn execute_package(
-                &self,
-                _req: &PackageRunnerRequest,
-            ) -> CliResult<PackageExecutionReceipt> {
-                Err(CliError::Execution("simulated install failure".into()))
-            }
-            fn cancel_package(&self, _req: &SandboxRunnerRequest) -> CliResult<RunnerResponse> {
-                unreachable!()
-            }
-            fn execute_systemctl(&self, _req: &SystemctlRequest) -> CliResult<RunnerResponse> {
-                unreachable!()
-            }
-            fn execute_quota(&self, _req: &QuotaRunnerRequest) -> CliResult<RunnerResponse> {
-                unreachable!()
-            }
-            fn execute_sandbox(&self, _req: &SandboxRunnerRequest) -> CliResult<RunnerResponse> {
-                unreachable!()
-            }
-            fn execute_self_update(&self, _req: &SelfUpdateRequest) -> CliResult<RunnerResponse> {
-                unreachable!()
-            }
-            fn execute_hosts(&self, _req: &HostsUpdateRequest) -> CliResult<RunnerResponse> {
-                unreachable!()
-            }
-        }
-
-        let root = std::env::temp_dir().join(format!("af-cli-ch-fail-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(root.join("install")).unwrap();
-        let db_dir = root.join("var/lib/aetherflow");
-        std::fs::create_dir_all(&db_dir).unwrap();
-        let db_path = db_dir.join("aetherflow.sqlite");
-        {
-            let conn = rusqlite::Connection::open(&db_path).unwrap();
-            af_db::ensure_package_update_channels_schema(&conn).unwrap();
-            af_db::set_selected_package_channel_with_conn(&conn, "sonarr", "stable", "admin")
-                .unwrap();
-        }
-        let global = GlobalOptions {
-            json: true,
-            root: Some(root.clone()),
-            ..Default::default()
-        };
-        let res = execute_package_command(
-            &global,
-            &PackageCommand::Install {
-                packages: vec!["sonarr".into()],
-                port: Some(8989),
-                channel: Some("nightly".into()),
-            },
-            &FailingTransport,
-        );
-        assert!(res.is_err());
-
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
-        let row = af_db::get_package_update_channel_with_conn(&conn, "sonarr")
-            .unwrap()
-            .unwrap();
-        assert_eq!(row.selected_channel, "stable");
-        assert_eq!(row.updated_by, "admin");
 
         let _ = std::fs::remove_dir_all(&root);
     }

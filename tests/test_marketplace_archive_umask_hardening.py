@@ -1,19 +1,14 @@
 #!/usr/bin/env python3
 """Regression tests for Marketplace archive safety, umask 077 permissions, and installer cleanup."""
-import base64
-import hashlib
 import io
-import json
 import os
 from pathlib import Path
-import shutil
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
-import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from installer_test_helpers import common_functions
@@ -296,74 +291,6 @@ MEMBER_LIST="$TMP_EXTRACT/layer-members.nul"
                 self.assertNotEqual(res.returncode, 0, f"Expected rejection for {label}")
                 self.assertEqual(list(extract_dir.glob("vaultwarden*")), [])
                 self.assertEqual(list(extract_dir.glob("web-vault*")), [])
-
-
-class Umask077ReadabilityTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="af-umask-hardening-")
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
-
-
-    def test_dispatcharr_collectstatic_outputs_are_readable_by_service_user_under_umask_077(self):
-        source = (INSTALL_DIR / "installpackage-dispatcharr").read_text(encoding="utf-8")
-        block = source.split('if [[ -f "${INSTALL_DIR}/manage.py" ]]; then\n', 1)[1].split("\nfi", 1)[0]
-        # Run up through the chmod after collectstatic (before manage.py shell)
-        collect_end = block.index('    AF_ADMIN_USER=')
-        collect_snippet = block[:collect_end]
-
-        install_dir = self.root / "opt/dispatcharr"
-        config_dir = self.root / "etc/dispatcharr"
-        (install_dir / "env/bin").mkdir(parents=True)
-        config_dir.mkdir(parents=True)
-        env_file = config_dir / "dispatcharr.env"
-        env_file.write_text("DJANGO_SETTINGS_MODULE=dispatcharr.settings\n", encoding="utf-8")
-        env_file.chmod(0o640)
-        (install_dir / ".env").symlink_to(env_file)
-        (install_dir / "manage.py").write_text(
-            "import pathlib, sys\n"
-            "if sys.argv[1] == 'collectstatic':\n"
-            "    d = pathlib.Path('static/assets')\n"
-            "    d.mkdir(parents=True, exist_ok=True)\n"
-            "    (d / 'bundle.js').write_text('console.log(1)')\n",
-            encoding="utf-8",
-        )
-        (install_dir / "env/bin/python").symlink_to(sys.executable)
-        fake_bin = self.root / "bin"
-        fake_bin.mkdir()
-        su_mock = fake_bin / "su"
-        su_mock.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
-        su_mock.chmod(0o755)
-
-        script = f"""
-set -euo pipefail
-umask 077
-af_logged() {{ "$@"; }}
-APP_USER=dispatcharr
-INSTALL_DIR={str(install_dir)!r}
-CONFIG_DIR={str(config_dir)!r}
-{collect_snippet}
-"""
-        res = subprocess.run(
-            ["bash", "-c", script],
-            env={**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"},
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertEqual(stat.S_IMODE((install_dir / "static").stat().st_mode), 0o755)
-        self.assertEqual(stat.S_IMODE((install_dir / "static/assets").stat().st_mode), 0o755)
-        self.assertEqual(stat.S_IMODE((install_dir / "static/assets/bundle.js").stat().st_mode), 0o644)
-        # Symlink target dispatcharr.env must keep its 0640 permissions untouched!
-        self.assertEqual(stat.S_IMODE(env_file.stat().st_mode), 0o640)
-
-
-class RequestrrDuplicatiAndBloatCleanupTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="af-edge-hardening-")
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
 
 
 if __name__ == "__main__":

@@ -4,8 +4,6 @@ mod blueprint_config;
 mod librespeed_tls;
 mod vhost_render;
 
-#[cfg(test)]
-pub(super) use blueprint_config::try_apply_runner_blueprint_app_config_with_ingress;
 use blueprint_config::validate_regular_config_candidate;
 pub use blueprint_config::{
     apply_runner_blueprint_app_config, collect_blueprint_target_paths,

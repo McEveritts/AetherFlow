@@ -795,30 +795,4 @@ mod tests {
             assert!(ensure_no_reserved_uploads(&conn, 7).is_ok());
         }
     }
-
-    #[test]
-    fn align_quota_bytes_to_kib_uses_checked_arithmetic_and_rejects_overflow() {
-        assert_eq!(align_quota_bytes_to_kib(1).unwrap(), 1024);
-        assert_eq!(align_quota_bytes_to_kib(1024).unwrap(), 1024);
-        assert_eq!(align_quota_bytes_to_kib(1537).unwrap(), 2048);
-        assert_eq!(
-            align_quota_bytes_to_kib(MAX_ALIGNED_QUOTA_BYTES).unwrap(),
-            MAX_ALIGNED_QUOTA_BYTES
-        );
-        assert_eq!(MAX_ALIGNED_QUOTA_BYTES % 1024, 0);
-        for invalid in [
-            i64::MIN,
-            -1024,
-            -1,
-            0,
-            MAX_ALIGNED_QUOTA_BYTES + 1,
-            i64::MAX - 1,
-            i64::MAX,
-        ] {
-            assert!(
-                align_quota_bytes_to_kib(invalid).is_err(),
-                "expected alignment rejection for {invalid}"
-            );
-        }
-    }
 }

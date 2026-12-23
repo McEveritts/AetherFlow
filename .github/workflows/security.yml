@@ -59,6 +59,7 @@ jobs:
           persist-credentials: false
 
       - name: Install system build dependencies
+        if: ${{ github.event_name != 'pull_request' }}
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq mold clang pkg-config libssl-dev
@@ -85,10 +86,16 @@ jobs:
           test -f Cargo.lock
           test -f deny.toml
 
-      - name: Install cargo-audit, cargo-deny and cargo-nextest
+      - name: Install cargo-audit and cargo-deny
         uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
         with:
-          tool: cargo-audit@0.22.2, cargo-deny@0.20.2, cargo-nextest@0.9.151
+          tool: cargo-audit@0.22.2, cargo-deny@0.20.2
+
+      - name: Install cargo-nextest
+        if: ${{ github.event_name != 'pull_request' }}
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
+        with:
+          tool: cargo-nextest@0.9.151
 
       - name: Rust Advisory & Supply-Chain Policy (cargo-deny)
         run: |
@@ -100,13 +107,17 @@ jobs:
           cargo audit --file Cargo.lock
           cargo audit --file ../plugins/sdk-template-rust/backend/Cargo.lock
 
+      # On pull_request events, ci.yml :: backend-rs-checks already runs fmt, clippy,
+      # the Plugin SDK scaffold check, cargo nextest, and doc tests.
       - name: Rust Static Analysis (workspace + strict restore/release core)
+        if: ${{ github.event_name != 'pull_request' }}
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo clippy --no-deps -p af-models -p af-host -p af-release -p af-cli -p af-librespeed --all-targets --locked -- -D warnings
 
       - name: Verify Pure-Rust Plugin SDK & Generated Scaffold (--locked)
+        if: ${{ github.event_name != 'pull_request' }}
         working-directory: .
         run: |
           test -f plugins/sdk-template-rust/backend/Cargo.lock
@@ -121,6 +132,7 @@ jobs:
           cargo test --manifest-path "$TMP_SDK/sec-verify-plugin/backend/Cargo.toml" --locked
 
       - name: Rust Security Unit & Contract Tests
+        if: ${{ github.event_name != 'pull_request' }}
         env:
           JWT_SECRET: ci-test-secret-exactly-32bytes!!
           AES_MASTER_KEY: ci-test-aes-key-exactly-32bytes!
@@ -154,21 +166,27 @@ jobs:
           workspaces: "frontend-rs -> target"
           cache-targets: "false"
 
-      - name: Install cargo-audit, cargo-deny and cargo-nextest
+      - name: Install cargo-audit and cargo-deny
         uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
         with:
-          tool: cargo-audit@0.22.2, cargo-deny@0.20.2, cargo-nextest@0.9.151
+          tool: cargo-audit@0.22.2, cargo-deny@0.20.2
 
-      - name: Verify Rust WASM Frontend Security
+      - name: Verify Rust WASM Frontend Advisories & Asset Finalizer
         run: |
-          cargo fmt --manifest-path frontend-rs/Cargo.toml --all -- --check
-          cargo clippy --manifest-path frontend-rs/Cargo.toml --workspace --all-targets --locked -- -D warnings
-          cargo clippy --manifest-path frontend-rs/Cargo.toml --workspace --target wasm32-unknown-unknown --locked -- -D warnings
           cargo deny --manifest-path frontend-rs/Cargo.toml --locked check advisories bans licenses sources
           cargo audit --file frontend-rs/Cargo.lock
           python3 scripts/finalize_wasm_assets.py --self-test
 
+      # On pull_request events, ci.yml :: frontend-rs-checks already runs fmt, dual-target clippy, and cargo test.
+      - name: Rust WASM Frontend Formatting & Clippy
+        if: ${{ github.event_name != 'pull_request' }}
+        run: |
+          cargo fmt --manifest-path frontend-rs/Cargo.toml --all -- --check
+          cargo clippy --manifest-path frontend-rs/Cargo.toml --workspace --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path frontend-rs/Cargo.toml --workspace --target wasm32-unknown-unknown --locked -- -D warnings
+
       - name: Rust WASM Frontend Workspace Unit Tests
+        if: ${{ github.event_name != 'pull_request' }}
         run: cargo test --manifest-path frontend-rs/Cargo.toml --workspace --locked
 
   npm-security:

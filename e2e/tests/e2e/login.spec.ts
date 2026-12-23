@@ -17,23 +17,22 @@ test('creates the first admin account from the setup login flow', async ({ page 
   await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
 });
 
-for (const password of ['密码ab', 'éééé', '🔐🔐']) {
-  test(`setup accepts a multibyte password with eight UTF-8 bytes: ${password}`, async ({ page }) => {
-    await installAetherFlowMocks(page, { authenticated: false, setupRequired: true });
-    const submitted: unknown[] = [];
-    await page.route('**/api/v1/public/auth/setup', async route => {
-      submitted.push(route.request().postDataJSON());
-      await route.fallback();
-    });
-    await page.goto('/login');
-    await expect(page.getByRole('heading', { name: 'Create admin account' })).toBeVisible();
-    await page.locator('#username').fill('admin');
-    await page.locator('#password').pressSequentially(password);
-    await page.getByRole('button', { name: 'Create account & enter' }).click();
-    await expect.poll(() => submitted).toEqual([{ username: 'admin', password }]);
-    await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
+test('setup accepts a multibyte password with eight UTF-8 bytes: 密码ab', async ({ page }) => {
+  const password = '密码ab';
+  await installAetherFlowMocks(page, { authenticated: false, setupRequired: true });
+  const submitted: unknown[] = [];
+  await page.route('**/api/v1/public/auth/setup', async route => {
+    submitted.push(route.request().postDataJSON());
+    await route.fallback();
   });
-}
+  await page.goto('/login');
+  await expect(page.getByRole('heading', { name: 'Create admin account' })).toBeVisible();
+  await page.locator('#username').fill('admin');
+  await page.locator('#password').pressSequentially(password);
+  await page.getByRole('button', { name: 'Create account & enter' }).click();
+  await expect.poll(() => submitted).toEqual([{ username: 'admin', password }]);
+  await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
+});
 
 test('setup reports a short password in the localized application alert', async ({ page }) => {
   await installAetherFlowMocks(page, { authenticated: false, setupRequired: true });

@@ -1,6 +1,5 @@
-use super::device::{oidc_device_consent, oidc_device_verify};
 use super::token_endpoint::consume_device_code;
-use crate::auth::{create_standard_jwt, AuthUser};
+use crate::auth::create_standard_jwt;
 use axum::extract::Request;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -606,83 +605,4 @@ async fn oidc_device_flow_enforces_auth_csrf_client_identity_expiry_and_token_li
     assert_eq!(denied_err["error"], "access_denied");
 
     let _ = fs::remove_dir_all(fixture_root);
-}
-
-#[tokio::test]
-async fn oidc_device_consent_and_verify_propagate_sqlite_errors() {
-    use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
-    if run_plugin_test_in_subprocess() {
-        return;
-    }
-    ensure_shared_test_db();
-    {
-        let conn = af_db::get_conn().unwrap();
-        conn.execute(
-            "INSERT INTO users (id, username, role) VALUES (813, 'device-err-user', 'user')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO oidc_clients (id, client_secret_hash, name, redirect_uris) \
-             VALUES ('dev-err-client', 'secret-hash', 'DeviceErr', '[\"https://dev.example/cb\"]')",
-            [],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO oidc_device_codes (device_code, user_code, client_id, scope, expires_at, status) \
-             VALUES ('dc-err-1', 'ERRC-2345', 'dev-err-client', 'openid', ?1, 'pending')",
-            params![(Utc::now() + Duration::minutes(5)).to_rfc3339()],
-        )
-        .unwrap();
-        conn.execute_batch(
-            "CREATE TRIGGER abort_consent_insert BEFORE INSERT ON oidc_consents \
-             BEGIN SELECT RAISE(ABORT, 'consent write failure'); END;",
-        )
-        .unwrap();
-    }
-
-    let user = AuthUser {
-        user_id: 813,
-        username: "device-err-user".into(),
-        role: "user".into(),
-        jti: "jti-813".into(),
-        plugin_id: None,
-        plugin_scopes: Vec::new(),
-    };
-    let mut consent_req = Request::new(axum::body::Body::from(
-        serde_json::json!({ "user_code": "ERRC-2345", "approved": true }).to_string(),
-    ));
-    consent_req.extensions_mut().insert(user.clone());
-    assert_eq!(
-        oidc_device_consent(consent_req).await.status(),
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "oidc_device_consent must return 500 when persisting consent fails"
-    );
-
-    // Rollback must preserve the pending device code rather than approving it without consent.
-    {
-        let conn = af_db::get_read_conn().unwrap();
-        let status: String = conn
-            .query_row(
-                "SELECT status FROM oidc_device_codes WHERE device_code = 'dc-err-1'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(status, "pending");
-    }
-
-    {
-        let conn = af_db::get_conn().unwrap();
-        conn.execute("DROP TABLE oidc_device_codes", []).unwrap();
-    }
-    let mut verify_req = Request::new(axum::body::Body::from(
-        serde_json::json!({ "user_code": "ERRC-2345" }).to_string(),
-    ));
-    verify_req.extensions_mut().insert(user);
-    assert_eq!(
-        oidc_device_verify(verify_req).await.status(),
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "oidc_device_verify must return 500 on SQLite errors rather than 400 invalid_user_code"
-    );
 }

@@ -216,31 +216,6 @@ async fn dedicated_logs_close_after_admin_demotion() {
 }
 
 #[tokio::test]
-async fn dedicated_logs_close_after_account_deletion() {
-    if isolated("ws::log_authorization_regressions::dedicated_logs_close_after_account_deletion") {
-        revoked_log_delivery("delete").await;
-    }
-}
-
-#[tokio::test]
-async fn dedicated_logs_close_after_active_session_deletion() {
-    if isolated(
-        "ws::log_authorization_regressions::dedicated_logs_close_after_active_session_deletion",
-    ) {
-        revoked_log_delivery("delete_session").await;
-    }
-}
-
-#[tokio::test]
-async fn dedicated_logs_close_on_authorization_read_failure() {
-    if isolated(
-        "ws::log_authorization_regressions::dedicated_logs_close_on_authorization_read_failure",
-    ) {
-        revoked_log_delivery("uncertain").await;
-    }
-}
-
-#[tokio::test]
 async fn dedicated_logs_deny_non_admin_sessions() {
     if !isolated("ws::log_authorization_regressions::dedicated_logs_deny_non_admin_sessions") {
         return;

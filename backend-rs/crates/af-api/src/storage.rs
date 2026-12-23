@@ -21,16 +21,12 @@ use std::collections::HashMap;
 #[cfg(test)]
 use std::env;
 use std::fs;
-#[cfg(test)]
-use std::fs::OpenOptions;
-#[cfg(test)]
-use std::io::Write;
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Mutex;
 #[cfg(test)]
-use std::time::{Duration as StdDuration, Instant};
+use std::time::Duration as StdDuration;
 use tokio::io::AsyncReadExt;
 
 #[path = "storage_backup_staging.rs"]
@@ -73,9 +69,9 @@ pub(crate) use backup_uploads::{
 #[cfg(test)]
 use backup_uploads::{process_backup_chunk_upload, BackupUploadResult, BackupUploadSessionMeta};
 
-use backups::is_valid_backup_filename;
 #[cfg(test)]
-use backups::{compute_file_sha256, open_verified_backup, BACKUP_VERIFICATIONS};
+use backups::compute_file_sha256;
+use backups::is_valid_backup_filename;
 pub use backups::{
     delete_backup, download_backup, get_active_db_path, get_backup_dir, get_backup_overview,
     get_backups_list, get_optimal_backup_window, perform_system_backup, prepare_backup_download,

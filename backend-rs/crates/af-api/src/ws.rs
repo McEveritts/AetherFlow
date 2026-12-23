@@ -21,10 +21,7 @@ pub(crate) use telemetry::{package_diagnostics_allowed, sanitize_services_for_vi
 #[cfg(test)]
 use telemetry::{websocket_message_for_peer_session, websocket_message_for_session, Telemetry};
 #[cfg(test)]
-use tickets::{
-    classify_revocation_recv, consume_live_ws_ticket, refresh_ws_authorization,
-    RevocationWakeOutcome, WsPeerBinding,
-};
+use tickets::{consume_live_ws_ticket, refresh_ws_authorization};
 pub use tickets::{
     handle_issue_ws_ticket, handle_websocket, issue_ws_ticket_for_session,
     issue_ws_ticket_for_user, PeerIp, WsTicketQuery,

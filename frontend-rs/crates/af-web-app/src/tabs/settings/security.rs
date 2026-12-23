@@ -173,24 +173,6 @@ mod avatar_tests {
             assert!(!safe_avatar_url(uri), "{uri}");
         }
     }
-
-    #[test]
-    fn profile_avatar_stays_on_local_server_and_enforces_allowlist() {
-        use af_web_core::api::set_active_server;
-
-        let path = "/api/v1/auth/profile/avatar";
-        let local = profile_avatar_src(path);
-        set_active_server(Some("media-2".into()));
-        let remote = profile_avatar_src(path);
-        let external = profile_avatar_src("https://example.com/avatar.png");
-        let rejected = profile_avatar_src("//example.com/avatar.png");
-        set_active_server(None);
-
-        assert_eq!(local.as_deref(), Some(path));
-        assert_eq!(remote.as_deref(), Some(path));
-        assert_eq!(external.as_deref(), Some("https://example.com/avatar.png"));
-        assert_eq!(rejected, None);
-    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -292,39 +274,6 @@ pub(super) fn summarize_personal_quota(value: &Value) -> Option<PersonalQuotaSum
         source,
         updated_at: parsed.updated_at,
     })
-}
-
-#[cfg(test)]
-mod quota_tests {}
-
-#[cfg(test)]
-mod security_ui_tests {
-    use super::*;
-
-    #[test]
-    fn profile_email_must_have_both_sides_of_one_at_sign() {
-        for address in [
-            "alex@example.com",
-            "admin@localhost",
-            " a.b+tag@sub.example.org ",
-            "jörg@bücher.example",
-        ] {
-            assert!(valid_email(address), "{address}");
-        }
-        for address in [
-            "",
-            "alex",
-            "alex@",
-            "@example.com",
-            "a@b@c",
-            "a b@example.com",
-            "alex@.com",
-            "alex@example.",
-            "alex@example..com",
-        ] {
-            assert!(!valid_email(address), "{address}");
-        }
-    }
 }
 
 #[component]

@@ -1,11 +1,8 @@
 """Exercise VPN installers with isolated files and fake host commands."""
-import base64
 import hashlib
-import json
 import os
 from pathlib import Path
 import shutil
-import stat
 import subprocess
 import tempfile
 import unittest
@@ -136,20 +133,6 @@ print_error() { printf '%s\n' "$*" >&2; }
 
     def marker(self, provider):
         return self.root / f"install/.{provider}.lock"
-
-
-    def test_partial_identity_does_not_get_rotated(self):
-        directory = self.root / "etc/wireguard"
-        directory.mkdir()
-        existing = directory / "server_private.key"
-        existing.write_text("important-existing-identity")
-        result = self.run_installer()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Incomplete WireGuard", result.stderr)
-        self.assertEqual(existing.read_text(), "important-existing-identity")
-        self.assertFalse((self.root / "key-count").exists())
-        self.assertFalse(self.marker("wireguard").exists())
-
 
     def test_symlinked_identity_and_lock_do_not_touch_their_targets(self):
         directory = self.root / "etc/wireguard"

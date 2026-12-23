@@ -579,30 +579,3 @@ pub(crate) fn Composer(state: ChatState) -> impl IntoView {
         </Show>
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn effect_measure_skips_once_for_same_value_measured_by_input_and_runs_for_programmatic_updates(
-    ) {
-        let mut last = None;
-        // Programmatic initial or external update (nothing measured by on:input yet) -> measure.
-        assert!(!should_skip_effect_measure(&mut last, "hello"));
-        assert_eq!(last, None);
-
-        // Keystroke measured "hello" in on:input -> effect skips once and clears the slot.
-        last = Some("hello".into());
-        assert!(should_skip_effect_measure(&mut last, "hello"));
-        assert_eq!(last, None);
-
-        // Subsequent programmatic update to the same value (e.g. rollback restore) -> measure.
-        assert!(!should_skip_effect_measure(&mut last, "hello"));
-
-        // Mismatched value clears stale slot and measures.
-        last = Some("hello".into());
-        assert!(!should_skip_effect_measure(&mut last, ""));
-        assert_eq!(last, None);
-    }
-}

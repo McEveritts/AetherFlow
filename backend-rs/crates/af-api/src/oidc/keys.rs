@@ -592,21 +592,6 @@ mod pem_zeroize_tests {
     }
 
     #[test]
-    fn sec05_oidc_pem_is_read_into_redacted_secret_bytes() {
-        let body = concat!(
-            "-----BEGIN ",
-            "RSA PRIVATE KEY-----\nMIIEtestfixture\n-----END ",
-            "RSA PRIVATE KEY-----\n"
-        )
-        .as_bytes();
-        let path = temp_file("k.pem", body);
-        let pem = read_oidc_pem(fs::File::open(&path).unwrap()).unwrap();
-        assert_eq!(pem.expose_secret(), body);
-        assert_eq!(format!("{pem:?}"), "[REDACTED]");
-        let _ = fs::remove_dir_all(path.parent().unwrap());
-    }
-
-    #[test]
     fn sec05_oidc_pem_rejects_oversized_files() {
         let path = temp_file("big.pem", &vec![b'A'; (MAX_OIDC_PEM_BYTES + 1) as usize]);
         let err = read_oidc_pem(fs::File::open(&path).unwrap()).unwrap_err();

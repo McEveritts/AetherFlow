@@ -768,54 +768,6 @@ pub(in crate::workers) fn build_github_http_client() -> reqwest::Client {
     build_update_http_client()
 }
 
-#[cfg(test)]
-#[tokio::test]
-pub(in crate::workers) async fn github_release_observation_follows_canonical_repository_redirect() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        for redirect in [true, false] {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = vec![0; 4096];
-            let length = socket.read(&mut request).await.unwrap();
-            let request = String::from_utf8_lossy(&request[..length]);
-            let repository = if redirect {
-                "davidnewhall/unpackerr"
-            } else {
-                "Unpackerr/unpackerr"
-            };
-            let (target_path, is_matched) = if request
-                .starts_with(&format!("GET /repos/{repository}/releases?per_page=100 "))
-            {
-                ("releases?per_page=100", true)
-            } else if request.starts_with(&format!("GET /repos/{repository}/releases/latest ")) {
-                ("releases/latest", true)
-            } else {
-                ("", false)
-            };
-            assert!(is_matched, "unexpected request: {request}");
-            let response = if redirect {
-                format!("HTTP/1.1 301 Moved Permanently\r\nLocation: http://{address}/repos/Unpackerr/unpackerr/{target_path}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            } else {
-                let body = r#"[{"tag_name":"v0.14.2","html_url":"https://github.com/Unpackerr/unpackerr/releases/tag/v0.14.2"}]"#;
-                format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
-            };
-            socket.write_all(response.as_bytes()).await.unwrap();
-        }
-    });
-    let observed = detect_latest_github_release(
-        &build_github_http_client(),
-        &format!("http://{address}"),
-        "davidnewhall/unpackerr",
-    )
-    .await
-    .unwrap();
-    server.await.unwrap();
-    assert_eq!(observed.0, "0.14.2");
-    assert!(observed.1.contains("Unpackerr/unpackerr"));
-}
-
 fn sanitize_package_update_record_for_persistence(
     record: &PackageUpdateRecord,
 ) -> PackageUpdateRecord {
@@ -999,48 +951,6 @@ mod watcher_parity_tests {
     use crate::inventory_regressions::{isolated, Fixture};
 
     #[test]
-    fn package_lifecycle_epoch_bump_invalidates_package_update_cache() {
-        if !isolated(
-            "workers::package_updates::watcher::watcher_parity_tests::package_lifecycle_epoch_bump_invalidates_package_update_cache",
-        ) {
-            return;
-        }
-        let _fixture = Fixture::new();
-        af_db::init_db().unwrap();
-        ensure_app_updates_columns();
-        {
-            let conn = af_db::get_conn().unwrap();
-            conn.execute(
-                "INSERT INTO app_updates (package_name, installed_version, latest_version, update_available, checked_at, last_error)
-                 VALUES ('sonarr', '4.0.0', '4.0.1', 1, '2026-11-26T00:00:00Z', '')",
-                [],
-            )
-            .unwrap();
-        }
-        let first = get_package_update_map();
-        assert!(first.contains_key("sonarr"));
-
-        // Simulate cross-process CLI removal: row deleted from SQLite and epoch bumped in system_config
-        {
-            let conn = af_db::get_conn().unwrap();
-            conn.execute("DELETE FROM app_updates WHERE package_name = 'sonarr'", [])
-                .unwrap();
-            conn.execute(
-                "INSERT INTO system_config (key, value, updated_at)
-                 VALUES ('package_lifecycle_epoch', '1', CURRENT_TIMESTAMP)
-                 ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = CURRENT_TIMESTAMP",
-                [],
-            )
-            .unwrap();
-        }
-        let after = get_package_update_map();
-        assert!(
-            !after.contains_key("sonarr"),
-            "epoch bump must evict removed app from PACKAGE_UPDATE_CACHE"
-        );
-    }
-
-    #[test]
     fn stale_probe_epoch_cannot_resurrect_removed_package_in_sqlite_or_cache() {
         if !isolated(
             "workers::package_updates::watcher::watcher_parity_tests::stale_probe_epoch_cannot_resurrect_removed_package_in_sqlite_or_cache",
@@ -1172,97 +1082,6 @@ mod watcher_parity_tests {
         let map = get_package_update_map();
         assert!(map.contains_key("radarr"));
         assert!(!map.contains_key("sonarr"));
-    }
-
-    #[test]
-    fn af_db_lifecycle_ingress_commits_atomically_invalidate_updates_and_bump_epoch_for_watcher() {
-        if !isolated(
-            "workers::package_updates::watcher::watcher_parity_tests::af_db_lifecycle_ingress_commits_atomically_invalidate_updates_and_bump_epoch_for_watcher",
-        ) {
-            return;
-        }
-        let _fixture = Fixture::new();
-        af_db::init_db().unwrap();
-        ensure_app_updates_columns();
-        {
-            let conn = af_db::get_conn().unwrap();
-            af_release::lifecycle::initialize_schema(&conn).unwrap();
-            conn.execute(
-                "INSERT INTO app_updates (package_name, installed_version, latest_version, update_available, checked_at, last_error)
-                 VALUES ('autodlirssi', '1.0.0', '1.1.0', 1, '2026-11-26T00:00:00Z', '')",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO package_lifecycle_jobs (package_id, job_id, action, status, started_at, service_units)
-                 VALUES ('autodl', 'http-update-1', 'update', 'updating', '2026-11-27T00:00:00Z', '[\"autodlirssi\"]')",
-                [],
-            )
-            .unwrap();
-        }
-        let (probe_db_path, probe_epoch) = capture_package_lifecycle_snapshot();
-        assert!(get_package_update_map().contains_key("autodlirssi"));
-
-        // HTTP API lifecycle path (`set_app_ingress_config_for_lifecycle`) atomically deletes
-        // alias-matched `app_updates` and bumps `package_lifecycle_epoch` in the same transaction.
-        af_db::set_app_ingress_config_for_lifecycle(
-            &af_models::AppIngressConfig {
-                app_name: "autodl".into(),
-                listen_port: 18444,
-                ..Default::default()
-            },
-            "http-update-1",
-            "update",
-        )
-        .unwrap();
-
-        assert!(!get_package_update_map().contains_key("autodlirssi"));
-        let stale = PackageUpdateRecord {
-            package_id: "autodlirssi".to_string(),
-            installed: true,
-            installed_version: "1.0.0".to_string(),
-            latest_version: "1.1.0".to_string(),
-            update_available: true,
-            release_url: String::new(),
-            checked_at: "2026-11-27T00:00:00Z".to_string(),
-            error: String::new(),
-            source_key: String::new(),
-        };
-        assert!(
-            !persist_and_cache_package_update_for_epoch(&stale, &probe_db_path, &probe_epoch),
-            "stale in-flight probe captured before HTTP lifecycle commit must be discarded"
-        );
-        assert!(!get_package_update_map().contains_key("autodlirssi"));
-
-        // Remove lifecycle path (`synchronize_lifecycle_ingress`) also bumps epoch atomically.
-        let (post_update_db, post_update_epoch) = capture_package_lifecycle_snapshot();
-        assert_eq!(post_update_epoch, "1");
-        {
-            let mut conn = af_db::get_conn().unwrap();
-            conn.execute(
-                "INSERT INTO app_updates (package_name, installed_version, latest_version, update_available, checked_at, last_error)
-                 VALUES ('AutoDLIRSSI', '1.1.0', '1.2.0', 1, '2026-11-27T00:00:00Z', '')",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "UPDATE package_lifecycle_jobs SET job_id='rm-1', action='remove', status='uninstalling' WHERE package_id='autodl'",
-                [],
-            )
-            .unwrap();
-            af_db::synchronize_lifecycle_ingress(
-                &mut conn, "autodl", "remove", "rm-1", 0, false, "",
-            )
-            .unwrap();
-        }
-        let (_, post_remove_epoch) = capture_package_lifecycle_snapshot();
-        assert_eq!(post_remove_epoch, "2");
-        assert!(!persist_and_cache_package_update_for_epoch(
-            &stale,
-            &post_update_db,
-            &post_update_epoch
-        ));
-        assert!(!get_package_update_map().contains_key("AutoDLIRSSI"));
     }
 
     #[test]

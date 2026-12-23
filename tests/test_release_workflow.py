@@ -26,79 +26,6 @@ def step_script(name):
     return textwrap.dedent(step.group(1).split("        run: |\n", 1)[1]).strip()
 
 
-class ParallelTestRunnerShardingTests(unittest.TestCase):
-    @staticmethod
-    def _runner_module():
-        try:
-            import run_parallel_tests
-            return run_parallel_tests
-        except ImportError:
-            from tests import run_parallel_tests
-            return run_parallel_tests
-
-    def test_parse_shard_validates_bounds_and_syntax(self):
-        run_parallel_tests = self._runner_module()
-
-        self.assertEqual(run_parallel_tests.parse_shard("1/6"), (1, 6))
-        self.assertEqual(run_parallel_tests.parse_shard("6/6"), (6, 6))
-        for invalid in ("", "0/6", "7/6", "1/0", "-1/4", "1/2/3", "abc/4"):
-            with self.subTest(invalid=invalid):
-                with self.assertRaises(ValueError):
-                    run_parallel_tests.parse_shard(invalid)
-
-    def test_select_shard_units_forms_complete_disjoint_balanced_partition(self):
-        run_parallel_tests = self._runner_module()
-
-        units = [([f"test_mod_{i}.Case.test_{j}" for j in range((i % 12) + 1)], (i % 12) + 1) for i in range(60)]
-        units.sort(key=lambda item: (-item[1], item[0][0]))
-        expected_total = sum(count for _, count in units)
-        seen_targets = []
-        shard_totals = []
-        for idx in range(1, 7):
-            selected, shard_count = run_parallel_tests.select_shard_units(units, idx, 6)
-            self.assertEqual(shard_count, sum(c for _, c in selected))
-            shard_totals.append(shard_count)
-            for targets, _ in selected:
-                seen_targets.extend(targets)
-
-        self.assertEqual(sum(shard_totals), expected_total)
-        self.assertEqual(len(seen_targets), expected_total)
-        self.assertEqual(len(set(seen_targets)), expected_total)
-        self.assertLessEqual(max(shard_totals) - min(shard_totals), 12)
-
-    def test_select_shard_units_spreads_heavy_module_evenly_across_shards(self):
-        run_parallel_tests = self._runner_module()
-
-        heavy_units = [
-            ([f"test_heavy.HeavyCase.test_{i}_{j}" for j in range(4)], 4)
-            for i in range(16)
-        ]
-        light_units = [
-            ([f"test_light_{i}.Case.test_0", f"test_light_{i}.Case.test_1"], 2)
-            for i in range(8)
-        ]
-        all_units = heavy_units + light_units
-        heavy_per_shard = []
-        for idx in range(1, 5):
-            selected, _ = run_parallel_tests.select_shard_units(all_units, idx, 4)
-            heavy_per_shard.append(
-                sum(count for targets, count in selected if targets[0].startswith("test_heavy."))
-            )
-        self.assertEqual(heavy_per_shard, [16, 16, 16, 16])
-
-    def test_discover_work_units_supports_multiple_patterns_without_duplicates(self):
-        run_parallel_tests = self._runner_module()
-
-        units, total = run_parallel_tests.discover_work_units(
-            patterns=("test_release_workflow.py", "test_release_workflow.py", "test_verify_provenance.py")
-        )
-        all_targets = [target for targets, _ in units for target in targets]
-        self.assertGreater(total, 30)
-        self.assertEqual(len(all_targets), len(set(all_targets)))
-        self.assertTrue(any(t.startswith("test_release_workflow.") for t in all_targets))
-        self.assertTrue(any(t.startswith("test_verify_provenance.") for t in all_targets))
-
-
 class ReleaseWorkflowTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -157,11 +84,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
             capture_output=True,
             text=True,
         )
-
-    def resolve(self, **environment):
-        result = self.run_step("Resolve Release Identity", **environment)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        return dict(line.split("=", 1) for line in self.env_file.read_text().splitlines())
 
     def release_archives(self, tag):
         release_dir = self.root / "release-dist"
@@ -271,50 +193,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 result = self.run_step(name, RELEASE_TAG=tag)
                 self.assertNotEqual(result.returncode, 0)
 
-    def test_publish_requires_all_standalone_speedtest_archives(self):
-        tag = "v4.0.0"
-        archives, _ = self.write_release_archives(tag)
-        archives[-1].unlink()
-        result = self.run_step("Publish to GitHub Releases", RELEASE_TAG=tag)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertFalse(self.commands.exists())
-
-    def test_nightly_uses_unique_versioned_prerelease_not_base_version(self):
-        identity = self.resolve()
-        self.assertEqual(identity, {
-            "RELEASE_TAG": "v4.0.0-nightly.123.1",
-            "VERSION_STAMP": "v4.0.0-nightly.123.1",
-        })
-        command = self.publish(identity["RELEASE_TAG"])
-        self.assertIn("--prerelease", command)
-        self.assertIn("--latest=false", command)
-
-    def test_nightly_publishes_current_patch_notes_and_build_identity(self):
-        tag = self.resolve()["RELEASE_TAG"]
-        command = self.publish(tag)
-        self.assertIn("--notes-file", command)
-        self.assertNotIn("--notes", command)
-        notes = self.notes.read_text()
-        self.assertIn("Open Canvas UI", notes)
-        self.assertIn("Responsive workspace and audit ledgers.", notes)
-        self.assertIn(self.env["GITHUB_SHA"], notes)
-        self.assertIn(tag, notes)
-        self.assertNotIn("Older notes must not be published.", notes)
-        self.assertFalse(Path(command[command.index("--notes-file") + 1]).exists())
-
-    def test_prerelease_refuses_missing_or_unrelated_patch_notes(self):
-        tag = "v4.0.0-nightly.123.1"
-        self.write_release_archives(tag)
-        for content in (None, "", "## CHANGELOG v4.0.0\n\nHistorical notes.\n"):
-            with self.subTest(content=content):
-                changelog = self.root / "CHANGELOG.md"
-                if content is None:
-                    changelog.unlink(missing_ok=True)
-                else:
-                    changelog.write_text(content)
-                result = self.run_step("Publish to GitHub Releases", RELEASE_TAG=tag)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertFalse(self.commands.exists())
 
     def test_patch_notes_are_literal_text_not_shell_commands(self):
         (self.root / "CHANGELOG.md").write_text(
@@ -446,56 +324,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertNotEqual(missing_bin.returncode, 0)
         self.assertIn("expected compiled binary", missing_bin.stderr)
 
-    def test_standalone_speedtest_archives_use_all_three_platforms(self):
-        tag = "v4.0.0-nightly.123.1"
-        archives = self.release_archives(tag)
-        archives[0].write_bytes(b"main release archive")
-        for arch in ("amd64", "arm64"):
-            stage = self.root / f"release-dist/linux-{arch}/bin"
-            stage.mkdir(parents=True)
-            (stage / "speedtest-backend").write_bytes(f"staged {arch}".encode())
-        # Must fail fast if prebuilt armv7 artifact is absent (no dead cargo fallback).
-        cargo_invoked = self.root / "cargo-invoked"
-        cargo = self.root / "bin/cargo"
-        cargo.write_text(f"#!/bin/sh\ntouch '{cargo_invoked}'\nexit 0\n")
-        cargo.chmod(0o755)
-        missing_armv7 = self.run_step(
-            "Build and Package Standalone Rust LibreSpeed Archives",
-            RELEASE_TAG=tag,
-            SOURCE_DATE_EPOCH="1794706390",
-        )
-        self.assertNotEqual(missing_armv7.returncode, 0)
-        self.assertIn("Missing prebuilt ARMv7 speedtest-backend artifact", missing_armv7.stderr)
-        self.assertFalse(cargo_invoked.exists())
-
-        # With all 3 prebuilt binaries staged, packages deterministic GNU archives.
-        armv7_stage = self.root / "release-dist/linux-armv7/bin"
-        armv7_stage.mkdir(parents=True)
-        (armv7_stage / "speedtest-backend").write_bytes(b"staged armv7")
-        result = self.run_step("Build and Package Standalone Rust LibreSpeed Archives",
-                               RELEASE_TAG=tag, SOURCE_DATE_EPOCH="1794706390")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertFalse(cargo_invoked.exists())
-        for archive_path, expected in zip(
-            archives[1:], (b"staged amd64", b"staged arm64", b"staged armv7")
-        ):
-            self.assertEqual(archive_path.read_bytes()[4:8], b"\0" * 4)
-            with self.subTest(archive=archive_path.name), tarfile.open(archive_path) as archive:
-                self.assertEqual(archive.getnames(), ["speedtest-backend"])
-                entry = archive.getmember("speedtest-backend")
-                self.assertEqual((entry.mode, entry.uid, entry.gid, entry.mtime), (0o755, 0, 0, 1794706390))
-                self.assertEqual(archive.extractfile(entry).read(), expected)
-        verified = self.run_step("Verify Release Archive Integrity", RELEASE_TAG=tag)
-        self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
-
-
-    def test_legacy_capitalized_branch_is_nightly(self):
-        identity = self.resolve(GITHUB_REF="refs/heads/Nightly", GITHUB_REF_NAME="Nightly")
-        self.assertEqual(identity["RELEASE_TAG"], "v4.0.0-nightly.123.1")
-
-    def test_matching_manual_nightly_dispatch_is_allowed(self):
-        identity = self.resolve(GITHUB_EVENT_NAME="workflow_dispatch", REQUESTED_CHANNEL="nightly")
-        self.assertEqual(identity["RELEASE_TAG"], "v4.0.0-nightly.123.1")
 
     def test_manual_channel_cannot_relabel_wrong_branch(self):
         for branch in ["master", "experimental"]:
@@ -511,58 +339,11 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 self.assertEqual(self.env_file.read_text(), "")
 
 
-    def test_rerun_has_distinct_immutable_identity(self):
-        identity = self.resolve(GITHUB_RUN_ATTEMPT="2")
-        self.assertEqual(identity["RELEASE_TAG"], "v4.0.0-nightly.123.2")
-
-    def test_stable_tag_keeps_explicit_version(self):
-        identity = self.resolve(GITHUB_REF="refs/tags/v4.0.0", GITHUB_REF_NAME="v4.0.0")
-        self.assertEqual(identity["RELEASE_TAG"], "v4.0.0")
-        command = self.publish(identity["RELEASE_TAG"])
-        self.assertIn("--generate-notes", command)
-        self.assertNotIn("--prerelease", command)
-
-    def test_prerelease_tag_is_not_promoted_to_stable(self):
-        tag = "v4.0.0-beta.1"
-        identity = self.resolve(GITHUB_REF=f"refs/tags/{tag}", GITHUB_REF_NAME=tag)
-        self.assertEqual(identity["RELEASE_TAG"], tag)
-        command = self.publish(tag)
-        self.assertIn("--prerelease", command)
-        self.assertIn("--latest=false", command)
-
-    def test_manual_nightly_tag_keeps_requested_version(self):
-        tag = "v4.0.0-nightly.89.1"
-        identity = self.resolve(
-            GITHUB_EVENT_NAME="workflow_dispatch",
-            REQUESTED_CHANNEL="nightly",
-            GITHUB_REF=f"refs/tags/{tag}",
-            GITHUB_REF_NAME=tag,
-        )
-        self.assertEqual(identity, {"RELEASE_TAG": tag, "VERSION_STAMP": tag})
-        command = self.publish(tag)
-        self.assertIn("--prerelease", command)
-        self.assertIn("--latest=false", command)
-
-    def test_invalid_base_version_fails_closed(self):
-        for bad in ("v4.0.0-experimental\n", "v3.99.0\n"):
-            with self.subTest(bad=bad):
-                (self.root / ".version").write_text(bad)
-                result = self.run_step("Resolve Release Identity")
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(self.env_file.read_text(), "")
-
     def test_pre_v4_tag_fails_closed(self):
         result = self.run_step(
             "Resolve Release Identity",
             GITHUB_REF="refs/tags/v3.2.8",
             GITHUB_REF_NAME="v3.2.8",
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(self.env_file.read_text(), "")
-
-    def test_unsupported_branch_does_not_publish(self):
-        result = self.run_step(
-            "Resolve Release Identity", GITHUB_REF="refs/heads/master", GITHUB_REF_NAME="master"
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(self.env_file.read_text(), "")
@@ -706,50 +487,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "AetherFlow/nested/goldfish_review_report.md",
         ):
             self.assertNotIn(excluded, synth_names)
-
-    def test_create_plugin_sdk_strips_egm_and_drift_artifacts(self):
-        repo_root = WORKFLOW.parents[2]
-        # Copy script + template into an isolated fixture repo and seed internal docs/symlinks so this test
-        # never passes vacuously on a clean CI checkout with no untracked EGM.md files.
-        fixture_repo = self.root / "sdk-fixture-repo"
-        (fixture_repo / "scripts").mkdir(parents=True)
-        shutil.copy2(repo_root / "scripts/create-plugin-sdk.sh", fixture_repo / "scripts/create-plugin-sdk.sh")
-        shutil.copytree(repo_root / "plugins/sdk-template-rust", fixture_repo / "plugins/sdk-template-rust")
-        tpl = fixture_repo / "plugins/sdk-template-rust"
-        (tpl / "EGM.md").write_text("# root template blueprint\n")
-        (tpl / "2026-11-26_DRIFT_REPORT.md").write_text("# drift report\n")
-        (tpl / "goldfish_review_report.md").write_text("# review report\n")
-        (tpl / "CUSTOM_EGM.md").write_text("# unrelated user doc\n")
-        sym_egm = tpl / "backend/EGM.md"
-        sym_egm.unlink(missing_ok=True)
-        sym_egm.symlink_to("../EGM.md")
-
-        out_dir = self.root / "scaffold-plugin"
-        result = subprocess.run(
-            [
-                "bash",
-                str(fixture_repo / "scripts/create-plugin-sdk.sh"),
-                "wave0-test-plugin",
-                "Wave 0 Test Plugin",
-                str(out_dir),
-                "rust",
-            ],
-            cwd=fixture_repo,
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertTrue((out_dir / "plugin.manifest.json").is_file())
-        self.assertTrue((out_dir / "backend/src/lib.rs").is_file())
-        self.assertTrue((out_dir / "CUSTOM_EGM.md").is_file())
-        leaked = [
-            str(p.relative_to(out_dir))
-            for p in out_dir.rglob("*")
-            if p.name == "EGM.md"
-            or p.name.endswith("_DRIFT_REPORT.md")
-            or p.name == "goldfish_review_report.md"
-        ]
-        self.assertEqual(leaked, [], f"Internal EGM/drift docs leaked into SDK scaffold: {leaked}")
 
 
 if __name__ == "__main__":

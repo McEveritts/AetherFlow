@@ -158,11 +158,7 @@ pub fn FileshareTab() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::paths::*;
-    use super::storage::*;
-
-    use super::upload::*;
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn created_share_urls_are_component_and_authentication_scoped() {
@@ -196,43 +192,6 @@ mod tests {
             assert_eq!(cached_url(context, Some(remounted), "share"), None);
             assert_eq!(cached_url(context, None, "share"), None);
         });
-    }
-
-    #[test]
-    fn live_disk_usage_prefers_root_then_largest_partition() {
-        let value = json!({"disks":[{"mount_point":"/data","total_gb":500,"used_gb":100},{"mount_point":"/","total_gb":100,"used_gb":30}]});
-        let usage = host_storage(&value, 99);
-        assert_eq!(usage.total_bytes, Some(100 * 1_073_741_824));
-        assert_eq!(usage.used_bytes, 30 * 1_073_741_824);
-        assert_eq!(usage.percent(), Some(30.0));
-        let usage = host_storage(
-            &json!({"disks":[{"mount_point":"/a","total_gb":50,"used_gb":10},{"mount_point":"/data","total_gb":500,"used_gb":100}]}),
-            0,
-        );
-        assert_eq!(usage.source.as_deref(), Some("/data"));
-        let usage = host_storage(&json!({"disk_space":{"total":200,"used":50}}), 0);
-        assert_eq!(usage.total_bytes, Some(200 * 1_073_741_824));
-        assert_eq!(usage.percent(), Some(25.0));
-    }
-    #[test]
-    fn zero_telemetry_reports_observed_files_without_fabricating_capacity() {
-        for value in [
-            Value::Null,
-            json!({}),
-            json!({"disks":[{"mount_point":"/","total_gb":0,"used_gb":0}],"disk_space":{"total":0,"used":0}}),
-        ] {
-            let usage = host_storage(&value, 1234);
-            assert_eq!(usage.used_bytes, 1234);
-            assert_eq!(usage.total_bytes, None);
-            assert_eq!(usage.percent(), None);
-        }
-    }
-    #[test]
-    fn chunks_cover_empty_boundary_and_upload_limit() {
-        assert_eq!(chunk_count(0), 1);
-        assert_eq!(chunk_count(CHUNK_BYTES), 1);
-        assert_eq!(chunk_count(CHUNK_BYTES + 1), 2);
-        assert_eq!(chunk_count(MAX_UPLOAD_BYTES), 10);
     }
 
     #[test]

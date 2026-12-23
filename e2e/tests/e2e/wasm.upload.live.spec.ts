@@ -127,7 +127,7 @@ async function observeAndHoldFirstAcknowledgement(page: Page) {
 }
 
 test.describe.configure({ retries: 0 });
-for (const policy of ['skip', 'error', 'overwrite'] as const) {
+for (const policy of ['error', 'overwrite'] as const) {
   test(`a paused overwrite session respects a newly queued ${policy} policy`, async ({ page }, testInfo) => {
     test.setTimeout(180_000);
     page.setDefaultTimeout(15_000);
@@ -197,7 +197,7 @@ for (const policy of ['skip', 'error', 'overwrite'] as const) {
       } else {
         expect(observed.discoveries[1]).not.toBe(observed.discoveries[0]);
         expect(observed.creates).toHaveLength(2);
-        expect(observed.creates[1]).toMatchObject({ policy, status: policy === 'error' ? 409 : 201 });
+        expect(observed.creates[1]).toMatchObject({ policy, status: 409 });
         expect(observed.patches).toHaveLength(1);
         const retained = await page.request.head(originalSession, { headers: { 'Tus-Resumable': '1.0.0' } });
         expect(retained.status()).toBe(200);

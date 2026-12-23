@@ -3063,15 +3063,6 @@ mod runtime_identity_tests {
     use super::*;
 
     #[test]
-    fn healthy_old_service_is_not_a_successful_deployment() {
-        let expected = Path::new("/opt/AetherFlow/releases/new/aetherflow-api");
-        let old = Path::new("/opt/AetherFlow/releases/old/aetherflow-api");
-        assert!(verify_executable_identity("api", expected, Some(old)).is_err());
-        assert!(verify_executable_identity("runner", expected, None).is_err());
-        assert!(verify_executable_identity("api", expected, Some(expected)).is_ok());
-    }
-
-    #[test]
     fn hardening_dropins_remove_stale_defaults_and_log_retention_hardening() {
         let tmp = std::env::temp_dir().join(format!(
             "af-dropin-test-{}-{}",

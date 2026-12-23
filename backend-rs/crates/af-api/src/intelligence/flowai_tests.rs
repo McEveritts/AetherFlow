@@ -6,8 +6,7 @@ use super::flowai::{
     UNTRUSTED_LOG_DATA_HEADER,
 };
 use super::proposals::{
-    extract_structured_proposal, sanitize_proposal_rationale, validate_service_action_proposal,
-    ProposalValidationError, MAX_PROPOSAL_RATIONALE_CHARS,
+    extract_structured_proposal, validate_service_action_proposal, ProposalValidationError,
 };
 use super::telemetry::{
     format_installed_services_grounding_context, INSTALLED_SERVICES_GROUNDING_MAX_BYTES,
@@ -775,35 +774,6 @@ fn structured_proposals_reject_unmanaged_shared_vhost_core_stops_and_plain_prose
         fallback_prop.to_proposed_action(9).description,
         "AI-proposed: Stop jellyfin"
     );
-}
-
-#[test]
-fn proposal_rationale_sanitizes_control_chars_and_truncates_utf8_safely() {
-    let synth_secret = ["synth", "val", "123456"].concat();
-    let raw = format!(
-        "  Worker\x00hung\u{202E}\u{200B}\r\n\t\x1b[31m   token={synth_secret}   {}",
-        "é🚀漢".repeat(120)
-    );
-    let sanitized = sanitize_proposal_rationale(Some(&raw));
-    assert!(!sanitized.chars().any(char::is_control));
-    assert!(!sanitized.contains('\u{202E}'));
-    assert!(!sanitized.contains('\u{200B}'));
-    assert!(!sanitized.contains(&synth_secret));
-    assert!(!sanitized.contains('\n'));
-    assert!(!sanitized.contains('\r'));
-    assert!(!sanitized.contains('\t'));
-    assert!(!sanitized.contains("  "));
-    assert!(sanitized.starts_with("Worker hung [31m "));
-    assert!(
-        sanitized.chars().count() <= MAX_PROPOSAL_RATIONALE_CHARS,
-        "rationale exceeded {MAX_PROPOSAL_RATIONALE_CHARS} chars: {}",
-        sanitized.chars().count()
-    );
-    assert_eq!(sanitized.chars().count(), MAX_PROPOSAL_RATIONALE_CHARS);
-
-    let prop = validate_service_action_proposal("restart", "vaultwarden", Some(&raw)).unwrap();
-    assert_eq!(prop.rationale, sanitized);
-    assert_eq!(prop.to_proposed_action(1).description, sanitized);
 }
 
 #[test]

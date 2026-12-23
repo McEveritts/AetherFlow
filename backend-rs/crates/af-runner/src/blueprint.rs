@@ -25,6 +25,3 @@ pub use master_creds::{
 };
 pub(crate) use native_specs::TRANSMISSION_CONFIG_PATHS;
 pub use native_specs::{inject_arr_download_client_routes, native_app_spec, NativeAppSpec};
-
-#[cfg(test)]
-mod tests;

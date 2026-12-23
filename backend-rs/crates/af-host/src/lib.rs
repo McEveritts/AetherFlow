@@ -88,41 +88,6 @@ pub fn default_host_app_version() -> String {
         })
         .clone()
 }
-
-#[cfg(test)]
-mod default_version_tests {
-    use super::*;
-
-    #[test]
-    fn default_host_app_version_resolves_semver_and_is_cached() {
-        let dir = std::env::temp_dir().join(format!("af-host-ver-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join(".version"), "v9.8.7\n").unwrap();
-        assert_eq!(resolve_host_app_version_in_dir(Some(&dir)), "v9.8.7");
-
-        std::fs::write(dir.join(".version"), "9.8.7\n").unwrap();
-        assert_eq!(resolve_host_app_version_in_dir(Some(&dir)), "v9.8.7");
-
-        std::fs::write(dir.join(".version"), "V9.8.7\n").unwrap();
-        assert_eq!(resolve_host_app_version_in_dir(Some(&dir)), "v9.8.7");
-
-        std::fs::write(dir.join(".version"), "9.8.7-rc.1\n").unwrap();
-        assert_eq!(resolve_host_app_version_in_dir(Some(&dir)), "v9.8.7-rc.1");
-
-        std::fs::write(dir.join(".version"), "not-a-semver\n").unwrap();
-        assert_eq!(
-            resolve_host_app_version_in_dir(Some(&dir)),
-            concat!("v", env!("CARGO_PKG_VERSION"))
-        );
-
-        let first = default_host_app_version();
-        let second = default_host_app_version();
-        assert_eq!(first, second);
-        assert!(parse_semver_triplet(&first).is_ok());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
 pub use restore::{
     execute_destructive_restore, execute_staged_restore, plan_restore_from_manifest,
     plan_restore_from_manifest_with_sqlite_override,

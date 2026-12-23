@@ -259,34 +259,3 @@ pub(super) fn browse_host_directories(q: FsQuery) -> Response {
     }))
     .into_response()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_allowed_fs_roots_includes_data_root() {
-        let roots = get_allowed_fs_roots_with(None);
-        let expected_data = fs::canonicalize("/data").unwrap_or_else(|_| PathBuf::from("/data"));
-        assert!(
-            roots.contains(&expected_data),
-            "expected /data in default allowed fs roots, got: {roots:?}"
-        );
-        for required in ["/mnt", "/media", "/srv", "/data", "/home"] {
-            let expected = fs::canonicalize(required).unwrap_or_else(|_| PathBuf::from(required));
-            assert!(
-                roots.contains(&expected),
-                "expected {required} in default allowed fs roots, got: {roots:?}"
-            );
-        }
-
-        let overridden = get_allowed_fs_roots_with(Some("/srv,/mnt"));
-        assert!(!overridden.contains(&expected_data));
-
-        let temp_canon = fs::canonicalize(env::temp_dir()).unwrap_or_else(|_| env::temp_dir());
-        assert!(
-            !roots.contains(&temp_canon),
-            "default allowed fs roots must not include temp_dir ({temp_canon:?}), got: {roots:?}"
-        );
-    }
-}

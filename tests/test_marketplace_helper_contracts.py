@@ -1,51 +1,14 @@
-import ast
-import json
 import os
-import re
+from pathlib import Path
 import stat
 import subprocess
 import sys
 import tempfile
-import zipfile
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10 compatibility (ubuntu-22.04)
-    tomllib = None
 import unittest
-from pathlib import Path
+import zipfile
 
-import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from installer_test_helpers import common_functions
-
-ROOT = Path(__file__).resolve().parents[1]
-PACKAGES_DIR = ROOT / "packages" / "package"
-INSTALL_DIR = PACKAGES_DIR / "install"
-REMOVE_DIR = PACKAGES_DIR / "remove"
-
-COHORT_APPS = [
-    "dispatcharr",
-    "duplicati",
-    "filebot",
-    "listenarr",
-    "notifiarr",
-    "novnc",
-    "pyload",
-    "quassel",
-    "requestrr",
-    "seedcross",
-    "unmanic",
-    "x2go",
-]
-
-FORBIDDEN_HELPERS = [
-    "setup_log",
-    "apt_update",
-    "apt_install",
-    "ensure_service_user",
-    "ensure_master_credentials",
-    "stop_disable_service",
-]
 
 
 class MarketplaceHelperContractsTest(unittest.TestCase):

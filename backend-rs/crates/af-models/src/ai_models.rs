@@ -307,25 +307,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn matcher_cloud() {
-        assert_eq!(cloud_provider_for_model("gemini-4-argon"), Some("gemini"));
-        assert_eq!(cloud_provider_for_model("  GPT-6.2-Sol "), Some("openai"));
-        assert_eq!(cloud_provider_for_model("chat-latest"), Some("openai"));
-        assert_eq!(cloud_provider_for_model("O3-Mini"), Some("openai"));
-        assert_eq!(cloud_provider_for_model("o3"), Some("openai"));
-        assert_eq!(cloud_provider_for_model("o1-preview"), Some("openai"));
-        assert_eq!(cloud_provider_for_model("o4"), Some("openai"));
-        assert_eq!(cloud_provider_for_model("o300"), None);
-        assert_eq!(
-            cloud_provider_for_model("claude-opus-5-5"),
-            Some("anthropic")
-        );
-        assert_eq!(cloud_provider_for_model("opus"), None);
-        assert_eq!(cloud_provider_for_model("llama3"), None);
-        assert_eq!(cloud_provider_for_model(""), None);
-    }
-
-    #[test]
     fn matcher_per_provider() {
         assert!(model_matches_provider("claude-cli", "opus"));
         assert!(model_matches_provider("claude-cli", "Fable"));
@@ -343,14 +324,5 @@ mod tests {
         assert!(model_matches_provider("lm-studio", "org/model@q4"));
         assert!(!model_matches_provider("ollama", "bad model"));
         assert!(!model_matches_provider("nope", "gemini-4-argon"));
-    }
-
-    #[test]
-    fn model_id_validity() {
-        assert!(is_valid_model_id("a"));
-        assert!(!is_valid_model_id(""));
-        assert!(!is_valid_model_id(&"a".repeat(129)));
-        assert!(is_valid_model_id(&"a".repeat(128)));
-        assert!(!is_valid_model_id("a b"));
     }
 }

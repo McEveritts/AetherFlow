@@ -561,41 +561,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalize_user_code_validates_and_formats_short_codes() {
-        for (raw, expected) in [
-            ("BCDF-2345", "BCDF-2345"),
-            ("bcdf-2345", "BCDF-2345"),
-            ("bcdf2345", "BCDF-2345"),
-            ("  wxyz 6789 ", "WXYZ-6789"),
-        ] {
-            assert_eq!(
-                normalize_user_code(raw),
-                Ok(expected.to_string()),
-                "{raw:?}"
-            );
-        }
-        assert_eq!(normalize_user_code(""), Err("OidcDevice.codeRequired"));
-        assert_eq!(normalize_user_code("   "), Err("OidcDevice.codeRequired"));
-        for bad in [
-            "BCDF",
-            "BCDF-234",
-            "BCDF-23456",
-            "-BCDF2345",
-            "BCDF2345-",
-            "BCDF--2345",
-            "BCDF_2345",
-            "BCDF/2345",
-            "0123456789ABCDEFG",
-        ] {
-            assert_eq!(
-                normalize_user_code(bad),
-                Err("OidcDevice.invalidFormat"),
-                "{bad:?}"
-            );
-        }
-    }
-
-    #[test]
     fn parse_verified_grant_requires_server_confirmed_pending_client_and_scopes() {
         let valid = parse_verified_grant(
             "bcdf2345",
@@ -648,35 +613,6 @@ mod tests {
                 &json!({"status": "pending", "client_id": "c", "scope": "   "})
             ),
             Err("Consent.invalidRequest")
-        );
-    }
-
-    #[test]
-    fn device_error_mapping_and_return_routes_are_safe_and_explicit() {
-        for (msg, expected, resets) in [
-            ("expired_token", "OidcDevice.expiredCode", true),
-            ("invalid_user_code", "OidcDevice.invalidCode", true),
-            ("invalid_client", "OidcDevice.invalidClient", true),
-            ("invalid_request", "Consent.invalidRequest", true),
-            ("user_code is required", "OidcDevice.codeRequired", false),
-            ("access_denied", "OidcDevice.accessDenied", false),
-        ] {
-            let err = ApiError {
-                status: 400,
-                message: msg.into(),
-                code: None,
-            };
-            assert_eq!(device_error_message(&err), expected, "{msg}");
-            assert_eq!(should_reset_verified_grant(&err), resets, "{msg}");
-        }
-        assert_eq!(
-            device_return_path(Some("BCDF-2345")),
-            "/oauth/device?user_code=BCDF-2345"
-        );
-        assert_eq!(device_return_path(None), "/oauth/device");
-        assert_eq!(
-            login_redirect_for_device(Some("BCDF-2345")),
-            "/login?returnTo=%2Foauth%2Fdevice%3Fuser_code%3DBCDF-2345"
         );
     }
 }

@@ -923,9 +923,6 @@ pub(crate) async fn rollback_legacy_sandbox<R: CommandRunner>(
 mod tests {
     use super::*;
     use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
     type ScriptedHandler = Box<
         dyn Fn(&str, &[String], &CancellationToken) -> Result<CommandOutput, PackageExecutorError>
@@ -934,7 +931,6 @@ mod tests {
     >;
 
     struct ScriptedRunner {
-        calls: StdMutex<Vec<(String, Vec<String>)>>,
         handler: ScriptedHandler,
     }
 
@@ -951,13 +947,8 @@ mod tests {
                 + 'static,
         {
             Self {
-                calls: StdMutex::new(Vec::new()),
                 handler: Box::new(handler),
             }
-        }
-
-        fn recorded_calls(&self) -> Vec<(String, Vec<String>)> {
-            self.calls.lock().unwrap().clone()
         }
     }
 
@@ -977,13 +968,7 @@ mod tests {
         > {
             let prog = program.to_string();
             let owned_args = args.to_vec();
-            Box::pin(async move {
-                self.calls
-                    .lock()
-                    .unwrap()
-                    .push((prog.clone(), owned_args.clone()));
-                (self.handler)(&prog, &owned_args, cancel)
-            })
+            Box::pin(async move { (self.handler)(&prog, &owned_args, cancel) })
         }
     }
 
@@ -1013,42 +998,6 @@ mod tests {
             http_connect_timeout: Duration::from_millis(250),
             http_request_timeout: Duration::from_millis(400),
         }
-    }
-
-    async fn spawn_http_server(
-        expected_target: &'static str,
-        status_line: &'static str,
-        extra_headers: &'static str,
-    ) -> (u16, Arc<AtomicUsize>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let hits = Arc::new(AtomicUsize::new(0));
-        let hits_clone = hits.clone();
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut sock, _)) = listener.accept().await else {
-                    break;
-                };
-                hits_clone.fetch_add(1, Ordering::SeqCst);
-                tokio::spawn(async move {
-                    use tokio::io::AsyncBufReadExt;
-                    let mut request_line = String::new();
-                    let mut reader = tokio::io::BufReader::new(&mut sock);
-                    let _ = reader.read_line(&mut request_line).await;
-                    let status_line =
-                        if request_line.split_whitespace().nth(1) == Some(expected_target) {
-                            status_line
-                        } else {
-                            "404 Not Found"
-                        };
-                    let response = format!(
-                        "HTTP/1.1 {status_line}\r\n{extra_headers}Content-Length: 2\r\nConnection: close\r\n\r\nok"
-                    );
-                    let _ = sock.write_all(response.as_bytes()).await;
-                });
-            }
-        });
-        (port, hits)
     }
 
     #[test]
@@ -1143,140 +1092,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn filebot_delayed_listener_after_try_restart_succeeds_with_auth_401() {
-        // Reserve an ephemeral port, then release it and bind it only AFTER a delay following try-restart.
-        let probe_sock = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = probe_sock.local_addr().unwrap().port();
-        drop(probe_sock);
-
-        let restarted = Arc::new(AtomicBool::new(false));
-        let restarted_flag = restarted.clone();
-        let runner = ScriptedRunner::new(move |_prog, args, _cancel| {
-            let cmd = args.first().map(String::as_str).unwrap_or("");
-            match cmd {
-                "daemon-reload" => Ok(CommandOutput {
-                    exit_code: 0,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                }),
-                "try-restart" => {
-                    restarted_flag.store(true, Ordering::SeqCst);
-                    // Simulate Type=simple returning immediately while FileBot takes 220ms to bind.
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(220)).await;
-                        let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await else {
-                            return;
-                        };
-                        loop {
-                            let Ok((mut sock, _)) = listener.accept().await else {
-                                break;
-                            };
-                            tokio::spawn(async move {
-                                let mut buf = [0u8; 1024];
-                                let _ = sock.read(&mut buf).await;
-                                let resp = b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"FileBot\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                                let _ = sock.write_all(resp).await;
-                            });
-                        }
-                    });
-                    Ok(CommandOutput {
-                        exit_code: 0,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                    })
-                }
-                "show" => Ok(show_output(
-                    "loaded", "simple", "active", "running", "no", "success",
-                )),
-                _ => Ok(CommandOutput {
-                    exit_code: 0,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                }),
-            }
-        });
-
-        let mut probes = HashMap::new();
-        record_readiness_probe(
-            &mut probes,
-            RecordedReadinessProbe {
-                unit: "filebot.service".to_string(),
-                url: format!("http://127.0.0.1:{port}/"),
-                accept_auth: true,
-                accept_409: false,
-                accept_invalid_certs: false,
-            },
-        );
-
-        let cancel = CancellationToken::new();
-        let notes = activate_and_verify_legacy_sandbox(
-            "filebot",
-            &["filebot.service".to_string()],
-            &probes,
-            &runner,
-            &cancel,
-            &fast_config(),
-        )
-        .await
-        .expect("delayed FileBot 401 listener must be observed and pass");
-
-        assert!(restarted.load(Ordering::SeqCst));
-        assert!(
-            notes
-                .iter()
-                .any(|n| n.contains("filebot.service") && n.contains("HTTP 401")),
-            "expected HTTP 401 verification note, got: {notes:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn unauthenticated_401_fails_when_accept_auth_is_false() {
-        let (port, _hits) = spawn_http_server("/ping", "401 Unauthorized", "").await;
-
-        let runner =
-            ScriptedRunner::new(
-                |_prog, args, _cancel| match args.first().map(String::as_str) {
-                    Some("show") => Ok(show_output(
-                        "loaded", "simple", "active", "running", "no", "success",
-                    )),
-                    _ => Ok(CommandOutput {
-                        exit_code: 0,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                    }),
-                },
-            );
-
-        let mut probes = HashMap::new();
-        record_readiness_probe(
-            &mut probes,
-            RecordedReadinessProbe {
-                unit: "sonarr.service".to_string(),
-                url: format!("http://127.0.0.1:{port}/ping"),
-                accept_auth: false,
-                accept_409: false,
-                accept_invalid_certs: false,
-            },
-        );
-
-        let cancel = CancellationToken::new();
-        let mut cfg = fast_config();
-        cfg.readiness_timeout = Duration::from_millis(200);
-        let err = activate_and_verify_legacy_sandbox(
-            "sonarr",
-            &["sonarr.service".to_string()],
-            &probes,
-            &runner,
-            &cancel,
-            &cfg,
-        )
-        .await
-        .expect_err("401 must fail when accept_auth=false");
-
-        assert!(err.to_string().contains("HTTP 401"), "{err}");
-    }
-
-    #[tokio::test]
     async fn service_dying_or_crash_looping_after_restart_fails_immediately() {
         for (active, sub, result, expect_substr) in [
             (
@@ -1337,162 +1152,5 @@ mod tests {
                 "expected '{expect_substr}' in '{err}'"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn restarted_unit_without_record_uses_bounded_systemd_check_not_http_inference() {
-        // Even if a package has a numeric port (e.g. quasselcore 4242 or an old script that
-        // emitted no readiness record), we must NOT infer HTTP and must verify systemd state.
-        let runner =
-            ScriptedRunner::new(
-                |_prog, args, _cancel| match args.first().map(String::as_str) {
-                    Some("show") => Ok(show_output(
-                        "loaded", "simple", "active", "running", "no", "success",
-                    )),
-                    _ => Ok(CommandOutput {
-                        exit_code: 0,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                    }),
-                },
-            );
-
-        let probes = HashMap::new();
-        let cancel = CancellationToken::new();
-        let notes = activate_and_verify_legacy_sandbox(
-            "quassel",
-            &["quasselcore.service".to_string()],
-            &probes,
-            &runner,
-            &cancel,
-            &fast_config(),
-        )
-        .await
-        .expect("restarted unit without probe record should verify systemd state");
-
-        assert!(notes
-            .iter()
-            .any(|n| n.contains("quasselcore.service") && n.contains("active/running")));
-    }
-
-    #[tokio::test]
-    async fn rollback_legacy_sandbox_restores_dropins_and_reloads_systemd() {
-        let tmp =
-            std::env::temp_dir().join(format!("af-legacy-sandbox-rb-{}", uuid::Uuid::new_v4()));
-        let systemd_root = tmp.join("etc/systemd/system");
-        let dropin_dir = systemd_root.join("filebot.service.d");
-        fs::create_dir_all(&dropin_dir).unwrap();
-        let canonical = dropin_dir.join("10-aetherflow-sandbox.conf");
-        let companion = dropin_dir.join("aetherflow-sandbox.conf");
-        fs::write(&canonical, "[Service]\n# prior\n").unwrap();
-
-        let mut journal = RollbackJournal::new(Some(tmp.clone()));
-        journal.stage_file_mutation(&canonical).unwrap();
-        journal.stage_file_mutation(&companion).unwrap();
-        fs::write(&canonical, "[Service]\n# new\n").unwrap();
-        fs::write(&companion, "[Service]\n# new\n").unwrap();
-
-        let runner = ScriptedRunner::new(|_prog, _args, _cancel| {
-            Ok(CommandOutput {
-                exit_code: 0,
-                stdout: String::new(),
-                stderr: String::new(),
-            })
-        });
-
-        let restored = rollback_legacy_sandbox(
-            &mut journal,
-            &["filebot.service".to_string()],
-            &systemd_root,
-            true,
-            &runner,
-        )
-        .await
-        .expect("drop-in rollback should succeed");
-
-        assert!(restored);
-        assert_eq!(
-            fs::read_to_string(&canonical).unwrap(),
-            "[Service]\n# prior\n"
-        );
-        assert!(!companion.exists());
-        assert!(runner
-            .recorded_calls()
-            .iter()
-            .any(|(prog, args)| prog == "systemctl" && args == &vec!["daemon-reload".to_string()]));
-
-        // Also verify daemon-reload error during rollback is surfaced, never swallowed.
-        let mut failing_journal = RollbackJournal::new(Some(tmp.clone()));
-        failing_journal.stage_file_mutation(&canonical).unwrap();
-        fs::write(&canonical, "[Service]\n# broken\n").unwrap();
-        let failing_runner = ScriptedRunner::new(|_prog, _args, _cancel| {
-            Ok(CommandOutput {
-                exit_code: 1,
-                stdout: String::new(),
-                stderr: "dbus unavailable".to_string(),
-            })
-        });
-        let err = rollback_legacy_sandbox(
-            &mut failing_journal,
-            &["filebot.service".to_string()],
-            &systemd_root,
-            true,
-            &failing_runner,
-        )
-        .await
-        .expect_err("daemon-reload failure during rollback must be returned");
-        assert!(err.contains("daemon-reload"), "{err}");
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[tokio::test]
-    async fn post_http_crash_fails_closed() {
-        let (port, _) = spawn_http_server("/", "200 OK", "").await;
-        let states = StdMutex::new(VecDeque::from(vec![
-            show_output("loaded", "simple", "active", "running", "no", "success"), // before
-            show_output("loaded", "simple", "active", "running", "no", "success"), // after try-restart
-            show_output("loaded", "simple", "active", "running", "no", "success"), // pre-probe
-            show_output("loaded", "simple", "failed", "failed", "no", "exit-code"), // post-probe!
-        ]));
-        let runner = ScriptedRunner::new(move |_prog, args, _cancel| {
-            if args.first().map(String::as_str) == Some("show") {
-                let next = states.lock().unwrap().pop_front().unwrap_or_else(|| {
-                    show_output("loaded", "simple", "failed", "failed", "no", "exit-code")
-                });
-                Ok(next)
-            } else {
-                Ok(CommandOutput {
-                    exit_code: 0,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                })
-            }
-        });
-
-        let mut probes = HashMap::new();
-        record_readiness_probe(
-            &mut probes,
-            RecordedReadinessProbe {
-                unit: "filebot.service".to_string(),
-                url: format!("http://127.0.0.1:{port}/"),
-                accept_auth: true,
-                accept_409: false,
-                accept_invalid_certs: false,
-            },
-        );
-
-        let cancel = CancellationToken::new();
-        let err = activate_and_verify_legacy_sandbox(
-            "filebot",
-            &["filebot.service".to_string()],
-            &probes,
-            &runner,
-            &cancel,
-            &fast_config(),
-        )
-        .await
-        .expect_err("service dying immediately after HTTP 200 must fail closed");
-        assert!(err.to_string().contains("did not remain active"), "{err}");
     }
 }

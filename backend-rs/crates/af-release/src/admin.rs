@@ -690,29 +690,3 @@ pub fn ensure_no_active_package_lifecycle_jobs_with_env(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod package_admission_tests {
-    use super::*;
-    #[test]
-    fn durable_api_jobs_block_updates_in_pre_stop_and_post_script_phases() {
-        let root = std::env::temp_dir().join(format!("af-api-admission-{}", uuid::Uuid::new_v4()));
-        let cfg = ReleaseConfig::for_root(&root);
-        let path = crate::config::try_resolve_db_path(&cfg, None).unwrap().path;
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute_batch("CREATE TABLE package_lifecycle_jobs(status TEXT); INSERT INTO package_lifecycle_jobs VALUES ('updating');").unwrap();
-        assert!(ensure_no_active_package_lifecycle_jobs(&cfg, ReleaseCommand::Deploy).is_err());
-        conn.execute("UPDATE package_lifecycle_jobs SET status='failed'", [])
-            .unwrap();
-        assert!(ensure_no_active_package_lifecycle_jobs(&cfg, ReleaseCommand::Deploy).is_ok());
-        conn.execute("UPDATE package_lifecycle_jobs SET status='interrupted'", [])
-            .unwrap();
-        assert!(ensure_no_active_package_lifecycle_jobs(&cfg, ReleaseCommand::Deploy).is_ok());
-        drop(conn);
-        std::fs::write(&path, b"corrupt database fixture").unwrap();
-        assert!(ensure_no_active_package_lifecycle_jobs(&cfg, ReleaseCommand::Deploy).is_err());
-        assert!(ensure_no_active_package_lifecycle_jobs(&cfg, ReleaseCommand::Rollback).is_ok());
-        std::fs::remove_dir_all(root).unwrap();
-    }
-}

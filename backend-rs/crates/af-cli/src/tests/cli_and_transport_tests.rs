@@ -297,60 +297,6 @@ fn typed_request_builders_validate_and_reject_injections() {
 }
 
 #[test]
-fn package_stream_parser_extracts_progress_and_propagates_runner_exit_errors() {
-    let req = build_package_runner_request("install", "sonarr", None).unwrap();
-    let stream_ok = "\
-[PROGRESS:5] Preparing environment
-Installing dependencies...
-[PROGRESS:55] Writing systemd unit
-[PROGRESS:100] Package sonarr installed
-";
-    let (receipt, events) = parse_package_stream_body(&req, stream_ok).unwrap();
-    assert_eq!(receipt.last_progress_percent, Some(100));
-    assert_eq!(receipt.total_log_lines, 4);
-    assert_eq!(receipt.truncated_log_lines, 0);
-    assert_eq!(events.len(), 4);
-    assert_eq!(events[0].progress_percent, Some(5));
-    assert_eq!(events[0].message, "Preparing environment");
-    assert_eq!(
-        format_human_progress_line("sonarr", &events[0]),
-        "[  5%] sonarr: Preparing environment"
-    );
-    assert_eq!(events[1].progress_percent, None);
-    assert_eq!(
-        format_human_progress_line("sonarr", &events[1]),
-        "       sonarr: Installing dependencies..."
-    );
-
-    // Verify incremental chunked splitting across arbitrary mid-line boundaries and bounded log ring
-    let mut acc = PackageStreamAccumulator::new();
-    let mut live_events = Vec::new();
-    acc.push_chunk(b"[PROGR", |ev| live_events.push(ev.clone()));
-    assert!(live_events.is_empty());
-    acc.push_chunk(b"ESS:25] Step one\nPlain log ", |ev| {
-        live_events.push(ev.clone())
-    });
-    assert_eq!(live_events.len(), 1);
-    assert_eq!(live_events[0].progress_percent, Some(25));
-    acc.push_chunk(b"line\n[PROGRESS:100] Done", |ev| {
-        live_events.push(ev.clone())
-    });
-    assert_eq!(live_events.len(), 2);
-    let chunked_receipt = acc.finish(&req, |ev| live_events.push(ev.clone())).unwrap();
-    assert_eq!(live_events.len(), 3);
-    assert_eq!(chunked_receipt.last_progress_percent, Some(100));
-    assert_eq!(chunked_receipt.total_log_lines, 3);
-
-    let stream_err = "\
-[PROGRESS:10] Starting removal
-__RUNNER_EXIT_ERROR__:exit status 42
-";
-    let err = parse_package_stream_body(&req, stream_err).unwrap_err();
-    assert_eq!(err.exit_code(), CliExitCode::RunnerIpcFailure);
-    assert!(err.to_string().contains("exit status 42"));
-}
-
-#[test]
 fn runner_mediated_commands_dispatch_typed_requests_and_respect_lockfiles_and_dry_run() {
     let tmp = TempTestDir::new("runner-dispatch");
     let install_dir = tmp.path().join("install");

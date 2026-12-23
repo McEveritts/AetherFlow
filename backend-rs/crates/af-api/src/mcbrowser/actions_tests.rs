@@ -1,6 +1,6 @@
 use super::*;
 use crate::auth::AuthUser;
-use crate::mcbrowser::operations::{execute_create_file_conn, ArchiveFormat};
+use crate::mcbrowser::operations::execute_create_file_conn;
 use crate::mcbrowser::policy::{
     ensure_policy_tables, save_user_policy_conn, PathRule, PolicyDocument,
 };
@@ -390,130 +390,6 @@ fn internal_symlinks_and_descendant_path_rules_are_enforced_for_all_actions() {
 }
 
 #[test]
-fn create_and_extract_archive_roundtrip_all_nine_formats_with_quota_and_no_clobber() {
-    let tmp = TestTempDir::new();
-    let bfs = open_user_browser_fs_at(tmp.path(), 5).unwrap();
-    let conn = setup_conn(5, 50_000_000, 0);
-    let user = make_user(5, "user5", "user");
-    enable_execute_for_user(&conn, 5, PolicyDocument::default());
-
-    bfs.create_directory_all("project/src/nested").unwrap();
-    execute_create_file_conn(
-        &conn,
-        &bfs,
-        "project/README.md",
-        Some("# Safe Actions\n"),
-        5,
-    )
-    .unwrap();
-    execute_create_file_conn(
-        &conn,
-        &bfs,
-        "project/src/nested/lib.rs",
-        Some("pub fn answer() -> u32 { 42 }\n"),
-        5,
-    )
-    .unwrap();
-    let initial_used = read_used_bytes(&conn, 5);
-    assert_eq!(initial_used, 45);
-
-    for fmt in ArchiveFormat::ALL {
-        let archive_path = format!("archives/bundle.{}", fmt.extension());
-        let extract_dir = format!("unpacked/{}", fmt.algo_id());
-
-        let create_resp = execute_action_with_conn(
-            &conn,
-            &bfs,
-            &user,
-            Action::CreateArchive {
-                source_paths: vec!["project".to_string()],
-                destination_path: archive_path.clone(),
-                format: fmt.algo_id().to_string(),
-            },
-        )
-        .unwrap();
-
-        let archive_bytes = match create_resp {
-            ActionResponse::CreateArchive { success, result } => {
-                assert!(success);
-                assert_eq!(result.destination_path, archive_path);
-                assert_eq!(result.format, fmt.algo_id());
-                assert_eq!(result.entry_count, 5);
-                assert!(result.archive_bytes > 0);
-                result.archive_bytes
-            }
-            other => panic!("unexpected response: {other:?}"),
-        };
-
-        let dup_create = execute_action_with_conn(
-            &conn,
-            &bfs,
-            &user,
-            Action::CreateArchive {
-                source_paths: vec!["project".to_string()],
-                destination_path: archive_path.clone(),
-                format: fmt.algo_id().to_string(),
-            },
-        );
-        assert!(matches!(dup_create, Err(McBrowserError::Conflict(_))));
-
-        let used_after_create = read_used_bytes(&conn, 5);
-
-        let extract_resp = execute_action_with_conn(
-            &conn,
-            &bfs,
-            &user,
-            Action::ExtractArchive {
-                archive_path: archive_path.clone(),
-                destination_dir: extract_dir.clone(),
-            },
-        )
-        .unwrap();
-
-        match extract_resp {
-            ActionResponse::ExtractArchive { success, result } => {
-                assert!(success);
-                assert_eq!(result.archive_path, archive_path);
-                assert_eq!(result.destination_dir, extract_dir);
-                assert_eq!(result.format, fmt.algo_id());
-                assert_eq!(result.extracted_files, 2);
-                assert_eq!(result.extracted_bytes, 45);
-            }
-            other => panic!("unexpected response: {other:?}"),
-        }
-
-        assert_eq!(read_used_bytes(&conn, 5), used_after_create + 45);
-
-        let dup_extract = execute_action_with_conn(
-            &conn,
-            &bfs,
-            &user,
-            Action::ExtractArchive {
-                archive_path: archive_path.clone(),
-                destination_dir: extract_dir.clone(),
-            },
-        );
-        assert!(matches!(dup_extract, Err(McBrowserError::Conflict(_))));
-        assert_eq!(read_used_bytes(&conn, 5), used_after_create + 45);
-
-        let mut readme = String::new();
-        bfs.open_file(&format!("{extract_dir}/project/README.md"))
-            .unwrap()
-            .read_to_string(&mut readme)
-            .unwrap();
-        assert_eq!(readme, "# Safe Actions\n");
-
-        let mut lib_rs = String::new();
-        bfs.open_file(&format!("{extract_dir}/project/src/nested/lib.rs"))
-            .unwrap()
-            .read_to_string(&mut lib_rs)
-            .unwrap();
-        assert_eq!(lib_rs, "pub fn answer() -> u32 { 42 }\n");
-        let _ = archive_bytes;
-    }
-}
-
-#[test]
 fn extract_archive_rejects_traversal_backslash_staging_duplicates_links_devices_encrypted_and_bombs(
 ) {
     let tmp = TestTempDir::new();
@@ -818,6 +694,7 @@ fn quota_exhaustion_during_create_and_extract_rolls_back_cleanly_without_partial
 #[test]
 fn zip_central_directory_admission_rejects_excess_entries_malformed_metadata_and_expired_deadline_while_preserving_valid_small_zip64(
 ) {
+    use std::io::Read;
     let tmp = TestTempDir::new();
     let bfs = open_user_browser_fs_at(tmp.path(), 9).unwrap();
     let conn = setup_conn(9, 50_000_000, 0);

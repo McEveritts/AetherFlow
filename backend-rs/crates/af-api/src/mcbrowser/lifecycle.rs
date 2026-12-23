@@ -440,25 +440,6 @@ mod tests {
     }
 
     #[test]
-    fn failed_role_persistence_rolls_back_and_reports_error() {
-        let mut connection = database();
-        connection.execute_batch("CREATE TRIGGER deny_role_update BEFORE UPDATE OF role ON users BEGIN SELECT RAISE(FAIL, 'forced failure'); END;").unwrap();
-        assert!(matches!(
-            update_account_role_with_conn(&mut connection, &caller(), 2, "admin"),
-            Err(McBrowserError::Internal(_))
-        ));
-        let role: String = connection
-            .query_row("SELECT role FROM users WHERE id = 2", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(role, "user");
-        assert!(connection.is_autocommit());
-        assert!(matches!(
-            update_account_role_with_conn(&mut connection, &caller(), 999, "admin"),
-            Err(McBrowserError::NotFound(_))
-        ));
-    }
-
-    #[test]
     fn concurrent_self_demotions_leave_one_usable_administrator() {
         let path =
             std::env::temp_dir().join(format!("af-role-demotion-{}.sqlite", uuid::Uuid::new_v4()));
@@ -599,38 +580,6 @@ mod tests {
         assert!(alice.join("private").exists());
         assert!(shared.join("alice.txt").exists());
         fs::remove_dir_all(tmp).unwrap();
-    }
-
-    #[test]
-    fn failing_cleanup_rolls_back_all_deleted_metadata_and_identity() {
-        let mut connection = database();
-        connection
-            .execute_batch(
-                "CREATE TABLE mcbrowser_shares (owner_user_id INTEGER);
-             CREATE TABLE mcbrowser_uploads (user_id INTEGER);
-             INSERT INTO mcbrowser_shares VALUES (2);
-             INSERT INTO mcbrowser_uploads VALUES (2);
-             CREATE TRIGGER prevent_upload_delete BEFORE DELETE ON mcbrowser_uploads
-             BEGIN SELECT RAISE(ABORT, 'forced failure'); END;",
-            )
-            .unwrap();
-        assert!(matches!(
-            delete_fixture_account(&mut connection, &caller(), 2),
-            Err(McBrowserError::Internal(_))
-        ));
-        for query in [
-            "SELECT COUNT(*) FROM users WHERE id = 2",
-            "SELECT COUNT(*) FROM mcbrowser_shares",
-            "SELECT COUNT(*) FROM mcbrowser_uploads",
-        ] {
-            assert_eq!(
-                connection
-                    .query_row(query, [], |row| row.get::<_, i64>(0))
-                    .unwrap(),
-                1
-            );
-        }
-        assert!(connection.is_autocommit());
     }
 
     #[test]

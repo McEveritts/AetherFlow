@@ -1662,26 +1662,6 @@ impl PeerStorageManager {
     }
 
     #[cfg(test)]
-    fn with_command_timeout(mut self, timeout: Duration) -> Self {
-        self.command_timeout = timeout;
-        self.mount_command_timeout = timeout;
-        self
-    }
-
-    #[cfg(test)]
-    fn with_apt_timeout(mut self, timeout: Duration) -> Self {
-        self.apt_timeout = timeout;
-        self
-    }
-
-    #[cfg(test)]
-    fn with_lock_timeout(mut self, timeout: Duration) -> Self {
-        self.lock_timeout = timeout;
-        self.package_lock_timeout = timeout;
-        self
-    }
-
-    #[cfg(test)]
     fn with_expected_uid(mut self, uid: Option<u32>) -> Self {
         self.expected_uid = uid;
         self

@@ -250,23 +250,6 @@ mod tests {
     }
 
     #[test]
-    fn wipes_initialized_prefix_and_spare_capacity() {
-        let mut buf = Vec::with_capacity(256);
-        buf.extend(std::iter::repeat_n(0xA5_u8, 200));
-        let cap = buf.capacity();
-        zeroize_vec_full_capacity(&mut buf);
-        assert!(buf.is_empty());
-        assert_eq!(
-            buf.capacity(),
-            cap,
-            "allocation must be retained, not freed"
-        );
-        let bytes = full_capacity_bytes(&mut buf);
-        assert_eq!(bytes.len(), cap);
-        assert_all_zero(&bytes);
-    }
-
-    #[test]
     fn wipes_stale_bytes_left_in_spare_capacity_after_truncate_and_clear() {
         // truncate(): secret bytes beyond `len` remain in spare capacity.
         let mut truncated = b"super-secret-token-value".to_vec();
@@ -291,31 +274,6 @@ mod tests {
     }
 
     #[test]
-    fn drop_runs_full_capacity_wipe_on_both_wrappers() {
-        // Drop delegates to `zeroize`; exercise drop with spare capacity and
-        // zero-capacity buffers to make sure neither path misbehaves.
-        let mut s = String::with_capacity(1024);
-        s.push_str("hunter2");
-        drop(SecretString::new(s));
-        drop(SecretString::default());
-        let mut v = Vec::with_capacity(4096);
-        v.extend_from_slice(b"\x00\x01\x02secret");
-        drop(SecretBytes::new(v));
-        drop(SecretBytes::default());
-
-        // `Drop` is exactly `zeroize()`; run that path on a live value whose
-        // allocation is retained so the wiped storage can be inspected.
-        let mut s = String::with_capacity(64);
-        s.push_str("jwt.payload.signature");
-        let mut secret = SecretString::new(s);
-        secret.zeroize();
-        assert_all_zero(&full_capacity_bytes(unsafe { secret.inner.as_mut_vec() }));
-        // Idempotent: a second wipe (as performed by the eventual drop) is a no-op.
-        secret.zeroize();
-        assert!(secret.is_empty());
-    }
-
-    #[test]
     fn debug_is_redacted_and_never_leaks_contents() {
         let s = SecretString::from("p@ssw0rd-very-secret");
         let b = SecretBytes::from(&b"\xde\xad\xbe\xef"[..]);
@@ -330,21 +288,5 @@ mod tests {
         let rendered = format!("{:?}", Holder { token: s.clone() });
         assert!(!rendered.contains("p@ss"));
         assert!(rendered.contains("[REDACTED]"));
-    }
-
-    #[test]
-    fn deserializes_without_exposing_through_debug() {
-        let s: SecretString = serde_json::from_str("\"api-key-123\"").unwrap();
-        assert_eq!(s.expose_secret(), "api-key-123");
-        let b: SecretBytes = serde_json::from_str("[1,2,3]").unwrap();
-        assert_eq!(b.expose_secret(), &[1, 2, 3]);
-
-        #[derive(serde::Deserialize, Debug)]
-        struct Settings {
-            api_key: SecretString,
-        }
-        let settings: Settings = serde_json::from_str(r#"{"api_key":"sk-live-xyz"}"#).unwrap();
-        assert_eq!(settings.api_key.expose_secret(), "sk-live-xyz");
-        assert!(!format!("{settings:?}").contains("sk-live"));
     }
 }

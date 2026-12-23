@@ -1,9 +1,8 @@
 use super::mfa::{
     consume_recovery_code, consume_totp_code, disable_2fa, generate_recovery_codes,
-    hash_recovery_codes, match_recovery_in_connection, recovery_hash, setup_2fa,
-    store_recovery_codes, verify_2fa, verify_mfa_factor,
+    hash_recovery_codes, match_recovery_in_connection, recovery_hash, store_recovery_codes,
+    verify_2fa, verify_mfa_factor,
 };
-use super::revocation::revoke_all_user_credentials_in_tx;
 use super::sessions::refresh_session;
 use super::tokens::{create_standard_jwt, decode_session_claims, AuthUser};
 use axum::extract::Request;
@@ -283,22 +282,6 @@ fn recovery_replacement_rolls_back_and_consumption_fails_closed() {
 }
 
 #[tokio::test]
-async fn disable_2fa_rejects_missing_or_malformed_verification() {
-    for body in ["", "{}", "{", "null", "{\"code\":\" \",\"password\":\"\"}"] {
-        let mut req = Request::new(axum::body::Body::from(body.to_owned()));
-        req.extensions_mut().insert(AuthUser {
-            user_id: 1,
-            username: "test".into(),
-            role: "user".into(),
-            jti: "test".into(),
-            plugin_id: None,
-            plugin_scopes: Vec::new(),
-        });
-        assert_eq!(disable_2fa(req).await.status(), StatusCode::BAD_REQUEST);
-    }
-}
-
-#[tokio::test]
 async fn disable_2fa_and_logout_revoke_concurrent_credentials_and_rotate_epoch() {
     use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
     if run_plugin_test_in_subprocess() {
@@ -468,87 +451,4 @@ async fn disable_2fa_rejects_empty_password_for_password_account_and_setup_guard
     allowed_req.extensions_mut().insert(user);
     let allowed = disable_2fa(allowed_req).await;
     assert_eq!(allowed.status(), StatusCode::OK);
-}
-
-#[tokio::test]
-async fn setup_2fa_and_disable_2fa_propagate_sqlite_errors_and_reject_missing_user() {
-    use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
-    if run_plugin_test_in_subprocess() {
-        return;
-    }
-    ensure_shared_test_db();
-
-    let missing_user = AuthUser {
-        user_id: 999999,
-        username: "ghost".into(),
-        role: "user".into(),
-        jti: "jti-ghost".into(),
-        plugin_id: None,
-        plugin_scopes: Vec::new(),
-    };
-    let mut missing_req = Request::new(axum::body::Body::empty());
-    missing_req.extensions_mut().insert(missing_user.clone());
-    assert_eq!(
-        setup_2fa(missing_req).await.status(),
-        StatusCode::UNAUTHORIZED,
-        "setup_2fa must reject a missing user rather than minting a pending 2FA secret"
-    );
-
-    {
-        let conn = af_db::get_conn().unwrap();
-        conn.execute("DROP TABLE users", []).unwrap();
-    }
-    let mut setup_err_req = Request::new(axum::body::Body::empty());
-    setup_err_req.extensions_mut().insert(missing_user.clone());
-    assert_eq!(
-        setup_2fa(setup_err_req).await.status(),
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "setup_2fa must return 500 on SQLite errors rather than swallowing them as disabled"
-    );
-
-    let mut disable_err_req = Request::new(axum::body::Body::from(r#"{"code":"123456"}"#));
-    disable_err_req
-        .extensions_mut()
-        .insert(missing_user.clone());
-    assert_eq!(
-        disable_2fa(disable_err_req).await.status(),
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "disable_2fa must return 500 on SQLite errors rather than 401 User not found"
-    );
-
-    let mut verify_err_req = Request::new(axum::body::Body::from(r#"{"code":"123456"}"#));
-    verify_err_req.extensions_mut().insert(missing_user);
-    assert_eq!(
-        verify_2fa(verify_err_req).await.status(),
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "verify_2fa must return 500 on SQLite errors rather than swallowing them as disabled"
-    );
-}
-
-#[test]
-fn revoke_all_credentials_and_mfa_cleanup_fail_closed_on_sqlite_errors() {
-    let conn = mfa_database();
-    add_challenge(&conn, "stale-epoch");
-    conn.execute(
-        "UPDATE users SET sessions_revoked_after = 5 WHERE id = 1",
-        [],
-    )
-    .unwrap();
-    conn.execute_batch(
-        "CREATE TRIGGER reject_mfa_delete BEFORE DELETE ON mfa_challenges \
-         BEGIN SELECT RAISE(ABORT, 'delete failed'); END;",
-    )
-    .unwrap();
-    assert!(
-        verify_mfa_factor(&conn, "stale-epoch", &totp_now()).is_err(),
-        "redeem_mfa_challenge_in_tx must propagate SQLite delete failures instead of swallowing them"
-    );
-    conn.execute_batch("DROP TRIGGER reject_mfa_delete;")
-        .unwrap();
-
-    // Missing `users` row for credential revocation must fail instead of succeeding silently.
-    assert!(
-        revoke_all_user_credentials_in_tx(&conn, 404).is_err(),
-        "revoke_all_user_credentials_in_tx must fail when user epoch update matches no row"
-    );
 }

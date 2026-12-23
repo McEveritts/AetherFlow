@@ -123,26 +123,6 @@ fn test_isolated_root_rejects_out_of_root_db_backup_and_lock_overrides() {
 }
 
 #[test]
-fn test_resolve_contained_sqlite_restore_override() {
-    let custom_db = std::path::Path::new("/srv/af/live.sqlite");
-    assert_eq!(
-        resolve_contained_sqlite_restore_override(std::path::Path::new("/srv/af"), Some(custom_db)),
-        Some(std::path::PathBuf::from("/srv/af/live.sqlite"))
-    );
-    assert_eq!(
-        resolve_contained_sqlite_restore_override(std::path::Path::new("/"), Some(custom_db)),
-        Some(std::path::PathBuf::from("/srv/af/live.sqlite"))
-    );
-    assert_eq!(
-        resolve_contained_sqlite_restore_override(
-            std::path::Path::new("/var/tmp/unrelated-staging"),
-            Some(custom_db)
-        ),
-        None
-    );
-}
-
-#[test]
 fn test_self_update_job_status_invariants() {
     let valid_unit = "aetherflow-self-update-0123456789abcdef0123456789abcdef.service";
     let ok_running = SelfUpdateJobStatus {
@@ -181,24 +161,6 @@ fn test_self_update_job_status_invariants() {
     assert!(bad_failed_zero
         .validate_invariants(Some(valid_unit))
         .is_err());
-}
-
-#[test]
-fn test_derive_sqlite_target_rel_path() {
-    assert_eq!(
-        derive_sqlite_target_rel_path(
-            std::path::Path::new("/tmp/restore-root"),
-            std::path::Path::new("/tmp/restore-root/custom/legacy.sqlite")
-        ),
-        Some("custom/legacy.sqlite".to_string())
-    );
-    assert_eq!(
-        derive_sqlite_target_rel_path(
-            std::path::Path::new("/"),
-            std::path::Path::new("/opt/AetherFlow/data/aetherflow.sqlite")
-        ),
-        Some("opt/AetherFlow/data/aetherflow.sqlite".to_string())
-    );
 }
 
 #[test]

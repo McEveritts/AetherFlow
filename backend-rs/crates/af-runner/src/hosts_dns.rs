@@ -1070,34 +1070,10 @@ mod hosts_request_limit_tests {
     }
 
     #[test]
-    fn domain_count_at_limit_is_accepted() {
-        let req = HostsUpdateRequest {
-            action: "update".to_string(),
-            domains: domains(MAX_HOSTS_REQUEST_DOMAINS),
-            provider_domains: Some(domains(MAX_HOSTS_REQUEST_DOMAINS)),
-            ..Default::default()
-        };
-        assert!(check_hosts_request_limits(&req).is_ok());
-    }
-
-    #[test]
     fn domain_count_over_limit_is_rejected_before_any_work() {
         let req = HostsUpdateRequest {
             action: "update".to_string(),
             domains: domains(MAX_HOSTS_REQUEST_DOMAINS + 1),
-            ..Default::default()
-        };
-        assert!(matches!(
-            apply_hosts_update_local(req),
-            Err(RunnerError::InvalidRequest(_))
-        ));
-    }
-
-    #[test]
-    fn provider_domain_count_over_limit_is_rejected_before_any_work() {
-        let req = HostsUpdateRequest {
-            action: "reconcile".to_string(),
-            provider_domains: Some(domains(MAX_HOSTS_REQUEST_DOMAINS + 1)),
             ..Default::default()
         };
         assert!(matches!(

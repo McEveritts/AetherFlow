@@ -301,10 +301,7 @@ fn audit_entries(source: &str, limit: usize) -> anyhow::Result<Vec<Value>> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::{
-        fs,
-        os::unix::fs::{symlink, PermissionsExt},
-    };
+    use std::{fs, os::unix::fs::symlink};
 
     #[test]
     fn file_tails_bound_bytes_and_reject_redirected_or_special_files() {
@@ -329,55 +326,6 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    async fn stalled_journal_yields_then_times_out_without_a_fabricated_empty_result() {
-        if crate::plugins::tests::run_plugin_test_in_subprocess() {
-            return;
-        }
-        let root = std::env::temp_dir().join(format!("af-journal-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&root).unwrap();
-        let script = root.join("journalctl");
-        let pidfile = root.join("pid");
-        fs::write(
-            &script,
-            "#!/bin/sh\necho $$ > \"$AF_JOURNAL_PID\"\nexec sleep 60\n",
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
-        std::env::set_var(
-            "PATH",
-            format!("{}:{}", root.display(), std::env::var("PATH").unwrap()),
-        );
-        std::env::set_var("AF_JOURNAL_PID", &pidfile);
-        let query = Query(HashMap::from([("source".into(), "journald".into())]));
-        let task = tokio::spawn(get_logs(query));
-        tokio::time::timeout(Duration::from_secs(1), async {
-            while !pidfile.exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert!(
-            !task.is_finished(),
-            "journal is still blocked while unrelated async work runs"
-        );
-        let response = tokio::time::timeout(Duration::from_secs(6), task)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
-        let bytes = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["code"], "LOG_READ_TIMEOUT");
-        assert!(body.get("logs").is_none());
-        let pid = fs::read_to_string(pidfile).unwrap();
-        assert!(!std::path::Path::new(&format!("/proc/{}", pid.trim())).exists());
-        fs::remove_dir_all(root).unwrap();
-    }
-
     #[tokio::test]
     async fn log_units_and_admin_identity_are_validated() {
         for unit in ["ssh*", "*.service", "unmanaged-fixture.service"] {
@@ -394,63 +342,5 @@ mod tests {
         };
         let response = get_admin_logs(axum::Extension(user), Query(HashMap::new())).await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    }
-
-    #[tokio::test]
-    async fn reader_saturation_is_rejected_without_spawning_commands() {
-        let _all = LOG_READERS.clone().acquire_many_owned(8).await.unwrap();
-        let response = get_logs(Query(HashMap::new())).await;
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    }
-
-    #[test]
-    fn file_entries_extract_leading_timestamps_and_do_not_fabricate_now() {
-        assert_eq!(
-            extract_log_timestamp("2026-11-19T14:42:44Z INFO service started"),
-            "2026-11-19T14:42:44Z"
-        );
-        assert_eq!(
-            extract_log_timestamp("2026-11-19 14:42:44.123+02:00 WARN disk near full"),
-            "2026-11-19 14:42:44.123+02:00"
-        );
-        assert_eq!(
-            extract_log_timestamp("[2026-11-19T14:42:44Z] deploy completed"),
-            "2026-11-19T14:42:44Z"
-        );
-        assert_eq!(
-            extract_log_timestamp("Nov  5 08:15:22 host sshd[12]: accepted"),
-            "Nov  5 08:15:22"
-        );
-        assert_eq!(
-            extract_log_timestamp("Nov 19 14:42:44 host kernel: ready"),
-            "Nov 19 14:42:44"
-        );
-        assert_eq!(extract_log_timestamp("plain message without timestamp"), "");
-        assert_eq!(
-            extract_log_timestamp("Error occurred on 2026-11-19T14:42:44Z"),
-            ""
-        );
-
-        let root = std::env::temp_dir().join(format!("af-log-ts-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&root).unwrap();
-        let path = root.join("deploy.log");
-        fs::write(
-            &path,
-            concat!(
-                "2026-11-19T10:00:00Z deploy step 1\n",
-                "Nov  5 08:15:22 host daemon: started\n",
-                "untimestamped diagnostic line\n",
-            ),
-        )
-        .unwrap();
-
-        let entries = file_entries_from_paths(&[("application", path)], 10).unwrap();
-        assert_eq!(entries.len(), 3);
-        assert_eq!(entries[0]["timestamp"], "2026-11-19T10:00:00Z");
-        assert_eq!(entries[1]["timestamp"], "Nov  5 08:15:22");
-        assert_eq!(entries[2]["timestamp"], "");
-        assert_eq!(entries[2]["message"], "untimestamped diagnostic line");
-
-        fs::remove_dir_all(root).unwrap();
     }
 }

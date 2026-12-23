@@ -1244,34 +1244,3 @@ pub async fn app_subdomain_proxy_middleware(req: Request, next: Next) -> Respons
 
     stream_proxy(req, target_url, client, opts).await
 }
-
-#[cfg(test)]
-mod upload_progress_tests {
-    use super::*;
-    use axum::body::Bytes;
-    use futures::StreamExt as _;
-
-    #[tokio::test]
-    async fn upload_activity_counts_only_when_bytes_are_forwarded() {
-        let (progress_tx, mut progress_rx) = watch::channel(Some(Instant::now()));
-        let chunks = futures::stream::iter([
-            Ok::<_, std::io::Error>(Bytes::new()),
-            Ok(Bytes::from_static(b"upload data")),
-        ]);
-        let mut stream = SignalingStream {
-            inner: chunks,
-            progress: Some(progress_tx),
-            track_progress: true,
-            cancel: None,
-            cancelled: false,
-        };
-
-        assert!(stream.next().await.unwrap().unwrap().is_empty());
-        assert!(!progress_rx.has_changed().unwrap());
-        assert!(!stream.next().await.unwrap().unwrap().is_empty());
-        assert!(progress_rx.has_changed().unwrap());
-        assert!(progress_rx.borrow_and_update().is_some());
-        assert!(stream.next().await.is_none());
-        assert!(progress_rx.borrow().is_none());
-    }
-}

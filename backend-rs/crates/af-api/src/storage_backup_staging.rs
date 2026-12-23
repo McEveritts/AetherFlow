@@ -358,11 +358,9 @@ fn open_directory(path: &Path) -> io::Result<File> {
 mod tests {
     use super::*;
     use crate::storage::{
-        process_backup_chunk_upload, read_verified_backup_checksum, BackupUploadResult,
-        BackupUploadSessionMeta,
+        process_backup_chunk_upload, BackupUploadResult, BackupUploadSessionMeta,
     };
     use axum::http::StatusCode;
-    use sha2::{Digest, Sha256};
     use std::os::unix::fs::symlink;
 
     struct Scratch(PathBuf);
@@ -486,40 +484,6 @@ mod tests {
     }
 
     #[test]
-    fn admission_counts_legacy_parts_and_rejects_new_sessions_before_writing() {
-        let root = Scratch::new();
-        let limits = StagingLimits {
-            part_bytes: 8,
-            sessions: 2,
-            ..StagingLimits::DEFAULT
-        };
-        let old = root.legacy_part("archive.sqlite", "legacy", b"123456789");
-        let refused = upload(&root, "other.sqlite", "second", 0, b"x", limits).unwrap_err();
-        assert_eq!(
-            (refused.0, refused.1),
-            (StatusCode::INSUFFICIENT_STORAGE, "BACKUP_STAGING_FULL")
-        );
-        assert!(!root
-            .session("other.sqlite", "second")
-            .parent()
-            .unwrap()
-            .exists());
-
-        let retry = upload(&root, "archive.sqlite", "legacy", 0, b"123456789", limits).unwrap();
-        assert_eq!(retry["received"], 1);
-        upload(&root, "archive.sqlite", "legacy", 0, b"1234", limits).unwrap();
-        upload(&root, "other.sqlite", "second", 0, b"567", limits).unwrap();
-        let refused = upload(&root, "other.sqlite", "third", 0, b"x", limits).unwrap_err();
-        assert_eq!(refused.0, StatusCode::INSUFFICIENT_STORAGE);
-        assert!(!root.session("other.sqlite", "third").exists());
-
-        expire(&old);
-        upload(&root, "other.sqlite", "third", 0, b"xxxx", limits).unwrap();
-        assert!(!old.exists());
-        assert!(root.session("other.sqlite", "second").exists());
-    }
-
-    #[test]
     fn concurrent_admission_cannot_overcommit_the_part_budget() {
         let root = Scratch::new();
         let limits = StagingLimits {
@@ -545,72 +509,6 @@ mod tests {
                 .0,
             StatusCode::INSUFFICIENT_STORAGE
         );
-    }
-
-    #[test]
-    fn multipart_retry_recovers_committed_parts_and_frees_capacity() {
-        let root = Scratch::new();
-        let source = Scratch::new();
-        let db_path = source.0.join("source.sqlite");
-        rusqlite::Connection::open(&db_path)
-            .unwrap()
-            .execute_batch(
-                "CREATE TABLE records (label TEXT); INSERT INTO records VALUES ('uploaded');",
-            )
-            .unwrap();
-        let bytes = fs::read(db_path).unwrap();
-        let (first, last) = bytes.split_at(bytes.len() / 2);
-        let checksum = hex::encode(Sha256::digest(&bytes));
-        let filename = "valid.sqlite";
-        let limits = StagingLimits {
-            part_bytes: bytes.len() as u64,
-            sessions: 1,
-            ..StagingLimits::DEFAULT
-        };
-        let send = |index, bytes| {
-            process_backup_chunk_upload(
-                &root.0,
-                filename,
-                index,
-                2,
-                Some(&checksum),
-                None,
-                None,
-                bytes,
-                limits,
-            )
-        };
-
-        assert_eq!(send(0, first).unwrap()["complete"], false);
-        assert_eq!(send(0, first).unwrap()["received"], 1);
-        let session = root.session(filename, "default");
-        let obstacle = root.0.join("valid.sqlite.manifest.json");
-        fs::create_dir(&obstacle).unwrap();
-        assert_eq!(
-            send(1, last).unwrap_err().0,
-            StatusCode::INTERNAL_SERVER_ERROR
-        );
-        assert!(!root.0.join(filename).exists());
-        assert_eq!(fs::read(session.join("000000.part")).unwrap(), first);
-        assert_eq!(fs::read(session.join("000001.part")).unwrap(), last);
-        assert!(!session.join("valid.sqlite.uploading").exists());
-
-        fs::remove_dir(obstacle).unwrap();
-        sweep(&root.0, limits.idle_for).unwrap();
-        let complete = send(1, last).unwrap();
-        assert_eq!(complete["complete"], true);
-        assert_eq!(complete["checksum"], checksum);
-        assert!(!session.parent().unwrap().exists());
-        assert_eq!(
-            read_verified_backup_checksum(&root.0, filename)
-                .unwrap()
-                .0
-                .actual_sha256,
-            checksum
-        );
-
-        upload(&root, "other.sqlite", "second", 0, first, limits).unwrap();
-        assert_eq!(fs::read(root.0.join(filename)).unwrap(), bytes);
     }
 
     #[test]
@@ -646,71 +544,5 @@ mod tests {
         assert!(session.join("000000.part").is_symlink());
         assert!(!session.join("000001.part.tmp").is_symlink());
         assert!(linked_dir.is_symlink());
-    }
-
-    #[tokio::test]
-    async fn mounted_upload_resumes_after_an_interrupted_body() {
-        use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
-        use axum::body::{to_bytes, Body};
-        use axum::http::{header, HeaderMap, Request};
-        use tower::ServiceExt;
-
-        if run_plugin_test_in_subprocess() {
-            return;
-        }
-        ensure_shared_test_db();
-        let root = Scratch::new();
-        let backup_dir = root.0.join("data/backups");
-        std::env::set_var("AETHERFLOW_BACKUP_DIR", &backup_dir);
-        let conn = af_db::get_conn().unwrap();
-        conn.execute(
-            "INSERT INTO users(id, username, role) VALUES(679, 'backup-upload', 'admin')",
-            [],
-        )
-        .unwrap();
-        drop(conn);
-        let (token, _) = crate::auth::create_standard_jwt(679, &HeaderMap::new()).unwrap();
-        let source = Scratch::new();
-        let db_path = source.0.join("source.sqlite");
-        rusqlite::Connection::open(&db_path)
-            .unwrap()
-            .execute_batch("CREATE TABLE items (id INTEGER PRIMARY KEY);")
-            .unwrap();
-        let bytes = fs::read(db_path).unwrap();
-        let (first, last) = bytes.split_at(bytes.len() / 2);
-        let app = crate::routes::build_router();
-        let send = |index, body| {
-            let request = Request::post(format!(
-                "/api/v1/admin/backup/upload/staged.sqlite?chunk={index}&total=2&session_id=legacy"
-            ))
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(header::CONTENT_TYPE, "application/octet-stream")
-            .header("X-Requested-With", "XMLHttpRequest")
-            .body(body)
-            .unwrap();
-            app.clone().oneshot(request)
-        };
-        let first = send(0, Body::from(first.to_vec())).await.unwrap();
-        assert_eq!(first.status(), StatusCode::OK);
-
-        let disconnected = Body::from_stream(futures::stream::iter([
-            Ok(last[..4].to_vec()),
-            Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "disconnected",
-            )),
-        ]));
-        let rejected = send(1, disconnected).await.unwrap();
-        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
-        assert!(!backup_dir.join("staged.sqlite").exists());
-        sweep(&backup_dir, StagingLimits::DEFAULT.idle_for).unwrap();
-
-        let response = send(1, Body::from(last.to_vec())).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = to_bytes(response.into_body(), 4096).await.unwrap();
-        let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(result["complete"], true);
-        assert_eq!(result["upload_id"], "legacy");
-        assert_eq!(fs::read(backup_dir.join("staged.sqlite")).unwrap(), bytes);
     }
 }

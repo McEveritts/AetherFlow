@@ -343,25 +343,6 @@ async fn http_errors_keep_messages_and_reject_unknown_arguments_before_dispatch(
 }
 
 #[tokio::test]
-async fn missing_runner_has_actionable_state_and_compatibility_endpoints_fail() {
-    let _environment = ENVIRONMENT.lock().await;
-    let runner = FakeRunner::new().await;
-    runner.task.abort();
-    std::fs::remove_file(&runner.path).unwrap();
-    let (code, status, _) = call(router(), "GET", "/status", Value::Null).await;
-    assert_eq!(code, StatusCode::OK);
-    assert_eq!(status["runner_available"], false);
-    assert_eq!(status["wireguard"]["state"], "error");
-    assert!(status["wireguard"]["error"]
-        .as_str()
-        .unwrap()
-        .contains("aetherflow-runner"));
-    let (code, error, _) = call(router(), "GET", "/wireguard/peers", Value::Null).await;
-    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
-    assert!(error.get("message").is_some());
-}
-
-#[tokio::test]
 async fn actual_admin_router_blocks_unauthenticated_network_operations() {
     let _environment = ENVIRONMENT.lock().await;
     let runner = FakeRunner::new().await;

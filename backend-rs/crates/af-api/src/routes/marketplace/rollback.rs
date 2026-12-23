@@ -74,50 +74,6 @@ pub(in crate::routes) fn is_incomplete_rollback_error(err_msg: &str) -> bool {
     af_runner::package_lifecycle::is_incomplete_rollback_error(err_msg)
 }
 
-#[cfg(test)]
-pub(in crate::routes) async fn restore_pre_stopped_units_after_installer_failure_with<
-    ControlFn,
-    ControlFut,
->(
-    clean_id: &str,
-    stopped_units: &[String],
-    installer_error: &str,
-    mut control_unit: ControlFn,
-) -> (af_services::PackageJobFailure, String)
-where
-    ControlFn: FnMut(String, &'static str) -> ControlFut,
-    ControlFut: std::future::Future<Output = anyhow::Result<()>>,
-{
-    let mut restore_errors: Vec<String> = Vec::new();
-    if af_services::should_pre_stop_on_update(clean_id) && !stopped_units.is_empty() {
-        if is_incomplete_rollback_error(installer_error) {
-            restore_errors.push(
-                "Refusing to restart pre-stopped service after incomplete rollback".to_string(),
-            );
-        } else {
-            for unit in af_runner::af_release::lifecycle::ordered_units_for_start(stopped_units) {
-                if let Err(restore_err) = control_unit(unit.clone(), "start").await {
-                    restore_errors.push(format!(
-                        "Failed to restore stopped unit {}: {}",
-                        unit, restore_err
-                    ));
-                }
-            }
-        }
-    }
-    if restore_errors.is_empty() {
-        (
-            af_services::PackageJobFailure::Installer,
-            installer_error.to_string(),
-        )
-    } else {
-        (
-            af_services::PackageJobFailure::ServiceRestore,
-            format!("{}; {}", installer_error, restore_errors.join("; ")),
-        )
-    }
-}
-
 pub(crate) struct RunnerLifecycleSnapshotHandle {
     package_id: String,
     job_id: String,
@@ -597,43 +553,6 @@ pub(crate) async fn quiesce_and_restore_candidate_receipts_and_runtime_ext(
         refuse_restart,
         runtime_snapshot,
         runner_snapshot,
-    )
-    .await
-}
-
-#[cfg(test)]
-pub(crate) async fn quiesce_and_restore_candidate_receipts_and_runtime(
-    clean_id: &str,
-    stopped_units: &[String],
-    receipt_snapshots: &[(PathBuf, Option<ReceiptSnapshotEntry>)],
-    refuse_restart: bool,
-    runtime_snapshot: Option<&mut af_runner::package_lifecycle::PackageRuntimeSnapshot>,
-) -> (Option<String>, Vec<String>) {
-    quiesce_and_restore_candidate_receipts_and_runtime_ext(
-        clean_id,
-        stopped_units,
-        receipt_snapshots,
-        &[],
-        refuse_restart,
-        runtime_snapshot,
-        None,
-    )
-    .await
-}
-
-#[cfg(test)]
-pub(crate) async fn quiesce_and_restore_candidate_receipts(
-    clean_id: &str,
-    stopped_units: &[String],
-    receipt_snapshots: &[(PathBuf, Option<ReceiptSnapshotEntry>)],
-    refuse_restart: bool,
-) -> (Option<String>, Vec<String>) {
-    quiesce_and_restore_candidate_receipts_and_runtime(
-        clean_id,
-        stopped_units,
-        receipt_snapshots,
-        refuse_restart,
-        None,
     )
     .await
 }

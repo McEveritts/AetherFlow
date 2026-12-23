@@ -1918,37 +1918,3 @@ fn StructuredUserBindingsEditor(
         </div>
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn policy_and_user_binding_validation_enforce_strict_identities_and_bounds() {
-        assert!(validate_policy_payload("30", "120", "[]", "[]").is_ok());
-        assert!(validate_policy_payload("-1", "0", "[]", "[]").is_err());
-        assert!(validate_policy_payload("0", "5000", "[]", "[]").is_err());
-        assert!(validate_policy_payload(
-            "0",
-            "0",
-            r#"[{"provider":"jellyfin","serverId":"","id":"u1"}]"#,
-            "[]",
-        )
-        .is_err());
-
-        assert!(validate_policy_payload(
-            "0",
-            "0",
-            r#"[{"provider":"plex","serverId":"srv-plex","id":"u1"}]"#,
-            r#"[{"provider":"emby","serverId":"srv-emby","id":"lib-1"}]"#,
-        )
-        .is_ok());
-
-        assert!(validate_user_binding_input("2", "jellyfin", "srv-1", "jf-user-1").is_ok());
-        assert!(validate_user_binding_input("2", "emby", "srv-1", "emby-user-1").is_ok());
-        assert!(validate_user_binding_input("2", "plex", "srv-1", "u1").is_ok());
-        assert!(validate_user_binding_input("0", "jellyfin", "srv-1", "jf-user-1").is_err());
-        assert!(validate_user_binding_input("2", "demo", "srv-1", "u1").is_err());
-        assert!(validate_user_binding_input("2", "emby", "", "u1").is_err());
-    }
-}

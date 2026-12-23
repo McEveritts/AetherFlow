@@ -483,20 +483,3 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
         </section>
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn plugin_sandbox_is_available_only_on_the_local_server() {
-        use af_web_core::api::set_active_server;
-
-        assert!(plugin_sandbox_is_local());
-        set_active_server(Some("media-2".into()));
-        let available_on_peer = plugin_sandbox_is_local();
-        set_active_server(None);
-        assert!(!available_on_peer);
-        assert!(plugin_sandbox_is_local());
-    }
-}

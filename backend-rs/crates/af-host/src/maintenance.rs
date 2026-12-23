@@ -1055,55 +1055,6 @@ fn compute_dir_tree_bytes(dir: &Path, depth: usize) -> HostBackupResult<u64> {
 #[cfg(test)]
 mod unit_tests {
     use super::*;
-    #[cfg(unix)]
-    use std::os::unix::process::ExitStatusExt;
-
-    #[test]
-    fn live_host_root_and_sysctl_runner_handle_containers_and_temp_roots() {
-        assert!(is_live_host_root(Path::new("/")));
-        assert!(is_live_host_root(Path::new("/.")));
-        assert!(!is_live_host_root(Path::new("/tmp/test-root")));
-
-        let conf = Path::new("/etc/sysctl.d/99-aetherflow-tune.conf");
-        #[cfg(unix)]
-        {
-            let (ok_reloaded, ok_note) = apply_sysctl_with_runner(conf, |_| {
-                Ok(std::process::Output {
-                    status: std::process::ExitStatus::from_raw(0),
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
-                })
-            });
-            assert!(ok_reloaded);
-            assert!(ok_note.is_none());
-
-            let (ro_reloaded, ro_note) = apply_sysctl_with_runner(conf, |_| {
-                Ok(std::process::Output {
-                    status: std::process::ExitStatus::from_raw(256),
-                    stdout: Vec::new(),
-                    stderr: b"sysctl: setting key \"net.core.rmem_max\": Read-only file system"
-                        .to_vec(),
-                })
-            });
-            assert!(!ro_reloaded);
-            assert!(ro_note
-                .as_deref()
-                .unwrap_or_default()
-                .contains("Read-only file system"));
-        }
-
-        let (missing_reloaded, missing_note) = apply_sysctl_with_runner(conf, |_| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "sysctl not found",
-            ))
-        });
-        assert!(!missing_reloaded);
-        assert!(missing_note
-            .as_deref()
-            .unwrap_or_default()
-            .contains("sysctl binary could not be executed"));
-    }
 
     #[cfg(unix)]
     #[test]

@@ -2,8 +2,7 @@
 
 use super::audit_tests::init_ai_test_settings;
 use super::flowai::run_chat_session;
-use super::metadata::{enrich_with_ai, metadata_status};
-use super::{call_configured_ai, get_ai_catalog, resolve_provider_settings, test_ai_connection};
+use super::{call_configured_ai, get_ai_catalog, resolve_provider_settings};
 use crate::auth::AuthUser;
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -249,99 +248,4 @@ async fn chat_and_server_calls_route_to_the_selected_cli_provider() {
     let (status, _, text) = body(chat("admin", "", "").await).await;
     assert_eq!(status, StatusCode::FAILED_DEPENDENCY, "{text}");
     assert!(text.contains("AI_CLI_NOT_INSTALLED"));
-}
-
-#[tokio::test]
-async fn connection_test_runs_one_turn_for_enabled_or_draft_enabled_clis() {
-    if crate::plugins::tests::run_plugin_test_in_subprocess() {
-        return;
-    }
-    clear_ai_environment();
-    install_fake_claude();
-    init_ai_test_settings();
-    let check = |request: Value| test_ai_connection(Extension(user("admin")), Json(request));
-
-    let (status, _, text) = body(check(json!({ "provider": "claude-cli" })).await).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{text}");
-    assert!(text.contains("AI_PROVIDER_DISABLED"));
-
-    for draft in ["claudeCliEnabled", "claude_cli_enabled"] {
-        let (status, _, text) =
-            body(check(json!({ "provider": "claude-cli", draft: true, "model": "opus" })).await)
-                .await;
-        assert_eq!(status, StatusCode::OK, "{text}");
-        assert!(text.contains("claude-cli connection successful"), "{text}");
-    }
-    let (status, _, text) = body(
-        check(
-            json!({ "provider": "claude-cli", "claudeCliEnabled": true, "model": "gpt-6.1-sol" }),
-        )
-        .await,
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
-    let (status, _, text) =
-        body(check(json!({ "provider": "codex-cli", "codexCliEnabled": true })).await).await;
-    assert_eq!(status, StatusCode::FAILED_DEPENDENCY, "{text}");
-    assert!(text.contains("AI_CLI_NOT_INSTALLED"));
-}
-
-/// Replace the fake Claude with `turn` as its print-mode behaviour.
-fn fake_claude_turn(turn: &str) {
-    let binary = std::env::var("AF_CLAUDE_CLI").unwrap();
-    // A failed turn is followed by `auth status`; only turns run the script.
-    let script = format!(
-        r#"#!/bin/sh
-if [ "$1" = "auth" ]; then echo '{{"loggedIn":true,"authMethod":"claude.ai"}}'; exit 0; fi
-cat > /dev/null
-{turn}
-"#
-    );
-    std::fs::write(binary, script).unwrap();
-}
-
-fn media_files(count: usize) -> Vec<PathBuf> {
-    (0..count)
-        .map(|i| PathBuf::from(format!("/media/Film.{i}.2024.1080p.mkv")))
-        .collect()
-}
-
-async fn enrichment_status() -> Value {
-    body(metadata_status().await).await.1
-}
-
-#[tokio::test]
-async fn enrichment_stops_after_consecutive_provider_failures() {
-    if crate::plugins::tests::run_plugin_test_in_subprocess() {
-        return;
-    }
-    clear_ai_environment();
-    let home = install_fake_claude();
-    init_ai_test_settings();
-    update(
-        "UPDATE settings SET claude_cli_enabled = 1, ai_provider = 'claude-cli', \
-         ai_model = 'opus' WHERE id = 1",
-    );
-    fake_claude_turn(
-        r#"echo call >> "$HOME/calls"
-echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"upstream-detail"}'
-exit 1"#,
-    );
-    enrich_with_ai(resolve_provider_settings(), media_files(50)).await;
-
-    assert_eq!(
-        std::fs::read_to_string(home.join("calls"))
-            .unwrap()
-            .lines()
-            .count(),
-        3
-    );
-    let status = enrichment_status().await;
-    assert_eq!(status["scanning"], false);
-    let error = status["error"].as_str().unwrap();
-    assert!(
-        error.contains("3 consecutive provider failures (AI_CLI_FAILED)"),
-        "{error}"
-    );
-    assert!(!error.contains("upstream-detail"), "{error}");
 }

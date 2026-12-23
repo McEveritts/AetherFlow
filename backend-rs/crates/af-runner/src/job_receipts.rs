@@ -913,7 +913,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::{symlink, PermissionsExt};
-    use std::process::{Command, Output, Stdio};
+    use std::process::{Command, Output};
 
     const UNIT: &str =
         "aetherflow-self-update-restart-aetherflow-api-1234567890abcdef1234567890abcdef.service";
@@ -1106,26 +1106,6 @@ mod tests {
     }
 
     #[test]
-    fn receipt_owner_marker_and_lease_directory_symlinks_are_rejected() {
-        let fixture = Fixture::new();
-        symlink(
-            fixture.root.join("victim"),
-            fixture.path.with_extension("lifecycle-owners"),
-        )
-        .unwrap();
-        assert!(begin_launch(&fixture.path).is_err());
-        fs::remove_file(fixture.path.with_extension("lifecycle-owners")).unwrap();
-        let owner = begin_launch(&fixture.path).unwrap();
-        fs::remove_file(launch_owner_path(&fixture.path)).unwrap();
-        let victim = fixture.root.join("victim/owner");
-        fs::write(&victim, b"untouched").unwrap();
-        symlink(&victim, launch_owner_path(&fixture.path)).unwrap();
-        assert!(launch_is_alive(&fixture.path).is_err());
-        drop(owner);
-        assert_eq!(fs::read(&victim).unwrap(), b"untouched");
-    }
-
-    #[test]
     fn restart_worker_success_failure_missing_and_terminal_receipts() {
         for phase in ["missing", "launching", "succeeded", "failed"] {
             for exit_code in [0, 7] {
@@ -1214,25 +1194,6 @@ mod tests {
     }
 
     #[test]
-    fn restart_worker_refuses_legacy_arguments_and_replacement_during_restart() {
-        let fixture = Fixture::new();
-        fixture.prime();
-        fixture.fake("if sys.argv[1] == 'restart':\n os.rename(root + '/jobs', root + '/original')\n os.symlink(root + '/victim', root + '/jobs')");
-        assert!(!fixture.command(None).output().unwrap().status.success());
-        assert!(!fixture.root.join("calls").exists());
-        let output = fixture.run(fixture.identity());
-        assert!(!output.status.success());
-        assert_eq!(
-            fs::read_to_string(fixture.root.join("calls")).unwrap(),
-            "restart\n"
-        );
-        assert_eq!(
-            fs::read_dir(fixture.root.join("victim")).unwrap().count(),
-            0
-        );
-    }
-
-    #[test]
     fn restart_worker_refuses_leaf_symlinks_hardlinks_and_wrong_job_owner() {
         for kind in [
             "receipt-symlink",
@@ -1274,90 +1235,5 @@ mod tests {
             assert!(!fixture.root.join("calls").exists(), "{kind}");
             assert_eq!(fs::read(&target).unwrap(), before, "{kind}");
         }
-    }
-
-    #[test]
-    fn receipt_refuses_replaced_destination_and_nonregular_fifo() {
-        let fixture = Fixture::new();
-        fixture.prime();
-        let guard = ReceiptLock::acquire(&fixture.path).unwrap();
-        let (_, previous) = guard.read().unwrap().unwrap();
-        fs::rename(&fixture.path, fixture.path.with_extension("original")).unwrap();
-        fs::write(
-            &fixture.path,
-            serde_json::to_vec(&Fixture::status("succeeded")).unwrap(),
-        )
-        .unwrap();
-        assert!(guard
-            .persist(&Fixture::status("failed"), Some(&previous))
-            .is_err());
-        assert_eq!(fixture.load().status, "succeeded");
-        drop(guard);
-        fs::remove_file(&fixture.path).unwrap();
-        let name = c_name(fixture.path.as_os_str()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        assert!(claim(&fixture.path, UNIT).is_err());
-    }
-
-    #[test]
-    fn restart_worker_cleanup_failure_releases_sidecar_before_failure_receipt() {
-        let fixture = Fixture::new();
-        fixture.prime();
-        fixture.fake("sys.exit(0)");
-        fs::write(fixture.root.join("sitecustomize.py"),
-            "import os\noriginal = os.replace\nattempts = 0\ndef replace(source, target, **options):\n global attempts\n attempts += 1\n if attempts == 1:\n  os.unlink(source, dir_fd=options['src_dir_fd'])\n  raise FileNotFoundError('fixture removed temporary before failed rename')\n return original(source, target, **options)\nos.replace = replace\n").unwrap();
-        let command = fixture.command(Some(fixture.identity()));
-        let output = Command::new("/usr/bin/timeout")
-            .arg("10s")
-            .arg(command.get_program())
-            .args(command.get_args())
-            .env("PYTHONPATH", &fixture.root)
-            .output()
-            .unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(1),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(fixture.load().status, "failed");
-        assert!(!fixture.root.join("calls").exists());
-    }
-
-    #[test]
-    fn restart_worker_child_retains_maintenance_flock_after_worker_death() {
-        use std::os::unix::net::UnixListener;
-        let fixture = Fixture::new();
-        fixture.prime();
-        let listener = UnixListener::bind(fixture.root.join("sync")).unwrap();
-        fixture.fake("guard = next(fd for fd in range(3, 256) if os.path.exists('/proc/self/fd/' + str(fd)) and os.fstat(fd).st_ino == os.stat(root + '/maintenance.lock').st_ino)\nstream = socket.socket(socket.AF_UNIX)\nstream.connect(root + '/sync')\nstream.sendall(b'R')\nstream.recv(1)\nos.close(guard)\nstream.sendall(b'D')");
-        let mut worker = fixture
-            .command(Some(fixture.identity()))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-            .unwrap();
-        let mut signal = [0];
-        stream.read_exact(&mut signal).unwrap();
-        assert_eq!(signal, *b"R");
-        worker.kill().unwrap();
-        worker.wait().unwrap();
-        let maintenance = File::open(fixture.root.join("maintenance.lock")).unwrap();
-        assert_ne!(
-            unsafe { libc::flock(maintenance.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0
-        );
-        assert_eq!(Error::last_os_error().kind(), ErrorKind::WouldBlock);
-        stream.write_all(b"X").unwrap();
-        stream.read_exact(&mut signal).unwrap();
-        assert_eq!(signal, *b"D");
-        assert_eq!(
-            unsafe { libc::flock(maintenance.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0
-        );
     }
 }

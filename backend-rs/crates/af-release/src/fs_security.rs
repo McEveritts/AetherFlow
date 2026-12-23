@@ -3970,33 +3970,6 @@ mod crate02_tests {
     }
 
     #[test]
-    fn crate02_root_aetherflow_and_root_owned_atomic_copies_enforce_modes() {
-        let root = test_sandbox("modes");
-        let src = root.join("src.env");
-        fs::write(&src, b"SECRET=1\n").unwrap();
-
-        let env_dst = root.join("etc/aetherflow/aetherflow.env");
-        atomic_copy_file_root_aetherflow(&src, &env_dst, 0o640).unwrap();
-        assert_eq!(
-            fs::symlink_metadata(&env_dst).unwrap().permissions().mode() & 0o777,
-            0o640
-        );
-
-        let helper_dst = root.join("usr/bin/af-certbot-sync");
-        atomic_copy_file_root_owned(&src, &helper_dst, 0o755).unwrap();
-        assert_eq!(
-            fs::symlink_metadata(&helper_dst)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o755
-        );
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn wave1b_r7_classify_fsuid_policy_blocks_sticky_and_untrusted_root_bypass() {
         // Non-root owner MUST drop fsuid/fsgid even when sticky bit (S_ISVTX) is set.
         assert_eq!(

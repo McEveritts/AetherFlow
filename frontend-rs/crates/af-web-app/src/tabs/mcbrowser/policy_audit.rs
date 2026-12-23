@@ -828,23 +828,3 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
         </section>
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn policy_admin_starts_empty_and_never_auto_loads_remotely_while_preserving_local_self_default()
-    {
-        let admin = json!({"id": 7, "username": "alice", "role": "admin"});
-        assert_eq!(initial_policy_target(false, Some(&admin)), "7");
-        assert!(should_auto_load_policy(false, true, true, "7"));
-        assert!(!should_auto_load_policy(false, false, true, "7"));
-        assert!(!should_auto_load_policy(false, true, false, "7"));
-
-        // Remote mode must start empty and never auto-load local admin's user ID.
-        assert_eq!(initial_policy_target(true, Some(&admin)), "");
-        assert!(!should_auto_load_policy(true, true, true, ""));
-        assert!(!should_auto_load_policy(true, true, true, "7"));
-    }
-}

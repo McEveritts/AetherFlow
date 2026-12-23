@@ -839,6 +839,3 @@ impl MediaFlowQueueSummary {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

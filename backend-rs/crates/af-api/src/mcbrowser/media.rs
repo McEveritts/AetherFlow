@@ -14,8 +14,6 @@ pub use subtitles::{
     SubtitleTrackInfo, SubtitlesDiscoveryResponse, MAX_SUBTITLE_BYTES,
 };
 use subtitles::{subtitle, subtitles_discovery};
-#[cfg(test)]
-use thumbnails::{encode_jpeg_image, encode_png_image};
 #[allow(unused_imports)]
 pub use thumbnails::{
     extract_jpeg_exif_thumbnail, generate_bounded_thumbnail, inspect_image_dimensions,

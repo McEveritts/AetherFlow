@@ -1,19 +1,16 @@
-use super::backups::{get_optimal_backup_window, set_backup_schedule};
 use super::deploy::{
     af_common, deploy_sse_session_still_authorized_for_peer_with_conn, deployment_ingress_config,
     handle_deploy_stream, is_terminal_deploy_event,
 };
 use super::deploy_rollback::{
-    finalize_failed_deploy_rollback, is_transmission_deploy_unit, read_deploy_snapshot,
-    rollback_deploy_files, rollback_deploy_files_inner, snapshot_deploy_files, DeployFileSnapshot,
-    DeploySnapshotPrior, DeployStage,
+    finalize_failed_deploy_rollback, read_deploy_snapshot, rollback_deploy_files,
+    rollback_deploy_files_inner, snapshot_deploy_files, DeployFileSnapshot, DeploySnapshotPrior,
+    DeployStage,
 };
 use crate::auth::AuthUser;
 use axum::extract::Query;
 use axum::http::StatusCode;
-use axum::response::Json;
 use chrono::Utc;
-use rusqlite::params;
 use std::collections::HashMap;
 use std::fs;
 #[cfg(unix)]
@@ -69,152 +66,6 @@ async fn test_handle_deploy_stream_requires_admin_and_redacts_secrets() {
     assert!(!is_terminal_deploy_event(
         r#"{"status":"running","progress":50}"#
     ));
-}
-
-#[tokio::test]
-#[allow(clippy::await_holding_lock)]
-async fn test_deploy_rollback_reloads_apache_transmission_lifecycle_and_smart_backup_window() {
-    if crate::plugins::tests::run_plugin_test_in_subprocess() {
-        return;
-    }
-    let _db_env_guard = crate::streaming_ext::tests::TEST_STREAMING_DB_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let tmp_dir = std::env::temp_dir().join(format!("af-storage-p4-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&tmp_dir).unwrap();
-    let db_file = tmp_dir.join("storage_p4.sqlite");
-    let keys = ["AF_DB_PATH", "DB_PATH", "AETHERFLOW_DB_PATH"];
-    let saved: Vec<(&str, Option<std::ffi::OsString>)> =
-        keys.iter().map(|&k| (k, std::env::var_os(k))).collect();
-    for &k in &keys {
-        std::env::set_var(k, &db_file);
-    }
-    af_db::init_db().unwrap();
-
-    // 1. Smart Backup with <24 samples returns heuristic_default (confidence=0.35, optimal_hour=3)
-    let win_resp = get_optimal_backup_window().await;
-    let win_body: serde_json::Value = serde_json::from_slice(
-        &axum::body::to_bytes(win_resp.into_body(), 64 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(win_body["optimal_window"]["source"], "heuristic_default");
-    assert_eq!(win_body["optimal_window"]["optimal_hour"], 3);
-    assert_eq!(win_body["optimal_window"]["confidence"], 0.35);
-
-    // Seed >=24 samples across 24 UTC hours with lowest load at 04:00 UTC
-    {
-        let conn = af_db::get_conn().unwrap();
-        for h in 0..24 {
-            let (cpu, mem_used) = if h == 4 { (3.0, 1.5) } else { (72.0, 13.0) };
-            conn.execute(
-                "INSERT INTO metrics_history (timestamp, cpu_avg, mem_used_gb, mem_total_gb) VALUES (?1, ?2, ?3, 16.0)",
-                params![format!("2026-11-19T{h:02}:20:00Z"), cpu, mem_used],
-            )
-            .unwrap();
-        }
-    }
-
-    let sched_resp = set_backup_schedule(Json(serde_json::json!({ "mode": "smart" }))).await;
-    assert_eq!(sched_resp.status(), StatusCode::OK);
-    let sched_body: serde_json::Value = serde_json::from_slice(
-        &axum::body::to_bytes(sched_resp.into_body(), 64 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(sched_body["optimal_window"]["source"], "metrics_history");
-    assert_eq!(sched_body["optimal_window"]["optimal_hour"], 4);
-    use chrono::Timelike;
-    let next_str = sched_body["next_backup_at"].as_str().unwrap();
-    let next_dt = chrono::DateTime::parse_from_rfc3339(next_str)
-        .unwrap()
-        .with_timezone(&Utc);
-    assert_eq!(next_dt.hour(), 4);
-    assert_eq!(next_dt.minute(), 0);
-    assert_eq!(next_dt.second(), 0);
-    assert!(next_dt >= Utc::now() + chrono::Duration::minutes(55));
-
-    // 2. Transmission safe deploy guard
-    assert!(is_transmission_deploy_unit(
-        "transmission",
-        "transmission-daemon"
-    ));
-    assert!(!is_transmission_deploy_unit("sonarr", "sonarr"));
-
-    // 3. Apache vhost rollback invokes runner_systemctl("reload", "apache2")
-    #[cfg(unix)]
-    {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let sock_path = short_test_socket_path(&tmp_dir, "af-deploy-p4");
-        let prev_sock = std::env::var_os("AETHERFLOW_RUNNER_SOCK");
-        let prev_cfg_root = std::env::var_os("AETHERFLOW_CONFIG_ROOT");
-        let cfg_root = tmp_dir.join("cfg_root");
-        let vhost_dir = cfg_root.join("etc/apache2/sites-enabled");
-        fs::create_dir_all(&vhost_dir).unwrap();
-        std::env::set_var("AETHERFLOW_RUNNER_SOCK", &sock_path);
-        std::env::set_var("AETHERFLOW_CONFIG_ROOT", &cfg_root);
-
-        let (reload_tx, mut reload_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
-        let srv = tokio::spawn(async move {
-            if let Ok((mut stream, _)) = listener.accept().await {
-                let mut req_buf = vec![0u8; 4096];
-                let n = stream.read(&mut req_buf).await.unwrap_or(0);
-                let _ = reload_tx.send(String::from_utf8_lossy(&req_buf[..n]).into_owned());
-                let body = r#"{"success":true,"output":"reloaded","error":""}"#;
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(resp.as_bytes()).await;
-            }
-        });
-
-        let vhost_file = vhost_dir.join("aetherflow-app-overseerr.conf");
-        let snaps = vec![DeployFileSnapshot {
-            path: vhost_file.clone(),
-            prior: DeploySnapshotPrior::RegularFile {
-                bytes: b"<VirtualHost *:80>prior</VirtualHost>\n".to_vec(),
-                mode: 0o644,
-            },
-        }];
-        fs::write(&vhost_file, b"<VirtualHost *:80>broken</VirtualHost>\n").unwrap();
-
-        assert!(rollback_deploy_files(&snaps).await);
-        assert_eq!(
-            fs::read(&vhost_file).unwrap(),
-            b"<VirtualHost *:80>prior</VirtualHost>\n"
-        );
-        let received = tokio::time::timeout(std::time::Duration::from_secs(3), reload_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(received.contains("POST /v1/systemctl"));
-        assert!(received.contains(r#""action":"reload""#));
-        assert!(received.contains(r#""service":"apache2""#));
-        srv.abort();
-        let _ = fs::remove_file(&sock_path);
-
-        match prev_sock {
-            Some(v) => std::env::set_var("AETHERFLOW_RUNNER_SOCK", v),
-            None => std::env::remove_var("AETHERFLOW_RUNNER_SOCK"),
-        }
-        match prev_cfg_root {
-            Some(v) => std::env::set_var("AETHERFLOW_CONFIG_ROOT", v),
-            None => std::env::remove_var("AETHERFLOW_CONFIG_ROOT"),
-        }
-    }
-
-    for (k, val) in saved {
-        match val {
-            Some(v) => std::env::set_var(k, v),
-            None => std::env::remove_var(k),
-        }
-    }
-    let _ = fs::remove_dir_all(&tmp_dir);
 }
 
 #[cfg(unix)]

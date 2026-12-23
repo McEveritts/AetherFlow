@@ -78,9 +78,8 @@ mod validation;
 pub use apache_ingress::*;
 #[cfg(test)]
 use apache_ingress::{
-    apache_bcrypt_entry, ensure_apache_htpasswd_with, external_auth_policy,
-    try_apply_runner_blueprint_app_config_with_ingress, ACME_HTTP_EXEMPTION, ACME_REWRITE_GUARD,
-    APACHE_HTPASSWD,
+    apache_bcrypt_entry, ensure_apache_htpasswd_with, external_auth_policy, ACME_HTTP_EXEMPTION,
+    ACME_REWRITE_GUARD, APACHE_HTPASSWD,
 };
 pub(crate) use apache_ingress::{
     apache_upstream_tls, apply_runner_blueprint_in_background,
@@ -124,14 +123,12 @@ pub(crate) use rollback::{
     acquire_package_mutex_with_cancel, wait_for_cancellation, CrossProcessLockGuard,
     RollbackJournal,
 };
-#[cfg(test)]
-use rollback::{
-    copy_dir_snapshot_recursive, open_new_private_file, write_file_atomic_with_mode, RollbackEntry,
-};
 use rollback::{
     create_dir_all_0755, set_path_mode, write_file_atomic_with_file_owner,
     write_file_atomic_with_mode_bounded,
 };
+#[cfg(test)]
+use rollback::{open_new_private_file, write_file_atomic_with_mode, RollbackEntry};
 
 use stream_dispatch::resolve_package_lock_name;
 pub use stream_dispatch::*;

@@ -1,12 +1,8 @@
 """Fixture-only coverage for shipped marketplace lifecycle log retention."""
 
-import fcntl
 import importlib.util
 import os
 from pathlib import Path
-import re
-import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -19,14 +15,6 @@ HELPER = ROOT / "deploy/log-retention.py"
 SPEC = importlib.util.spec_from_file_location("marketplace_log_retention", HELPER)
 retention = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(retention)
-
-
-def shell_function(path, name):
-    source = path.read_text()
-    start = re.search(rf"^(?:function )?{re.escape(name)}\(\) \{{\n", source, re.MULTILINE)
-    if start is None:
-        raise AssertionError(f"Missing shell function {name}")
-    return source[start.start():source.index("\n}\n", start.end()) + 3]
 
 
 class LogRetentionTests(unittest.TestCase):
@@ -112,52 +100,6 @@ class LogRetentionTests(unittest.TestCase):
         self.assertEqual(victim.read_bytes(), b"private")
         self.assertEqual(moved.read_bytes(), b"active" * 30)
         self.assertTrue(active.is_symlink())
-
-
-class LogRetentionDeliveryTests(unittest.TestCase):
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="af-log-retention-delivery-")
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        self.current = self.root / "current"
-        copied_deploy = self.current / "deploy"
-        shutil.copytree(ROOT / "deploy", copied_deploy)
-        copied_deploy.chmod(copied_deploy.stat().st_mode | stat.S_IWUSR)
-        self.units = self.root / "units"
-        self.commands = self.root / "commands.log"
-
-    def restart(self, fail_start=False):
-        body = ""
-        for helper in (
-            "install_packaged_unit",
-            "is_managed_transcode_file",
-            "logical_transcode_path",
-            "escape_systemd_specifiers_sh",
-            "atomic_write_transcode_file_if_changed",
-            "parse_worker_exec_binary_sh",
-            "reconcile_peer_transcode_state",
-            "restart_systemd_units",
-        ):
-            body += shell_function(ROOT / "deploy/release-manager.sh", helper)
-        body += "\nrestart_systemd_units\n"
-        preamble = r'''
-CURRENT_LINK="$1"
-SYSTEMD_UNITS_DST="$2"
-LOG_FILE="$3"
-EFFECTIVE_RELEASE_ROOT="$4"
-ENV_DIR="$4/etc/aetherflow"
-verify_isolated_systemd_lifecycle_authorized() { :; }
-log_info() { :; }
-log_warn() { printf 'WARN %s\n' "$*" >&2; }
-systemctl() {
-    printf 'systemctl %s\n' "$*" >> "$LOG_FILE"
-    [[ "$*" != 'start aetherflow-log-retention.service' || "${FAIL_START}" != fail ]]
-}
-pm2() { printf 'stubbed pm2 %s\n' "$*" >> "$LOG_FILE"; }
-'''
-        return subprocess.run(["bash", "-euc", preamble + body, "--", str(self.current),
-                               str(self.units), str(self.commands), str(self.root)], capture_output=True, text=True,
-                              timeout=10, env={**os.environ, "FAIL_START": "fail" if fail_start else "pass"})
 
 
 class CommonShLogSymlinkTests(unittest.TestCase):

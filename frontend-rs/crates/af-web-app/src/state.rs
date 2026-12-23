@@ -34,7 +34,7 @@ pub use resources::{
     use_typed_api, ApiResource, TypedApiResource,
 };
 pub(crate) use resources::{owned_resource_reads, run_resource_read, ResourceReads};
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(target_arch = "wasm32")]
 use session::is_spa_fallback_path;
 pub use session::{app, current_path, install_session, navigate, query_param, worker_pool};
 use session::{
