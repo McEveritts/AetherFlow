@@ -1,11 +1,15 @@
 pub mod ai_models;
 pub mod api_assistant;
+pub mod api_backups;
 pub mod api_network;
 pub mod api_notifications;
 pub mod api_quotas;
 pub mod api_services;
 pub mod api_session;
+pub mod api_settings;
 pub mod api_topology;
+pub mod api_updates;
+pub mod api_users;
 pub mod app_metadata;
 mod constant_time;
 pub use constant_time::constant_time_eq;

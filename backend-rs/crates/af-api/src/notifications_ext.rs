@@ -1,3 +1,4 @@
+mod alerts;
 mod channels;
 mod engine;
 mod models;
