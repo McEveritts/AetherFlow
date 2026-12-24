@@ -17,7 +17,7 @@ af_state_snapshot_filter_for_path() {
         */var/lib/gokapi) printf 'gokapi\n' ;;
         */var/lib/code-server) printf 'code-server\n' ;;
         */var/lib/changedetection) printf 'changedetection\n' ;;
-        */var/lib/novnc|*/var/lib/kasmvnc|*/var/lib/mcvnc) printf 'vnc-home\n' ;;
+        */var/lib/novnc|*/var/lib/kasmvnc|*/var/lib/mcvnc|*/var/lib/tailremote) printf 'vnc-home\n' ;;
         */var/lib/syncthing) printf 'syncthing\n' ;;
         */var/lib/nextcloud) printf 'nextcloud-data\n' ;;
         */var/www/bookstack) printf 'bookstack-www\n' ;;

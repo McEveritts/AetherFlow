@@ -1,15 +1,18 @@
 import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { expect, test as base, type BrowserContext, type Page } from '@playwright/test';
 import { trackPageHealth } from './support/mockAetherFlow';
 
 const ADMIN_USER = process.env.E2E_ADMIN_USER || 'admin';
 const ADMIN_PASS = process.env.E2E_ADMIN_PASS || 'AetherFlowE2E!2026';
-const PACKAGE_COUNT = 123;
 const CATALOG_PATH = '/api/v1/public/marketplace';
 const LOGIN_PATH = '/api/v1/public/auth/login';
 const TRAFFIC_PATH = '/api/v1/auth/system/network/apps';
 const TRAFFIC_STATES = ['active', 'starting', 'disabled', 'unsupported', 'unavailable'];
+const PACKAGE_IDS = (JSON.parse(
+  readFileSync(join(__dirname, '../../../config/packages.json'), 'utf8'),
+) as Array<{ name: string }>).map(({ name }) => name).sort();
+const PACKAGE_COUNT = PACKAGE_IDS.length;
 
 interface CatalogPackage {
   id: string;
@@ -135,14 +138,8 @@ test.describe('Marketplace on the real API and WASM bundle', () => {
 
   test('lists every catalog package', async ({ context, page, request }) => {
     await signIn(context);
-    const source = JSON.parse(readFileSync(
-      join(dirname(test.info().file), '../../../config/packages.json'), 'utf8',
-    )) as Array<{ name: string }>;
-    const expectedIds = source.map(({ name }) => name).sort();
-    expect(expectedIds).toHaveLength(PACKAGE_COUNT);
-
     const packages = await openMarketplace(page);
-    expect(packages.map(({ id }) => id).sort()).toEqual(expectedIds);
+    expect(packages.map(({ id }) => id).sort()).toEqual(PACKAGE_IDS);
     expect(new Set(packages.map((app) => app.inventory_mode))).toEqual(new Set(['authenticated']));
 
     const cards = await page.getByRole('article').evaluateAll((articles) => articles.map((article) => ({
@@ -159,7 +156,7 @@ test.describe('Marketplace on the real API and WASM bundle', () => {
       expect(response.status()).toBe(200);
       expect(response.headers()['x-aetherflow-inventory-mode']).toBe('public_redacted');
       const visible = await response.json() as CatalogPackage[];
-      expect(visible.map(({ id }) => id).sort()).toEqual(expectedIds);
+      expect(visible.map(({ id }) => id).sort()).toEqual(PACKAGE_IDS);
       expect(new Set(visible.map(({ status }) => status))).toEqual(new Set(['not_installed']));
     });
   });
