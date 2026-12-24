@@ -2,9 +2,9 @@
 use super::telemetry::*;
 use crate::state::{app, ApiResource};
 use crate::tabs::l10n::{tt, tt_with};
+use af_web_core::models::{HardwareReport, SystemMetrics};
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
-use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum HardwareSummaryFact {
@@ -32,32 +32,39 @@ fn is_hardware_sentinel(raw: &str) -> bool {
         || trimmed == "--"
 }
 
-fn positive_count(value: &Value, paths: &[&str]) -> Option<String> {
-    let count = number(value, paths)
-        .or_else(|| raw_text(value, paths).and_then(|raw| raw.trim().parse::<f64>().ok()))?;
-    if count.is_finite() && count >= 1.0 {
-        Some(format!("{:.0}", count.trunc()))
+/// A count the host reported. Zero means that it could not read one.
+fn reported(count: impl Into<i64>) -> Option<String> {
+    Some(count.into())
+        .filter(|count| *count > 0)
+        .map(|count| count.to_string())
+}
+
+/// Installed memory in GiB, rounded to one decimal.
+fn memory_gib(total_bytes: i64) -> Option<f64> {
+    let gib = (total_bytes as f64 / BYTES_PER_GIB * 10.0).round() / 10.0;
+    (gib > 0.0).then_some(gib)
+}
+
+fn format_capacity_gib(gib: f64) -> String {
+    if gib.fract() == 0.0 {
+        format!("{gib:.0}")
     } else {
-        None
+        format!("{gib:.1}")
     }
 }
 
-fn format_capacity_gib(hw: &Value) -> Option<String> {
-    let paths = &["/memory/total_gb", "/ram/total_gb"];
-    let gb = number(hw, paths)
-        .or_else(|| raw_text(hw, paths).and_then(|raw| raw.trim().parse::<f64>().ok()))?;
-    if !gb.is_finite() || gb <= 0.0 {
-        return None;
-    }
-    let tenths = (gb * 10.0).round();
-    if !tenths.is_finite() || tenths < 1.0 {
-        return None;
-    }
-    let gib = tenths / 10.0;
-    if (gib - gib.round()).abs() < 0.05 {
-        Some(format!("{gib:.0}"))
-    } else {
-        Some(format!("{gib:.1}"))
+/// `name · product` for a network adapter. The PCI database says "Unknown" for a
+/// product that it does not list.
+fn device_label<'a>(name: &'a str, product: &'a str) -> Option<std::borrow::Cow<'a, str>> {
+    let (name, product) = (name.trim(), product.trim());
+    match (
+        !name.is_empty(),
+        !product.is_empty() && product != "Unknown" && product != name,
+    ) {
+        (true, true) => Some(format!("{name} · {product}").into()),
+        (true, false) => Some(name.into()),
+        (false, true) => Some(product.into()),
+        (false, false) => None,
     }
 }
 
@@ -73,11 +80,15 @@ fn normalize_uptime(raw: &str) -> String {
     }
 }
 
-fn hardware_summary_facts(hw: &Value, metrics: &Value) -> Vec<HardwareSummaryFact> {
+fn hardware_summary_facts(
+    hardware: &HardwareReport,
+    metrics: Option<&SystemMetrics>,
+) -> Vec<HardwareSummaryFact> {
     let mut facts = Vec::with_capacity(4);
 
-    let cores = positive_count(hw, &["/cpu/cores"]);
-    let threads = positive_count(hw, &["/cpu/threads"]);
+    let cpu = hardware.cpu.as_ref();
+    let cores = cpu.and_then(|cpu| reported(cpu.cores));
+    let threads = cpu.and_then(|cpu| reported(cpu.threads));
     match (cores, threads) {
         (Some(cores), Some(threads)) => {
             facts.push(HardwareSummaryFact::CoresThreads { cores, threads });
@@ -87,9 +98,14 @@ fn hardware_summary_facts(hw: &Value, metrics: &Value) -> Vec<HardwareSummaryFac
         (None, None) => {}
     }
 
-    let mem_type =
-        raw_text(hw, &["/memory/type", "/ram/type"]).filter(|s| !is_hardware_sentinel(s));
-    let capacity = format_capacity_gib(hw);
+    let memory = hardware.memory.as_ref();
+    let mem_type = memory
+        .map(|memory| memory.mem_type.trim())
+        .filter(|kind| !is_hardware_sentinel(kind))
+        .map(str::to_string);
+    let capacity = memory
+        .and_then(|memory| memory_gib(memory.total_bytes))
+        .map(format_capacity_gib);
     match (mem_type, capacity) {
         (Some(mem_type), Some(capacity)) => {
             facts.push(HardwareSummaryFact::MemoryTypeCapacity { mem_type, capacity });
@@ -99,31 +115,32 @@ fn hardware_summary_facts(hw: &Value, metrics: &Value) -> Vec<HardwareSummaryFac
         (None, None) => {}
     }
 
-    let hw_gpus = list(hw, &["/gpus"]).len();
-    let gpu_count = if hw_gpus > 0 {
-        hw_gpus
+    let gpu_count = if hardware.gpus.is_empty() {
+        metrics.map_or(0, |metrics| metrics.gpus.len())
     } else {
-        list(metrics, &["/gpus"]).len()
+        hardware.gpus.len()
     };
     if gpu_count > 0 {
         facts.push(HardwareSummaryFact::Accelerators(gpu_count));
     }
 
-    if let Some(uptime) = raw_text(metrics, &["/uptime"]).filter(|s| !is_hardware_sentinel(s)) {
-        let normalized = normalize_uptime(&uptime);
-        if !normalized.is_empty() && !is_hardware_sentinel(&normalized) {
-            facts.push(HardwareSummaryFact::Uptime(normalized));
-        }
+    let uptime = normalize_uptime(metrics.map_or("", |metrics| metrics.uptime.as_str()));
+    if !is_hardware_sentinel(&uptime) {
+        facts.push(HardwareSummaryFact::Uptime(uptime));
     }
 
     facts
 }
 
 #[component]
-pub(super) fn HardwareProfile(hardware: ApiResource, hardware_view: Memo<Value>) -> impl IntoView {
+pub(super) fn HardwareProfile(hardware: ApiResource<HardwareReport>) -> impl IntoView {
     let context = app();
     let summary_facts = Memo::new(move |_| {
-        hardware_view.with(|hw| context.metrics.with(|m| hardware_summary_facts(hw, m)))
+        hardware.data.with(|report| {
+            context
+                .metrics
+                .with(|metrics| hardware_summary_facts(report, metrics.as_ref()))
+        })
     });
     view! {
         <details class="af-v2-panel af-v2-disclosure af-ov-hw">
@@ -223,24 +240,24 @@ pub(super) fn HardwareProfile(hardware: ApiResource, hardware_view: Memo<Value>)
                     <dt>{move || tt(context, "Processor")}</dt>
                     <dd>
                         {move || {
-                            hardware_view.with(|v| {
+                            let unavailable = || tt(context, "Unavailable");
+                            let mhz = context
+                                .metrics
+                                .with(|metrics| Some(metrics.as_ref()?.cpu_freq_mhz))
+                                .filter(|mhz| *mhz > 0.0)
+                                .map_or_else(unavailable, |mhz| format!("{mhz:.0}"));
+                            hardware.data.with(|report| {
                                 let locale = crate::tabs::l10n::locale(context);
-                                let mhz = context
-                                    .metrics
-                                    .with(|m| number(m, &["/cpu_freq_mhz"]))
-                                    .filter(|mhz| *mhz > 0.0)
-                                    .or_else(|| {
-                                        number(v, &["/cpu/frequency_mhz", "/cpu/freq_mhz", "/cpu/mhz"])
-                                    })
-                                    .map(|mhz| format!("{mhz:.0}"))
-                                    .unwrap_or_else(|| tt(context, "Unavailable"));
+                                let cpu = report.cpu.as_ref();
+                                let cores = cpu.and_then(|cpu| reported(cpu.cores));
+                                let threads = cpu.and_then(|cpu| reported(cpu.threads));
                                 tt_with(
                                     context,
                                     "{model} · {cores} cores / {threads} threads · {mhz} MHz",
                                     &[
-                                        ("model", &text(&locale, v, &["/cpu/model"])),
-                                        ("cores", &text(&locale, v, &["/cpu/cores"])),
-                                        ("threads", &text(&locale, v, &["/cpu/threads"])),
+                                        ("model", &label(&locale, cpu_model(report))),
+                                        ("cores", &cores.unwrap_or_else(unavailable)),
+                                        ("threads", &threads.unwrap_or_else(unavailable)),
                                         ("mhz", &mhz),
                                     ],
                                 )
@@ -252,83 +269,43 @@ pub(super) fn HardwareProfile(hardware: ApiResource, hardware_view: Memo<Value>)
                     <dt>{move || tt(context, "Memory banks")}</dt>
                     <dd>
                         {move || {
-                            hardware_view.with(|v| {
+                            let unavailable = || tt(context, "Unavailable");
+                            hardware.data.with(|report| {
                                 let locale = crate::tabs::l10n::locale(context);
-                                let mem_type = tt(
-                                    context,
-                                    &text(&locale, v, &["/memory/type", "/ram/type"]),
-                                );
-                                let capacity = text(&locale, v, &["/memory/total_gb", "/ram/total_gb"]);
-                                let banks = text(&locale, v, &["/memory/bank_count"]);
+                                let memory = report.memory.as_ref();
+                                let kind = memory.map_or("", |memory| memory.mem_type.as_str());
+                                let capacity = memory
+                                    .and_then(|memory| memory_gib(memory.total_bytes))
+                                    .map(|gib| format!("{gib:.1}"));
+                                let banks = memory.and_then(|memory| reported(memory.banks));
                                 tt_with(
                                     context,
                                     "{type} · {capacity} GiB · {banks} banks",
                                     &[
-                                        ("type", &mem_type),
-                                        ("capacity", &capacity),
-                                        ("banks", &banks),
+                                        ("type", &label(&locale, kind)),
+                                        ("capacity", &capacity.unwrap_or_else(unavailable)),
+                                        ("banks", &banks.unwrap_or_else(unavailable)),
                                     ],
                                 )
                             })
                         }}
                     </dd>
-                    {move || {
-                        hardware_view.with(|v| {
-                            list(v, &["/memory/banks", "/ram/banks", "/memory_banks"])
-                                .into_iter()
-                                .map(|bank| {
-                                    view! {
-                                        <dd class="af-ov-hw-sub">
-                                            {move || {
-                                                let locale = crate::tabs::l10n::locale(context);
-                                                format!(
-                                                    "{} · {} · {} GB",
-                                                    text(&locale, &bank, &["/locator", "/slot"]),
-                                                    text(&locale, &bank, &["/type"]),
-                                                    text(&locale, &bank, &["/size_gb", "/capacity_gb"]),
-                                                )
-                                            }}
-                                        </dd>
-                                    }
-                                })
-                                .collect_view()
-                        })
-                    }}
                 </div>
                 <div>
                     <dt>{move || tt(context, "Accelerators & NICs")}</dt>
                     {move || {
-                        hardware_view.with(|v| {
-                            let mut items = list(v, &["/gpus"]);
-                            items.extend(list(
-                                v,
-                                &[
-                                    "/network_interfaces",
-                                    "/network/interfaces",
-                                    "/nics",
-                                    "/network",
-                                ],
-                            ));
-                            items
-                                .into_iter()
-                                .map(|item| {
-                                    view! {
-                                        <dd>
-                                            {move || {
-                                                let name = raw_text(&item, &["/name", "/interface"]);
-                                                let model = raw_text(&item, &["/product", "/model"])
-                                                    .filter(|label| label != "Unknown");
-                                                match (name, model) {
-                                                    (Some(name), Some(model)) if name != model => {
-                                                        format!("{name} · {model}")
-                                                    }
-                                                    (Some(name), _) => name,
-                                                    (_, Some(model)) => model,
-                                                    _ => tt(context, "Unavailable"),
-                                                }
-                                            }}
-                                        </dd>
-                                    }
+                        hardware.data.with(|report| {
+                            let gpus = report.gpus.iter().map(|gpu| ("", gpu.product.as_str()));
+                            let adapters = report
+                                .network
+                                .iter()
+                                .map(|nic| (nic.name.as_str(), nic.product.as_str()));
+                            gpus.chain(adapters)
+                                .map(|(name, product)| {
+                                    let device = device_label(name, product)
+                                        .map(|device| device.into_owned())
+                                        .unwrap_or_else(|| tt(context, "Unavailable"));
+                                    view! { <dd>{device}</dd> }
                                 })
                                 .collect_view()
                         })
@@ -339,36 +316,28 @@ pub(super) fn HardwareProfile(hardware: ApiResource, hardware_view: Memo<Value>)
                     <dd>
                         {move || {
                             let locale = crate::tabs::l10n::locale(context);
-                            context.metrics.with(|v| text(&locale, v, &["/uptime"]))
+                            context.metrics.with(|metrics| {
+                                let uptime = metrics.as_ref().map(|metrics| metrics.uptime.as_str());
+                                label(&locale, uptime.unwrap_or_default())
+                            })
                         }}
                     </dd>
                     {move || {
-                        hardware_view.with(|v| {
-                            list(v, &["/storage", "/disks", "/storage/drives", "/drives"])
-                                .into_iter()
+                        hardware.data.with(|report| {
+                            let locale = crate::tabs::l10n::locale(context);
+                            report
+                                .storage
+                                .iter()
                                 .map(|drive| {
+                                    let model = if drive.model.trim().is_empty() {
+                                        &drive.name
+                                    } else {
+                                        &drive.model
+                                    };
+                                    let size = bytes(&locale, Some(drive.size_bytes as f64));
                                     view! {
                                         <dd class="af-ov-hw-sub">
-                                            {move || {
-                                                let locale = crate::tabs::l10n::locale(context);
-                                                format!(
-                                                    "{} · {}",
-                                                    text(
-                                                        &locale,
-                                                        &drive,
-                                                        &["/model", "/name", "/device"],
-                                                    ),
-                                                    number(&drive, &["/size_bytes"])
-                                                        .map(|n| bytes(&locale, Some(n)))
-                                                        .unwrap_or_else(|| {
-                                                            text(
-                                                                &locale,
-                                                                &drive,
-                                                                &["/size", "/size_gb", "/capacity_gb"],
-                                                            )
-                                                        }),
-                                                )
-                                            }}
+                                            {format!("{} · {size}", label(&locale, model))}
                                         </dd>
                                     }
                                 })
@@ -378,5 +347,51 @@ pub(super) fn HardwareProfile(hardware: ApiResource, hardware_view: Memo<Value>)
                 </div>
             </dl>
         </details>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use af_web_core::models::{CpuInfo, GpuMetric, MemoryInfo};
+
+    #[test]
+    fn the_summary_lists_only_what_the_host_reported() {
+        let hardware = HardwareReport {
+            cpu: Some(CpuInfo {
+                cores: 8,
+                threads: 0,
+                ..Default::default()
+            }),
+            memory: Some(MemoryInfo {
+                total_bytes: 33_500_000_000,
+                mem_type: "Unknown".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let metrics = SystemMetrics {
+            uptime: "up 3 days".into(),
+            gpus: vec![GpuMetric::default()],
+            ..Default::default()
+        };
+        assert_eq!(
+            hardware_summary_facts(&hardware, Some(&metrics)),
+            [
+                HardwareSummaryFact::Cores("8".into()),
+                HardwareSummaryFact::MemoryCapacity("31.2".into()),
+                HardwareSummaryFact::Accelerators(1),
+                HardwareSummaryFact::Uptime("3 days".into()),
+            ]
+        );
+        assert!(hardware_summary_facts(&HardwareReport::default(), None).is_empty());
+    }
+
+    #[test]
+    fn a_device_without_a_known_product_shows_its_name() {
+        assert_eq!(device_label("eth0", "I225-V").unwrap(), "eth0 · I225-V");
+        assert_eq!(device_label("eth0", "Unknown").unwrap(), "eth0");
+        assert_eq!(device_label("", "Arc A380").unwrap(), "Arc A380");
+        assert_eq!(device_label("", "Unknown"), None);
     }
 }

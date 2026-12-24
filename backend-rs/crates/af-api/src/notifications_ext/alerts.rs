@@ -6,7 +6,8 @@
 
 use super::engine::{queue_notification, service_down_confirmed, CommittedRuleTrigger};
 use super::rules::percentage_threshold;
-use af_services::{NotificationRule, ServiceStatusItem};
+use af_models::api_notifications::NotificationRule;
+use af_services::ServiceStatusItem;
 use rusqlite::{params, OptionalExtension, Row};
 use std::collections::{BTreeMap, HashMap};
 
@@ -197,9 +198,7 @@ fn read_usage(rule: &NotificationRule, metrics: &af_models::SystemMetrics) -> Op
             usage_reading(vec![cpu], limit, &format!("{message}, below the"))
         }
         "memory_usage" => {
-            let total = *metrics.memory.get("total").filter(|total| **total > 0.0)?;
-            let used = metrics.memory.get("used").copied().unwrap_or(0.0);
-            let pct = (used / total) * 100.0;
+            let pct = metrics.memory.used_pct()?;
             let message = format!("Memory usage is at {pct:.1}%");
             let memory = ("memory".to_string(), message.clone(), pct);
             usage_reading(vec![memory], limit, &format!("{message}, below the"))
@@ -364,7 +363,7 @@ mod tests {
             condition_type: condition_type.into(),
             condition_value: value.into(),
             level: "critical".into(),
-            enabled: true,
+            enabled: Some(true),
             created_at: String::new(),
         }
     }

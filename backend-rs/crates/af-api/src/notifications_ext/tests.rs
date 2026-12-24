@@ -13,6 +13,9 @@ use super::webhook::{
     ChannelDispatchError, PreparedChannelRequest,
 };
 use super::*;
+use af_models::api_notifications::{
+    CreateNotificationRuleRequest, NotificationRule, UpdateNotificationRuleRequest,
+};
 use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::response::Json;
@@ -29,7 +32,7 @@ async fn notification_rule_create_and_partial_update_validate_the_resulting_rule
     ensure_shared_test_db();
 
     for value in ["85%", "> 90", "NaN", "inf", "-1", "101"] {
-        let response = create_notification_rule(Json(CreateRuleReq {
+        let response = create_notification_rule(Json(CreateNotificationRuleRequest {
             name: "Test".into(),
             condition_type: "disk_usage".into(),
             condition_value: value.into(),
@@ -44,7 +47,7 @@ async fn notification_rule_create_and_partial_update_validate_the_resulting_rule
             .unwrap()
             .contains("VALIDATION_ERROR"));
     }
-    let response = create_notification_rule(Json(CreateRuleReq {
+    let response = create_notification_rule(Json(CreateNotificationRuleRequest {
         name: "Test".into(),
         condition_type: "service_down".into(),
         condition_value: "netdata".into(),
@@ -65,7 +68,7 @@ async fn notification_rule_create_and_partial_update_validate_the_resulting_rule
 
     let response = update_notification_rule(
         Path(id),
-        Json(UpdateRuleReq {
+        Json(UpdateNotificationRuleRequest {
             condition_type: Some("memory_usage".into()),
             ..Default::default()
         }),
@@ -74,7 +77,7 @@ async fn notification_rule_create_and_partial_update_validate_the_resulting_rule
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let response = update_notification_rule(
         Path(id),
-        Json(UpdateRuleReq {
+        Json(UpdateNotificationRuleRequest {
             condition_type: Some("memory_usage".into()),
             condition_value: Some("100".into()),
             level: Some("INFO".into()),
@@ -85,7 +88,7 @@ async fn notification_rule_create_and_partial_update_validate_the_resulting_rule
     assert_eq!(response.status(), StatusCode::OK);
     let response = update_notification_rule(
         Path(id),
-        Json(UpdateRuleReq {
+        Json(UpdateNotificationRuleRequest {
             level: Some("error".into()),
             ..Default::default()
         }),
@@ -94,7 +97,7 @@ async fn notification_rule_create_and_partial_update_validate_the_resulting_rule
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
     // Duplicate rule name (case-insensitive) returns 409 CONFLICT.
-    let dup_response = create_notification_rule(Json(CreateRuleReq {
+    let dup_response = create_notification_rule(Json(CreateNotificationRuleRequest {
         name: "  test  ".into(),
         condition_type: "disk_usage".into(),
         condition_value: "90".into(),
@@ -166,24 +169,24 @@ async fn an_edited_disabled_or_deleted_rule_forgets_its_problem() {
         [],
     )
     .unwrap();
-    let mut rule = af_services::NotificationRule {
+    let mut rule = NotificationRule {
         id: conn.last_insert_rowid(),
         name: "Disk".into(),
         condition_type: "disk_usage".into(),
         condition_value: "90".into(),
         level: "warning".into(),
-        enabled: true,
+        enabled: Some(true),
         created_at: String::new(),
     };
     drop(conn);
-    let alerts = |rule: &af_services::NotificationRule, now| {
+    let alerts = |rule: &NotificationRule, now| {
         report_problem(&af_db::get_conn().unwrap(), rule, "Disk / is full", now).is_some()
     };
     let update = |req| update_notification_rule(Path(rule.id), Json(req));
     assert!(alerts(&rule, 1000));
 
     // The dashboard sends every field on save, changed or not.
-    let renamed = update(UpdateRuleReq {
+    let renamed = update(UpdateNotificationRuleRequest {
         name: Some("Disk space".into()),
         condition_type: Some("disk_usage".into()),
         condition_value: Some(" 90 ".into()),
@@ -193,20 +196,20 @@ async fn an_edited_disabled_or_deleted_rule_forgets_its_problem() {
     assert_eq!(renamed.await.status(), StatusCode::OK);
     assert!(!alerts(&rule, 1030), "still the same problem");
 
-    let disabled = update(UpdateRuleReq {
+    let disabled = update(UpdateNotificationRuleRequest {
         enabled: Some(false),
         ..Default::default()
     });
     assert_eq!(disabled.await.status(), StatusCode::OK);
     assert!(!alerts(&rule, 1060), "a disabled rule stays quiet");
-    let enabled = update(UpdateRuleReq {
+    let enabled = update(UpdateNotificationRuleRequest {
         enabled: Some(true),
         ..Default::default()
     });
     assert_eq!(enabled.await.status(), StatusCode::OK);
     assert!(alerts(&rule, 1090), "an enabled rule starts over");
 
-    let new_limit = update(UpdateRuleReq {
+    let new_limit = update(UpdateNotificationRuleRequest {
         condition_value: Some("95".into()),
         ..Default::default()
     });
@@ -453,7 +456,7 @@ pub(super) fn durable_notification_test_db() -> rusqlite::Connection {
 /// One engine check that finds a problem, with daily reminders.
 fn report_problem(
     conn: &rusqlite::Connection,
-    rule: &af_services::NotificationRule,
+    rule: &NotificationRule,
     message: &str,
     now_epoch: i64,
 ) -> Option<CommittedRuleTrigger> {
@@ -527,13 +530,13 @@ fn restart_recovery_resumes_unsent_deliveries_does_not_repeat_the_alert_and_sani
     )
     .unwrap();
 
-    let rule = af_services::NotificationRule {
+    let rule = NotificationRule {
         id: 1,
         name: "Memory High".into(),
         condition_type: "memory_usage".into(),
         condition_value: "90".into(),
         level: "warning".into(),
-        enabled: true,
+        enabled: Some(true),
         created_at: String::new(),
     };
 
@@ -590,9 +593,9 @@ fn restart_recovery_resumes_unsent_deliveries_does_not_repeat_the_alert_and_sani
     let (pending_20, last_20) = channel_delivery_overview_in_conn(&conn, 20);
     assert_eq!(pending_20, 1);
     let last_20 = last_20.unwrap();
-    assert_eq!(last_20["status"], "pending");
-    assert_eq!(last_20["attempts"], 1);
-    let err_20 = last_20["last_error"].as_str().unwrap();
+    assert_eq!(last_20.status, "pending");
+    assert_eq!(last_20.attempts, Some(1));
+    let err_20 = last_20.last_error.as_str();
     assert!(!err_20.contains("hook-secret-123"));
     assert!(!err_20.contains("super-secret-bearer"));
     assert!(err_20.contains("503"));
@@ -600,8 +603,8 @@ fn restart_recovery_resumes_unsent_deliveries_does_not_repeat_the_alert_and_sani
     let (pending_21, last_21) = channel_delivery_overview_in_conn(&conn, 21);
     assert_eq!(pending_21, 0);
     let last_21 = last_21.unwrap();
-    assert_eq!(last_21["status"], "failed");
-    assert!(last_21["last_error"].as_str().unwrap().contains("disabled"));
+    assert_eq!(last_21.status, "failed");
+    assert!(last_21.last_error.contains("disabled"));
 
     // Before backoff elapses (T+34s, next_attempt_at is 10_035), nothing is claimed.
     let early_pass = drain_with_fake_sender(&conn, 10_034, |_ch, _req| Ok(()));
@@ -621,8 +624,8 @@ fn restart_recovery_resumes_unsent_deliveries_does_not_repeat_the_alert_and_sani
     let (pending_after, last_after) = channel_delivery_overview_in_conn(&conn, 20);
     assert_eq!(pending_after, 0);
     let last_after = last_after.unwrap();
-    assert_eq!(last_after["status"], "delivered");
-    assert_eq!(last_after["attempts"], 2);
+    assert_eq!(last_after.status, "delivered");
+    assert_eq!(last_after.attempts, Some(2));
 
     // The alert used to repeat after 15 minutes. Now only the daily reminder does.
     assert!(report_problem(&conn, &rule, "Memory usage is at 96.0%", 10_900).is_none());
@@ -664,13 +667,13 @@ fn competing_claims_respect_lease_fencing_and_handle_ambiguous_interval() {
         )
         .unwrap();
 
-    let rule = af_services::NotificationRule {
+    let rule = NotificationRule {
         id: 1,
         name: "Service Down".into(),
         condition_type: "service_down".into(),
         condition_value: "netdata".into(),
         level: "critical".into(),
-        enabled: true,
+        enabled: Some(true),
         created_at: String::new(),
     };
 

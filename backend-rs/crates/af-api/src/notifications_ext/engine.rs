@@ -5,6 +5,7 @@ use super::webhook::{
     send_prepared_channel_request, ChannelDispatchError, PreparedChannelRequest,
 };
 use crate::ws::broadcast_ws_message;
+use af_models::api_notifications::{Notification, NotificationEvent, NotificationRule};
 use chrono::Utc;
 use futures::stream::{self, StreamExt};
 use rusqlite::{params, OptionalExtension};
@@ -22,13 +23,13 @@ pub(super) const AMBIGUOUS_UNCERTAIN_NOTE: &str = "Delivery claim expired before
 
 #[derive(Debug, Clone)]
 struct RuleWithState {
-    rule: af_services::NotificationRule,
+    rule: NotificationRule,
     state: alerts::AlertState,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct CommittedRuleTrigger {
-    pub(super) notification: af_services::Notification,
+    pub(super) notification: Notification,
     pub(super) queued_deliveries: usize,
 }
 
@@ -104,13 +105,13 @@ pub(super) fn queue_notification(
     )?;
 
     Ok(CommittedRuleTrigger {
-        notification: af_services::Notification {
+        notification: Notification {
             id: notif_id,
             user_id: None,
             level: level.to_string(),
             title: title.to_string(),
             message: message.to_string(),
-            read: false,
+            read: Some(false),
             created_at,
         },
         queued_deliveries,
@@ -356,13 +357,12 @@ pub(super) fn complete_claimed_delivery_in_conn(
     Ok(DeliveryReceiptCommit::Committed(next_status))
 }
 
-fn broadcast_triggered_notification(notification: &af_services::Notification) {
-    let val = serde_json::to_value(notification).unwrap_or_default();
-    let ws_msg = serde_json::json!({
-        "type": "NOTIFICATION",
-        "data": val,
-    });
-    broadcast_ws_message(&ws_msg);
+fn broadcast_triggered_notification(notification: &Notification) {
+    let event = NotificationEvent::new(notification.clone());
+    match serde_json::to_value(&event) {
+        Ok(message) => broadcast_ws_message(&message),
+        Err(error) => tracing::warn!(%error, "Failed to encode a notification event"),
+    }
 }
 
 async fn drain_due_deliveries_once() {
@@ -519,13 +519,13 @@ pub(super) async fn evaluate_active_rules_once() {
         ))?;
         let rows = stmt.query_map([], |r| {
             Ok(RuleWithState {
-                rule: af_services::NotificationRule {
+                rule: NotificationRule {
                     id: r.get(0)?,
                     name: r.get(1)?,
                     condition_type: r.get(2)?,
                     condition_value: r.get(3)?,
                     level: r.get(4)?,
-                    enabled: r.get(5)?,
+                    enabled: Some(r.get(5)?),
                     created_at: r.get(6)?,
                 },
                 state: alerts::AlertState::from_row(r, 7)?,

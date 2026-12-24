@@ -2,6 +2,7 @@ use super::dispatch::dispatch_package_lifecycle_with_target;
 use crate::auth::{api_error, AuthUser, PeerPrincipal};
 use crate::peers::errors::PeerError;
 use crate::peers::scopes::is_jellyfin_update_package_id;
+use af_models::{PackageChannelRequest, PackageChannelSelection, PackageTargetRequest};
 use axum::extract::{Extension, Path, Query};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -15,38 +16,17 @@ pub(crate) struct PackageActionQuery {
     target_version: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-pub(in crate::routes) struct PackageTargetPayload {
-    #[serde(default)]
-    expected_target_version: Option<String>,
-    #[serde(default)]
-    target_version: Option<String>,
-}
-
 pub(in crate::routes) fn extract_expected_target_version(
     bytes: &[u8],
 ) -> Result<Option<String>, StatusCode> {
     if bytes.is_empty() {
         return Ok(None);
     }
-    let val: serde_json::Value =
+    // Structs also decode from an array, which is not a valid request.
+    let body: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(bytes).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let obj = val.as_object().ok_or(StatusCode::BAD_REQUEST)?;
-
-    if let Some(target_val) = obj.get("expected_target_version") {
-        if !target_val.is_null() && !target_val.is_string() {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-    }
-    if let Some(target_val) = obj.get("target_version") {
-        if !target_val.is_null() && !target_val.is_string() {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-    }
-
-    let parsed: PackageTargetPayload =
-        serde_json::from_value(serde_json::Value::Object(obj.clone()))
-            .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let parsed: PackageTargetRequest =
+        serde_json::from_value(body.into()).map_err(|_| StatusCode::BAD_REQUEST)?;
     let res = parsed
         .expected_target_version
         .or(parsed.target_version)
@@ -215,11 +195,6 @@ pub(in crate::routes) async fn update_package(
     .await
 }
 
-#[derive(Debug, Deserialize)]
-pub(in crate::routes) struct PackageChannelPayload {
-    channel: String,
-}
-
 pub(in crate::routes) async fn set_package_channel(
     Path(id): Path<String>,
     Extension(auth_user): Extension<AuthUser>,
@@ -230,7 +205,7 @@ pub(in crate::routes) async fn set_package_channel(
         return *response;
     }
 
-    let parsed: PackageChannelPayload = match serde_json::from_slice(&body) {
+    let parsed: PackageChannelRequest = match serde_json::from_slice(&body) {
         Ok(p) => p,
         Err(_) => {
             return api_error(
@@ -409,11 +384,11 @@ pub(in crate::routes) async fn set_package_channel(
 
     let _ = af_services::workers::refresh_package_update_by_id_for_admin(&pkg_name).await;
 
-    axum::response::Json(serde_json::json!({
-        "package": pkg_name,
-        "selected_channel": selected_channel,
-        "installed_channel": installed_channel,
-        "update_channels": update_channels,
-    }))
+    axum::response::Json(PackageChannelSelection {
+        package: pkg_name,
+        selected_channel,
+        installed_channel,
+        update_channels,
+    })
     .into_response()
 }

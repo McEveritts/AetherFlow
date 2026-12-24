@@ -1,49 +1,63 @@
 use super::{OPENAPI_YAML, START_TIME};
 use crate::auth::api_error;
 use crate::ws::{extract_client_ip, extract_client_ip_for_peer};
+use af_models::api_session::{
+    HealthReport, HealthState, LivenessReport, ReadinessReport, ServiceReadiness,
+};
 use axum::extract::Request;
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use std::env;
 
-pub(super) async fn health_check() -> Json<serde_json::Value> {
+pub(super) async fn health_check() -> Json<HealthReport> {
     let check_res = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         tokio::task::spawn_blocking(af_db::db_health_check),
     )
     .await;
-    let (status, db_status, latency_ms) = match check_res {
+    let (status, database, db_latency_ms) = match check_res {
         Ok(Ok(Ok(val))) => (
-            "ok",
-            "ok",
+            HealthState::Ok,
+            HealthState::Ok,
             val.get("latency_ms").and_then(|v| v.as_i64()).unwrap_or(0),
         ),
-        _ => ("degraded", "unreachable", 0),
+        _ => (HealthState::Degraded, HealthState::Unreachable, 0),
     };
     // Keep host GPU/FFmpeg transcoding hardware details off unauthenticated public /health;
     // authenticated tunnel /health serves cached local transcode capabilities to paired peers.
-    Json(serde_json::json!({
-        "status": status,
-        "uptime": format!("{:.1}s", START_TIME.elapsed().as_secs_f64()),
-        "version": af_runner::af_release::runtime::runtime_identity().version,
-        "database": db_status,
-        "db_latency_ms": latency_ms,
-        "peer_protocol": crate::peers::PEER_PROTOCOL_VERSION,
-        "capabilities": crate::peers::capabilities(),
-        "transcode": serde_json::Value::Null,
-    }))
+    Json(HealthReport {
+        status,
+        uptime: uptime_text(),
+        version: af_runner::af_release::runtime::runtime_identity()
+            .version
+            .clone(),
+        database,
+        db_latency_ms,
+        peer_protocol: crate::peers::PEER_PROTOCOL_VERSION,
+        capabilities: crate::peers::capabilities()
+            .into_iter()
+            .map(String::from)
+            .collect(),
+        transcode: None,
+    })
 }
 
-pub(super) async fn health_live() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "status": "alive" }))
+fn uptime_text() -> String {
+    format!("{:.1}s", START_TIME.elapsed().as_secs_f64())
+}
+
+pub(super) async fn health_live() -> Json<LivenessReport> {
+    Json(LivenessReport {
+        status: HealthState::Alive,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ReadinessStatus {
     http_status: StatusCode,
-    status: &'static str,
-    database: &'static str,
-    runner: &'static str,
+    status: HealthState,
+    database: HealthState,
+    runner: HealthState,
 }
 
 pub(super) fn privileged_runner_is_enabled() -> bool {
@@ -60,20 +74,24 @@ pub(super) async fn evaluate_readiness() -> ReadinessStatus {
     let (db_ready, runner_state) = if runner_enabled {
         let (db_ready, runner_ready) =
             tokio::join!(database_is_ready(), af_runner::runner_is_ready());
-        (db_ready, if runner_ready { "ok" } else { "unreachable" })
+        (db_ready, HealthState::reachable(runner_ready))
     } else {
-        (database_is_ready().await, "disabled")
+        (database_is_ready().await, HealthState::Disabled)
     };
 
-    let ready = db_ready && (!runner_enabled || runner_state == "ok");
+    let ready = db_ready && (!runner_enabled || runner_state == HealthState::Ok);
     ReadinessStatus {
         http_status: if ready {
             StatusCode::OK
         } else {
             StatusCode::SERVICE_UNAVAILABLE
         },
-        status: if ready { "ready" } else { "not_ready" },
-        database: if db_ready { "ok" } else { "unreachable" },
+        status: if ready {
+            HealthState::Ready
+        } else {
+            HealthState::NotReady
+        },
+        database: HealthState::reachable(db_ready),
         runner: runner_state,
     }
 }
@@ -82,14 +100,16 @@ pub(super) async fn health_ready() -> Response {
     let readiness = evaluate_readiness().await;
     (
         readiness.http_status,
-        Json(serde_json::json!({
-            "database": readiness.database,
-            "runner": readiness.runner,
-            "redis": "disabled",
-            "uptime": format!("{:.1}s", START_TIME.elapsed().as_secs_f64()),
-            "status": readiness.status,
-            "version": af_runner::af_release::runtime::runtime_identity().version,
-        })),
+        Json(ReadinessReport {
+            status: readiness.status,
+            database: readiness.database,
+            runner: readiness.runner,
+            redis: HealthState::Disabled,
+            uptime: uptime_text(),
+            version: af_runner::af_release::runtime::runtime_identity()
+                .version
+                .clone(),
+        }),
     )
         .into_response()
 }
@@ -108,12 +128,12 @@ pub(super) async fn authenticated_ready() -> Response {
     (
         readiness.http_status,
         [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({
-            "service": "aetherflow-api",
-            "status": readiness.status,
-            "database": readiness.database,
-            "runner": readiness.runner,
-        })),
+        Json(ServiceReadiness {
+            service: "aetherflow-api".into(),
+            status: readiness.status,
+            database: readiness.database,
+            runner: readiness.runner,
+        }),
     )
         .into_response()
 }
@@ -209,15 +229,15 @@ pub(super) async fn prometheus_metrics(req: Request) -> Response {
             "Failed to collect system metrics",
         );
     };
-    let mem_total_gb = m.memory.get("total").copied().unwrap_or(0.0);
-    let mem_used_gb = m.memory.get("used").copied().unwrap_or(0.0);
+    let mem_total_gb = m.memory.total;
+    let mem_used_gb = m.memory.used;
     let mem_pct = if mem_total_gb > 0.0 {
         (mem_used_gb / mem_total_gb) * 100.0
     } else {
         0.0
     };
-    let disk_total_gb = m.disk_space.get("total").copied().unwrap_or(0.0);
-    let disk_used_gb = m.disk_space.get("used").copied().unwrap_or(0.0);
+    let disk_total_gb = m.disk_space.total;
+    let disk_used_gb = m.disk_space.used;
     let disk_pct = if disk_total_gb > 0.0 {
         (disk_used_gb / disk_total_gb) * 100.0
     } else {

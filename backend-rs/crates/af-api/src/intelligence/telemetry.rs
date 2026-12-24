@@ -1,5 +1,8 @@
 use super::ai_providers::{call_configured_ai, clean_json_fence, resolve_provider_settings};
 use crate::auth::{api_error, AuthUser};
+use af_models::api_services::{LogBookmark, LogBookmarks, LogSources, ServiceLogEntry};
+use af_models::api_topology::{SystemTopology, TopologyLink, TopologyNode};
+use af_models::{MetricsHistoryRow, ResourcePredictions};
 use axum::extract::{Query, Request};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
@@ -23,29 +26,22 @@ pub async fn get_system_metrics_context() -> String {
     let mut sb = String::from("=== CURRENT SYSTEM METRICS ===\n");
     sb.push_str(&format!("CPU Usage: {:.1}%\n", m.cpu_usage));
     sb.push_str(&format!("CPU Frequency: {:.0} MHz\n", m.cpu_freq_mhz));
-    if let (Some(&used), Some(&total)) = (m.memory.get("used"), m.memory.get("total")) {
-        let pct = if total > 0.0 {
-            (used / total) * 100.0
-        } else {
-            0.0
-        };
-        sb.push_str(&format!(
-            "Memory: {:.2} / {:.2} GB ({:.1}%)\n",
-            used, total, pct
-        ));
-    }
+    sb.push_str(&format!(
+        "Memory: {:.2} / {:.2} GB ({:.1}%)\n",
+        m.memory.used,
+        m.memory.total,
+        m.memory.used_pct().unwrap_or(0.0)
+    ));
     for disk in &m.disks {
         sb.push_str(&format!(
             "Disk {} ({}): {:.1} / {:.1} GB ({:.1}% used)\n",
             disk.mount_point, disk.device, disk.used_gb, disk.total_gb, disk.used_pct
         ));
     }
-    if let (Some(down), Some(up)) = (
-        m.network.get("down").and_then(|v| v.as_str()),
-        m.network.get("up").and_then(|v| v.as_str()),
-    ) {
-        sb.push_str(&format!("Network: {down} down, {up} up\n"));
-    }
+    sb.push_str(&format!(
+        "Network: {} down, {} up\n",
+        m.network.down, m.network.up
+    ));
     sb.push_str(&format!("Uptime: {}\n", m.uptime));
     if m.load_average.len() >= 3 {
         sb.push_str(&format!(
@@ -323,14 +319,8 @@ async fn build_resource_predictions(invoke_ai: bool) -> Response {
 
     if history.is_empty() {
         cpu_vals.push(m.cpu_usage);
-        let used = m.memory.get("used").copied().unwrap_or(0.0);
-        let total = m.memory.get("total").copied().unwrap_or(0.0);
-        mem_pcts.push(if total > 0.0 {
-            (used / total) * 100.0
-        } else {
-            0.0
-        });
-        disk_writes.push(m.disk_io.get("write_bytes_sec").copied().unwrap_or(0.0));
+        mem_pcts.push(m.memory.used_pct().unwrap_or(0.0));
+        disk_writes.push(m.disk_io.write_bytes_sec);
     } else {
         for pt in &history {
             cpu_vals.push(pt.cpu_avg);
@@ -485,6 +475,22 @@ async fn build_resource_predictions(invoke_ai: bool) -> Response {
         days_until_full
     );
 
+    let measured = ResourcePredictions {
+        trend_summary,
+        cpu_trend: cpu_trend.to_string(),
+        memory_trend: memory_trend.to_string(),
+        disk_trend: disk_trend.to_string(),
+        disk_io_trend: disk_io_trend.to_string(),
+        network_trend: network_trend.to_string(),
+        days_until_disk_full: days_until_full,
+        anomalies,
+        warnings,
+        recommendations,
+        predicted_bottleneck: predicted_bottleneck.to_string(),
+        confidence_score: Some(confidence_score),
+        generated_at: Utc::now().to_rfc3339(),
+    };
+
     if invoke_ai && history.len() >= 10 {
         let ps = resolve_provider_settings();
         let metrics_context = get_system_metrics_context().await;
@@ -508,39 +514,32 @@ async fn build_resource_predictions(invoke_ai: bool) -> Response {
         )
         .await
         {
-            let cleaned = clean_json_fence(&ai_raw);
-            if let Ok(mut ai_val) = serde_json::from_str::<serde_json::Value>(&cleaned) {
-                if let Some(obj) = ai_val.as_object_mut() {
-                    obj.entry("disk_trend".to_string())
-                        .or_insert_with(|| serde_json::json!(disk_trend));
-                    obj.entry("days_until_disk_full".to_string())
-                        .or_insert_with(|| serde_json::json!(days_until_full));
-                    obj.entry("anomalies".to_string())
-                        .or_insert_with(|| serde_json::json!(anomalies));
-                    obj.entry("generated_at".to_string())
-                        .or_insert_with(|| serde_json::json!(Utc::now().to_rfc3339()));
-                    return Json(ai_val).into_response();
+            match merge_ai_predictions(&measured, &clean_json_fence(&ai_raw)) {
+                Ok(report) => return Json(report).into_response(),
+                Err(error) => {
+                    tracing::warn!(%error, "AI prediction did not match the report format")
                 }
             }
         }
     }
 
-    Json(serde_json::json!({
-        "trend_summary": trend_summary,
-        "cpu_trend": cpu_trend,
-        "memory_trend": memory_trend,
-        "disk_trend": disk_trend,
-        "disk_io_trend": disk_io_trend,
-        "network_trend": network_trend,
-        "days_until_disk_full": days_until_full,
-        "anomalies": anomalies,
-        "warnings": warnings,
-        "recommendations": recommendations,
-        "predicted_bottleneck": predicted_bottleneck,
-        "confidence_score": confidence_score,
-        "generated_at": Utc::now().to_rfc3339(),
-    }))
-    .into_response()
+    Json(measured).into_response()
+}
+
+/// Puts the fields the model answered with over the measured report. Fields it
+/// left out or set to null keep the measured value, and fields it made up are dropped.
+pub(super) fn merge_ai_predictions(
+    measured: &ResourcePredictions,
+    answer: &str,
+) -> serde_json::Result<ResourcePredictions> {
+    let answer: serde_json::Map<String, serde_json::Value> = serde_json::from_str(answer)?;
+    let mut report = serde_json::to_value(measured)?;
+    for (field, value) in answer.into_iter().filter(|(_, value)| !value.is_null()) {
+        if let Some(known) = report.get_mut(&field) {
+            *known = value;
+        }
+    }
+    serde_json::from_value(report)
 }
 
 pub async fn get_predictions() -> Response {
@@ -656,7 +655,7 @@ pub const METRICS_HISTORY_QUERY_SQL: &str = "SELECT id, COALESCE(CAST(timestamp 
 fn query_metrics_history_rows_checked(
     conn: &rusqlite::Connection,
     query_params: &HashMap<String, String>,
-) -> rusqlite::Result<Vec<serde_json::Value>> {
+) -> rusqlite::Result<Vec<MetricsHistoryRow>> {
     let (window_dur, limit, downsample_target) =
         resolve_metrics_history_window_and_limit(query_params);
     let cutoff = (Utc::now() - window_dur)
@@ -665,35 +664,27 @@ fn query_metrics_history_rows_checked(
 
     let mut stmt = conn.prepare(METRICS_HISTORY_QUERY_SQL)?;
     let rows = stmt.query_map(params![cutoff, limit], |row| {
-        let id: i64 = row.get(0)?;
         let timestamp: String = row.get(1)?;
-        let cpu_avg: f64 = row.get(2)?;
-        let mem_used_gb: f64 = row.get(3)?;
-        let mem_total_gb: f64 = row.get(4)?;
-        let disk_read_bps: f64 = row.get(5)?;
-        let disk_write_bps: f64 = row.get(6)?;
-        let net_rx_bytes: i64 = row.get(7)?;
-        let net_tx_bytes: i64 = row.get(8)?;
-        let load_avg_1: f64 = row.get(9)?;
-        let active_conns: i64 = row.get(10)?;
-        Ok(serde_json::json!({
-            "id": id,
-            "timestamp": timestamp,
-            "recorded_at": timestamp,
-            "cpu_avg": cpu_avg,
-            "cpu_usage": cpu_avg,
-            "mem_used_gb": mem_used_gb,
-            "mem_total_gb": mem_total_gb,
-            "disk_read_bps": disk_read_bps,
-            "disk_write_bps": disk_write_bps,
-            "net_rx_bytes": net_rx_bytes,
-            "net_tx_bytes": net_tx_bytes,
-            "load_avg_1": load_avg_1,
-            "load_1m": load_avg_1,
-            "active_conns": active_conns,
-        }))
+        let cpu_avg = row.get(2)?;
+        let load_avg_1 = row.get(9)?;
+        Ok(MetricsHistoryRow {
+            id: row.get(0)?,
+            recorded_at: timestamp.clone(),
+            timestamp,
+            cpu_avg,
+            cpu_usage: cpu_avg,
+            mem_used_gb: row.get(3)?,
+            mem_total_gb: row.get(4)?,
+            disk_read_bps: row.get(5)?,
+            disk_write_bps: row.get(6)?,
+            net_rx_bytes: row.get(7)?,
+            net_tx_bytes: row.get(8)?,
+            load_avg_1,
+            load_1m: load_avg_1,
+            active_conns: row.get(10)?,
+        })
     })?;
-    let mut snapshots: Vec<serde_json::Value> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut snapshots = rows.collect::<rusqlite::Result<Vec<_>>>()?;
 
     // Reverse newest-first rows into chronological ASC order (`oldest -> newest` within the latest bounded slice)
     snapshots.reverse();
@@ -720,7 +711,7 @@ fn query_metrics_history_rows_checked(
 pub fn query_metrics_history_rows(
     conn: &rusqlite::Connection,
     query_params: &HashMap<String, String>,
-) -> Vec<serde_json::Value> {
+) -> Vec<MetricsHistoryRow> {
     match query_metrics_history_rows_checked(conn, query_params) {
         Ok(rows) => rows,
         Err(err) => {
@@ -753,14 +744,24 @@ pub async fn get_metrics_history(Query(q): Query<HashMap<String, String>>) -> Re
         let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let db = af_db::get_read_conn()?;
             Ok(if daily {
-                crate::metrics_rollup::daily_transfer(&db, start, now.timestamp())?
+                Json(crate::metrics_rollup::daily_transfer(
+                    &db,
+                    start,
+                    now.timestamp(),
+                )?)
+                .into_response()
             } else {
-                crate::metrics_rollup::capacity(&db, start, now.timestamp())?
+                Json(crate::metrics_rollup::capacity(
+                    &db,
+                    start,
+                    now.timestamp(),
+                )?)
+                .into_response()
             })
         })
         .await;
         return match result {
-            Ok(Ok(value)) => Json(value).into_response(),
+            Ok(Ok(response)) => response,
             _ => api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "HISTORY_UNAVAILABLE",
@@ -769,7 +770,7 @@ pub async fn get_metrics_history(Query(q): Query<HashMap<String, String>>) -> Re
         };
     }
 
-    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<serde_json::Value>> {
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let conn = af_db::get_read_conn()?;
         Ok(query_metrics_history_rows_checked(&conn, &q)?)
     })
@@ -815,8 +816,14 @@ pub(super) fn topology_from_inventory(
     inventory: HashMap<String, af_services::ServiceStatusItem>,
     runner_online: bool,
     db_online: bool,
-) -> serde_json::Value {
-    use serde_json::json;
+) -> SystemTopology {
+    const DATABASE: &str = "SQLite WAL";
+    let reported = |online: bool| if online { "running" } else { "unknown" }.to_string();
+    let link = |source: &str, target: &str| TopologyLink {
+        source: source.into(),
+        target: target.into(),
+        value: 1,
+    };
     let mut links = Vec::new();
     let label_for = |id: &str| {
         inventory
@@ -827,18 +834,30 @@ pub(super) fn topology_from_inventory(
     let api = label_for("aetherflow-api");
     let gateway = label_for("apache2");
     let runner = label_for("aetherflow-runner").unwrap_or_else(|| "Runner Daemon".into());
-    let mut nodes = vec![
-        json!({"id":runner,"service_id":"aetherflow-runner","group":1,"status":if runner_online {"running"} else {"unknown"},"details":"Privileged runner socket"}),
-        json!({"id":"SQLite WAL","group":2,"status":if db_online {"running"} else {"unknown"},"details":"SQLite (WAL mode)"}),
-    ];
     if let Some(api) = &api {
-        for target in [runner.as_str(), "SQLite WAL"] {
-            links.push(json!({"source": api, "target": target, "value": 1}));
+        for target in [runner.as_str(), DATABASE] {
+            links.push(link(api, target));
         }
         if let Some(gateway) = &gateway {
-            links.push(json!({"source": gateway, "target": api, "value": 1}));
+            links.push(link(gateway, api));
         }
     }
+    let mut nodes = vec![
+        TopologyNode {
+            id: runner,
+            service_id: Some("aetherflow-runner".into()),
+            group: 1,
+            status: reported(runner_online),
+            details: "Privileged runner socket".into(),
+        },
+        TopologyNode {
+            id: DATABASE.into(),
+            service_id: None,
+            group: 2,
+            status: reported(db_online),
+            details: "SQLite (WAL mode)".into(),
+        },
+    ];
     let mut inventory: Vec<_> = inventory.into_iter().collect();
     inventory.sort_by(|a, b| a.0.cmp(&b.0));
     for (label, item) in inventory {
@@ -860,21 +879,27 @@ pub(super) fn topology_from_inventory(
         } else if item.default_port > 0 {
             details = format!("Port {} (blueprint)", item.default_port);
         }
-        nodes.push(json!({"id":label,"service_id":item.id,"group":group,"status":item.status,"details":details}));
         if group == 4
             && (item.control_scope == "shared-vhost"
                 || (item.external_access_enabled && !item.public_domain.is_empty()))
         {
             if let Some(gateway) = &gateway {
-                links.push(json!({"source":gateway,"target":label,"value":1}));
+                links.push(link(gateway, &label));
             }
         } else if item.id == "aetherflow-frontend" {
             if let Some(api) = &api {
-                links.push(json!({"source":api,"target":label,"value":1}));
+                links.push(link(api, &label));
             }
         }
+        nodes.push(TopologyNode {
+            id: label,
+            service_id: Some(item.id),
+            group,
+            status: item.status,
+            details,
+        });
     }
-    json!({"nodes":nodes,"links":links})
+    SystemTopology { nodes, links }
 }
 
 pub(crate) fn infer_log_level(line: &str) -> &'static str {
@@ -896,13 +921,13 @@ pub(crate) const AUDIT_LOG_FALLBACK_SQL: &str =
     "SELECT COALESCE(CAST(created_at AS TEXT), ''), COALESCE(action, 'event'), COALESCE(target_type, 'system'), COALESCE(detail, '') FROM admin_audit_log ORDER BY id DESC LIMIT ?1";
 
 pub(crate) fn filter_log_entries(
-    raw_entries: Vec<serde_json::Value>,
+    raw_entries: Vec<ServiceLogEntry>,
     unit: &str,
     level_filter: &str,
     search: &str,
     offset: usize,
     limit: usize,
-) -> Vec<serde_json::Value> {
+) -> Vec<ServiceLogEntry> {
     let unit_lower = unit.trim().to_lowercase();
     let unit_base = unit_lower.trim_end_matches(".service");
     let level_upper = level_filter.trim().to_uppercase();
@@ -911,54 +936,21 @@ pub(crate) fn filter_log_entries(
     raw_entries
         .into_iter()
         .filter(|entry| {
-            if !unit_lower.is_empty() {
-                let entry_source = entry.get("source").and_then(|v| v.as_str()).unwrap_or("");
-                if !entry_source.eq_ignore_ascii_case("journald") {
-                    let svc = entry
-                        .get("service")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_lowercase();
-                    let msg = entry
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_lowercase();
-                    let matches_unit = svc.contains(&unit_lower)
-                        || msg.contains(&unit_lower)
-                        || (!unit_base.is_empty()
-                            && (svc.contains(unit_base) || msg.contains(unit_base)));
-                    if !matches_unit {
-                        return false;
-                    }
-                }
-            }
-            if !level_upper.is_empty() {
-                let lvl = entry
-                    .get("level")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_uppercase();
-                if !lvl.contains(&level_upper) {
+            let mentions = |text: &str| {
+                entry.service.to_lowercase().contains(text)
+                    || entry.message.to_lowercase().contains(text)
+            };
+            if !unit_lower.is_empty() && !entry.source.eq_ignore_ascii_case("journald") {
+                let matches_unit =
+                    mentions(&unit_lower) || (!unit_base.is_empty() && mentions(unit_base));
+                if !matches_unit {
                     return false;
                 }
             }
-            if !search_lower.is_empty() {
-                let msg = entry
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_lowercase();
-                let svc = entry
-                    .get("service")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_lowercase();
-                if !msg.contains(&search_lower) && !svc.contains(&search_lower) {
-                    return false;
-                }
+            if !level_upper.is_empty() && !entry.level.to_uppercase().contains(&level_upper) {
+                return false;
             }
-            true
+            search_lower.is_empty() || mentions(&search_lower)
         })
         .skip(offset)
         .take(limit)
@@ -966,9 +958,11 @@ pub(crate) fn filter_log_entries(
 }
 
 pub async fn get_log_sources() -> Response {
-    Json(serde_json::json!({
-        "sources": ["journald", "syslog", "apache", "application"]
-    }))
+    Json(LogSources {
+        sources: ["journald", "syslog", "apache", "application"]
+            .map(String::from)
+            .to_vec(),
+    })
     .into_response()
 }
 
@@ -1056,14 +1050,14 @@ pub async fn get_bookmarks(req: Request) -> Response {
         }
     };
     let rows = match stmt.query_map(params![user.user_id], |r| {
-        Ok(serde_json::json!({
-            "id": r.get::<_, i64>(0)?,
-            "log_source": r.get::<_, String>(1)?,
-            "log_line": r.get::<_, String>(2)?,
-            "timestamp": r.get::<_, String>(3)?,
-            "note": r.get::<_, String>(4)?,
-            "created_at": r.get::<_, String>(5)?,
-        }))
+        Ok(LogBookmark {
+            id: r.get(0)?,
+            log_source: r.get(1)?,
+            log_line: r.get(2)?,
+            timestamp: r.get(3)?,
+            note: r.get(4)?,
+            created_at: r.get(5)?,
+        })
     }) {
         Ok(iter) => iter,
         Err(err) => {
@@ -1075,7 +1069,7 @@ pub async fn get_bookmarks(req: Request) -> Response {
             );
         }
     };
-    let bookmarks: Vec<serde_json::Value> = match rows.collect::<rusqlite::Result<Vec<_>>>() {
+    let bookmarks = match rows.collect::<rusqlite::Result<Vec<_>>>() {
         Ok(items) => items,
         Err(err) => {
             tracing::warn!(%err, "Failed to decode log bookmark row");
@@ -1086,5 +1080,85 @@ pub async fn get_bookmarks(req: Request) -> Response {
             );
         }
     };
-    Json(serde_json::json!({ "bookmarks": bookmarks })).into_response()
+    Json(LogBookmarks { bookmarks }).into_response()
+}
+
+#[cfg(test)]
+mod topology_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn service(id: &str, status: &str) -> af_services::ServiceStatusItem {
+        af_services::ServiceStatusItem {
+            id: id.into(),
+            status: status.into(),
+            ..Default::default()
+        }
+    }
+
+    /// The expected body was recorded from the `json!` version of this function.
+    #[test]
+    fn topology_body_matches_the_untyped_handler() {
+        let mut plex = service("plex", "running");
+        plex.active_port = 32400;
+        plex.public_domain = "plex.example.test".into();
+        plex.external_access_enabled = true;
+        let mut sonarr = service("sonarr", "stopped");
+        sonarr.default_port = 8989;
+        let mut rutorrent = service("rutorrent", "running");
+        rutorrent.control_scope = "shared-vhost".into();
+        let inventory: HashMap<String, af_services::ServiceStatusItem> = [
+            ("AetherFlow API", service("aetherflow-api", "running")),
+            (
+                "AetherFlow Frontend",
+                service("aetherflow-frontend", "running"),
+            ),
+            ("AetherFlow Runner", service("aetherflow-runner", "running")),
+            ("Apache", service("apache2", "running")),
+            ("Plex", plex),
+            ("Sonarr", sonarr),
+            ("ruTorrent", rutorrent),
+        ]
+        .into_iter()
+        .map(|(label, item)| (label.to_string(), item))
+        .collect();
+
+        let body = serde_json::to_value(topology_from_inventory(inventory, true, false)).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "nodes": [
+                    {"id":"AetherFlow Runner","service_id":"aetherflow-runner","group":1,"status":"running","details":"Privileged runner socket"},
+                    {"id":"SQLite WAL","group":2,"status":"unknown","details":"SQLite (WAL mode)"},
+                    {"id":"AetherFlow API","service_id":"aetherflow-api","group":1,"status":"running","details":"running"},
+                    {"id":"AetherFlow Frontend","service_id":"aetherflow-frontend","group":1,"status":"running","details":"running"},
+                    {"id":"Apache","service_id":"apache2","group":3,"status":"running","details":"running"},
+                    {"id":"Plex","service_id":"plex","group":4,"status":"running","details":"Port 32400 | plex.example.test"},
+                    {"id":"Sonarr","service_id":"sonarr","group":4,"status":"stopped","details":"Port 8989 (blueprint)"},
+                    {"id":"ruTorrent","service_id":"rutorrent","group":4,"status":"running","details":"running"},
+                ],
+                "links": [
+                    {"source":"AetherFlow API","target":"AetherFlow Runner","value":1},
+                    {"source":"AetherFlow API","target":"SQLite WAL","value":1},
+                    {"source":"Apache","target":"AetherFlow API","value":1},
+                    {"source":"AetherFlow API","target":"AetherFlow Frontend","value":1},
+                    {"source":"Apache","target":"Plex","value":1},
+                    {"source":"Apache","target":"ruTorrent","value":1},
+                ],
+            })
+        );
+
+        let empty =
+            serde_json::to_value(topology_from_inventory(HashMap::new(), false, true)).unwrap();
+        assert_eq!(
+            empty,
+            json!({
+                "nodes": [
+                    {"id":"Runner Daemon","service_id":"aetherflow-runner","group":1,"status":"unknown","details":"Privileged runner socket"},
+                    {"id":"SQLite WAL","group":2,"status":"running","details":"SQLite (WAL mode)"},
+                ],
+                "links": [],
+            })
+        );
+    }
 }

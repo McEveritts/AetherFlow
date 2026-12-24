@@ -1,5 +1,6 @@
+use crate::models::api_session::ApiErrorBody;
 use percent_encoding::percent_decode_str;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::cell::RefCell;
 #[cfg(any(not(test), target_arch = "wasm32"))]
 use std::sync::atomic::AtomicU64;
@@ -277,6 +278,41 @@ impl std::fmt::Display for ApiError {
 }
 impl std::error::Error for ApiError {}
 
+/// `code` of an [`ApiError`] for a reply that arrived but does not match the type
+/// the page expects, which means the server and this dashboard disagree.
+pub const INVALID_RESPONSE: &str = "INVALID_RESPONSE";
+
+/// Reads a reply as `T`. The error names the field that did not match, so a
+/// renamed field is reported instead of showing up as a blank.
+pub fn decode_json<T: DeserializeOwned>(data: serde_json::Value) -> Result<T, ApiError> {
+    serde_json::from_value(data).map_err(invalid_response)
+}
+
+/// The [`ApiError`] for a reply of the wrong shape. The request itself succeeded, so
+/// this must not look like a connection failure (status 0), which callers retry.
+pub fn invalid_response(reason: impl std::fmt::Display) -> ApiError {
+    ApiError {
+        status: 200,
+        message: format!("Invalid API response: {reason}"),
+        code: Some(INVALID_RESPONSE.into()),
+    }
+}
+
+/// Encodes a request type from `af_models` for [`ApiClient`].
+pub fn json_body(body: &impl Serialize) -> serde_json::Value {
+    serde_json::to_value(body).expect("request types serialize to JSON")
+}
+
+/// The [`ApiError`] for a failed request, or `fallback` when its body explains nothing.
+fn rejected_response(status: u16, body: &serde_json::Value, fallback: &str) -> ApiError {
+    let body = ApiErrorBody::from_value(body);
+    ApiError {
+        status,
+        message: body.text().unwrap_or(fallback).to_string(),
+        code: body.code,
+    }
+}
+
 pub const BODY_LIMIT_EXCEEDED: &str = "BODY_LIMIT_EXCEEDED";
 
 fn declared_body_too_large(length: Option<&str>, max_bytes: u32) -> bool {
@@ -492,15 +528,15 @@ fn should_treat_as_host_auth_failure(
 }
 
 pub fn is_csrf_rejection(status: u16, data: &serde_json::Value) -> bool {
-    status == 403
-        && (data["code"]
-            .as_str()
-            .is_some_and(|code| code.starts_with("CSRF_"))
-            || ["message", "error"].iter().any(|key| {
-                data[*key]
-                    .as_str()
-                    .is_some_and(|message| message.to_ascii_uppercase().contains("CSRF"))
-            }))
+    if status != 403 {
+        return false;
+    }
+    let body = ApiErrorBody::from_value(data);
+    body.code.is_some_and(|code| code.starts_with("CSRF_"))
+        || [body.message, body.error]
+            .into_iter()
+            .flatten()
+            .any(|text| text.to_ascii_uppercase().contains("CSRF"))
 }
 
 /// Each request may rotate its session once and recover a stale CSRF token once,
@@ -562,6 +598,7 @@ pub fn cookie_value(cookies: &str, name: &str) -> Option<String> {
 
 mod browser {
     use super::*;
+    use crate::models::{api_session::CsrfToken, User};
     use futures::{
         future::{LocalBoxFuture, Shared},
         FutureExt,
@@ -925,10 +962,16 @@ mod browser {
         if text.trim().is_empty() {
             return Ok(serde_json::Value::Null);
         }
-        serde_json::from_str(text).map_err(|e| ApiError {
-            status,
-            message: format!("Invalid API response: {e}"),
-            code: None,
+        serde_json::from_str(text).map_err(|error| {
+            let unreadable = invalid_response(error);
+            if (200..300).contains(&status) {
+                return unreadable;
+            }
+            ApiError {
+                status,
+                code: None,
+                ..unreadable
+            }
         })
     }
     async fn csrf_token() -> Result<String, ApiError> {
@@ -963,10 +1006,10 @@ mod browser {
                         let data = response_json(&response).await;
                         request.ensure_active(origin_epoch)?;
                         let data = data?;
-                        let token = data["csrf_token"]
-                            .as_str()
+                        let token = decode_json::<CsrfToken>(data)
+                            .ok()
+                            .map(|body| body.csrf_token)
                             .filter(|token| !token.is_empty())
-                            .map(str::to_string)
                             .or_else(|| {
                                 cookie_value(&document_cookie(), "csrf_token")
                                     .filter(|token| !token.is_empty())
@@ -1157,15 +1200,7 @@ mod browser {
             let ok = response.ok();
             let data = parse_json_response(status, &response.text().await?)?;
             if !ok {
-                return Err(ApiError {
-                    status,
-                    message: data["message"]
-                        .as_str()
-                        .or_else(|| data["error"].as_str())
-                        .unwrap_or("Share unavailable")
-                        .to_string(),
-                    code: data["code"].as_str().map(str::to_string),
-                });
+                return Err(rejected_response(status, &data, "Share unavailable"));
             }
             Ok(data)
         }
@@ -1303,14 +1338,6 @@ mod browser {
             method: &str,
             body: Option<&serde_json::Value>,
         ) -> Result<serde_json::Value, ApiError> {
-            self.request_typed(path, method, body).await
-        }
-        pub async fn request_typed<T: serde::de::DeserializeOwned>(
-            &self,
-            path: &str,
-            method: &str,
-            body: Option<&serde_json::Value>,
-        ) -> Result<T, ApiError> {
             let origin_epoch = current_auth_epoch();
             let result = self
                 .fetch_authorized_guarded(path, method, body, None, origin_epoch)
@@ -1321,55 +1348,53 @@ mod browser {
             request.ensure_active(origin_epoch)?;
             let data = data?;
             if !response.ok() {
-                return Err(ApiError {
-                    status: response.status(),
-                    message: data["message"]
-                        .as_str()
-                        .or_else(|| data["error"].as_str())
-                        .unwrap_or("Request failed")
-                        .to_string(),
-                    code: data["code"].as_str().map(str::to_string),
-                });
+                return Err(rejected_response(
+                    response.status(),
+                    &data,
+                    "Request failed",
+                ));
             }
-            let data = serde_json::from_value(data).map_err(|error| ApiError {
-                status: response.status(),
-                message: format!("Invalid API response: {error}"),
-                code: None,
-            })?;
             request.finish();
             Ok(data)
+        }
+        /// [`request`](Self::request) followed by [`decode_json`]. Only the decoding is
+        /// compiled per type, which keeps typed callers cheap in the WASM bundle.
+        pub async fn request_typed<T: DeserializeOwned>(
+            &self,
+            path: &str,
+            method: &str,
+            body: Option<&serde_json::Value>,
+        ) -> Result<T, ApiError> {
+            decode_json(self.request(path, method, body).await?)
         }
         pub async fn get(&self, path: &str) -> Result<serde_json::Value, ApiError> {
             self.request(path, "GET", None).await
         }
-        pub async fn get_typed<T: serde::de::DeserializeOwned>(
-            &self,
-            path: &str,
-        ) -> Result<T, ApiError> {
+        pub async fn get_typed<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
             self.request_typed(path, "GET", None).await
         }
-        pub async fn post_typed<T: serde::de::DeserializeOwned>(
+        pub async fn post_typed<T: DeserializeOwned>(
             &self,
             path: &str,
             body: Option<&serde_json::Value>,
         ) -> Result<T, ApiError> {
             self.request_typed(path, "POST", body).await
         }
-        pub async fn put_typed<T: serde::de::DeserializeOwned>(
+        pub async fn put_typed<T: DeserializeOwned>(
             &self,
             path: &str,
             body: Option<&serde_json::Value>,
         ) -> Result<T, ApiError> {
             self.request_typed(path, "PUT", body).await
         }
-        pub async fn patch_typed<T: serde::de::DeserializeOwned>(
+        pub async fn patch_typed<T: DeserializeOwned>(
             &self,
             path: &str,
             body: Option<&serde_json::Value>,
         ) -> Result<T, ApiError> {
             self.request_typed(path, "PATCH", body).await
         }
-        pub async fn delete_typed<T: serde::de::DeserializeOwned>(
+        pub async fn delete_typed<T: DeserializeOwned>(
             &self,
             path: &str,
             body: Option<&serde_json::Value>,
@@ -1378,9 +1403,11 @@ mod browser {
         }
         /// Probe authentication on a public consent screen without rotating cookies
         /// or broadcasting session expiry when there is no operator session yet.
-        pub async fn probe_session(&self) -> Result<serde_json::Value, ApiError> {
-            self.public_request("/api/v1/auth/session", "GET", None)
-                .await
+        pub async fn probe_session(&self) -> Result<User, ApiError> {
+            decode_json(
+                self.public_request("/api/v1/auth/session", "GET", None)
+                    .await?,
+            )
         }
         pub async fn post(
             &self,

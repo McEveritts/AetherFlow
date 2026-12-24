@@ -1,48 +1,23 @@
 use super::*;
 use crate::tabs::l10n::ActionMenu;
 use crate::tabs::settings::{next_setting_id, SettingRow};
+use af_models::api_network::{
+    NetworkMessage, TailscaleConnectRequest, TailscaleConnectResponse, TailscaleConnection,
+    TailscaleRoutesRequest, TailscaleRoutesResponse, TailscaleSettingsRequest,
+};
 use af_web_ui::{DataGrid, GridCountLabel, Icon, IconName};
 
 const TAILSCALE_ADMIN_MACHINES_URL: &str = "https://login.tailscale.com/admin/machines";
 
-pub(super) fn tailscale_logout_message(value: &Value) -> &str {
-    value["message"]
-        .as_str()
-        .map(str::trim)
-        .filter(|message| !message.is_empty())
-        .unwrap_or("Logged out from Tailscale.")
-}
-
-/// Extracts trimmed, non-empty, deduplicated Tailscale health warnings from
-/// either the list format used by current runners or the single-string format
-/// from older ones, preserving first-seen order.
-pub(super) fn tailscale_health_lines(health: &Value) -> Vec<String> {
-    match health {
-        Value::String(message) => {
-            let trimmed = message.trim();
-            if trimmed.is_empty() {
-                Vec::new()
-            } else {
-                vec![trimmed.to_string()]
-            }
-        }
-        Value::Array(messages) => {
-            let mut seen = std::collections::HashSet::new();
-            let mut lines = Vec::new();
-            for message in messages
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|message| !message.is_empty())
-            {
-                if seen.insert(message) {
-                    lines.push(message.to_string());
-                }
-            }
-            lines
-        }
-        _ => Vec::new(),
-    }
+/// Trimmed Tailscale health warnings, without empty and repeated ones.
+pub(super) fn tailscale_health_lines(health: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    health
+        .iter()
+        .map(|message| message.trim())
+        .filter(|message| !message.is_empty() && seen.insert(*message))
+        .map(str::to_string)
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,51 +37,41 @@ impl TailscalePrimaryAction {
     }
 }
 
-pub(super) fn tailscale_primary_action(state: &str) -> TailscalePrimaryAction {
-    match state.trim() {
-        "running" => TailscalePrimaryAction::Disconnect,
-        "needs_approval" => TailscalePrimaryAction::Reauthenticate,
+pub(super) fn tailscale_primary_action(state: &TailscaleState) -> TailscalePrimaryAction {
+    match state {
+        TailscaleState::Running => TailscalePrimaryAction::Disconnect,
+        TailscaleState::NeedsApproval => TailscalePrimaryAction::Reauthenticate,
         _ => TailscalePrimaryAction::Connect,
     }
 }
 
-pub(super) fn tailscale_head_chip(status: &Value) -> (&'static str, Option<&'static str>) {
-    if status["runner_available"].as_bool() == Some(false) {
+pub(super) fn tailscale_head_chip(status: &NetworkStatus) -> (&'static str, Option<&'static str>) {
+    if status.runner_available == Some(false) {
         return ("Unavailable", None);
     }
-    match text(&status["tailscale"], "state").trim() {
-        "running" => ("Running", Some("ok")),
-        "needs_login" => ("Needs login", Some("warn")),
-        "needs_approval" => ("Needs approval", Some("warn")),
-        "stopped" => ("Stopped", None),
-        "error" => ("Error", Some("bad")),
-        "not_installed" => ("Not installed", None),
-        _ => ("Unknown", None),
-    }
+    let (label, tone) = tailscale_state_v2_meta(&status.tailscale.state);
+    (label, (tone != "idle").then_some(tone))
 }
 
-pub(super) fn tailscale_self_short_name(self_node: &Value) -> String {
-    let dns = short_dns_label(&text(self_node, "dns_name"));
+pub(super) fn tailscale_self_short_name(node: &TailscaleNode) -> String {
+    let dns = short_dns_label(&node.dns_name);
     if !dns.is_empty() {
         return dns;
     }
-    text(self_node, "hostname").trim().to_string()
+    node.hostname.trim().to_string()
 }
 
-pub(super) fn tailscale_self_primary_ip(self_node: &Value) -> String {
-    let single = text(self_node, "tailscale_ip");
-    if !single.trim().is_empty() {
-        return single.trim().to_string();
-    }
-    self_node["tailscale_ips"]
-        .as_array()
-        .and_then(|ips| ips.iter().find_map(Value::as_str))
-        .map(str::trim)
-        .unwrap_or("")
+pub(super) fn tailscale_self_primary_ip(node: &TailscaleNode) -> String {
+    [&node.tailscale_ip]
+        .into_iter()
+        .chain(&node.tailscale_ips)
+        .map(|ip| ip.trim())
+        .find(|ip| !ip.is_empty())
+        .unwrap_or_default()
         .to_string()
 }
 
-pub(super) fn tailscale_pending_routes(ts: &Value) -> Vec<String> {
+pub(super) fn tailscale_pending_routes(ts: &TailscaleStatus) -> Vec<String> {
     subnet_route_approvals(ts)
         .unwrap_or_default()
         .into_iter()
@@ -115,7 +80,7 @@ pub(super) fn tailscale_pending_routes(ts: &Value) -> Vec<String> {
 }
 
 pub(super) fn tailscale_unclaimed_health_lines(
-    ts: &Value,
+    ts: &TailscaleStatus,
     has_key_expiry_warning: bool,
 ) -> Vec<String> {
     let pending = tailscale_pending_routes(ts);
@@ -123,7 +88,7 @@ pub(super) fn tailscale_unclaimed_health_lines(
         .iter()
         .map(|route| route.to_ascii_lowercase())
         .collect();
-    tailscale_health_lines(&ts["health"])
+    tailscale_health_lines(&ts.health)
         .into_iter()
         .filter(|line| {
             let lower = line.to_ascii_lowercase();
@@ -151,15 +116,17 @@ pub(super) fn tailscale_unclaimed_health_lines(
         .collect()
 }
 
-pub(super) fn tailscale_routing_summary(context: crate::state::AppContext, ts: &Value) -> String {
-    let exit_node = text(ts, "exit_node");
-    let target = resolve_exit_node_label(ts, &exit_node);
+pub(super) fn tailscale_routing_summary(
+    context: crate::state::AppContext,
+    ts: &TailscaleStatus,
+) -> String {
+    let target = resolve_exit_node_label(ts);
     let base = if target.is_empty() {
         tt(context, "Direct routing")
     } else {
         tt_with(context, "Exit node: {target}", &[("target", &target)])
     };
-    if ts["advertise_exit_node"].as_bool() == Some(true) {
+    if ts.advertise_exit_node {
         tt_with(
             context,
             "{routing} · Offers exit node",
@@ -170,67 +137,50 @@ pub(super) fn tailscale_routing_summary(context: crate::state::AppContext, ts: &
     }
 }
 
-pub(super) fn should_show_tailscale_error(status: &Value) -> bool {
-    let err = text(&status["tailscale"], "error");
-    let runner_down = status["runner_available"].as_bool() == Some(false);
-    let runner_err = runner_unavailable_message(status);
-    !err.trim().is_empty() && (!runner_down || err.trim() != runner_err.trim())
-}
-
-pub(super) fn tailscale_self_ips(self_node: &Value) -> String {
-    let from_array: Vec<&str> = self_node["tailscale_ips"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|ip| !ip.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-    if !from_array.is_empty() {
-        return from_array.join(", ");
-    }
-    text(self_node, "tailscale_ip").trim().to_string()
-}
-
-/// Returns deduplicated per-route approval pairs ONLY when `approved_routes`
-/// is present as an array on the Tailscale status object (older runners omit
-/// the key).
-pub(super) fn subnet_route_approvals(ts: &Value) -> Option<Vec<(String, bool)>> {
-    let approved_arr = ts.get("approved_routes")?.as_array()?;
-    let approved: Vec<String> = approved_arr
+pub(super) fn tailscale_self_ips(node: &TailscaleNode) -> String {
+    let ips: Vec<&str> = node
+        .tailscale_ips
         .iter()
-        .filter_map(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
+        .map(|ip| ip.trim())
+        .filter(|ip| !ip.is_empty())
         .collect();
-    let advertised = ts["advertised_routes"].as_array()?;
-    let mut seen = std::collections::HashSet::new();
-    let mut rows = Vec::new();
-    for route in advertised
-        .iter()
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .filter(|route| !route.is_empty())
-    {
-        let key = route.to_ascii_lowercase();
-        if seen.insert(key.clone()) {
-            let is_approved = approved.iter().any(|entry| entry == &key);
-            rows.push((route.to_string(), is_approved));
-        }
+    if ips.is_empty() {
+        node.tailscale_ip.trim().to_string()
+    } else {
+        ips.join(", ")
     }
-    Some(rows)
 }
 
-pub(super) fn peer_node_name(peer: &Value) -> String {
-    let hostname = text(peer, "hostname");
-    let hostname = hostname.trim();
+/// Every advertised route once, with whether it was approved. `None` if the
+/// server does not say what was approved, as older ones do not.
+pub(super) fn subnet_route_approvals(ts: &TailscaleStatus) -> Option<Vec<(String, bool)>> {
+    let approved: Vec<String> = ts
+        .approved_routes
+        .as_ref()?
+        .iter()
+        .map(|route| route.trim().to_ascii_lowercase())
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    Some(
+        ts.advertised_routes
+            .iter()
+            .map(|route| route.trim())
+            .filter(|route| !route.is_empty())
+            .filter_map(|route| {
+                let key = route.to_ascii_lowercase();
+                let is_approved = approved.contains(&key);
+                seen.insert(key).then(|| (route.to_string(), is_approved))
+            })
+            .collect(),
+    )
+}
+
+pub(super) fn peer_node_name(peer: &TailscaleNode) -> String {
+    let hostname = peer.hostname.trim();
     if !hostname.is_empty() {
         return hostname.to_string();
     }
-    short_dns_label(&text(peer, "dns_name"))
+    short_dns_label(&peer.dns_name)
 }
 
 pub(super) const EXIT_NODE_OTHER_VALUE: &str = "__other__";
@@ -274,31 +224,18 @@ impl ExitNodeOption {
 /// 3. `"Custom: {saved}"` when the saved baseline is non-empty and not listed
 /// 4. `"Other…"` to reveal the free-text exit-node input
 pub(super) fn build_exit_node_options(
-    peers: &[Value],
+    peers: &[TailscaleNode],
     saved_baseline: &str,
 ) -> Vec<ExitNodeOption> {
     let mut options = vec![ExitNodeOption {
         value: String::new(),
         label: ExitNodeOptionLabel::Direct,
     }];
-    let mut candidates: Vec<&Value> = peers
-        .iter()
-        .filter(|peer| peer["exit_node_option"].as_bool() == Some(true))
-        .collect();
-    candidates.sort_by(|a, b| {
-        let a_online = a["online"].as_bool().unwrap_or(false);
-        let b_online = b["online"].as_bool().unwrap_or(false);
-        b_online
-            .cmp(&a_online)
-            .then_with(|| {
-                peer_node_name(a)
-                    .to_ascii_lowercase()
-                    .cmp(&peer_node_name(b).to_ascii_lowercase())
-            })
-            .then_with(|| text(a, "tailscale_ip").cmp(&text(b, "tailscale_ip")))
-    });
+    let mut candidates: Vec<&TailscaleNode> =
+        peers.iter().filter(|peer| peer.exit_node_option).collect();
+    candidates.sort_by(|a, b| compare_peers(a, b));
     for peer in candidates {
-        let ip = text(peer, "tailscale_ip").trim().to_string();
+        let ip = peer.tailscale_ip.trim().to_string();
         if ip.is_empty() || ip == EXIT_NODE_OTHER_VALUE || options.iter().any(|opt| opt.value == ip)
         {
             continue;
@@ -365,14 +302,14 @@ pub(super) enum PeerStatus {
     KeyExpired,
 }
 
-pub(super) fn peer_status(peer: &Value, now_ms: f64) -> PeerStatus {
-    if peer["key_expired"].as_bool() == Some(true) {
+pub(super) fn peer_status(peer: &TailscaleNode, now_ms: f64) -> PeerStatus {
+    if peer.key_expired {
         return PeerStatus::KeyExpired;
     }
-    if peer["online"].as_bool() == Some(true) {
+    if peer.online {
         return PeerStatus::Online;
     }
-    match age_secs(&peer["last_seen"], now_ms) {
+    match age_secs(&peer.last_seen, now_ms) {
         Some(secs) => PeerStatus::OfflineWithAge(secs),
         None => PeerStatus::Offline,
     }
@@ -386,9 +323,9 @@ pub(super) fn peer_status_v2_tone(status: &PeerStatus) -> &'static str {
     }
 }
 
-pub(super) fn tailscale_peer_device_icon(peer: &Value) -> &'static str {
+pub(super) fn tailscale_peer_device_icon(peer: &TailscaleNode) -> &'static str {
     let name = peer_node_name(peer).to_ascii_lowercase();
-    let os = text(peer, "os").trim().to_ascii_lowercase();
+    let os = peer.os.trim().to_ascii_lowercase();
     if name.contains("phone")
         || name.contains("iphone")
         || name.contains("mobile")
@@ -421,15 +358,19 @@ pub(super) fn tailscale_peer_device_icon(peer: &Value) -> &'static str {
     }
 }
 
-/// Stable identity for a Tailnet devices row: the node's id, falling back to its
-/// public key or name. Never its position, which changes as polls re-sort.
-pub(super) fn tailscale_peer_row_key(peer: &Value) -> String {
-    ["id", "public_key", "dns_name"]
-        .into_iter()
-        .map(|field| text(peer, field).trim().to_string())
-        .chain([peer_node_name(peer), text(peer, "tailscale_ip")])
-        .find(|key| !key.is_empty())
-        .unwrap_or_default()
+/// Stable identity for a Tailnet devices row: the node's ID, falling back to its
+/// name or address. Never its position, which changes as polls re-sort.
+pub(super) fn tailscale_peer_row_key(peer: &TailscaleNode) -> String {
+    [
+        peer.id.trim(),
+        peer.dns_name.trim(),
+        peer_node_name(peer).as_str(),
+        peer.tailscale_ip.as_str(),
+    ]
+    .into_iter()
+    .find(|key| !key.is_empty())
+    .unwrap_or_default()
+    .to_string()
 }
 
 fn format_peer_status(context: crate::state::AppContext, status: &PeerStatus) -> String {
@@ -453,20 +394,14 @@ pub(super) enum PeerConnection {
     None,
 }
 
-pub(super) fn peer_connection(peer: &Value) -> PeerConnection {
-    let conn = text(peer, "connection");
-    let relay = text(peer, "relay");
-    let relay = relay.trim();
-    match conn.trim().to_ascii_lowercase().as_str() {
-        "direct" => PeerConnection::Direct,
-        "relay" => {
-            if relay.is_empty() {
-                PeerConnection::RelayUnknown
-            } else {
-                PeerConnection::Relay(relay.to_string())
-            }
-        }
-        _ => PeerConnection::None,
+pub(super) fn peer_connection(peer: &TailscaleNode) -> PeerConnection {
+    match &peer.connection {
+        TailscaleConnection::Direct => PeerConnection::Direct,
+        TailscaleConnection::Relay => match peer.relay.trim() {
+            "" => PeerConnection::RelayUnknown,
+            relay => PeerConnection::Relay(relay.to_string()),
+        },
+        TailscaleConnection::Other(_) => PeerConnection::None,
     }
 }
 
@@ -479,33 +414,50 @@ fn format_peer_connection(context: crate::state::AppContext, conn: PeerConnectio
     }
 }
 
-pub(super) fn peer_exit_node_label(peer: &Value) -> &'static str {
-    if peer["exit_node"].as_bool() == Some(true) {
+pub(super) fn peer_exit_node_label(peer: &TailscaleNode) -> &'static str {
+    if peer.exit_node {
         "In use"
-    } else if peer["exit_node_option"].as_bool() == Some(true) {
+    } else if peer.exit_node_option {
         "Available"
     } else {
         ""
     }
 }
 
-pub(super) fn sort_tailscale_peers(peers: &mut [Value]) {
-    peers.sort_by(|a, b| {
-        let a_online = a["online"].as_bool().unwrap_or(false);
-        let b_online = b["online"].as_bool().unwrap_or(false);
-        b_online
-            .cmp(&a_online)
-            .then_with(|| {
-                peer_node_name(a)
-                    .to_ascii_lowercase()
-                    .cmp(&peer_node_name(b).to_ascii_lowercase())
-            })
-            .then_with(|| text(a, "tailscale_ip").cmp(&text(b, "tailscale_ip")))
-    });
+/// Online peers first, then by name and address.
+pub(super) fn compare_peers(a: &TailscaleNode, b: &TailscaleNode) -> std::cmp::Ordering {
+    let name = |peer| peer_node_name(peer).to_ascii_lowercase();
+    b.online
+        .cmp(&a.online)
+        .then_with(|| name(a).cmp(&name(b)))
+        .then_with(|| a.tailscale_ip.cmp(&b.tailscale_ip))
+}
+
+/// A row of the devices table. `DataGrid` takes JSON, so this names every field
+/// that a column reads.
+fn peer_grid_row(context: crate::state::AppContext, peer: &TailscaleNode, now_ms: f64) -> Value {
+    let status = peer_status(peer, now_ms);
+    let exit_node = match peer_exit_node_label(peer) {
+        "" => String::new(),
+        label => tt(context, label),
+    };
+    json!({
+        "row_key": tailscale_peer_row_key(peer),
+        "node_display": peer_node_name(peer),
+        "device_icon": tailscale_peer_device_icon(peer),
+        "status_display": format_peer_status(context, &status),
+        "status_tone": peer_status_v2_tone(&status),
+        "tailscale_ip": peer.tailscale_ip,
+        "connection_display": format_peer_connection(context, peer_connection(peer)),
+        "os": peer.os,
+        "exit_node_display": exit_node,
+        "rx_bytes": peer.rx_bytes,
+        "tx_bytes": peer.tx_bytes,
+    })
 }
 
 #[component]
-pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
+pub(super) fn TailscaleSettings(status: StatusResource) -> impl IntoView {
     let context = app();
     let routes = RwSignal::new(FormDraft::new(json!({"routes":""})));
     let draft = RwSignal::new(FormDraft::new(
@@ -537,11 +489,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
             let _ = el.focus();
         }
     };
-    let runner_unavailable = Memo::new(move |_| {
-        status
-            .data
-            .with(|v| v["runner_available"].as_bool() == Some(false))
-    });
+    let runner_unavailable = Memo::new(move |_| status.data.with(is_runner_unavailable));
     let write_block_title = Signal::derive(move || {
         if let Some(reason) = context.area_block_reason(crate::state::PeerArea::Network, true) {
             reason
@@ -556,32 +504,28 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
     });
 
     Effect::new(move |_| {
-        let value = status.data.get()["tailscale"].clone();
-        if value.is_object() {
-            let advertised = value["advertised_routes"]
-                .as_array()
-                .map(|v| {
-                    v.iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
+        status.data.with(|status| {
+            let Some(ts) = status.as_ref().map(|status| &status.tailscale) else {
+                return;
+            };
+            let advertised = ts.advertised_routes.join(", ");
             routes.update(|d| d.apply_server_refresh(json!({"routes":advertised})));
             draft.update(|d| {
                 d.apply_server_refresh(json!({
-                    "accept_routes": value["accept_routes"].as_bool().unwrap_or(false),
-                    "advertise_exit_node": value["advertise_exit_node"].as_bool().unwrap_or(false),
-                    "exit_node": text(&value, "exit_node"),
-                    "exit_node_allow_lan_access": value["exit_node_allow_lan_access"].as_bool().unwrap_or(false)
+                    "accept_routes": ts.accept_routes,
+                    "advertise_exit_node": ts.advertise_exit_node,
+                    "exit_node": ts.exit_node,
+                    "exit_node_allow_lan_access": ts.exit_node_allow_lan_access,
                 }))
             });
-            if value["state"] == "running" {
+            if ts.state == TailscaleState::Running {
                 auth_url.set(String::new());
-            } else if safe_login_url(&text(&value, "auth_url")) {
-                auth_url.set(text(&value, "auth_url"));
+            } else if let Some(url) = &ts.auth_url {
+                if safe_login_url(url.expose_secret()) {
+                    auth_url.set(url.expose_secret().to_string());
+                }
             }
-        }
+        });
     });
     Effect::new(move |_| {
         context.session_epoch.track();
@@ -631,9 +575,9 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
             crate::tabs::busy::BusyGuard::for_generation(busy, action_ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .post(
+                .post_typed::<TailscaleConnectResponse>(
                     "/api/v1/admin/network/tailscale/connect",
-                    Some(&json!({"reauth":reauth})),
+                    Some(&json!(TailscaleConnectRequest { reauth })),
                 )
                 .await;
             if auth_url.try_get_untracked().is_none() || !fence.is_valid() {
@@ -641,10 +585,10 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
             }
             busy_guard.release();
             match result {
-                Ok(value) => {
-                    let url = text(&value, "auth_url");
-                    if safe_login_url(&url) {
-                        auth_url.set(url);
+                Ok(started) => {
+                    let url = started.auth_url.unwrap_or_default();
+                    if safe_login_url(url.expose_secret()) {
+                        auth_url.set(url.expose_secret().to_string());
                     } else if !url.is_empty() {
                         context.toast(
                             tt(
@@ -658,10 +602,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                     context.toast(
                         tt(
                             context,
-                            value["message"]
-                                .as_str()
-                                .filter(|message| !message.trim().is_empty())
-                                .unwrap_or("Tailscale connection requested"),
+                            or_text(&started.message, "Tailscale connection requested"),
                         ),
                         false,
                     );
@@ -701,9 +642,9 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
             crate::tabs::busy::BusyGuard::for_generation(busy, action_ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .post(
+                .post_typed::<TailscaleRoutesResponse>(
                     "/api/v1/admin/network/tailscale/routes",
-                    Some(&json!({"routes":values})),
+                    Some(&json!(TailscaleRoutesRequest { routes: values })),
                 )
                 .await;
             if busy.try_get_untracked().is_none() || !fence.is_valid() {
@@ -711,16 +652,8 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
             }
             busy_guard.release();
             match result {
-                Ok(value) => {
-                    let saved = value["routes"]
-                        .as_array()
-                        .map(|v| {
-                            v.iter()
-                                .filter_map(Value::as_str)
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        })
-                        .unwrap_or_else(|| text(&sent, "routes"));
+                Ok(saved) => {
+                    let saved = saved.routes.join(", ");
                     if routes.with_untracked(|d| d.value().ok().as_ref() == Some(&sent))
                         && save_may_move_focus(origin.as_ref())
                     {
@@ -763,6 +696,13 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
         if trimmed_exit_node.is_empty() {
             payload["exit_node_allow_lan_access"] = json!(false);
         }
+        let flag = |name: &str| payload[name].as_bool();
+        let request = json!(TailscaleSettingsRequest {
+            accept_routes: flag("accept_routes"),
+            advertise_exit_node: flag("advertise_exit_node"),
+            exit_node: Some(trimmed_exit_node),
+            exit_node_allow_lan_access: flag("exit_node_allow_lan_access"),
+        });
         action_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         let ticket = action_ticket.get_untracked();
         let fence = crate::tabs::busy::AreaFence::capture(
@@ -778,7 +718,10 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
             crate::tabs::busy::BusyGuard::for_generation(busy, action_ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .post("/api/v1/admin/network/tailscale/settings", Some(&payload))
+                .post_typed::<NetworkMessage>(
+                    "/api/v1/admin/network/tailscale/settings",
+                    Some(&request),
+                )
                 .await;
             if busy.try_get_untracked().is_none() || !fence.is_valid() {
                 return;
@@ -806,45 +749,21 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
 
     let peer_rows = Memo::new(move |_| {
         let now = now_ms();
-        let mut peers = status.data.get()["tailscale"]["peers"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        sort_tailscale_peers(&mut peers);
-        peers
-            .into_iter()
-            .map(|mut peer| {
-                let node = peer_node_name(&peer);
-                let device_icon = tailscale_peer_device_icon(&peer);
-                let st_state = peer_status(&peer, now);
-                let st = format_peer_status(context, &st_state);
-                let st_tone = peer_status_v2_tone(&st_state);
-                let conn = format_peer_connection(context, peer_connection(&peer));
-                let exit_label = peer_exit_node_label(&peer);
-                let exit_display = if exit_label.is_empty() {
-                    String::new()
-                } else {
-                    tt(context, exit_label)
-                };
-                peer["row_key"] = json!(tailscale_peer_row_key(&peer));
-                peer["node_display"] = json!(node);
-                peer["device_icon"] = json!(device_icon);
-                peer["status_display"] = json!(st);
-                peer["status_tone"] = json!(st_tone);
-                peer["connection_display"] = json!(conn);
-                peer["exit_node_display"] = json!(exit_display);
-                peer
-            })
-            .collect::<Vec<_>>()
+        with_tailscale(status, |ts| {
+            let mut peers: Vec<&TailscaleNode> = ts.peers.iter().collect();
+            peers.sort_by(|a, b| compare_peers(a, b));
+            peers
+                .into_iter()
+                .map(|peer| peer_grid_row(context, peer, now))
+                .collect::<Vec<_>>()
+        })
     });
 
     let exit_node_options = Memo::new(move |_| {
-        let peers = status.data.get()["tailscale"]["peers"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
         let saved_baseline = draft.with(|d| text(d.baseline(), "exit_node"));
-        build_exit_node_options(&peers, &saved_baseline)
+        with_tailscale(status, |ts| {
+            build_exit_node_options(&ts.peers, &saved_baseline)
+        })
     });
 
     let selected_exit_node_option = Memo::new(move |_| {
@@ -858,24 +777,18 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
             return None;
         }
         let now = now_ms();
-        status
-            .data
-            .with(|v| tailscale_key_expiry_status(&v["tailscale"]["self"], now))
+        with_tailscale(status, |ts| {
+            tailscale_key_expiry_status(ts.self_node.as_ref(), now)
+        })
     });
 
-    let route_approvals = Memo::new(move |_| {
-        status
-            .data
-            .with(|v| subnet_route_approvals(&v["tailscale"]))
-    });
+    let route_approvals = Memo::new(move |_| with_tailscale(status, subnet_route_approvals));
 
     let pending_routes = Memo::new(move |_| {
         if runner_unavailable.get() {
             return Vec::new();
         }
-        status
-            .data
-            .with(|v| tailscale_pending_routes(&v["tailscale"]))
+        with_tailscale(status, tailscale_pending_routes)
     });
 
     let extra_health_lines = Memo::new(move |_| {
@@ -883,9 +796,9 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
             return Vec::new();
         }
         let has_expiry_warn = key_expiry.with(|info| info.as_ref().is_some_and(|e| e.is_warn));
-        status
-            .data
-            .with(|v| tailscale_unclaimed_health_lines(&v["tailscale"], has_expiry_warn))
+        with_tailscale(status, |ts| {
+            tailscale_unclaimed_health_lines(ts, has_expiry_warn)
+        })
     });
 
     view! {
@@ -901,12 +814,21 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                 </div>
             </Show>
 
-            <Show when=move || status.data.with(should_show_tailscale_error)>
+            <Show when=move || {
+                status.data.with(|status| {
+                    status
+                        .as_ref()
+                        .is_some_and(|status| has_own_error(status, &status.tailscale.error))
+                })
+            }>
                 <div role="alert" class="af-v2-callout" data-tone="bad">
                     <Icon name=IconName::CircleAlert />
                     <div class="min-w-0">
                         <p class="af-v2-callout-title">
-                            {move || status.data.with(|v| tt(context, &text(&v["tailscale"], "error")))}
+                            {move || {
+                                let error = with_tailscale(status, |ts| ts.error.clone());
+                                tt(context, &error.unwrap_or_default())
+                            }}
                         </p>
                     </div>
                 </div>
@@ -947,9 +869,10 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                     }
                     let count = routes_list.len();
                     let joined = routes_list.join(", ");
-                    let node_name = status
-                        .data
-                        .with(|v| tailscale_self_short_name(&v["tailscale"]["self"]));
+                    let node_name = with_tailscale(status, |ts| {
+                        ts.self_node.as_ref().map(tailscale_self_short_name)
+                    })
+                    .unwrap_or_default();
                     let title = if count == 1 {
                         tt(context, "1 subnet route is waiting for approval")
                     } else {
@@ -1051,18 +974,16 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
             <Show when=move || {
                 !runner_unavailable.get()
                     && auth_url.get().is_empty()
-                    && status.data.with(|v| {
+                    && with_tailscale(status, |ts| {
                         matches!(
-                            text(&v["tailscale"], "state").trim(),
-                            "needs_login" | "needs_approval"
+                            ts.state,
+                            TailscaleState::NeedsLogin | TailscaleState::NeedsApproval
                         )
                     })
             }>
                 {move || {
-                    let state = status
-                        .data
-                        .with(|v| text(&v["tailscale"], "state").trim().to_string());
-                    let is_approval = state == "needs_approval";
+                    let is_approval =
+                        with_tailscale(status, |ts| ts.state == TailscaleState::NeedsApproval);
                     let title = if is_approval {
                         tt(context, "This node is waiting for tailnet approval")
                     } else {
@@ -1129,14 +1050,12 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
             <section class="af-v2-section min-w-0 max-w-full">
                 <div class="af-v2-section-head af-section-head">
                     <h3>{move || tt(context, "Tailscale")}</h3>
-                    <Show when=move || {
-                        status.data.with(|v| {
-                            v["runner_available"].as_bool() == Some(false)
-                                || v["tailscale"].is_object()
-                        })
-                    }>
+                    <Show when=move || status.data.with(Option::is_some)>
                         {move || {
-                            let (label, tone) = status.data.with(tailscale_head_chip);
+                            let (label, tone) = status
+                                .data
+                                .with(|status| status.as_ref().map(tailscale_head_chip))
+                                .unwrap_or_default();
                             if let Some(tone_val) = tone {
                                 view! {
                                     <span class="af-v2-chip" data-tone=tone_val>
@@ -1192,10 +1111,10 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                                 if runner_unavailable.get_untracked() {
                                     return;
                                 }
-                                let state = status
-                                    .data
-                                    .with_untracked(|v| text(&v["tailscale"], "state"));
-                                match tailscale_primary_action(&state) {
+                                let action = untrack(|| {
+                                    with_tailscale(status, |ts| tailscale_primary_action(&ts.state))
+                                });
+                                match action {
                                     TailscalePrimaryAction::Connect => connect(false),
                                     TailscalePrimaryAction::Reauthenticate => connect(true),
                                     TailscalePrimaryAction::Disconnect => {
@@ -1211,14 +1130,14 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                             }
                         >
                             {move || {
-                                let state = status.data.with(|v| text(&v["tailscale"], "state"));
-                                tt(context, tailscale_primary_action(&state).label())
+                                let action =
+                                    with_tailscale(status, |ts| tailscale_primary_action(&ts.state));
+                                tt(context, action.label())
                             }}
                         </button>
                         <ActionMenu label="More Tailscale actions">
                             <Show when=move || {
-                                let state = status.data.with(|v| text(&v["tailscale"], "state"));
-                                tailscale_primary_action(&state)
+                                with_tailscale(status, |ts| tailscale_primary_action(&ts.state))
                                     != TailscalePrimaryAction::Reauthenticate
                             }>
                                 <button
@@ -1263,14 +1182,16 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                                     if runner_unavailable.get() {
                                         return view! { <span>{fmt_or_dash("")}</span> }.into_any();
                                     }
-                                    let (short_name, dns, ip) = status.data.with(|v| {
-                                        let self_node = &v["tailscale"]["self"];
-                                        (
-                                            tailscale_self_short_name(self_node),
-                                            text(self_node, "dns_name"),
-                                            tailscale_self_primary_ip(self_node),
-                                        )
-                                    });
+                                    let (short_name, dns, ip) = with_tailscale(status, |ts| {
+                                        ts.self_node.as_ref().map(|node| {
+                                            (
+                                                tailscale_self_short_name(node),
+                                                node.dns_name.clone(),
+                                                tailscale_self_primary_ip(node),
+                                            )
+                                        })
+                                    })
+                                    .unwrap_or_default();
                                     if short_name.is_empty() && ip.is_empty() {
                                         return view! { <span>{fmt_or_dash("")}</span> }.into_any();
                                     }
@@ -1300,9 +1221,9 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                                     if runner_unavailable.get() {
                                         return view! { <span>{fmt_or_dash("")}</span> }.into_any();
                                     }
-                                    let name = status
-                                        .data
-                                        .with(|v| text(&v["tailscale"], "tailnet_name"));
+                                    let name = with_tailscale(status, |ts| ts.tailnet_name.clone())
+                                        .flatten()
+                                        .unwrap_or_default();
                                     if name.trim().is_empty() {
                                         view! { <span>{fmt_or_dash("")}</span> }.into_any()
                                     } else {
@@ -1322,9 +1243,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                                     if runner_unavailable.get() {
                                         fmt_or_dash("")
                                     } else {
-                                        status
-                                            .data
-                                            .with(|v| tailscale_routing_summary(context, &v["tailscale"]))
+                                        with_tailscale(status, |ts| tailscale_routing_summary(context, ts))
                                     }
                                 }}
                             </dd>
@@ -1336,11 +1255,8 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                                     if runner_unavailable.get() {
                                         view! { <span>{fmt_or_dash("")}</span> }.into_any()
                                     } else {
-                                        let (label, tone) = status.data.with(|v| {
-                                            service_state_v2_meta(&text(
-                                                &v["tailscale"],
-                                                "service_state",
-                                            ))
+                                        let (label, tone) = with_tailscale(status, |ts| {
+                                            service_state_v2_meta(&ts.service_state)
                                         });
                                         view! {
                                             <span class="af-v2-status" data-tone=tone>
@@ -1362,7 +1278,10 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                                     let ips = if runner_unavailable.get() {
                                         String::new()
                                     } else {
-                                        status.data.with(|v| tailscale_self_ips(&v["tailscale"]["self"]))
+                                        with_tailscale(status, |ts| {
+                                            ts.self_node.as_ref().map(tailscale_self_ips)
+                                        })
+                                        .unwrap_or_default()
                                     };
                                     if ips.trim().is_empty() {
                                         return view! { <span>{fmt_or_dash("")}</span> }.into_any();
@@ -1392,10 +1311,9 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                                     if runner_unavailable.get() {
                                         return fmt_or_dash("").into_any();
                                     }
-                                    status.data.with(|v| match v["tailscale"]["magic_dns"].as_bool() {
-                                        Some(true) => {
-                                            let suffix = text(&v["tailscale"], "magic_dns_suffix");
-                                            let suffix = suffix.trim();
+                                    status.data.with(|status| match status.as_ref().map(|status| &status.tailscale) {
+                                        Some(ts) if ts.magic_dns => {
+                                            let suffix = ts.magic_dns_suffix.as_deref().unwrap_or_default().trim();
                                             if suffix.is_empty() {
                                                 tt(context, "On").into_any()
                                             } else {
@@ -1407,7 +1325,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                                                 .into_any()
                                             }
                                         }
-                                        Some(false) => tt(context, "Off").into_any(),
+                                        Some(_) => tt(context, "Off").into_any(),
                                         None => fmt_or_dash("").into_any(),
                                     })
                                 }}
@@ -1420,7 +1338,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                                     if runner_unavailable.get() {
                                         return view! { <span>{fmt_or_dash("")}</span> }.into_any();
                                     }
-                                    let ver = status.data.with(|v| text(&v["tailscale"], "version"));
+                                    let ver = with_tailscale(status, |ts| ts.version.clone()).unwrap_or_default();
                                     if ver.trim().is_empty() {
                                         view! { <span>{fmt_or_dash("")}</span> }.into_any()
                                     } else {
@@ -1922,7 +1840,7 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                     crate::tabs::busy::BusyGuard::for_generation(busy, action_ticket, ticket);
                 spawn_local(async move {
                     let result = ApiClient
-                        .post("/api/v1/admin/network/tailscale/disconnect", None)
+                        .post_typed::<NetworkMessage>("/api/v1/admin/network/tailscale/disconnect", None)
                         .await;
                     if busy.try_get_untracked().is_none() || !fence.is_valid() {
                         return;
@@ -1972,21 +1890,21 @@ pub(super) fn TailscaleSettings(status: ApiResource) -> impl IntoView {
                     crate::tabs::busy::BusyGuard::for_generation(busy, action_ticket, ticket);
                 spawn_local(async move {
                     let result = ApiClient
-                        .post("/api/v1/admin/network/tailscale/logout", None)
+                        .post_typed::<NetworkMessage>("/api/v1/admin/network/tailscale/logout", None)
                         .await;
                     if busy.try_get_untracked().is_none() || !fence.is_valid() {
                         return;
                     }
                     busy_guard.release();
                     match result {
-                        Ok(value) => {
+                        Ok(done) => {
                             if logout.try_get_untracked().is_some() {
                                 logout.set(false);
                                 auth_url.set(String::new());
                                 logout_error.set(None);
                                 status.refresh();
                             }
-                            context.toast(tt(context, tailscale_logout_message(&value)), false);
+                            context.toast(tt(context, or_text(&done.message, "Logged out from Tailscale.")), false);
                         }
                         Err(error) => {
                             if logout.try_get_untracked().is_some() {

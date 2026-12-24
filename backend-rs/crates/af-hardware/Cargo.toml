@@ -7,7 +7,6 @@ license.workspace = true
 [dependencies]
 af-models = { path = "../af-models", version = "=4.1.0" }
 serde.workspace = true
-serde_json.workspace = true
 sysinfo.workspace = true
 libloading.workspace = true
 once_cell.workspace = true

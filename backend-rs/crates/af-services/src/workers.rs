@@ -128,43 +128,30 @@ fn record_metrics_snapshot(
 
     let cpu_usage = af_hardware::sanitize_f64(metrics.cpu_usage);
 
-    let mem_used_gb = metrics.memory.get("used").copied().unwrap_or(0.0);
-    let mem_total_gb = metrics.memory.get("total").copied().unwrap_or(0.0);
+    let mem_used_gb = metrics.memory.used;
+    let mem_total_gb = metrics.memory.total;
     let memory_pct = if mem_total_gb > 0.0 {
         af_hardware::sanitize_f64(((mem_used_gb / mem_total_gb) * 100.0).clamp(0.0, 100.0))
     } else {
         0.0
     };
 
-    let swap_used_gb = metrics.swap.get("used").copied().unwrap_or(0.0);
-    let swap_total_gb = metrics.swap.get("total").copied().unwrap_or(0.0);
+    let swap_used_gb = metrics.swap.used;
+    let swap_total_gb = metrics.swap.total;
     let swap_pct = if swap_total_gb > 0.0 {
         af_hardware::sanitize_f64(((swap_used_gb / swap_total_gb) * 100.0).clamp(0.0, 100.0))
     } else {
         0.0
     };
 
-    let disk_read_bps = metrics
-        .disk_io
-        .get("read_bytes_sec")
-        .copied()
-        .unwrap_or(0.0);
-    let disk_write_bps = metrics
-        .disk_io
-        .get("write_bytes_sec")
-        .copied()
-        .unwrap_or(0.0);
+    let disk_read_bps = metrics.disk_io.read_bytes_sec;
+    let disk_write_bps = metrics.disk_io.write_bytes_sec;
     let disk_read_mb = af_hardware::sanitize_f64(disk_read_bps / (1024.0 * 1024.0));
     let disk_write_mb = af_hardware::sanitize_f64(disk_write_bps / (1024.0 * 1024.0));
 
-    let total_rx = metrics.total_net_bytes.get("rx").copied().unwrap_or(0);
-    let total_tx = metrics.total_net_bytes.get("tx").copied().unwrap_or(0);
-    let net_source = metrics
-        .network
-        .get("counter_source")
-        .and_then(|source| source.as_str())
-        .unwrap_or_default()
-        .to_string();
+    let total_rx = metrics.total_net_bytes.rx;
+    let total_tx = metrics.total_net_bytes.tx;
+    let net_source = metrics.network.counter_source;
     if *prev_net_source != net_source {
         // Totals from another set of interfaces are not comparable.
         *prev_net_rx = None;
@@ -182,20 +169,8 @@ fn record_metrics_snapshot(
             )
         }
         _ => (
-            parse_speed_str_to_mb_s(
-                metrics
-                    .network
-                    .get("down")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("0 B/s"),
-            ),
-            parse_speed_str_to_mb_s(
-                metrics
-                    .network
-                    .get("up")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("0 B/s"),
-            ),
+            parse_speed_str_to_mb_s(&metrics.network.down),
+            parse_speed_str_to_mb_s(&metrics.network.up),
         ),
     };
 
@@ -205,11 +180,7 @@ fn record_metrics_snapshot(
     *prev_sample_at = Some(now_inst);
 
     let load_avg_1 = metrics.load_average.first().copied().unwrap_or(0.0);
-    let active_conns = metrics
-        .network
-        .get("active_connections")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+    let active_conns = metrics.network.active_connections as i64;
 
     let Ok(conn) = af_db::get_conn() else {
         return;

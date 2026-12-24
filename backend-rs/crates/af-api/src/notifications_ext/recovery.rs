@@ -1,8 +1,10 @@
-use super::models::RegenerateRecoveryReq;
 use crate::auth::{
     api_error, generate_recovery_codes, store_recovery_codes, AuthUser, PeerPrincipal,
 };
 use crate::ws::extract_client_ip;
+use af_models::api_notifications::{
+    RegenerateRecoveryCodesRequest, RegenerateRecoveryCodesResponse,
+};
 use axum::extract::{Extension, Path};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
@@ -67,7 +69,7 @@ pub(super) fn replace_verified_recovery_codes(
 pub async fn regenerate_2fa_recovery_codes(
     Extension(user): Extension<AuthUser>,
     headers: HeaderMap,
-    Json(req): Json<RegenerateRecoveryReq>,
+    Json(req): Json<RegenerateRecoveryCodesRequest>,
 ) -> Response {
     if req.code.trim().is_empty() {
         return api_error(
@@ -128,10 +130,10 @@ pub async fn regenerate_2fa_recovery_codes(
         let ip = extract_client_ip(&headers);
         let ua = headers.get(header::USER_AGENT).and_then(|value| value.to_str().ok()).unwrap_or("");
         af_db::record_audit(user.user_id, &user.username, "2fa_recovery_regenerate", "user", "", "", &ip, ua);
-        Json(serde_json::json!({
-            "message": "Recovery codes regenerated",
-            "recovery_codes": codes,
-        })).into_response()
+        Json(RegenerateRecoveryCodesResponse {
+            message: "Recovery codes regenerated".into(),
+            recovery_codes: codes,
+        }).into_response()
     }).await
 }
 

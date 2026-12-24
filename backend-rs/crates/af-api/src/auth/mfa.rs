@@ -5,6 +5,8 @@ use super::tokens::{
     load_active_human_subject, set_session_cookie, table_exists, AuthUser, SubjectStatusError,
 };
 use crate::ws::extract_client_ip;
+pub use af_models::api_session::{CodeRequest, Disable2FaRequest, MfaVerifyRequest};
+use af_models::api_session::{LoginResponse, MessageResponse, TwoFactorEnabled, TwoFactorSetup};
 use af_models::User;
 use axum::extract::Request;
 use axum::http::{header, HeaderMap, StatusCode};
@@ -13,7 +15,6 @@ use chrono::Utc;
 use data_encoding::BASE32_NOPAD;
 use rand::RngCore;
 use rusqlite::{params, OptionalExtension};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
@@ -298,25 +299,11 @@ fn setup_2fa_blocking(req: Request) -> Response {
         secret
     );
 
-    Json(serde_json::json!({
-        "otpauth_uri": uri,
-        "secret": secret,
-    }))
+    Json(TwoFactorSetup {
+        otpauth_uri: uri,
+        secret,
+    })
     .into_response()
-}
-
-#[derive(Deserialize)]
-pub struct CodeRequest {
-    #[serde(default)]
-    pub code: String,
-}
-
-#[derive(Deserialize, Default)]
-pub struct Disable2FaRequest {
-    #[serde(default)]
-    pub code: String,
-    #[serde(default)]
-    pub password: String,
 }
 
 pub async fn verify_2fa(req: Request) -> Response {
@@ -433,10 +420,10 @@ pub async fn verify_2fa(req: Request) -> Response {
         }
         af_db::delete_2fa_pending(auth_user.user_id);
 
-        Json(serde_json::json!({
-            "message": "Two-factor authentication enabled",
-            "recovery_codes": recovery_codes,
-        }))
+        Json(TwoFactorEnabled {
+            message: "Two-factor authentication enabled".into(),
+            recovery_codes,
+        })
         .into_response()
     })
     .await
@@ -627,8 +614,7 @@ pub async fn disable_2fa(req: Request) -> Response {
             &ua,
         );
         let mut resp =
-            Json(serde_json::json!({ "message": "Two-factor authentication disabled" }))
-                .into_response();
+            Json(MessageResponse::new("Two-factor authentication disabled")).into_response();
         set_session_cookie(&mut resp, &new_token);
         resp
     })
@@ -640,14 +626,6 @@ pub async fn disable_2fa(req: Request) -> Response {
             "Verification failed",
         )
     })
-}
-
-#[derive(Deserialize)]
-pub struct MfaVerifyRequest {
-    #[serde(default)]
-    pub mfa_token: String,
-    #[serde(default)]
-    pub code: String,
 }
 
 pub async fn mfa_login_verify(headers: HeaderMap, Json(req): Json<MfaVerifyRequest>) -> Response {
@@ -852,8 +830,7 @@ fn mfa_login_verify_blocking(headers: HeaderMap, req: MfaVerifyRequest) -> Respo
             "Failed to create session",
         );
     };
-    let mut resp =
-        Json(serde_json::json!({ "message": "Login successful", "user": user })).into_response();
+    let mut resp = Json(LoginResponse::signed_in(user)).into_response();
     set_session_cookie(&mut resp, &token);
     resp
 }

@@ -29,7 +29,7 @@ All five defects discovered in the earlier baseline run have been resolved in `b
 ### Separation of Evidence Classes
 
 1. **Mocked/Isolated Rust Executor Unit Tests (`cargo test -p af-runner`)**: Exercise recipe validation, template interpolation, symlink/traversal rejection, ELF header parsing, SHA-256 verification, in-flight cancellation, `.af-package-executor.flock` contention, and rollback journaling against `AETHERFLOW_FS_ROOT` using `MockCommandRunner`. They do not spawn real `apt-get`, `dpkg-query`, `useradd`, `openssl`, `systemctl`, or daemon binaries.
-2. **Harness Fail-Closed Unit Tests (`tests/test_v4_native_package_guest_drills.py`, 19 tests)**: Verify disposable-guest guardrails, `[PROGRESS:<pct>]` wire parsing, ELF/lockfile checks, `--verify-family` selection/evaluation, and fail-closed suite reporting.
+2. **Harness Unit Tests**: None. They were deleted on December 8, 2026 (see [Harness Test Coverage](#harness-test-coverage)).
 3. **Live Disposable QEMU/KVM Guest Execution (`scripts/v4_native_package_guest_drills.py`)**: Executes directly inside a clean disposable Debian 13 QEMU/KVM guest VM (with `2 vCPUs`, `3584 MiB` RAM, loopback/user-mode SLIRP networking, zero host filesystem mounts, and isolated `--work-root`), running real `aetherflow-api runner` and `af` binaries with `AETHERFLOW_ENABLE_RUST_PACKAGES=1`, `AETHERFLOW_FORCE_BASH_PACKAGES=0`, and `AETHERFLOW_PACKAGE_DRY_RUN=0`.
 
 ---
@@ -56,15 +56,11 @@ Derived from `backend-rs/crates/af-runner/src/package_executor.rs`, `declarative
 
 ---
 
-## 4. Running Unit Tests & Guest Drills
+## 4. Running Guest Drills
 
-### Harness Unit Tests (Any Host / CI)
+### Harness Test Coverage
 
-From the repository root (`AETHERFLOW_SKIP_ENV_FILES=1` skips installed host env files):
-
-```bash
-AETHERFLOW_SKIP_ENV_FILES=1 python3 -m unittest discover -s tests -p "test_v4_native_package_guest_drills.py" -v
-```
+This harness has no automated tests of its own. Its unit tests were deleted on December 8, 2026, so a change to the script is only checked by running it in a disposable guest. To test the Rust package executor, run `cargo test -p af-runner`.
 
 ### Staging & Running Inside a Disposable Guest
 

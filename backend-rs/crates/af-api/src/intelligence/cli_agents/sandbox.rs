@@ -12,6 +12,7 @@
 
 use super::seccomp::{kernel_supports_filter, CliFilter};
 use super::{CliError, CliErrorKind};
+use af_models::ai_models::CliSandboxState;
 use landlock::{
     Access as _, AccessFs, AccessNet, BitFlags, NetPort, PathBeneath, PathFd, Ruleset,
     RulesetAttr as _, RulesetCreated, RulesetCreatedAttr as _, RulesetError, RulesetStatus, Scope,
@@ -82,26 +83,6 @@ impl SandboxMode {
                 );
                 Self::Required
             }
-        }
-    }
-}
-
-/// How much of the sandbox applies to CLI processes on this host.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SandboxState {
-    Enforced,
-    Partial,
-    Unavailable,
-    Off,
-}
-
-impl SandboxState {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Enforced => "enforced",
-            Self::Partial => "partial",
-            Self::Unavailable => "unavailable",
-            Self::Off => "off",
         }
     }
 }
@@ -336,9 +317,9 @@ impl SandboxConfig {
         self.kernel.unwrap_or_else(host_support)
     }
 
-    pub(crate) fn state(&self) -> SandboxState {
+    pub(crate) fn state(&self) -> CliSandboxState {
         if self.mode == SandboxMode::Off {
-            return SandboxState::Off;
+            return CliSandboxState::Off;
         }
         let KernelSupport {
             landlock_abi: abi,
@@ -346,11 +327,11 @@ impl SandboxConfig {
             blocked,
         } = self.kernel();
         if blocked || (abi < 1 && !seccomp) {
-            SandboxState::Unavailable
+            CliSandboxState::Unavailable
         } else if abi >= FULL_ABI && seccomp {
-            SandboxState::Enforced
+            CliSandboxState::Enforced
         } else {
-            SandboxState::Partial
+            CliSandboxState::Partial
         }
     }
 
@@ -399,8 +380,8 @@ impl SandboxConfig {
         self.check_home(home)?;
         let state = self.state();
         // `None` when the sandbox is off, which leaves the kernel unasked.
-        let kernel = (state != SandboxState::Off).then(|| self.kernel());
-        if state != SandboxState::Enforced {
+        let kernel = (state != CliSandboxState::Off).then(|| self.kernel());
+        if state != CliSandboxState::Enforced {
             static WARNED: Once = Once::new();
             WARNED.call_once(|| {
                 tracing::warn!(
@@ -421,7 +402,7 @@ impl SandboxConfig {
                 ),
             ));
         }
-        if self.mode == SandboxMode::Required && state != SandboxState::Enforced {
+        if self.mode == SandboxMode::Required && state != CliSandboxState::Enforced {
             return Err(CliError::trusted(
                 CliErrorKind::Failed,
                 format!(
@@ -431,7 +412,7 @@ impl SandboxConfig {
                 ),
             ));
         }
-        if state == SandboxState::Unavailable {
+        if state == CliSandboxState::Unavailable {
             return Ok(());
         }
         let build_failed = |error: &dyn std::fmt::Display| {

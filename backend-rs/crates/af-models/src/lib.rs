@@ -1,7 +1,15 @@
 pub mod ai_models;
+pub mod api_assistant;
+pub mod api_network;
+pub mod api_notifications;
+pub mod api_quotas;
+pub mod api_services;
+pub mod api_session;
+pub mod api_topology;
 pub mod app_metadata;
 mod constant_time;
 pub use constant_time::constant_time_eq;
+mod lenient;
 mod marketplace;
 pub mod md5;
 pub mod secret_zeroize;
@@ -40,6 +48,10 @@ pub(crate) fn is_zero_i32(val: &i32) -> bool {
 
 pub(crate) fn is_false(val: &bool) -> bool {
     !*val
+}
+
+pub(crate) fn default_true() -> bool {
+    true
 }
 
 #[cfg(test)]

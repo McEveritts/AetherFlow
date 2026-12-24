@@ -1,7 +1,10 @@
 use super::receipts::{sanitize_package_update_record, sanitize_url_or_source_key_for_api};
 use crate::auth::{api_error, AuthUser};
 use crate::ws::extract_client_ip;
-use af_models::{AppIngressConfig, MarketplaceApp};
+use af_models::{
+    AppIngressConfig, MarketplaceApp, PackageProgress, PackageUpdate, PackageUpdateCheck,
+    PackageUpdateList, PublicMarketplaceApp,
+};
 use axum::extract::{Extension, Path, Query};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
@@ -128,59 +131,8 @@ fn get_marketplace_apps_blocking_for_peer(
         let Ok(pkgs) = af_services::get_package_catalog() else {
             return marketplace_unavailable();
         };
-        let public_apps: Vec<serde_json::Value> = pkgs
-            .into_iter()
-            .map(|p| {
-                let mut map = serde_json::Map::new();
-                map.insert("id".to_string(), serde_json::Value::String(p.name));
-                map.insert("name".to_string(), serde_json::Value::String(p.label));
-                map.insert("desc".to_string(), serde_json::Value::String(p.description));
-                map.insert("hits".to_string(), serde_json::json!(p.hits));
-                map.insert(
-                    "category".to_string(),
-                    serde_json::Value::String(p.category),
-                );
-                map.insert(
-                    "status".to_string(),
-                    serde_json::Value::String("not_installed".to_string()),
-                );
-                if p.default_port > 0 {
-                    map.insert(
-                        "default_port".to_string(),
-                        serde_json::json!(p.default_port),
-                    );
-                }
-                if !p.web_path.is_empty() {
-                    map.insert(
-                        "web_path".to_string(),
-                        serde_json::Value::String(p.web_path),
-                    );
-                }
-                let update_channels = af_models::package_channel_options(&p.update_channels);
-                if !update_channels.is_empty() {
-                    map.insert(
-                        "update_channels".to_string(),
-                        serde_json::to_value(&update_channels)
-                            .unwrap_or(serde_json::Value::Array(Vec::new())),
-                    );
-                }
-                map.insert(
-                    "inventory_known".to_string(),
-                    serde_json::Value::Bool(false),
-                );
-                map.insert(
-                    "inventory_authenticated".to_string(),
-                    serde_json::Value::Bool(false),
-                );
-                map.insert(
-                    "inventory_mode".to_string(),
-                    serde_json::Value::String(
-                        af_models::INVENTORY_MODE_PUBLIC_REDACTED.to_string(),
-                    ),
-                );
-                serde_json::Value::Object(map)
-            })
-            .collect();
+        let public_apps: Vec<PublicMarketplaceApp> =
+            pkgs.into_iter().map(public_marketplace_app).collect();
 
         return (
             [
@@ -390,6 +342,23 @@ fn get_marketplace_apps_blocking_for_peer(
         .into_response()
 }
 
+fn public_marketplace_app(package: af_models::Package) -> PublicMarketplaceApp {
+    PublicMarketplaceApp {
+        update_channels: af_models::package_channel_options(&package.update_channels),
+        id: package.name,
+        name: package.label,
+        desc: package.description,
+        hits: package.hits,
+        category: package.category,
+        status: "not_installed".to_string(),
+        default_port: package.default_port.max(0),
+        web_path: package.web_path,
+        inventory_known: false,
+        inventory_authenticated: false,
+        inventory_mode: af_models::INVENTORY_MODE_PUBLIC_REDACTED.to_string(),
+    }
+}
+
 pub(in crate::routes) fn package_has_retained_purge_evidence(
     pkg: &af_models::Package,
     jobs: &af_services::PackageJobSnapshot,
@@ -433,7 +402,7 @@ pub(in crate::routes) fn package_progress_payload(
     active: Option<af_services::PackageJobInfo>,
     outcome: Option<af_services::PackageJobOutcome>,
     diagnostics_allowed: bool,
-) -> serde_json::Value {
+) -> PackageProgress {
     if let Some(mut job) = active {
         if !diagnostics_allowed {
             job.last_line = af_services::package_job_progress_summary(&job.status).into();
@@ -441,7 +410,17 @@ pub(in crate::routes) fn package_progress_payload(
             job.last_line =
                 sanitize_url_or_source_key_for_api(&af_services::redact_secrets(&job.last_line));
         }
-        return serde_json::to_value(job).unwrap_or_default();
+        return PackageProgress {
+            package_id: job.package_id,
+            status: job.status,
+            progress: job.progress,
+            job_id: Some(job.job_id),
+            action: Some(job.action),
+            last_line: Some(job.last_line),
+            started_at: Some(job.started_at),
+            expected_target_version: job.expected_target_version,
+            ..Default::default()
+        };
     }
     if let Some(mut outcome) = outcome {
         // Authenticated view: include the terminal failure message so clients
@@ -468,24 +447,29 @@ pub(in crate::routes) fn package_progress_payload(
                 .achieved_version
                 .map(|v| sanitize_url_or_source_key_for_api(&v));
         }
-        return serde_json::json!({
-            "package_id": id,
-            "job_id": outcome.job_id,
-            "action": outcome.action,
-            "status": outcome.status,
-            "progress": if outcome.status == "completed" { 100 } else { 0 },
-            "last_line": outcome.message,
-            "message": outcome.message,
-            "started_at": outcome.started_at,
-            "finished_at": outcome.finished_at,
-            "last_job": outcome,
-        });
+        return PackageProgress {
+            package_id: id.to_string(),
+            status: outcome.status.clone(),
+            progress: if outcome.status == "completed" {
+                100
+            } else {
+                0
+            },
+            job_id: Some(outcome.job_id.clone()),
+            action: Some(outcome.action.clone()),
+            last_line: Some(outcome.message.clone()),
+            message: Some(outcome.message.clone()),
+            started_at: Some(outcome.started_at.clone()),
+            finished_at: Some(outcome.finished_at.clone()),
+            expected_target_version: None,
+            last_job: Some(outcome),
+        };
     }
-    serde_json::json!({
-        "package_id": id,
-        "status": "idle",
-        "progress": 0,
-    })
+    PackageProgress {
+        package_id: id.to_string(),
+        status: "idle".to_string(),
+        ..Default::default()
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -562,45 +546,45 @@ pub(in crate::routes) async fn check_package_updates() -> Response {
         })
         .collect();
 
-    let updates: Vec<serde_json::Value> = records
+    let updates = records
         .into_iter()
-        .map(|r| {
-            let sanitized = sanitize_package_update_record(r);
-            let mut val = serde_json::to_value(&sanitized).unwrap_or_default();
-            if let Some(obj) = val.as_object_mut() {
-                let repo_url = pkg_repo_urls
-                    .get(&sanitized.package_id)
+        .map(|record| {
+            let update = package_update(sanitize_package_update_record(record));
+            PackageUpdate {
+                update_repo_url: pkg_repo_urls
+                    .get(&update.package_id)
                     .cloned()
-                    .unwrap_or_default();
-                if !repo_url.is_empty() {
-                    obj.insert(
-                        "update_repo_url".to_string(),
-                        serde_json::Value::String(repo_url),
-                    );
-                }
-                if !sanitized.source_key.is_empty() {
-                    obj.insert(
-                        "update_source_key".to_string(),
-                        serde_json::Value::String(sanitized.source_key.clone()),
-                    );
-                }
-                if !sanitized.release_url.is_empty() {
-                    obj.insert(
-                        "update_url".to_string(),
-                        serde_json::Value::String(sanitized.release_url.clone()),
-                    );
-                }
+                    .unwrap_or_default(),
+                update_source_key: update.source_key.clone(),
+                update_url: update.release_url.clone(),
+                ..update
             }
-            val
         })
         .collect();
 
-    Json(serde_json::json!({
-        "message": "Package update check completed",
-        "updates": updates,
-        "updates_available": updates_available,
-    }))
+    Json(PackageUpdateList {
+        message: UPDATE_CHECK_COMPLETED.to_string(),
+        updates,
+        updates_available,
+    })
     .into_response()
+}
+
+const UPDATE_CHECK_COMPLETED: &str = "Package update check completed";
+
+fn package_update(record: af_services::workers::PackageUpdateRecord) -> PackageUpdate {
+    PackageUpdate {
+        error: af_services::workers::public_update_error(&record.error),
+        package_id: record.package_id,
+        installed: record.installed,
+        installed_version: record.installed_version,
+        latest_version: record.latest_version,
+        update_available: record.update_available,
+        checked_at: record.checked_at,
+        release_url: record.release_url,
+        source_key: record.source_key,
+        ..Default::default()
+    }
 }
 
 pub(in crate::routes) async fn check_single_package_update(Path(id): Path<String>) -> Response {
@@ -624,7 +608,7 @@ pub(in crate::routes) async fn check_single_package_update(Path(id): Path<String
 pub(in crate::routes) fn build_single_package_update_response(
     pkg_name: &str,
     mut record: Option<af_services::workers::PackageUpdateRecord>,
-) -> serde_json::Value {
+) -> PackageUpdateCheck {
     if let Some(record) = record.as_mut() {
         record.error = af_services::workers::public_update_error(&record.error);
         *record = sanitize_package_update_record(record.clone());
@@ -651,19 +635,23 @@ pub(in crate::routes) fn build_single_package_update_response(
         .as_ref()
         .map(|r| sanitize_url_or_source_key_for_api(&r.error))
         .filter(|e| !e.trim().is_empty());
-    serde_json::json!({
-        "message": "Package update check completed",
-        "package": pkg_name,
-        "update_available": update_available,
-        "installed_version": installed_version,
-        "latest_version": latest_version,
-        "update_url": update_url,
-        "release_url": release_url,
-        "update_repo_url": update_repo_url,
-        "update_source_key": update_source_key,
-        "checked_at": checked_at,
-        "last_error": last_error,
-        "error": last_error,
-        "update": record,
-    })
+    PackageUpdateCheck {
+        message: UPDATE_CHECK_COMPLETED.to_string(),
+        package: pkg_name.to_string(),
+        update_available,
+        installed_version,
+        latest_version,
+        update_url,
+        release_url,
+        update_repo_url,
+        update_source_key,
+        checked_at,
+        last_error: last_error.clone(),
+        error: last_error,
+        update: record.map(package_update),
+    }
 }
+
+#[cfg(test)]
+#[path = "catalog_tests.rs"]
+mod tests;

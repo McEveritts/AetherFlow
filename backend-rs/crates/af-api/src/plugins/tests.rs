@@ -418,6 +418,7 @@ pub(crate) fn ensure_shared_test_db() -> &'static PathBuf {
     DB_PATH.get_or_init(|| {
         let db_dir = std::env::temp_dir().join(format!("af-plugin-shared-db-{}", Uuid::new_v4()));
         fs::create_dir_all(&db_dir).unwrap();
+        crate::test_subprocess::remove_dir_at_exit(db_dir.clone());
         let db_path = db_dir.join("test.sqlite");
         for key in ["AF_DB_PATH", "DB_PATH", "AETHERFLOW_DB_PATH"] {
             std::env::set_var(key, &db_path);
