@@ -99,7 +99,7 @@ python3 scripts/finalize_wasm_assets.py --self-test
 bash scripts/build_wasm_frontend.sh --stage
 ```
 
-`.gitlab-ci.yml` also runs `cargo audit` and `cargo deny check` for `frontend-rs/`. The same checks for `backend-rs/` and `plugins/sdk-template-rust/backend/` run only in the GitHub workflows (`.github/workflows/security.yml`).
+`.gitlab-ci.yml` also runs `cargo audit` and `cargo deny check` for `frontend-rs/`, `backend-rs/` and `plugins/sdk-template-rust/backend/`, as the GitHub workflows do.
 
 Native Rust tests exercise shared algorithms and state policies; they do not verify browser DOM rendering, and no Rust test reads the stylesheet (see [Design System: Enforcement](./design-system.md#enforcement)). Run Playwright against the built WASM assets staged in `web/dist/`.
 
@@ -213,7 +213,7 @@ GitLab CI (`.gitlab-ci.yml`) checks merge requests, pushes to `master`, `main` a
 | `release-lifecycle-smoke` | `scripts/smoke_v4_release_lifecycle.sh`, build-tool and bootstrap suites, and shell hygiene. |
 | `website` | Lint and build of `apps/website/`. |
 | `frontend-rs-checks` | Format, Clippy (native and WASM), tests, `cargo deny`, and `cargo audit` for `frontend-rs/`. |
-| `backend-rs-checks` | Format, Clippy, `cargo nextest`, and doc tests for `backend-rs/`, plus the Plugin SDK template. |
+| `backend-rs-checks` | `cargo deny`, `cargo audit`, format, Clippy, `cargo nextest`, and doc tests for `backend-rs/`, plus the Plugin SDK template. |
 | `frontend-rs-build`, `backend-rs-build` | The WASM bundle and API binaries that the browser jobs use, plus `test_zero_go_cutover.py`. |
 | `embedded-e2e` | E2E typecheck, the live API checks, and the live specs, in Chromium, Firefox, and WebKit. |
 | `embedded-contracts` | The fixture-backed specs, in Chromium only. |

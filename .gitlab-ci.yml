@@ -117,6 +117,16 @@ backend-rs-checks:
     TMPDIR: "/tmp"
   script:
     - test -z "$(git ls-files '*.go' '*go.mod' '*go.sum')"
+    # The same checks as in the release. cargo-audit reads backend-rs/.cargo/audit.toml.
+    - |
+      (
+        set -euo pipefail
+        cd backend-rs
+        cargo deny --locked check advisories bans licenses sources
+        cargo deny --manifest-path ../plugins/sdk-template-rust/backend/Cargo.toml --config deny.toml --locked check advisories bans licenses sources
+        cargo audit --file Cargo.lock
+        cargo audit --file ../plugins/sdk-template-rust/backend/Cargo.lock
+      )
     - cargo +1.99.1 fmt --manifest-path backend-rs/Cargo.toml --all -- --check
     - cargo +1.99.1 clippy --manifest-path backend-rs/Cargo.toml --workspace --all-targets --locked -- -D warnings
     - |
