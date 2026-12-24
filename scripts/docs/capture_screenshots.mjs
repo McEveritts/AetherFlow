@@ -2235,6 +2235,7 @@ function buildFixtures(options = {}) {
       enqueued_at: isoAgo(11 * 60_000),
       acknowledged_at: null,
       event: {
+        event_id: 'evt-9041',
         trigger: 'file_saved',
         relative_path: 'Configs/cluster/atlas-cluster-policy.toml',
       },
@@ -2245,6 +2246,7 @@ function buildFixtures(options = {}) {
       enqueued_at: isoAgo(37 * 60_000),
       acknowledged_at: null,
       event: {
+        event_id: 'evt-9040',
         trigger: 'share_created',
         relative_path: 'Documents/runbook-peer-failover.md',
       },
@@ -2255,6 +2257,7 @@ function buildFixtures(options = {}) {
       enqueued_at: isoAgo(2 * 3600_000),
       acknowledged_at: isoAgo(115 * 60_000),
       event: {
+        event_id: 'evt-9039',
         trigger: 'upload_completed',
         relative_path: 'Backups/atlas-snapshot-20261125.tar.zst',
       },
@@ -3131,11 +3134,11 @@ function buildFixtures(options = {}) {
       { name: 'Music-FLAC', size: 0, modTime: isoAgo(19 * 3600_000), extension: '', isDir: true },
       { name: 'Backups', size: 0, modTime: isoAgo(7 * 3600_000), extension: '', isDir: true },
       { name: 'ISOs', size: 0, modTime: isoAgo(4 * 86_400_000), extension: '', isDir: true },
-      { name: 'Interstellar.Horizon.2025.2160p.HEVC.mkv', size: 32_480_192_512, modTime: isoAgo(90 * 60_000), extension: 'mkv', isDir: false },
-      { name: 'Orbital.Drift.S02E07.1080p.AV1.mkv', size: 4_820_418_560, modTime: isoAgo(3 * 3600_000), extension: 'mkv', isDir: false },
-      { name: 'atlas-backup-2026-11-25.tar.zst', size: 1_942_310_912, modTime: isoAgo(7 * 3600_000), extension: 'zst', isDir: false },
-      { name: 'cluster-inventory-2026-11.csv', size: 148_920, modTime: isoAgo(16 * 3600_000), extension: 'csv', isDir: false },
-      { name: 'wireguard-mesh-notes.md', size: 14_320, modTime: isoAgo(2 * 86_400_000), extension: 'md', isDir: false },
+      { name: 'Interstellar.Horizon.2025.2160p.HEVC.mkv', size: 32_480_192_512, modTime: isoAgo(90 * 60_000), extension: '.mkv', isDir: false },
+      { name: 'Orbital.Drift.S02E07.1080p.AV1.mkv', size: 4_820_418_560, modTime: isoAgo(3 * 3600_000), extension: '.mkv', isDir: false },
+      { name: 'atlas-backup-2026-11-25.tar.zst', size: 1_942_310_912, modTime: isoAgo(7 * 3600_000), extension: '.zst', isDir: false },
+      { name: 'cluster-inventory-2026-11.csv', size: 148_920, modTime: isoAgo(16 * 3600_000), extension: '.csv', isDir: false },
+      { name: 'wireguard-mesh-notes.md', size: 14_320, modTime: isoAgo(2 * 86_400_000), extension: '.md', isDir: false },
     ],
     fileshareShares: [
       {
@@ -3778,19 +3781,23 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
 
   // FileShare, MediaFlow, Users, Quotas, Backups
   await page.route(/\/api(\/v1)?\/auth\/fileshare(?:\?.*)?$/, (route) => {
-    const url = new URL(route.request().url());
-    return json(route, { path: url.searchParams.get('path') || '/', files: fixtures.fileshareFiles });
+    return json(route, fixtures.fileshareFiles);
   });
   await page.route(/\/api(\/v1)?\/auth\/fs(?:\?.*)?$/, (route) => {
     const url = new URL(route.request().url());
+    const current = url.searchParams.get('path') || '/mnt';
+    const directories = ['af-peers', 'backups', 'media', 'nvme-cache'];
     return json(route, {
-      path: url.searchParams.get('path') || '/mnt',
-      entries: [
-        { name: 'media', is_dir: true },
-        { name: 'nvme-cache', is_dir: true },
-        { name: 'backups', is_dir: true },
-        { name: 'af-peers', is_dir: true },
-      ],
+      current_path: current,
+      parent_path: current.replace(/\/[^/]*$/, ''),
+      directories,
+      entries: directories.map((name) => ({
+        name,
+        path: `${current.replace(/\/$/, '')}/${name}`,
+        is_dir: true,
+        size: 4096,
+        mod_time: new Date(CAPTURE_NOW_MS).toISOString(),
+      })),
     });
   });
   const sharesState = (fixtures.fileshareShares || []).map((s) => ({ ...s }));
@@ -3832,7 +3839,7 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
         const idx = sharesState.findIndex((s) => s.id === id);
         if (idx >= 0) sharesState.splice(idx, 1);
       }
-      return json(route, { ok: true });
+      return json(route, { success: true });
     }
     return json(route, { shares: sharesState });
   });
@@ -4074,9 +4081,14 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
     }
     return json(route, mcbEventSettings);
   });
-  await page.route(/\/api\/v1\/auth\/mcbrowser\/events\/queue\/[^/]+\/ack(?:\?.*)?$/, (route) =>
-    json(route, { ok: true }),
-  );
+  await page.route(/\/api\/v1\/auth\/mcbrowser\/events\/queue\/([^/]+)\/ack(?:\?.*)?$/, (route) => {
+    const id = new URL(route.request().url()).pathname.match(/\/queue\/([^/]+)\/ack$/)?.[1];
+    const task = (fixtures.mcbrowserEventQueue || []).find((task) => task.event_id === id);
+    return json(route, {
+      success: true,
+      task: { ...task, status: 'acknowledged', acknowledged_at: new Date(CAPTURE_NOW_MS).toISOString() },
+    });
+  });
   await page.route(/\/api\/v1\/auth\/mcbrowser\/events\/queue(?:\?.*)?$/, (route) =>
     json(route, { tasks: fixtures.mcbrowserEventQueue || [] }),
   );
@@ -4120,12 +4132,14 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
     const url = new URL(route.request().url());
     const targetPath = url.searchParams.get('path') || 'atlas-cluster-policy.toml';
     return json(route, {
-      path: targetPath,
-      kind: 'file',
-      size: 4820,
-      modified: new Date(CAPTURE_NOW_MS - 45 * 60_000).toISOString(),
-      mode: '0644',
-      sha256: '9f2c1e07b4d9a3e8f1c05b22a4e8c91d7a6b3e12f0c84d5e91a2b3c4d5e6a83d',
+      entry: {
+        name: targetPath.split('/').pop(),
+        path: targetPath,
+        kind: 'file',
+        size: 4820,
+        modified: new Date(CAPTURE_NOW_MS - 45 * 60_000).toISOString(),
+      },
+      checksums: { sha256: '9f2c1e07b4d9a3e8f1c05b22a4e8c91d7a6b3e12f0c84d5e91a2b3c4d5e6a83d' },
     });
   });
   await page.route(/\/api\/v1\/auth\/mcbrowser\/(?:actions|directory|file|rename|copy|delete-recursive|entry)(?:\?.*)?$/, (route) =>
