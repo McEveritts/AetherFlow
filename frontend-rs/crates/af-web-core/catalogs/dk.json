@@ -83,8 +83,6 @@
   "API": "API",
   "API credential detected · wiring unverified": "API-legitimationsoplysninger fundet · tilslutning ikke bekræftet",
   "API key": "API-nøgle",
-  "API wiring confirmed by configuration status": "API-tilslutning bekræftet af konfigurationsstatus",
-  "API wiring requires configuration": "API-tilslutning kræver konfiguration",
   "API wiring status not reported": "API-tilslutningsstatus ikke rapporteret",
   "Accelerators & NICs": "Acceleratorer og NIC'er",
   "Accept": "Acceptere",

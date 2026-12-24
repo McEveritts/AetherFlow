@@ -475,6 +475,45 @@ test.describe('WASM operator parity workflows', () => {
     await expect(page.getByText('/media/Pilot.mkv')).toHaveCount(0);
   });
 
+  test('reports a MediaFlow blueprint sync the dashboard cannot read as an error, and shows a readable one', async ({ page }) => {
+    await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+    let serviceReads = 0;
+    await page.route('**/api/v1/auth/services', route => {
+      serviceReads += 1;
+      return json(route, { Sonarr: { id: 'sonarr', status: 'running', version: '4.0', uptime: '1h' } });
+    });
+    await page.route('**/api/v1/auth/blueprints', route =>
+      json(route, { blueprints: [{ app_name: 'sonarr', default_port: 8989, active_port: 8989 }] }),
+    );
+    const readable = {
+      message: 'Blueprint synchronized successfully',
+      result: { app_name: 'sonarr', config_applied: true, ingress_synced: true, hosts_synced: false, network_dns_synced: false },
+    };
+    let answer: unknown = { ...readable, result: { ...readable.result, config_applied: 'yes' } };
+    await page.route('**/api/v1/admin/blueprints/sonarr/sync', route => json(route, answer));
+
+    await page.goto('/?tab=mediaflow');
+    // A stage without problems starts closed.
+    await page.locator('#mediaflow-stage-3 > summary').click();
+    const app = page.getByRole('article').filter({ has: page.getByRole('heading', { name: 'Sonarr', exact: true }) });
+    const sync = app.getByRole('button', { name: 'Sync zero-touch configuration', exact: true, includeHidden: true });
+    const outcome = app.getByText('Configuration: ');
+    await expect(app).toBeVisible();
+    const readsBefore = serviceReads;
+
+    await clickAction(sync);
+    await expect(page.getByText('Invalid API response')).toBeVisible();
+    await expect(page.getByText('Application configuration synchronized.')).toHaveCount(0);
+    await expect(outcome).toHaveCount(0);
+    // The server did make the change, so the page loads its state again.
+    await expect.poll(() => serviceReads).toBeGreaterThan(readsBefore);
+
+    answer = readable;
+    await clickAction(sync);
+    await expect(page.getByText('Application configuration synchronized.')).toBeVisible();
+    await expect(outcome).toBeVisible();
+  });
+
   test('hides Device ID and IP address in Playback details drawer for non-admins while keeping device name visible', async ({ page }) => {
     await installAetherFlowMocks(page, { authenticated: true, setupRequired: false, userRole: 'user' });
 

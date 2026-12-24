@@ -7,13 +7,14 @@ use super::{
 };
 use crate::state::{app, use_api_typed_when, PeerArea};
 use crate::tabs::l10n::{fmt_label, tt, tt_with, Modal};
+use crate::tabs::typed_feedback::is_decode_error;
 use crate::tabs::GrantInvalidationBoundary;
 use af_models::api_streaming::imports::{
     DeleteStreamingUserLinkRequest, ImportStatusResponse, PolicyScopeTarget,
     StreamingUserLinkRecord, StreamingUserLinksResponse, TrackingPolicyResponse,
     UpdateTrackingPolicyRequest, UpsertStreamingUserLinkRequest,
 };
-use af_web_core::api::ApiClient;
+use af_web_core::api::{json_body, ApiClient};
 use af_web_core::draft::FormDraft;
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
@@ -1365,7 +1366,7 @@ fn StructuredPolicyEditor(
             let response = ApiClient
                 .put_typed::<TrackingPolicyResponse>(
                     "/api/v1/admin/streaming/policies",
-                    Some(&json!(update)),
+                    Some(&json_body(&update)),
                 )
                 .await;
             if busy.try_get_untracked().is_none()
@@ -1392,6 +1393,10 @@ fn StructuredPolicyEditor(
                     error_msg.set(None);
                 }
                 Err(e) => {
+                    // The change is saved even when the answer cannot be read.
+                    if is_decode_error(&e) {
+                        on_changed.run(());
+                    }
                     error_msg.set(Some(e.message.clone()));
                     context.toast(tt(context, &e.message), true);
                 }
@@ -1590,8 +1595,8 @@ impl LinkChange {
 
     fn body(&self) -> Value {
         match self {
-            Self::Save(link) => json!(link),
-            Self::Remove(link) => json!(link),
+            Self::Save(link) => json_body(link),
+            Self::Remove(link) => json_body(link),
         }
     }
 }
@@ -1705,6 +1710,10 @@ fn StructuredUserBindingsEditor(
                     error_msg.set(None);
                 }
                 Err(e) => {
+                    // The change is saved even when the answer cannot be read.
+                    if is_decode_error(&e) {
+                        on_changed.run(());
+                    }
                     error_msg.set(Some(e.message.clone()));
                     context.toast(tt(context, &e.message), true);
                 }

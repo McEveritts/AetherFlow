@@ -1,5 +1,5 @@
 //! Typed compatibility boundary for partial snapshots and versioned domain APIs.
-//! Unknown fields survive round trips; presentation grids alone use JSON rows.
+//! Unknown fields survive round trips.
 use af_web_core::api::{decode_json, invalid_response, ApiError};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -39,135 +39,10 @@ pub fn rows<T: DeserializeOwned>(value: &Value) -> Vec<T> {
         .filter_map(|row| serde_json::from_value(row).ok())
         .collect()
 }
-pub fn grid_rows<T: DeserializeOwned + Serialize>(value: &Value) -> Vec<Value> {
-    rows::<T>(value)
-        .into_iter()
-        .filter_map(|row| serde_json::to_value(row).ok())
-        .collect()
-}
-pub fn number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Error> {
-    let value = Value::deserialize(deserializer)?;
-    Ok(value
-        .as_f64()
-        .or_else(|| value.as_str()?.parse().ok())
-        .filter(|n| n.is_finite()))
-}
-/// Preserve integer counters while accepting older APIs' float/string encodings.
-pub fn integer_opt<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
-    fn from_float(value: f64) -> Option<i64> {
-        // The upper bound is exclusive: i64::MAX rounds up to 2^63 as f64.
-        (value.is_finite()
-            && value.fract() == 0.0
-            && value >= i64::MIN as f64
-            && value < -(i64::MIN as f64))
-            .then_some(value as i64)
-    }
-    let value = Value::deserialize(deserializer)?;
-    Ok(match value {
-        Value::Number(number) => {
-            if let Some(value) = number.as_i64() {
-                Some(value)
-            } else if let Some(value) = number.as_u64() {
-                i64::try_from(value).ok()
-            } else {
-                number.as_f64().and_then(from_float)
-            }
-        }
-        Value::String(value) => {
-            let value = value.trim();
-            value.parse::<i64>().ok().or_else(|| {
-                // Out-of-range integer strings must not round into range as f64.
-                let digits = value.trim_start_matches(['+', '-']);
-                if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
-                    return None;
-                }
-                value.parse::<f64>().ok().and_then(from_float)
-            })
-        }
-        _ => None,
-    })
-}
-pub fn counters<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<BTreeMap<String, Option<f64>>, D::Error> {
-    let values = Option::<BTreeMap<String, Value>>::deserialize(deserializer)?.unwrap_or_default();
-    Ok(values
-        .into_iter()
-        .map(|(key, value)| {
-            (
-                key,
-                value
-                    .as_f64()
-                    .or_else(|| value.as_str()?.parse().ok())
-                    .filter(|n| n.is_finite()),
-            )
-        })
-        .collect())
-}
 pub fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
     deserializer: D,
 ) -> Result<T, D::Error> {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
-pub fn boolean<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
-    let value = Value::deserialize(deserializer)?;
-    Ok(value == true || value == 1 || value == "true")
-}
-/// Lenient boolean for streaming `PlaybackSession` fields, accepting booleans,
-/// 0/1, or case-insensitive "true"/"false"/"1"/"0"/"yes"/"no" (defaulting to `false`).
-pub fn lenient_boolean<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
-    Ok(optional_boolean(deserializer)?.unwrap_or(false))
-}
-/// Lenient optional boolean accepting JSON booleans, 0/1, or "true"/"false"/"1"/"0"/"yes"/"no".
-/// Unknown or malformed values yield `None` instead of failing the enclosing payload.
-pub fn optional_boolean<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<bool>, D::Error> {
-    let value = Value::deserialize(deserializer)?;
-    Ok(match value {
-        Value::Bool(b) => Some(b),
-        Value::Number(n) => {
-            if n.as_i64() == Some(1) || n.as_u64() == Some(1) || n.as_f64() == Some(1.0) {
-                Some(true)
-            } else if n.as_i64() == Some(0) || n.as_u64() == Some(0) || n.as_f64() == Some(0.0) {
-                Some(false)
-            } else {
-                None
-            }
-        }
-        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-            "true" | "1" | "yes" => Some(true),
-            "false" | "0" | "no" => Some(false),
-            _ => None,
-        },
-        _ => None,
-    })
-}
-/// Lenient string list accepting a JSON array, a comma-separated string, or null/malformed values.
-/// Keeps strings (and scalar numbers/bools as text) and drops null, nested arrays, and objects.
-pub fn string_list<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
-    let value = Value::deserialize(deserializer)?;
-    Ok(match value {
-        Value::Array(items) => items
-            .into_iter()
-            .filter_map(|item| match item {
-                Value::String(s) => {
-                    let trimmed = s.trim();
-                    (!trimmed.is_empty()).then(|| trimmed.to_string())
-                }
-                Value::Number(n) => Some(n.to_string()),
-                Value::Bool(b) => Some(b.to_string()),
-                Value::Null | Value::Array(_) | Value::Object(_) => None,
-            })
-            .collect(),
-        Value::String(s) => s
-            .split(',')
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .map(str::to_string)
-            .collect(),
-        _ => Vec::new(),
-    })
 }
 pub fn string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     Ok(match Value::deserialize(deserializer)? {

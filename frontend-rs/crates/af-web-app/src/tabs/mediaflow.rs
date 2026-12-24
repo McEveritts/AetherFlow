@@ -1,5 +1,5 @@
 //! Installed media pipeline, configuration evidence and human-gated transcodes.
-use crate::state::{app, json_rows, use_api_typed_when, use_api_when, PeerArea, TabId};
+use crate::state::{app, use_api_typed_when, PeerArea, TabId};
 use crate::tabs::l10n::{tt, tt_with};
 use crate::tabs::l10n::{ActionMenu, Badge, ConfirmDialog, EmptyState, Section};
 use crate::tabs::GrantInvalidationBoundary;
@@ -7,11 +7,15 @@ use af_models::api_mediaflow::{
     MediaflowDecisionResponse, MediaflowProgressEvent, MediaflowQueueItem, MediaflowScanRequest,
     MediaflowScanResponse,
 };
-use af_web_core::api::{api_url, ApiClient};
+use af_models::api_services::{
+    BlueprintList, BlueprintSetupResult, BlueprintSyncFailure, BlueprintSyncReceipt,
+    ServiceInventory,
+};
+use af_web_core::api::{api_url, invalid_response, json_body, ApiClient};
 use af_web_ui::SkeletonBox;
 use gloo_events::EventListener;
 use leptos::prelude::*;
-use serde_json::{json, Value};
+use serde_json::Value;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
@@ -29,42 +33,40 @@ pub fn MediaflowTab() -> impl IntoView {
     let can_read_services = Signal::derive(move || context.can_read_area(PeerArea::Services));
     let can_read_marketplace = Signal::derive(move || context.can_read_area(PeerArea::Marketplace));
     let can_read_transcoding = Signal::derive(move || context.can_read_area(PeerArea::Transcoding));
-    let resource = use_api_when(
+    // `None` until the first answer arrives.
+    let resource = use_api_typed_when::<Option<ServiceInventory>>(
         can_read_services,
-        Signal::derive(|| "/api/v1/auth/services".to_string()),
+        Signal::stored("/api/v1/auth/services".to_string()),
     );
     let can_read_blueprints =
         Signal::derive(move || context.is_admin() && can_read_marketplace.get());
-    let blueprints = use_api_when(
+    let blueprints = use_api_typed_when::<BlueprintList>(
         can_read_blueprints,
-        Signal::derive(|| "/api/v1/auth/blueprints".to_string()),
+        Signal::stored("/api/v1/auth/blueprints".to_string()),
     );
     let refresh_blueprints = move || {
         if context.is_admin_untracked() && context.can_read_area_untracked(PeerArea::Marketplace) {
             blueprints.refresh();
         }
     };
-    let rows = Memo::new(move |_| services(&resource.data.get()));
+    let rows = Memo::new(move |_| {
+        resource
+            .data
+            .with(|inventory| inventory.as_ref().map(services).unwrap_or_default())
+    });
     let stages = Memo::new(move |_| {
         rows.with(|rows| {
-            blueprints.data.with(|blueprints| {
-                STAGES.map(|(_, ids)| {
-                    rows.iter()
-                        .filter(|service| {
-                            ids.contains(&text(service, "id").to_ascii_lowercase().as_str())
-                                && installed(service)
-                        })
-                        .map(|service| StageService::new(service, blueprints))
-                        .collect::<Vec<_>>()
-                })
-            })
+            blueprints
+                .data
+                .with(|list| STAGES.map(|(_, ids)| stage_services(rows, ids, &list.blueprints)))
         })
     });
     let busy = RwSignal::new(false);
     let syncing = RwSignal::new(None::<String>);
     let sync_ticket = RwSignal::new(0u64);
     let stream_requested = RwSignal::new(false);
-    let sync_results = RwSignal::new(std::collections::BTreeMap::<String, Value>::new());
+    let sync_results =
+        RwSignal::new(std::collections::BTreeMap::<String, BlueprintSetupResult>::new());
     let blueprint_sync_reqs = [(PeerArea::Marketplace, true), (PeerArea::Network, true)];
     let sync = Callback::new(move |id: String| {
         if syncing.with_untracked(Option::is_some)
@@ -109,58 +111,56 @@ pub fn MediaflowTab() -> impl IntoView {
             if !is_current() {
                 return;
             }
-            match response {
+            let reply = match response {
                 Ok(raw) => {
                     let ok = raw.ok();
                     let body = raw.text().await;
                     if !is_current() {
                         return;
                     }
-                    match body {
-                        Ok(body) => {
-                            let data: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-                            if data["result"].is_object() {
-                                sync_results.update(|results| {
-                                    results.insert(id, data["result"].clone());
-                                });
-                            }
-                            if ok {
-                                if context.can_all_areas_untracked(&MEDIAFLOW_STREAM_REQS) {
-                                    stream_requested.set(true);
-                                }
-                                let has_warnings = data["result"]["warnings"]
-                                    .as_array()
-                                    .is_some_and(|warnings| !warnings.is_empty());
-                                let message = if has_warnings {
-                                    data["message"]
-                                        .as_str()
-                                        .unwrap_or("Application configuration synchronized.")
-                                } else {
-                                    "Application configuration synchronized."
-                                };
-                                context.toast(tt(context, message), false);
-                                if context.can_read_area_untracked(PeerArea::Services) {
-                                    resource.refresh();
-                                }
-                                refresh_blueprints();
-                            } else {
-                                if data["partial_commit"].as_bool() == Some(true) {
-                                    if context.can_read_area_untracked(PeerArea::Services) {
-                                        resource.refresh();
-                                    }
-                                    refresh_blueprints();
-                                }
-                                let message = data["message"]
-                                    .as_str()
-                                    .or_else(|| data["error"].as_str())
-                                    .unwrap_or("Request failed");
-                                context.toast(tt(context, message), true);
-                            }
+                    body.map(|body| read_sync_reply(ok, &body))
+                }
+                Err(error) => Err(error),
+            };
+            let reload = || {
+                if context.can_read_area_untracked(PeerArea::Services) {
+                    resource.refresh();
+                }
+                refresh_blueprints();
+            };
+            match reply {
+                Ok(SyncReply::Done(BlueprintSyncReceipt { message, result })) => {
+                    if context.can_all_areas_untracked(&MEDIAFLOW_STREAM_REQS) {
+                        stream_requested.set(true);
+                    }
+                    let message = if result.warnings.is_empty() || message.is_empty() {
+                        "Application configuration synchronized."
+                    } else {
+                        message.as_str()
+                    };
+                    context.toast(tt(context, message), false);
+                    sync_results.update(|results| {
+                        results.insert(id, result);
+                    });
+                    reload();
+                }
+                Ok(SyncReply::Unreadable(error)) => {
+                    context.toast(tt(context, &error.message), true);
+                    reload();
+                }
+                Ok(SyncReply::Failed { message, progress }) => {
+                    let message = message.as_deref().unwrap_or("Request failed");
+                    context.toast(tt(context, message), true);
+                    if let Some(failure) = progress {
+                        sync_results.update(|results| {
+                            results.insert(id, failure.result);
+                        });
+                        if failure.partial_commit {
+                            reload();
                         }
-                        Err(e) => context.toast(tt(context, &e.message), true),
                     }
                 }
-                Err(e) => context.toast(tt(context, &e.message), true),
+                Err(error) => context.toast(tt(context, &error.message), true),
             }
             if sync_ticket.try_get_untracked() == Some(ticket) {
                 let _ = syncing.try_set(None);
@@ -294,8 +294,7 @@ pub fn MediaflowTab() -> impl IntoView {
                 let issues = stages.iter().enumerate().flat_map(|(index, apps)| {
                     apps.iter().filter_map(move |app| {
                         let issue = app.issue.as_deref()?;
-                        let name = app.service["name"].as_str().or_else(|| app.service["id"].as_str()).unwrap_or_default();
-                        let label = format!("{} · {}", name, tt(context, issue));
+                        let label = format!("{} · {}", app.service.name, tt(context, issue));
                         Some(view! {
                             <li><a class="af-btn underline" href=format!("#mediaflow-stage-{index}") on:click=move |_| {
                                 if let Some(stage) = document().get_element_by_id(&format!("mediaflow-stage-{index}")) {
@@ -323,10 +322,10 @@ pub fn MediaflowTab() -> impl IntoView {
                     <MediaflowQueue busy stream_requested />
                 </GrantInvalidationBoundary>
             </Show>
-            <Show when=move || resource.loading.get() && resource.data.with(Value::is_null)>
+            <Show when=move || resource.loading.get() && resource.data.with(Option::is_none)>
                 <SkeletonBox class="h-60" />
             </Show>
-            <Show when=move || can_read_services.get() && !resource.data.with(Value::is_null)>
+            <Show when=move || can_read_services.get() && resource.data.with(Option::is_some)>
             <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-5 gap-x-8 gap-y-1">
                 {STAGES
                     .into_iter()
@@ -379,8 +378,8 @@ pub fn MediaflowTab() -> impl IntoView {
                                         }
                                         apps.into_iter()
                                             .map(|app| {
-                                                let StageService { service, has_blueprint, wired, has_key, running, .. } = app;
-                                                let id = text(&service, "id");
+                                                let StageService { service, has_blueprint, running, .. } = app;
+                                                let id = service.item.id.clone();
                                                 let sync_id = id.clone();
                                                 let lookup_id = id.clone();
                                                 let is_remote = context.is_remote();
@@ -391,31 +390,25 @@ pub fn MediaflowTab() -> impl IntoView {
                                                 } else {
                                                     Value::Null
                                                 };
-                                                let launch_url = safe_launch_url_for_server(
-                                                    &service,
-                                                    &launch_settings,
-                                                    is_remote,
-                                                );
+                                                let launch_url =
+                                                    service.launch_url(&launch_settings, is_remote);
+                                                let has_key = !service.item.api_key.is_empty();
                                                 let has_launch = launch_url.is_some();
                                                 let has_sync = has_blueprint && context.is_admin();
-                                                let menu_name = text(&service, "name");
+                                                let menu_name = service.name.clone();
                                                 view! {
                                                     <article class="af-row space-y-2">
                                                         <h3 class="font-semibold break-words">
-                                                            {text(&service, "name")}
+                                                            {service.name}
                                                         </h3>
                                                         <Badge
-                                                            label=text(&service, "status")
+                                                            label=service.item.status
                                                             tone=if running { "success" } else { "warning" }
                                                         />
                                                         <p class="text-xs text-slate-400">
                                                             {move || tt(
                                                                 context,
-                                                                if wired == Some(true) {
-                                                                    "API wiring confirmed by configuration status"
-                                                                } else if wired == Some(false) {
-                                                                    "API wiring requires configuration"
-                                                                } else if has_key {
+                                                                if has_key {
                                                                     "API credential detected · wiring unverified"
                                                                 } else {
                                                                     "API wiring status not reported"
@@ -499,7 +492,7 @@ pub fn MediaflowTab() -> impl IntoView {
                                                                 .map(|result| {
                                                                     view! {
                                                                         <p class="text-xs text-slate-300">
-                                                                            {move || tt_with(context, "Configuration: {configuration} · ingress: {ingress} · hosts: {hosts} · DNS: {dns}", &[("configuration", &(tt(context, &(result["config_applied"]).to_string())).to_string()), ("ingress", &(tt(context, &(result["ingress_synced"]).to_string())).to_string()), ("hosts", &(tt(context, &(result["hosts_synced"]).to_string())).to_string()), ("dns", &(tt(context, &(result["network_dns_synced"]).to_string())).to_string())])}
+                                                                            {move || tt_with(context, "Configuration: {configuration} · ingress: {ingress} · hosts: {hosts} · DNS: {dns}", &[("configuration", &(tt(context, &result.config_applied.to_string())).to_string()), ("ingress", &(tt(context, &result.ingress_synced.to_string())).to_string()), ("hosts", &(tt(context, &result.hosts_synced.to_string())).to_string()), ("dns", &(tt(context, &result.network_dns_synced.to_string())).to_string())])}
                                                                         </p>
                                                                     }
                                                                 })
@@ -533,7 +526,7 @@ pub fn MediaflowTab() -> impl IntoView {
                                     <p class="text-base font-semibold mt-1">
                                         {move || {
                                             let (active, installed_count) =
-                                                pipeline_service_counts(&rows.get(), ids);
+                                                rows.with(|rows| pipeline_service_counts(rows, ids));
                                             if installed_count == 0 {
                                                 tt(context, "None installed")
                                             } else {
@@ -629,7 +622,7 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
             let event = match serde_json::from_str::<MediaflowProgressEvent>(&data) {
                 Ok(event) => event,
                 Err(error) => {
-                    stream_error.set(Some(format!("Invalid API response: {error}")));
+                    stream_error.set(Some(invalid_response(error).message));
                     return;
                 }
             };
@@ -833,7 +826,7 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
             let result = ApiClient
                 .post_typed::<MediaflowScanResponse>(
                     "/api/v1/admin/mediaflow/scan",
-                    Some(&json!(MediaflowScanRequest {
+                    Some(&json_body(&MediaflowScanRequest {
                         directory: path,
                         ..Default::default()
                     })),

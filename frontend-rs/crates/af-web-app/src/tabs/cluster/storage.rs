@@ -13,6 +13,7 @@ use super::{
 };
 use crate::state::app;
 use crate::tabs::l10n::{tt, tt_with, Modal};
+use af_web_core::api::json_body;
 use af_web_core::i18n::{translate, translate_with};
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
@@ -1449,7 +1450,7 @@ pub fn StorageManagerModal(
         browser_error.set(None);
         let url = local_fs_browse_path(&dir_path);
         spawn_local(async move {
-            let result = local_same_origin_get::<Value>(&url).await;
+            let result = local_same_origin_get(&url).await;
             match gate.classify(context.session_epoch, open, token, || {
                 target
                     .try_with_untracked(|cur| cur.as_ref().is_some_and(|p| p.id == peer_id))
@@ -1577,13 +1578,7 @@ pub fn StorageManagerModal(
                 return;
             }
         };
-        let body = match serde_json::to_value(&req) {
-            Ok(val) => val,
-            Err(err) => {
-                mutation_error.set(Some(PeerApiError::client(err.to_string())));
-                return;
-            }
-        };
+        let body = json_body(&req);
         let peer_id = peer.id.clone();
         let peer_name = peer.name.clone();
         let path = peer_exports_path(&peer.id);
@@ -1653,13 +1648,7 @@ pub fn StorageManagerModal(
         let req = DeletePeerExportRequest {
             export_id: export_id.clone(),
         };
-        let body = match serde_json::to_value(&req) {
-            Ok(val) => val,
-            Err(err) => {
-                mutation_error.set(Some(PeerApiError::client(err.to_string())));
-                return;
-            }
-        };
+        let body = json_body(&req);
         let peer_id = peer.id.clone();
         let peer_name = peer.name.clone();
         let path = peer_exports_path(&peer.id);
@@ -1738,13 +1727,7 @@ pub fn StorageManagerModal(
                 return;
             }
         };
-        let body = match serde_json::to_value(&req) {
-            Ok(val) => val,
-            Err(err) => {
-                mutation_error.set(Some(PeerApiError::client(err.to_string())));
-                return;
-            }
-        };
+        let body = json_body(&req);
         let peer_id = peer.id.clone();
         let peer_name = peer.name.clone();
         let path = peer_mounts_path(&peer.id);
@@ -1813,13 +1796,7 @@ pub fn StorageManagerModal(
         let req = DeletePeerMountRequest {
             mount_id: mount_id.clone(),
         };
-        let body = match serde_json::to_value(&req) {
-            Ok(val) => val,
-            Err(err) => {
-                mutation_error.set(Some(PeerApiError::client(err.to_string())));
-                return;
-            }
-        };
+        let body = json_body(&req);
         let peer_id = peer.id.clone();
         let peer_name = peer.name.clone();
         let path = peer_mounts_path(&peer.id);

@@ -12,6 +12,7 @@ use super::{
 use crate::state::app;
 use crate::tabs::busy::BusyGuard;
 use crate::tabs::l10n::{tt, tt_with, Modal};
+use af_web_core::api::json_body;
 use af_web_core::i18n::{translate, translate_with};
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
@@ -470,13 +471,7 @@ pub fn OpenPairingWindowModal(
                 return;
             }
         };
-        let body = match serde_json::to_value(&req) {
-            Ok(val) => val,
-            Err(err) => {
-                error.set(Some(PeerApiError::client(err.to_string())));
-                return;
-            }
-        };
+        let body = json_body(&req);
         error.set(None);
         let (token, mut busy_guard) = gate.begin(context.session_epoch);
         spawn_local(async move {
@@ -1098,13 +1093,7 @@ pub fn StartPairingModal(
                 return;
             }
         };
-        let body = match serde_json::to_value(&req) {
-            Ok(val) => val,
-            Err(err) => {
-                error.set(Some(PeerApiError::client(err.to_string())));
-                return;
-            }
-        };
+        let body = json_body(&req);
         error.set(None);
         let (token, mut busy_guard) = gate.begin(context.session_epoch);
         spawn_local(async move {
@@ -1493,15 +1482,7 @@ pub fn PendingAttemptsPanel(
         let custom_name =
             name_overrides.with_untracked(|map| map.get(&attempt_id).cloned().unwrap_or_default());
         let req = build_confirm_pairing_request(&custom_name);
-        let body = match serde_json::to_value(&req) {
-            Ok(val) => val,
-            Err(err) => {
-                attempt_errors.update(|map| {
-                    map.insert(attempt_id.clone(), PeerApiError::client(err.to_string()));
-                });
-                return;
-            }
-        };
+        let body = json_body(&req);
         let epoch = context.session_epoch.get_untracked();
         let path = pairing_confirm_path(&attempt_id);
         attempt_errors.update(|map| {

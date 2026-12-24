@@ -2,10 +2,11 @@
 use super::common::*;
 use crate::state::{app, AppContext};
 use crate::tabs::l10n::{tt, tt_with, ConfirmDialog};
+use crate::tabs::typed_feedback::is_decode_error;
 use af_models::api_streaming::portability::{
     OmittedSamples, PreviewRequest, PreviewResponse, RestoreMode, RestoreRequest, RestoreResponse,
 };
-use af_web_core::api::{current_auth_epoch, ApiClient};
+use af_web_core::api::{current_auth_epoch, json_body, ApiClient};
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde::Deserialize;
@@ -176,7 +177,7 @@ fn prepare_preview_request(
         })
         .ok_or(ERR_ARCHIVE_FORMAT)?;
     let request = PreviewRequest { mode, archive };
-    validate_request_envelope(&json!(request))?;
+    validate_request_envelope(&json_body(&request))?;
     Ok(request)
 }
 
@@ -393,7 +394,7 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
             let response = ApiClient
                 .post_typed::<PreviewResponse>(
                     "/api/v1/admin/streaming/portability/preview",
-                    Some(&json!(request)),
+                    Some(&json_body(&request)),
                 )
                 .await;
             if busy.try_get_untracked().is_none()
@@ -461,7 +462,7 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
             let response = ApiClient
                 .post_typed::<RestoreResponse>(
                     "/api/v1/admin/streaming/portability/restore",
-                    Some(&json!(request)),
+                    Some(&json_body(&request)),
                 )
                 .await;
             if busy.try_get_untracked().is_none()
@@ -477,15 +478,21 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
                     on_changed.run(());
                     context.toast(tt(context, "Reviewed archive restore applied; inspect the backup verification receipt."),false);
                 }
-                Err(e) => result.set(Some(if e.status == 409 {
-                    tt_with(
-                        context,
-                        "Restore preview is stale. Preview again. {error}",
-                        &[("error", &(e.message).to_string())],
-                    )
-                } else {
-                    e.message
-                })),
+                Err(e) => {
+                    // The archive is restored even when the answer cannot be read.
+                    if is_decode_error(&e) {
+                        on_changed.run(());
+                    }
+                    result.set(Some(if e.status == 409 {
+                        tt_with(
+                            context,
+                            "Restore preview is stale. Preview again. {error}",
+                            &[("error", &(e.message).to_string())],
+                        )
+                    } else {
+                        e.message
+                    }));
+                }
             }
             invalidate.run(());
         });

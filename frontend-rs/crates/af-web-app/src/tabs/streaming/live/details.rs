@@ -897,7 +897,7 @@ pub(in crate::tabs::streaming) fn StreamingDetails(
             return;
         }
         let id = current.session_id;
-        let body = json!(SessionCommandRequest {
+        let body = json_body(&SessionCommandRequest {
             command: command.clone(),
             header: "AetherFlow Notice".into(),
             message: message.get_untracked(),

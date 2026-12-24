@@ -9,7 +9,7 @@ use af_models::api_streaming::{
     ScheduledTaskCommandRequest, ScheduledTaskCommandResponse, SessionCommandRequest,
     SessionCommandResponse, StreamingDemoRequest, StreamingDemoResponse,
 };
-use af_web_core::api::{api_url, percent_encode_header_component, ApiClient};
+use af_web_core::api::{api_url, json_body, percent_encode_header_component, ApiClient};
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde_json::{json, Value};

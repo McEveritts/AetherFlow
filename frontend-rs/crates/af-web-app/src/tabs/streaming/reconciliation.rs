@@ -2,11 +2,12 @@
 use super::common::*;
 use crate::state::app;
 use crate::tabs::l10n::{tt, tt_with, ConfirmDialog};
+use crate::tabs::typed_feedback::is_decode_error;
 use af_models::api_streaming::imports::{
     ReconciliationApplyRequest, ReconciliationApplyResponse, ReconciliationPreviewRequest,
     ReconciliationPreviewResponse,
 };
-use af_web_core::api::ApiClient;
+use af_web_core::api::{json_body, ApiClient};
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde_json::json;
@@ -98,7 +99,7 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
             let response = ApiClient
                 .post_typed::<ReconciliationPreviewResponse>(
                     "/api/v1/admin/streaming/reconciliation/preview",
-                    Some(&json!(ReconciliationPreviewRequest {
+                    Some(&json_body(&ReconciliationPreviewRequest {
                         candidate_ids,
                         limit: limit_value,
                     })),
@@ -138,7 +139,7 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
             ));
             return;
         }
-        let body = json!(ReconciliationApplyRequest {
+        let body = json_body(&ReconciliationApplyRequest {
             preview_hash: data.preview_hash,
             approval_token: data.approval_token,
         });
@@ -177,15 +178,21 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
                         false,
                     );
                 }
-                Err(e) => result.set(Some(if e.status == 409 {
-                    tt_with(
-                        context,
-                        "Preview is stale; generate a new diff. {error}",
-                        &[("error", &(e.message).to_string())],
-                    )
-                } else {
-                    e.message
-                })),
+                Err(e) => {
+                    // The changes are applied even when the answer cannot be read.
+                    if is_decode_error(&e) {
+                        on_changed.run(());
+                    }
+                    result.set(Some(if e.status == 409 {
+                        tt_with(
+                            context,
+                            "Preview is stale; generate a new diff. {error}",
+                            &[("error", &(e.message).to_string())],
+                        )
+                    } else {
+                        e.message
+                    }));
+                }
             }
             invalidate.run(());
         });

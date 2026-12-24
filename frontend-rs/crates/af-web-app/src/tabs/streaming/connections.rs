@@ -4,11 +4,12 @@ use super::types::*;
 use crate::state::{app, PeerArea};
 use crate::tabs::busy::BusyGuard;
 use crate::tabs::l10n::{fmt_label, tt, Modal};
+use crate::tabs::typed_feedback::is_decode_error;
 use af_models::api_streaming::{
     TestStreamingServerRequest, TestStreamingServerResponse, UpdateStreamingServerRequest,
     UpdateStreamingServerResponse,
 };
-use af_web_core::api::ApiClient;
+use af_web_core::api::{json_body, ApiClient};
 use af_web_core::draft::FormDraft;
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
@@ -91,13 +92,13 @@ pub(super) fn StreamingServerSettings(
             }
         };
         let body = if test {
-            json!(TestStreamingServerRequest {
+            json_body(&TestStreamingServerRequest {
                 provider: canonical_provider.to_string(),
                 url: text(&form, "url"),
                 api_key: text(&form, "apiKey").into(),
             })
         } else {
-            json!(UpdateStreamingServerRequest {
+            json_body(&UpdateStreamingServerRequest {
                 name: text(&form, "name"),
                 url: text(&form, "url"),
                 api_key: text(&form, "apiKey").into(),
@@ -163,7 +164,13 @@ pub(super) fn StreamingServerSettings(
                     }
                     context.toast(tt(context, &message), failed);
                 }
-                Err(e) => result.set(Some((e.message, true))),
+                Err(e) => {
+                    // The connection is saved even when the answer cannot be read.
+                    if !test && is_decode_error(&e) {
+                        on_changed.run(());
+                    }
+                    result.set(Some((e.message, true)));
+                }
             }
         });
     });

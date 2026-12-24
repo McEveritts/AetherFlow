@@ -83,8 +83,6 @@
   "API": "API",
   "API credential detected · wiring unverified": "API-Zugangsdaten erkannt · Anbindung unbestätigt",
   "API key": "API-Schlüssel",
-  "API wiring confirmed by configuration status": "API-Anbindung durch Konfigurationsstatus bestätigt",
-  "API wiring requires configuration": "API-Anbindung muss konfiguriert werden",
   "API wiring status not reported": "Status der API-Anbindung nicht gemeldet",
   "Accelerators & NICs": "Beschleuniger und NICs",
   "Accept": "Akzeptieren",

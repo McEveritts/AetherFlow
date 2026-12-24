@@ -16,6 +16,7 @@ use crate::state::{app, owned_resource_reads, run_resource_read, ResourceReads};
 use crate::tabs::busy::{SetBusyGuard, ValueBusyGuard};
 use crate::tabs::l10n::{tt, tt_with, ActionMenu, EmptyState};
 use af_models::transcode_apps::TranscodeAppId;
+use af_web_core::api::json_body;
 use af_web_core::charts::{format_duration_span, parse_utc_timestamp_str_ms};
 use af_web_core::i18n::{translate, translate_with};
 use af_web_ui::{Icon, IconName};
@@ -1516,13 +1517,7 @@ pub fn TranscodeSection(
             {
                 return;
             }
-            let body = match serde_json::to_value(&req) {
-                Ok(val) => val,
-                Err(err) => {
-                    mutation_error.set(Some(PeerApiError::client(err.to_string())));
-                    return;
-                }
-            };
+            let body = json_body(&req);
             let epoch = context.session_epoch.get_untracked();
             let ticket = mutation_generation.get_untracked();
             // Read before the control is disabled and the request is awaited.
@@ -1611,7 +1606,7 @@ pub fn TranscodeSection(
                 peer_api_request::<Value>(&path, "POST", None).await
             } else {
                 // Strictly local same-origin POST with CSRF even when a remote peer is selected.
-                local_same_origin_post::<Value>(&path, None).await
+                local_same_origin_post(&path, None).await
             };
             if mutation_generation.try_get_untracked() != Some(ticket)
                 || context.session_epoch.try_get_untracked() != Some(epoch)

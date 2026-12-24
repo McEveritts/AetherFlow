@@ -644,7 +644,7 @@ pub(in crate::tabs::streaming) fn ScheduledTasksSection(
             busy_task.set(Some(key));
             let encoded_id = percent_encode_header_component(&task_id);
             let path = format!("/api/v1/admin/streaming/tasks/{encoded_id}/command");
-            let body = json!(ScheduledTaskCommandRequest {
+            let body = json_body(&ScheduledTaskCommandRequest {
                 provider,
                 action: action.to_string(),
             });
@@ -1234,7 +1234,7 @@ pub(in crate::tabs::streaming) fn DemoTelemetryBanner(
         let mut busy_guard =
             crate::tabs::busy::BusyGuard::for_generation(busy, demo_ticket, ticket);
         spawn_local(async move {
-            let body = json!(StreamingDemoRequest {
+            let body = json_body(&StreamingDemoRequest {
                 action: action.clone(),
             });
             let result = ApiClient

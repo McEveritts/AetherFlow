@@ -83,8 +83,6 @@
   "API": "API",
   "API credential detected · wiring unverified": "已检测到 API 凭据 · 连接未验证",
   "API key": "API 密钥",
-  "API wiring confirmed by configuration status": "配置状态已确认 API 连接",
-  "API wiring requires configuration": "API 连接需要配置",
   "API wiring status not reported": "未报告 API 连接状态",
   "Accelerators & NICs": "加速器和网卡",
   "Accept": "接受",

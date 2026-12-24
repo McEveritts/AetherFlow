@@ -3,11 +3,12 @@ use super::common::*;
 use super::types::*;
 use crate::state::app;
 use crate::tabs::l10n::{tt, tt_with, ConfirmDialog};
+use crate::tabs::typed_feedback::is_decode_error;
 use af_models::api_streaming::imports::{
     ImportEventsBatchRequest, ImportEventsBatchResponse, ImportStatusResponse, ImportedEventInput,
 };
 use af_models::api_streaming::StreamingSyncResponse;
-use af_web_core::api::ApiClient;
+use af_web_core::api::{json_body, ApiClient};
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -370,7 +371,7 @@ pub(super) fn HistoryEventImport(
         let Some(body) = prepared.get_untracked() else {
             return;
         };
-        let body = json!(body);
+        let body = json_body(&body);
         let draft_ticket = revision.get_untracked();
         op_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         let ticket = op_ticket.get_untracked();
@@ -406,6 +407,10 @@ pub(super) fn HistoryEventImport(
                     context.toast(tt(context, "Canonical source events imported; inspect duplicate and overlap outcomes."),false);
                 }
                 Err(e) => {
+                    // The events are imported even when the answer cannot be read.
+                    if is_decode_error(&e) {
+                        on_changed.run(());
+                    }
                     result.set(Some(e.message.clone()));
                     context.toast(tt(context, &e.message), true);
                     prepared.set(None);
@@ -452,7 +457,12 @@ pub(super) fn HistoryEventImport(
                     )));
                     on_changed.run(());
                 }
-                Err(e) => result.set(Some(e.message)),
+                Err(e) => {
+                    if is_decode_error(&e) {
+                        on_changed.run(());
+                    }
+                    result.set(Some(e.message));
+                }
             }
         });
     });

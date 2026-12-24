@@ -16,10 +16,6 @@ pub mod imports;
 pub mod patterns;
 pub mod portability;
 
-fn is_zero_i32(value: &i32) -> bool {
-    *value == 0
-}
-
 fn is_zero_f64(value: &f64) -> bool {
     *value == 0.0
 }
@@ -140,11 +136,11 @@ pub struct ActiveStreamSession {
     pub series_name: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub series_id: String,
-    #[serde(skip_serializing_if = "is_zero_i32")]
+    #[serde(skip_serializing_if = "crate::is_zero_i32")]
     pub season_number: i32,
-    #[serde(skip_serializing_if = "is_zero_i32")]
+    #[serde(skip_serializing_if = "crate::is_zero_i32")]
     pub episode_number: i32,
-    #[serde(skip_serializing_if = "is_zero_i32")]
+    #[serde(skip_serializing_if = "crate::is_zero_i32")]
     pub production_year: i32,
     pub has_artwork: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -306,7 +302,7 @@ pub struct StreamingTitleStat {
     pub item_type: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub series_name: String,
-    #[serde(skip_serializing_if = "is_zero_i32")]
+    #[serde(skip_serializing_if = "crate::is_zero_i32")]
     pub production_year: i32,
     pub provider: String,
     pub video_resolution: String,
@@ -338,11 +334,11 @@ pub struct StreamingHistoryItem {
     pub item_type: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub series_name: String,
-    #[serde(skip_serializing_if = "is_zero_i32")]
+    #[serde(skip_serializing_if = "crate::is_zero_i32")]
     pub season_number: i32,
-    #[serde(skip_serializing_if = "is_zero_i32")]
+    #[serde(skip_serializing_if = "crate::is_zero_i32")]
     pub episode_number: i32,
-    #[serde(skip_serializing_if = "is_zero_i32")]
+    #[serde(skip_serializing_if = "crate::is_zero_i32")]
     pub production_year: i32,
     pub play_method: String,
     pub container: String,

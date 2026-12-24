@@ -83,8 +83,6 @@
   "API": "API",
   "API credential detected · wiring unverified": "Identifiant API détecté · connexion non vérifiée",
   "API key": "Clé API",
-  "API wiring confirmed by configuration status": "Connexion API confirmée par l’état de configuration",
-  "API wiring requires configuration": "La connexion API doit être configurée",
   "API wiring status not reported": "État de la connexion API non signalé",
   "Accelerators & NICs": "Accélérateurs et cartes réseau",
   "Accept": "Accepter",

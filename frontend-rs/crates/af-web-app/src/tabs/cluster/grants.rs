@@ -14,6 +14,7 @@ use super::{
 };
 use crate::state::app;
 use crate::tabs::l10n::{tt, tt_with, Modal};
+use af_web_core::api::json_body;
 use af_web_core::i18n::translate_with;
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
@@ -555,13 +556,7 @@ pub fn GrantEditorModal(
                 return;
             }
         };
-        let body = match serde_json::to_value(&req) {
-            Ok(val) => val,
-            Err(err) => {
-                mutation_error.set(Some(PeerApiError::client(err.to_string())));
-                return;
-            }
-        };
+        let body = json_body(&req);
         let peer_id = peer.id.clone();
         let peer_name = peer.name.clone();
         let path = peer_grant_path(&peer.id);
