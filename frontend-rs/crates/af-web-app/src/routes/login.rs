@@ -1,33 +1,26 @@
 use crate::{
     shell::PublicRouteToolbar,
-    state::{app, navigate, query_param, use_api},
+    state::{app, navigate, query_param, use_api_typed},
 };
 use af_web_core::{
-    api::{broadcast_login, ApiClient, ApiError},
+    api::{broadcast_login, json_body, ApiClient, ApiError},
+    models::api_session::{
+        CodeRequest, CredentialsRequest, GoogleLoginStart, LoginResponse, MfaVerifyRequest,
+        SetupStatus, TwoFactorSetup,
+    },
     navigation::safe_login_return_to,
 };
 use af_web_ui::{EmptyState, QrCodeSvg};
 use leptos::prelude::*;
-use serde::Serialize;
-use serde_json::{json, Value};
 use wasm_bindgen_futures::spawn_local;
 
-#[derive(Serialize)]
-struct SetupRequest<'a> {
-    username: &'a str,
-    password: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    setup_token: Option<&'a str>,
-}
-
-fn build_setup_request_body(username: &str, password: &str, setup_token: &str) -> Value {
-    let trimmed_token = setup_token.trim();
-    let payload = SetupRequest {
-        username: username.trim(),
+fn credentials(username: &str, password: String, setup_token: &str) -> CredentialsRequest {
+    let setup_token = setup_token.trim();
+    CredentialsRequest {
+        username: username.trim().into(),
         password,
-        setup_token: (!trimmed_token.is_empty()).then_some(trimmed_token),
-    };
-    serde_json::to_value(payload).unwrap_or_else(|_| json!({}))
+        setup_token: (!setup_token.is_empty()).then(|| setup_token.into()),
+    }
 }
 
 fn is_localhost_hostname(hostname: &str) -> bool {
@@ -66,7 +59,9 @@ fn login_error_message(error: ApiError, endpoint: &str) -> String {
 #[component]
 pub fn LoginPage() -> impl IntoView {
     let context = app();
-    let setup = use_api("/api/v1/public/auth/setup/check".to_string());
+    let setup =
+        use_api_typed::<SetupStatus>(Signal::stored("/api/v1/public/auth/setup/check".into()));
+    let setup_required = move || setup.data.with(|status| status.setup_required);
     let username = RwSignal::new(String::new());
     let password = RwSignal::new(String::new());
     let password_input = NodeRef::<leptos::html::Input>::new();
@@ -133,12 +128,10 @@ pub fn LoginPage() -> impl IntoView {
         }
         busy.set(true);
         error.set(String::new());
-        let setup_required = setup
-            .data
-            .with_untracked(|v| v["setupRequired"].as_bool().unwrap_or(false));
+        let creating_admin = setup.data.with_untracked(|status| status.setup_required);
         let mfa = challenge.get_untracked();
         let mfa_setup = setup_mfa.get_untracked();
-        if setup_required
+        if creating_admin
             && mfa.is_empty()
             && !mfa_setup
             && !setup_password_is_valid(&password.get_untracked())
@@ -154,42 +147,49 @@ pub fn LoginPage() -> impl IntoView {
             "/api/v1/auth/user/2fa/verify"
         } else if !mfa.is_empty() {
             "/api/v1/public/auth/mfa/verify"
-        } else if setup_required {
+        } else if creating_admin {
             "/api/v1/public/auth/setup"
         } else {
             "/api/v1/public/auth/login"
         };
         let body = if mfa_setup {
-            json!({"code":code.get_untracked().trim()})
+            json_body(&CodeRequest {
+                code: code.get_untracked().trim().into(),
+            })
         } else if !mfa.is_empty() {
-            json!({"mfa_token":mfa,"code":code.get_untracked().trim()})
-        } else if setup_required {
-            build_setup_request_body(
-                &username.get_untracked(),
-                &password.get_untracked(),
-                &setup_token.get_untracked(),
-            )
+            json_body(&MfaVerifyRequest {
+                mfa_token: mfa,
+                code: code.get_untracked().trim().into(),
+            })
         } else {
-            json!({"username":username.get_untracked().trim(),"password":password.get_untracked()})
+            let token = if creating_admin {
+                setup_token.get_untracked()
+            } else {
+                String::new()
+            };
+            json_body(&credentials(
+                &username.get_untracked(),
+                password.get_untracked(),
+                &token,
+            ))
         };
         spawn_local(async move {
-            match ApiClient.request(endpoint, "POST", Some(&body)).await {
+            match ApiClient
+                .post_typed::<LoginResponse>(endpoint, Some(&body))
+                .await
+            {
                 Ok(data) => {
                     password.set(String::new());
-                    if data["requires_mfa"].as_bool() == Some(true) {
-                        challenge.set(data["mfa_token"].as_str().unwrap_or_default().to_string());
+                    if data.requires_mfa == Some(true) {
+                        challenge.set(data.mfa_token.unwrap_or_default());
                         code.set(String::new());
-                    } else if data["requires_mfa_setup"].as_bool() == Some(true) {
+                    } else if data.requires_mfa_setup == Some(true) {
                         setup_mfa.set(true);
-                        match ApiClient.post("/api/v1/auth/user/2fa/setup", None).await {
-                            Ok(data) => qr.set(
-                                data["otpauth_uri"]
-                                    .as_str()
-                                    .or_else(|| data["otpauth_url"].as_str())
-                                    .or_else(|| data["url"].as_str())
-                                    .unwrap_or_default()
-                                    .into(),
-                            ),
+                        match ApiClient
+                            .post_typed::<TwoFactorSetup>("/api/v1/auth/user/2fa/setup", None)
+                            .await
+                        {
+                            Ok(setup) => qr.set(setup.otpauth_uri),
                             Err(e) => {
                                 error.set(login_error_message(e, "/api/v1/auth/user/2fa/setup"))
                             }
@@ -229,14 +229,14 @@ pub fn LoginPage() -> impl IntoView {
             ));
         }
         spawn_local(async move {
-            let result = ApiClient.get(&path).await;
+            let result = ApiClient.get_typed::<GoogleLoginStart>(&path).await;
             if google_busy.try_get_untracked().is_none() {
                 return;
             }
             if let Some(url) = result
                 .as_ref()
                 .ok()
-                .and_then(|data| data["authorizationUrl"].as_str())
+                .map(|start| start.authorization_url.as_str())
                 .filter(|url| url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"))
             {
                 if web_sys::window().is_some_and(|window| window.location().assign(url).is_ok()) {
@@ -267,7 +267,7 @@ pub fn LoginPage() -> impl IntoView {
                             "Login.secureAccount"
                         } else if !challenge.get().is_empty() {
                             "Login.verifyIdentity"
-                        } else if setup.data.with(|value| value["setupRequired"] == true) {
+                        } else if setup_required() {
                             "Login.createAdmin"
                         } else {
                             "Routes.signIn"
@@ -320,7 +320,7 @@ pub fn LoginPage() -> impl IntoView {
                                 <input
                                     id="username" type="text" required=true autocomplete="username"
                                     class="af-input w-full px-3 py-3"
-                                    placeholder=move || context.t(if setup.data.with(|value| value["setupRequired"] == true) {
+                                    placeholder=move || context.t(if setup_required() {
                                         "Login.chooseUsername"
                                     } else { "Login.username" })
                                     prop:value=move || username.get()
@@ -331,9 +331,9 @@ pub fn LoginPage() -> impl IntoView {
                                 </label>
                                 <input
                                     node_ref=password_input id="password" type="password" required=true
-                                    aria-describedby=move || setup.data.with(|v| (v["setupRequired"] == true).then_some("setup-password-rule"))
+                                    aria-describedby=move || setup_required().then_some("setup-password-rule")
                                     aria-invalid=move || error.with(|msg| (msg == PASSWORD_RULE).then_some("true"))
-                                    autocomplete=move || if setup.data.with(|value| value["setupRequired"] == true) { "new-password" } else { "current-password" }
+                                    autocomplete=move || if setup_required() { "new-password" } else { "current-password" }
                                     class="af-input w-full px-3 py-3"
                                     placeholder=move || context.t("Login.password")
                                     prop:value=move || password.get()
@@ -345,7 +345,7 @@ pub fn LoginPage() -> impl IntoView {
                                         password.set(value);
                                     }
                                 />
-                                <Show when=move || setup.data.with(|value| value["setupRequired"] == true)>
+                                <Show when=move || setup_required()>
                                     <p id="setup-password-rule" class="text-sm"
                                         class:text-rose-300=move || error.with(|msg| msg == PASSWORD_RULE)
                                         class:text-slate-400=move || error.with(|msg| msg != PASSWORD_RULE)
@@ -353,7 +353,7 @@ pub fn LoginPage() -> impl IntoView {
                                         {move || context.t(PASSWORD_RULE)}
                                     </p>
                                 </Show>
-                                <Show when=move || setup.data.with(|value| value["setupRequired"] == true)
+                                <Show when=move || setup_required()
                                     && (is_remote_origin || server_requires_token.get())>
                                     <label class="block text-sm text-slate-300" for="setup-token">
                                         {move || context.t("Login.bootstrapToken")}
@@ -400,7 +400,7 @@ pub fn LoginPage() -> impl IntoView {
                                     "Login.verifying"
                                 } else if !challenge.get().is_empty() || setup_mfa.get() {
                                     "Login.verifyEnter"
-                                } else if setup.data.with(|value| value["setupRequired"] == true) {
+                                } else if setup_required() {
                                     "Login.createEnter"
                                 } else { "Routes.signIn" })}
                             </button>
@@ -413,7 +413,7 @@ pub fn LoginPage() -> impl IntoView {
                                 {move || context.t("Common.retry")}
                             </button>
                         </Show>
-                        <Show when=move || setup.data.with(|value| value["setupRequired"] == false && value["googleLoginAvailable"] == true)
+                        <Show when=move || setup.data.with(|status| !status.setup_required && status.google_login_available)
                             && challenge.get().is_empty() && !setup_mfa.get()>
                             <div class="border-t border-[var(--af-border-hairline)] mt-6 pt-4 space-y-3">
                                 <button
@@ -431,5 +431,23 @@ pub fn LoginPage() -> impl IntoView {
                 </div>
             </div>
         </main>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn credentials_trim_the_name_and_send_a_setup_token_only_when_given() {
+        assert_eq!(
+            json_body(&credentials(" admin ", " secret ".into(), "  ")),
+            json!({"username":"admin","password":" secret "})
+        );
+        assert_eq!(
+            json_body(&credentials("admin", "secret".into(), " boot ")),
+            json!({"username":"admin","password":"secret","setup_token":"boot"})
+        );
     }
 }

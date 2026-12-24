@@ -1,5 +1,5 @@
 use super::session::app;
-use af_web_core::api::{ApiClient, ApiError};
+use af_web_core::api::{invalid_response, ApiClient, ApiError};
 use futures::{
     channel::oneshot,
     future::{AbortHandle, AbortRegistration, Abortable},
@@ -247,24 +247,41 @@ pub fn json_rows(value: &Value) -> Vec<Value> {
 /// Borrowing form of `json_rows`: the payload itself when it is an array,
 /// otherwise the first array under a known wrapper key, without cloning rows.
 pub fn json_rows_ref(value: &Value) -> &[Value] {
+    find_rows(value).unwrap_or_default()
+}
+
+/// `json_rows_ref` that reports a payload holding no list at all. An empty body, or a
+/// known key holding `null`, is an empty list: the Go server encoded those as `null`.
+pub fn try_json_rows_ref(value: &Value) -> Result<&[Value], ApiError> {
+    match find_rows(value) {
+        Some(rows) => Ok(rows),
+        None if value.is_null()
+            || ROW_KEYS
+                .iter()
+                .any(|key| value.get(key) == Some(&Value::Null)) =>
+        {
+            Ok(&[])
+        }
+        None => Err(invalid_response("expected a list")),
+    }
+}
+
+const ROW_KEYS: [&str; 10] = [
+    "items",
+    "entries",
+    "services",
+    "data",
+    "results",
+    "notifications",
+    "actions",
+    "nodes",
+    "users",
+    "quotas",
+];
+
+fn find_rows(value: &Value) -> Option<&[Value]> {
     value
         .as_array()
-        .or_else(|| {
-            [
-                "items",
-                "entries",
-                "services",
-                "data",
-                "results",
-                "notifications",
-                "actions",
-                "nodes",
-                "users",
-                "quotas",
-            ]
-            .iter()
-            .find_map(|key| value[*key].as_array())
-        })
+        .or_else(|| ROW_KEYS.iter().find_map(|key| value[*key].as_array()))
         .map(Vec::as_slice)
-        .unwrap_or_default()
 }

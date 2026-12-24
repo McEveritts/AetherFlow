@@ -182,7 +182,8 @@ mod tests {
         Owner::new().with(|| {
             let context = AppContext::new();
             context.apply_authenticated_user(
-                json!({"id": 1, "username": "admin", "role": "admin"}),
+                serde_json::from_value(json!({"id": 1, "username": "admin", "role": "admin"}))
+                    .unwrap(),
                 false,
             );
             let mk_snapshot = |files: &str, services: &str, settings: &str| {
@@ -267,7 +268,8 @@ mod tests {
             // Same-user demotion to non-admin invalidates admin fences, while local non-admin
             // AI Chat (require_admin = false) remains authorized on the local server.
             context.apply_authenticated_user(
-                json!({"id": 1, "username": "admin", "role": "user"}),
+                serde_json::from_value(json!({"id": 1, "username": "admin", "role": "user"}))
+                    .unwrap(),
                 false,
             );
             assert!(!services_write_fence.is_valid());
