@@ -2,6 +2,7 @@ use super::super::policy::Permission;
 use super::super::*;
 use super::media_headers;
 use super::subtitles::{file_stem_and_ext, split_parent_and_leaf};
+pub use af_models::api_files::{EpubBookPreview, EpubChapter};
 use std::collections::HashMap;
 use std::io::Cursor;
 use zip::ZipArchive;
@@ -13,25 +14,6 @@ const MAX_EPUB_ARCHIVE_ENTRIES: usize = 2_048;
 const MAX_EPUB_CHAPTERS: usize = 256;
 const MAX_EPUB_ENTRY_UNCOMPRESSED_BYTES: usize = 2 * 1024 * 1024;
 const MAX_EPUB_TOTAL_UNCOMPRESSED_BYTES: usize = 8 * 1024 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EpubChapter {
-    pub id: String,
-    pub title: String,
-    pub href: String,
-    pub paragraphs: Vec<String>,
-    pub text: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EpubBookPreview {
-    pub path: String,
-    pub title: String,
-    pub author: Option<String>,
-    pub language: Option<String>,
-    pub description: Option<String>,
-    pub chapters: Vec<EpubChapter>,
-}
 
 pub fn validate_csv_preview_bytes(path: &str, bytes: &[u8]) -> Result<(), McBrowserError> {
     let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
@@ -434,7 +416,7 @@ pub fn parse_epub_bytes(path: &str, bytes: &[u8]) -> Result<EpubBookPreview, McB
         author,
         language,
         description,
-        chapters,
+        chapters: chapters.into(),
     })
 }
 

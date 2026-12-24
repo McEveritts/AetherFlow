@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+af-models = { path = "../af-models", version = "=4.1.0" }
 chrono.workspace = true
 libc.workspace = true
 rand.workspace = true

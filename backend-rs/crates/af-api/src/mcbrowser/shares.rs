@@ -54,6 +54,10 @@ use super::{
 use crate::auth::{api_error, jwt_secret_bytes, secure_cookie_enabled, AuthUser};
 use crate::ws::extract_cookie;
 use af_files::{BrowserFs, Entry};
+pub use af_models::api_shares::{
+    CreateShareRequest, CreateShareResponse, ListSharesResponse, PublicEntriesResponse,
+    PublicShareMetadataResponse, ShareRecord, UnlockShareRequest, UnlockShareResponse,
+};
 use axum::body::Body;
 use axum::extract::{Extension, Path as AxumPath, Query, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -66,7 +70,7 @@ use hmac::{Hmac, Mac};
 use once_cell::sync::Lazy;
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::env;
@@ -285,72 +289,10 @@ static UNLOCK_SESSIONS: Lazy<Mutex<HashMap<String, UnlockSessionEntry>>> =
 // Data Structures & Wire Contract
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Deserialize)]
-pub struct CreateShareRequest {
-    pub path: String,
-    #[serde(default)]
-    pub password: Option<String>,
-    #[serde(default)]
-    pub expires_at: Option<String>,
-    #[serde(default)]
-    pub allow_download: Option<bool>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ShareRecord {
-    pub id: String,
-    pub path: String,
-    pub name: String,
-    pub is_directory: bool,
-    pub password_required: bool,
-    pub expires_at: Option<String>,
-    pub allow_download: bool,
-    pub created_at: String,
-    pub url: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ListSharesResponse {
-    pub shares: Vec<ShareRecord>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct CreateShareResponse {
-    pub share: ShareRecord,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PublicShareMetadataResponse {
-    pub name: String,
-    pub is_directory: bool,
-    pub password_required: bool,
-    pub allow_download: bool,
-    pub expires_at: Option<String>,
-}
-
-#[derive(Debug, Deserialize, Default)]
-pub struct UnlockShareRequest {
-    #[serde(default)]
-    pub password: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct UnlockShareResponse {
-    pub success: bool,
-    pub access_token: String,
-    pub expires_in: i64,
-}
-
 #[derive(Debug, Deserialize, Default)]
 pub struct PublicPathQuery {
     #[serde(default)]
     pub path: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct PublicEntriesResponse {
-    pub path: String,
-    pub entries: Vec<Entry>,
 }
 
 #[derive(Debug, Clone)]

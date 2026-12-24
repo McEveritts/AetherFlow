@@ -1,6 +1,7 @@
 use super::{DEFAULT_MAX_RESUMABLE_UPLOAD_BYTES, MAX_FINGERPRINT_LEN, TUS_VERSION};
 use crate::auth::{api_error, AuthUser};
 use crate::mcbrowser::{normalize_relative_path, resolve_configured_base_root, McBrowserError};
+pub use af_models::api_files::{DiscoverUploadsResponse, UploadSessionSummary};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, STANDARD_NO_PAD as BASE64_NO_PAD};
@@ -170,21 +171,6 @@ pub struct DiscoverUploadsQuery {
 #[derive(Debug, Deserialize, Default)]
 pub struct ConflictPolicyQuery {
     pub policy: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct UploadSessionSummary {
-    pub id: String,
-    pub path: String,
-    pub length: u64,
-    pub offset: u64,
-    pub status: String,
-    pub fingerprint: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DiscoverUploadsResponse {
-    pub uploads: Vec<UploadSessionSummary>,
 }
 
 #[derive(Debug, Clone)]

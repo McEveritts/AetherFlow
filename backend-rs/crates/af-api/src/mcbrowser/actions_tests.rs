@@ -98,7 +98,7 @@ fn setup_conn(user_id: i64, quota_bytes: i64, used_bytes: i64) -> Connection {
 
 fn enable_execute_for_user(conn: &Connection, target_user_id: i64, mut policy: PolicyDocument) {
     let admin = make_user(1, "admin", "admin");
-    policy.permissions.execute = true;
+    policy.permissions.execute = Some(true);
     save_user_policy_conn(conn, &admin, target_user_id, policy).unwrap();
 }
 
@@ -226,7 +226,7 @@ fn default_policy_denies_all_actions_until_execute_is_explicitly_enabled_and_enf
         assert!(matches!(res, Err(McBrowserError::Forbidden(_))));
     }
 
-    enable_execute_for_user(&conn, 2, PolicyDocument::default());
+    enable_execute_for_user(&conn, 2, PolicyDocument::standard());
 
     let cs_resp = execute_action_with_conn(
         &conn,
@@ -265,8 +265,8 @@ fn default_policy_denies_all_actions_until_execute_is_explicitly_enabled_and_enf
         other => panic!("unexpected response: {other:?}"),
     }
 
-    let mut no_read = PolicyDocument::default();
-    no_read.permissions.read = false;
+    let mut no_read = PolicyDocument::standard();
+    no_read.permissions.read = Some(false);
     enable_execute_for_user(&conn, 2, no_read);
     assert!(matches!(
         execute_action_with_conn(
@@ -292,8 +292,8 @@ fn default_policy_denies_all_actions_until_execute_is_explicitly_enabled_and_enf
         Err(McBrowserError::Forbidden(_))
     ));
 
-    let mut no_download = PolicyDocument::default();
-    no_download.permissions.download = false;
+    let mut no_download = PolicyDocument::standard();
+    no_download.permissions.download = Some(false);
     enable_execute_for_user(&conn, 2, no_download);
     assert!(matches!(
         execute_action_with_conn(
@@ -309,8 +309,8 @@ fn default_policy_denies_all_actions_until_execute_is_explicitly_enabled_and_enf
         Err(McBrowserError::Forbidden(_))
     ));
 
-    let mut no_create = PolicyDocument::default();
-    no_create.permissions.create = false;
+    let mut no_create = PolicyDocument::standard();
+    no_create.permissions.create = Some(false);
     enable_execute_for_user(&conn, 2, no_create);
     assert!(matches!(
         execute_action_with_conn(
@@ -347,12 +347,11 @@ fn internal_symlinks_and_descendant_path_rules_are_enforced_for_all_actions() {
     .unwrap();
     symlink("open.txt", user_root.join("public/open_alias.txt")).unwrap();
 
-    let mut policy = PolicyDocument::default();
+    let mut policy = PolicyDocument::standard();
     policy.rules.push(PathRule {
         path: "private".to_string(),
         allow: false,
-        regex: false,
-        regexp: None,
+        ..Default::default()
     });
     enable_execute_for_user(&conn, 3, policy);
 
@@ -396,7 +395,7 @@ fn extract_archive_rejects_traversal_backslash_staging_duplicates_links_devices_
     let bfs = open_user_browser_fs_at(tmp.path(), 6).unwrap();
     let conn = setup_conn(6, 50_000_000, 0);
     let user = make_user(6, "user6", "user");
-    enable_execute_for_user(&conn, 6, PolicyDocument::default());
+    enable_execute_for_user(&conn, 6, PolicyDocument::standard());
 
     #[allow(clippy::type_complexity)]
     fn build_custom_tar(entries: &[(&[u8], tar::EntryType, Option<&[u8]>, &[u8])]) -> Vec<u8> {
@@ -610,7 +609,7 @@ fn quota_exhaustion_during_create_and_extract_rolls_back_cleanly_without_partial
     let bfs = open_user_browser_fs_at(tmp.path(), 7).unwrap();
     let conn = setup_conn(7, 10_000, 0);
     let user = make_user(7, "user7", "user");
-    enable_execute_for_user(&conn, 7, PolicyDocument::default());
+    enable_execute_for_user(&conn, 7, PolicyDocument::standard());
 
     let mut tar_buf = Vec::new();
     {
@@ -699,7 +698,7 @@ fn zip_central_directory_admission_rejects_excess_entries_malformed_metadata_and
     let bfs = open_user_browser_fs_at(tmp.path(), 9).unwrap();
     let conn = setup_conn(9, 50_000_000, 0);
     let user = make_user(9, "user9", "user");
-    enable_execute_for_user(&conn, 9, PolicyDocument::default());
+    enable_execute_for_user(&conn, 9, PolicyDocument::standard());
 
     let mut base_lfh = Vec::new();
     base_lfh.extend_from_slice(&0x04034b50u32.to_le_bytes());
