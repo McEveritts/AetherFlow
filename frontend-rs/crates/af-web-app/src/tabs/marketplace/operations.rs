@@ -1,10 +1,17 @@
 use super::*;
-use af_web_core::models::{
-    PackageChannelSelection, PackageLifecycleReceipt, PackageProgress, PackageTargetRequest,
-    PackageUpdateCheck, PackageUpdateList,
+use af_web_core::{
+    models::{
+        PackageChannelSelection, PackageLifecycleReceipt, PackageProgress, PackageProgressEvent,
+        PackageTargetRequest, PackageUpdateCheck, PackageUpdateList,
+    },
+    ws::ConnectionState,
 };
 
-#[derive(Clone, Debug)]
+/// How many two-second ticks a job may stay silent on a working live connection before the
+/// page asks for its progress. The server drops messages for a browser that cannot keep up.
+const SILENT_TICKS: u32 = 5;
+
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct PackageJob {
     pub(super) action: String,
     pub(super) status: String,
@@ -200,6 +207,20 @@ impl<'a> From<&'a PackageProgress> for JobReport<'a> {
     }
 }
 
+impl<'a> From<&'a PackageProgressEvent> for JobReport<'a> {
+    fn from(event: &'a PackageProgressEvent) -> Self {
+        Self {
+            job_id: &event.job_id,
+            started_at: &event.started_at,
+            action: &event.action,
+            status: &event.status,
+            progress: Some(event.progress),
+            last_line: &event.line,
+            ..Self::default()
+        }
+    }
+}
+
 impl<'a> From<&'a MarketplaceJobOutcome> for JobReport<'a> {
     fn from(outcome: &'a MarketplaceJobOutcome) -> Self {
         Self {
@@ -231,6 +252,8 @@ pub(super) struct MarketplaceOps {
     pub(super) write_epoch: RwSignal<u64>,
     pub(super) poll_epoch: RwSignal<u64>,
     pub(super) polling: RwSignal<bool>,
+    /// Ticks since each active job was last heard of.
+    pub(super) silence: StoredValue<BTreeMap<String, u32>>,
     pub(super) deployment: RwSignal<Option<String>>,
     pub(super) drawer: RwSignal<bool>,
 }
@@ -316,11 +339,26 @@ impl MarketplaceOps {
                     self.jobs.update(|jobs| {
                         if let Some(job) = jobs.get_mut(&id).filter(|j| j.ticket == ticket) {
                             job.accepted = true;
-                            job.job_id = receipt.job_id;
-                            job.started_at = receipt.started_at;
-                            job.push_log(receipt.message);
+                            job.job_id = receipt.job_id.clone();
+                            job.started_at = receipt.started_at.clone();
+                            job.push_log(receipt.message.clone());
                         }
                     });
+                    // The live connection often reports the job before this answer arrives.
+                    match context.live_package_job(&id, &receipt.job_id, &receipt.started_at) {
+                        Some(event) => self.follow(&event),
+                        None => {
+                            context.publish_package_progress(PackageProgressEvent {
+                                package_id: id.clone(),
+                                job_id: receipt.job_id,
+                                started_at: receipt.started_at,
+                                action: receipt.action,
+                                status: receipt.status,
+                                line: receipt.message,
+                                ..Default::default()
+                            });
+                        }
+                    }
                     let message = match action {
                         "install" => tt_with(
                             context,
@@ -349,8 +387,9 @@ impl MarketplaceOps {
                         ),
                     };
                     context.toast(tt(context, &message), false);
-                    self.catalog.refresh();
-                    self.poll();
+                    if !self.is_live() {
+                        self.poll(|_| true);
+                    }
                 }
                 Err(error) => {
                     self.jobs.update(|jobs| {
@@ -518,7 +557,7 @@ impl MarketplaceOps {
     }
     /// Reports the end of an operation. The progress poll and the catalog both
     /// resolve jobs, and only the one that comes first sees the transition.
-    pub(super) fn announce(self, id: &str, status: &str, error: Option<String>) {
+    fn announce(self, id: &str, status: &str, error: Option<String>) {
         let context = self.context;
         let message = if status == "completed" {
             tt_with(context, "Operation completed for {id}", &[("id", id)])
@@ -535,14 +574,86 @@ impl MarketplaceOps {
         };
         context.toast(message, status != "completed");
     }
-    pub(super) fn poll(self) {
+    fn is_live(self) -> bool {
+        self.context.connection.get_untracked() == ConnectionState::Connected
+    }
+    /// Shows a line that the live connection brought. The end of a job is left to the
+    /// catalogue, which is read again at that moment and knows why a job failed.
+    pub(super) fn follow(self, event: &PackageProgressEvent) {
+        if event.finished_at.is_some() || !lifecycle(&event.status) {
+            return;
+        }
+        self.jobs.maybe_update(|jobs| {
+            let shown = jobs
+                .get_mut(&event.package_id)
+                .is_some_and(|job| job.observe(JobReport::from(event)));
+            if shown {
+                self.silence.update_value(|silence| {
+                    silence.remove(&event.package_id);
+                });
+            }
+            shown
+        });
+    }
+    /// Records the end of a job that a poll or the catalogue found. It reloads the
+    /// Marketplace unless the live connection has already reported that end.
+    /// Returns whether it did.
+    pub(super) fn ended(self, id: &str, job: &PackageJob) -> bool {
+        self.announce(id, &job.status, job.error.clone());
+        self.context.publish_package_progress(PackageProgressEvent {
+            package_id: id.into(),
+            job_id: job.job_id.clone(),
+            started_at: job.started_at.clone(),
+            action: job.action.clone(),
+            status: job.status.clone(),
+            finished_at: Some(String::new()),
+            ..Default::default()
+        })
+    }
+    /// Runs every two seconds. The live connection reports each step of a job, so the page
+    /// asks for it only when that connection is down or a job has gone silent.
+    pub(super) fn tick(self) {
+        let context = self.context;
+        let live = self.is_live();
+        let loading = self.catalog.loading.get_untracked();
+        let mut due = BTreeSet::new();
+        let mut reload = false;
+        self.jobs.with_untracked(|jobs| {
+            self.silence.update_value(|silence| {
+                silence.retain(|id, _| jobs.get(id).is_some_and(|job| job.active));
+                for (id, job) in jobs.iter().filter(|(_, job)| job.active && job.accepted) {
+                    let ticks = silence.entry(id.clone()).or_default();
+                    *ticks += 1;
+                    let has_ended = context
+                        .live_package_job(id, &job.job_id, &job.started_at)
+                        .is_some_and(|event| event.finished_at.is_some());
+                    if !live || (has_ended && !loading) || *ticks >= SILENT_TICKS {
+                        *ticks = 0;
+                        due.insert(id.clone());
+                    }
+                    // Only the catalogue can resolve a job whose progress cannot be read, or
+                    // one that an older server did not name.
+                    reload |=
+                        job.error.is_some() || (job.job_id.is_empty() && job.started_at.is_empty());
+                }
+            });
+        });
+        if !due.is_empty() {
+            self.poll(|id| due.contains(id));
+        }
+        if reload && !loading {
+            self.catalog.refresh();
+        }
+    }
+    /// Asks for the progress of the active jobs that `wanted` picks.
+    fn poll(self, wanted: impl Fn(&str) -> bool) {
         let context = self.context;
         if self.polling.get_untracked() || !context.can_read_area_untracked(PeerArea::Marketplace) {
             return;
         }
         let jobs = self.jobs.with_untracked(|jobs| {
             jobs.iter()
-                .filter(|(_, j)| j.active && j.accepted)
+                .filter(|(id, j)| j.active && j.accepted && wanted(id))
                 .map(|(id, j)| (id.clone(), j.ticket, j.job_id.clone()))
                 .collect::<Vec<_>>()
         });
@@ -567,7 +678,6 @@ impl MarketplaceOps {
             poll_ticket,
         );
         spawn_local(async move {
-            let mut changed = false;
             for (id, ticket, job_id) in jobs {
                 if self.jobs.is_disposed() || !fence.is_valid() {
                     return;
@@ -611,13 +721,15 @@ impl MarketplaceOps {
                                 .filter(|job| job.ticket == ticket && job.active)
                             {
                                 if job.observe(report) && !job.active {
-                                    finished = Some((job.status.clone(), job.error.clone()));
+                                    finished = Some(job.clone());
                                 }
                             }
                         });
-                        if let Some((status, error)) = finished {
-                            changed = true;
-                            self.announce(&id, &status, error);
+                        if let Some(job) = finished {
+                            // A poll comes first only when the catalogue did not show the end.
+                            if !self.ended(&id, &job) {
+                                context.marketplace_revision.update(|r| *r += 1);
+                            }
                         }
                     }
                     Err(error) => self.jobs.update(|jobs| {
@@ -638,10 +750,6 @@ impl MarketplaceOps {
                 return;
             }
             polling_guard.release();
-            if changed {
-                self.catalog.refresh();
-                context.marketplace_revision.update(|r| *r += 1);
-            }
         });
     }
 }

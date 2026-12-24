@@ -21,6 +21,7 @@ pub use constant_time::constant_time_eq;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod crash;
 mod lenient;
+pub mod live_events;
 mod marketplace;
 pub mod md5;
 pub mod secret_zeroize;

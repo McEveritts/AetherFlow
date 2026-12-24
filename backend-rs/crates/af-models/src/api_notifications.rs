@@ -177,6 +177,13 @@ impl PendingActionsPage {
     }
 }
 
+/// The live message sent when the number of waiting actions changed.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingActionsTotal {
+    /// The same number as [`PendingActionsPage::total`] for `status=pending`.
+    pub total: u64,
+}
+
 /// `POST /admin/actions/{id}/approve` and `/reject`, when the decision was
 /// carried out or queued.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -247,26 +254,6 @@ pub struct NotificationsPage {
     pub notifications: Vec<Notification>,
     #[serde(default)]
     pub unread_count: Option<i64>,
-}
-
-/// The WebSocket message sent when an alert rule fires.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct NotificationEvent {
-    /// Always [`NotificationEvent::KIND`].
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub data: Notification,
-}
-
-impl NotificationEvent {
-    pub const KIND: &'static str = "NOTIFICATION";
-
-    pub fn new(notification: Notification) -> Self {
-        Self {
-            kind: Self::KIND.to_string(),
-            data: notification,
-        }
-    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

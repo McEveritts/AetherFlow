@@ -350,6 +350,8 @@ async fn async_main() -> anyhow::Result<()> {
         });
     }
 
+    af_db::observe_pending_actions(ws::broadcast_pending_actions);
+
     // Background 1 Hz WebSocket telemetry loop
     if !env_flag_enabled("AETHERFLOW_DISABLE_WS_BROADCAST") {
         ws::start_metrics_broadcast_loop();

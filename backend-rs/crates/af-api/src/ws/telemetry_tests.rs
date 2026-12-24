@@ -1,15 +1,49 @@
-use super::telemetry::{Broadcast, SentServices, ServiceCache, ServicesView};
+use super::telemetry::{Broadcast, SentServices, ServiceCache, ServicesView, TELEMETRY};
 use super::Telemetry;
 use af_models::api_services::{
-    LiveFrame, ServiceComponentStatus, ServiceInventory, ServiceStatusItem, ServicesUpdate,
-    TelemetryUpdate,
+    ServiceComponentStatus, ServiceInventory, ServiceStatusItem, ServicesUpdate, TelemetryUpdate,
 };
+use af_models::live_events::LiveEvent;
 use af_models::{PackageJobOutcomeRecord, SystemMetrics};
 use serde_json::{json, Value};
 use std::future::Future;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot};
+
+/// Everything the server broadcasts from now on, before it is reduced for each viewer.
+pub(crate) struct LiveEvents(broadcast::Receiver<Broadcast>);
+
+impl LiveEvents {
+    pub(crate) fn subscribe() -> Self {
+        Self(TELEMETRY.broadcast.subscribe())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn next_message(&mut self) -> String {
+        match self.0.try_recv().expect("the server sent an event") {
+            Broadcast::Metrics(metrics) => first_frame(&TELEMETRY, &metrics),
+            Broadcast::Event(text) => text,
+        }
+    }
+}
+
+pub(crate) async fn broadcast_metrics(cpu_usage: f64) {
+    TELEMETRY
+        .collect_metrics(move || Some(metrics(cpu_usage)))
+        .await;
+}
+
+pub(crate) fn readable_by_account(message: &str, admin: bool) -> Option<String> {
+    super::websocket_message_for_session(message.into(), admin)
+}
+
+pub(crate) fn readable_by_peer(message: &str, access: &af_db::peers::AccessMap) -> Option<String> {
+    super::websocket_message_for_peer_session(message.into(), access)
+}
 
 pub(super) fn inventory(item: ServiceStatusItem) -> ServiceInventory {
     ServiceInventory::from([("Fixture".to_string(), item)])
@@ -21,6 +55,13 @@ fn service(status: &str) -> ServiceInventory {
         status: status.into(),
         ..Default::default()
     })
+}
+
+fn metrics_update(event: LiveEvent) -> TelemetryUpdate {
+    match event {
+        LiveEvent::Metrics { data } => *data,
+        other => panic!("not a metrics update: {other:?}"),
+    }
 }
 
 pub(super) fn metrics(cpu_usage: f64) -> SystemMetrics {
@@ -166,9 +207,9 @@ async fn viewers_receive_exactly_the_allowed_service_fields() {
     );
 
     // The dashboard reads the reduced frame with the same type as the full one.
-    let decoded: LiveFrame<TelemetryUpdate> = serde_json::from_value(viewer).unwrap();
-    let ServicesUpdate::List(services) = decoded.data.services else {
-        panic!("{:?}", decoded.data.services);
+    let decoded = metrics_update(serde_json::from_value(viewer).unwrap());
+    let ServicesUpdate::List(services) = decoded.services else {
+        panic!("{:?}", decoded.services);
     };
     assert_eq!(services["Fixture"].active_port, 18080);
     assert_eq!(services["Fixture"].api_key, "");
@@ -184,9 +225,9 @@ async fn viewers_receive_exactly_the_allowed_service_fields() {
         ..Default::default()
     };
     let peer = super::websocket_message_for_peer_session(message, &access).unwrap();
-    let peer: LiveFrame<TelemetryUpdate> = serde_json::from_str(&peer).unwrap();
-    assert_eq!(peer.data.services, ServicesUpdate::NotAllowed);
-    assert_eq!(peer.data.system.cpu_usage, 12.5);
+    let peer = metrics_update(serde_json::from_str(&peer).unwrap());
+    assert_eq!(peer.services, ServicesUpdate::NotAllowed);
+    assert_eq!(peer.system.cpu_usage, 12.5);
 }
 
 #[test]
@@ -308,8 +349,7 @@ async fn failed_service_snapshot_preserves_known_inventory_until_recovery() {
     let telemetry = Arc::new(Telemetry::new());
     let services = |telemetry: &Telemetry| {
         let frame = first_frame(telemetry, &metrics(12.0));
-        let frame: LiveFrame<TelemetryUpdate> = serde_json::from_str(&frame).unwrap();
-        frame.data.services
+        metrics_update(serde_json::from_str(&frame).unwrap()).services
     };
     let known = service("running");
     let refresh = telemetry

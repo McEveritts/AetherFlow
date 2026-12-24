@@ -3,13 +3,18 @@
 use super::log_authorization_regressions::{connect, frame};
 use super::telemetry::{Broadcast, TELEMETRY};
 use super::telemetry_tests::{complete_service, inventory, metrics};
-use super::{handle_issue_ws_ticket, handle_websocket, issue_ws_ticket_for_session, PeerIp};
+use super::{
+    broadcast_live_event, broadcast_pending_actions, handle_issue_ws_ticket, handle_websocket,
+    issue_ws_ticket_for_session, PeerIp,
+};
 use crate::auth::{AuthUser, PeerPrincipal};
 use crate::peers::{PeerListenerRuntime, PeerRuntime};
 use af_db::peers::{AccessLevel, AccessMap};
 use af_models::api_services::ServiceStatusItem;
+use af_models::live_events::LiveEvent;
+use af_models::PackageProgressEvent;
 use axum::{http::HeaderMap, routing::get, Extension, Router};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -156,14 +161,16 @@ async fn send_metrics() {
     TELEMETRY.collect_metrics(|| Some(metrics(12.5))).await;
 }
 
+/// The next frame of any kind, or `None` when the server closes instead.
+async fn next_message(stream: &mut TcpStream) -> Option<Value> {
+    let (opcode, body) = frame(stream).await;
+    (opcode != 8).then(|| serde_json::from_str(&body).unwrap())
+}
+
 /// The data of the next metrics frame, or `None` when the server closes instead.
 async fn next_metrics(stream: &mut TcpStream) -> Option<Value> {
     loop {
-        let (opcode, body) = frame(stream).await;
-        if opcode == 8 {
-            return None;
-        }
-        let mut message: Value = serde_json::from_str(&body).unwrap();
+        let mut message = next_message(stream).await?;
         if message["type"] == "METRICS_UPDATE" {
             return Some(message["data"].take());
         }
@@ -199,6 +206,44 @@ async fn an_account_change_applies_before_the_next_frame() {
 
     fixture.commit("DELETE FROM active_sessions WHERE jti = 'fixture-session'");
     assert_eq!(send_and_receive(&mut admin).await, None);
+}
+
+#[tokio::test]
+async fn an_account_change_applies_before_the_next_event() {
+    if !isolated("an_account_change_applies_before_the_next_event") {
+        return;
+    }
+    let progress = |line: &str| {
+        broadcast_live_event(&LiveEvent::PackageProgress(PackageProgressEvent {
+            package_id: "fixture".into(),
+            status: "updating".into(),
+            line: line.into(),
+            ..Default::default()
+        }));
+    };
+    let fixture = Fixture::new().await;
+    let mut admin = fixture.open_as_admin().await;
+    next_metrics(&mut admin).await.unwrap();
+    broadcast_pending_actions(2);
+    let approvals = next_message(&mut admin).await.unwrap();
+    assert_eq!(
+        approvals,
+        json!({"type": "PENDING_ACTIONS", "data": {"total": 2}})
+    );
+    progress("installer output");
+    let full = next_message(&mut admin).await.unwrap();
+    assert_eq!(full["line"], "installer output");
+
+    fixture.commit("UPDATE users SET role = 'user' WHERE id = 1");
+    broadcast_pending_actions(3);
+    progress("more installer output");
+    let reduced = next_message(&mut admin).await.unwrap();
+    assert_eq!(reduced["type"], "package:progress");
+    assert_eq!(reduced["line"], "Updating application.");
+
+    fixture.commit("DELETE FROM active_sessions WHERE jti = 'fixture-session'");
+    progress("even more installer output");
+    assert_eq!(next_message(&mut admin).await, None);
 }
 
 #[tokio::test]

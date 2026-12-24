@@ -280,7 +280,21 @@ AetherFlow pushes initial hardware state, live service status, log streams, and 
 - **Telemetry WebSocket**: `wss://<host>/api/v1/auth/ws?ticket=<ticket>` — mounted behind `auth_middleware`, requiring an active `aetherflow_session` cookie or `Authorization: Bearer` header and a valid single-use 30-second `?ticket=<ticket>` from `GET /api/v1/auth/ws/ticket`. When present, `Origin` must match the host or `ALLOWED_CORS_ORIGIN` (`403 FORBIDDEN` otherwise); in `v4.0.3`, `handle_websocket` hardcodes `cookie_authenticated = false`, so upgrades omitting `Origin` (including cookie requests without `Origin`, unlike `/api/v1/auth/ws/logs`) succeed.
 - **Log Stream WebSocket (Admin Only)**: `wss://<host>/api/v1/auth/ws/logs` — accepts an optional `?ticket=<ticket>` (requested by the WASM dashboard via `/api/v1/auth/ws/ticket` and validated when non-empty) and requires an administrator `aetherflow_session` cookie or `Authorization: Bearer` header (`403 FORBIDDEN` for non-admins); cookie sessions require a matching/`ALLOWED_CORS_ORIGIN` `Origin`, while non-browser `Bearer` clients may omit `Origin`.
 
-Upon connection, the server immediately sends an initial `METRICS_UPDATE` snapshot containing cached CPU, memory, storage, GPU, network, and service states so dashboard charts and status badges populate without waiting for the next polling interval. More `METRICS_UPDATE` frames follow about once a second. Each one has `data.system`; `data.services` is only there when it is new to this client:
+Upon connection, the server immediately sends an initial `METRICS_UPDATE` snapshot containing cached CPU, memory, storage, GPU, network, and service states so dashboard charts and status badges populate without waiting for the next polling interval.
+
+Every message is a JSON object with a `type`. `af-models/src/live_events.rs` defines all of them for the server and the dashboard. Clients should ignore a `type` they do not know.
+
+| `type` | Content | Sent | Who receives it |
+| :--- | :--- | :--- | :--- |
+| `METRICS_UPDATE` | `data.system`, and `data.services` when it is new to this client | About once a second | Every account; administrators get the full service details. Peers get `services: null` without `services: read`. |
+| `NOTIFICATION` | `data`: the new notification | When an alert rule raises a notification | Every account and peer |
+| `package:progress` | `package_id`, `job_id`, `action`, `status`, `progress`, `line`, `started_at`; `finished_at` only on the last message of a job | For every step of a package job | Every account, with a general `line` unless it is an administrator. Peers need `marketplace: read`. |
+| `PENDING_ACTIONS` | `data.total`: the `total` of `GET /api/v1/admin/actions/pending` | When an action is queued, approved, or rejected | Administrators, and peers with `services: read` |
+| `LOG_ENTRY` | `data`: one log line | Log stream only | Administrators, and peers with `services: read` |
+
+Messages can be lost when a client is too slow, so treat them as a hint and keep reading the API now and then.
+
+Each `METRICS_UPDATE` has `data.system`; `data.services` is only there when it is new to this client:
 
 | `data.services` | Meaning |
 | :--- | :--- |
@@ -288,4 +302,4 @@ Upon connection, the server immediately sends an initial `METRICS_UPDATE` snapsh
 | Missing | Nothing new. Keep the last list. Before the first list it means that the services have not been read yet. |
 | `null` | This connection has no access to services (a peer grant without `services: read`). Servers up to `v4.1.0` send the list in every frame, and `null` also while the services have not been read yet. |
 
-The server checks the account, session, and peer grant again before the next frame whenever anything was written to its database, when the session expires, and at least every 5 seconds. A revoked session is closed without another frame.
+Before a message of any `type`, the server checks the account, session, and peer grant again if anything was written to its database since the last check, if the session has expired, or if the last check is 5 seconds old. A revoked session is closed without another message.

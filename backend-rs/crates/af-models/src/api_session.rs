@@ -432,64 +432,6 @@ pub struct ServiceReadiness {
     pub runner: HealthState,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Live events
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// What a socket message other than telemetry asks the shell to do.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum LiveEventKind {
-    #[serde(rename = "NOTIFICATION")]
-    Notification,
-    #[serde(
-        rename = "package:progress",
-        alias = "MARKETPLACE_UPDATE",
-        alias = "SYSTEM_HEAL"
-    )]
-    PackageProgress,
-    #[serde(rename = "ACTION_QUEUED")]
-    ActionQueued,
-    #[serde(
-        rename = "MAINTENANCE",
-        alias = "MAINTENANCE_MODE",
-        alias = "SERVER_RESTART",
-        alias = "SYSTEM_RESTART"
-    )]
-    Maintenance,
-    #[default]
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LiveEvent {
-    pub kind: LiveEventKind,
-    /// Text for the maintenance banner, from `data.message` or `message`.
-    pub message: Option<String>,
-}
-
-impl<'de> Deserialize<'de> for LiveEvent {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Default, Deserialize)]
-        #[serde(default)]
-        struct Wire {
-            #[serde(rename = "type")]
-            kind: LiveEventKind,
-            #[serde(deserialize_with = "opt_text")]
-            message: Option<String>,
-            // Other events put any JSON here, so only an object is looked into.
-            data: Value,
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        Ok(Self {
-            kind: wire.kind,
-            message: ApiErrorBody::from_value(&wire.data)
-                .message
-                .or(wire.message),
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -837,43 +779,5 @@ mod tests {
             from_value::<HealthState>(json!("paused")).unwrap(),
             HealthState::Unknown
         );
-    }
-
-    #[test]
-    fn live_events_read_every_message_the_socket_sends() {
-        let kind = |body: Value| from_value::<LiveEvent>(body).unwrap().kind;
-        // Built by `broadcast_triggered_notification`.
-        assert_eq!(
-            kind(json!({"type":"NOTIFICATION","data":{"id":1,"title":"Disk","message":"90%"}})),
-            LiveEventKind::Notification
-        );
-        assert_eq!(
-            kind(json!({"type":"package:progress","package_id":"sonarr","progress":40,"line":"x"})),
-            LiveEventKind::PackageProgress
-        );
-        assert_eq!(
-            kind(json!({"type":"MARKETPLACE_UPDATE"})),
-            LiveEventKind::PackageProgress
-        );
-        assert_eq!(
-            kind(json!({"type":"ACTION_QUEUED","data":[1]})),
-            LiveEventKind::ActionQueued
-        );
-        assert_eq!(
-            kind(json!({"type":"NEW_IN_V9","data":7})),
-            LiveEventKind::Other
-        );
-
-        let banner = |body: Value| from_value::<LiveEvent>(body).unwrap().message;
-        assert_eq!(
-            banner(json!({"type":"MAINTENANCE","message":"top","data":{"message":"inner"}}))
-                .as_deref(),
-            Some("inner")
-        );
-        assert_eq!(
-            banner(json!({"type":"SERVER_RESTART","message":"top","data":null})).as_deref(),
-            Some("top")
-        );
-        assert_eq!(banner(json!({"type":"MAINTENANCE_MODE","message":5})), None);
     }
 }

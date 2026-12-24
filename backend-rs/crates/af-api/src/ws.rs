@@ -14,8 +14,8 @@ pub use proxy::{
 #[cfg(all(test, target_os = "linux"))]
 use std::time::Duration;
 pub use telemetry::{
-    broadcast_ws_message, sanitize_diagnostic_text_fields, sanitize_log_line,
-    start_metrics_broadcast_loop,
+    broadcast_live_event, broadcast_pending_actions, sanitize_diagnostic_text_fields,
+    sanitize_log_line, start_metrics_broadcast_loop,
 };
 pub(crate) use telemetry::{
     package_diagnostics_allowed, remember_services, sanitize_services_for_viewer,
@@ -39,4 +39,4 @@ mod lifecycle_tests;
 #[path = "log_authorization_regressions.rs"]
 mod log_authorization_regressions;
 #[cfg(test)]
-mod telemetry_tests;
+pub(crate) mod telemetry_tests;

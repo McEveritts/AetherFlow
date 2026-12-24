@@ -1,5 +1,5 @@
 import { expect, test, type Route } from '@playwright/test';
-import { installAetherFlowMocks } from './support/mockAetherFlow';
+import { installAetherFlowMocks, installLiveConnection } from './support/mockAetherFlow';
 
 const json = (route: Route, value: unknown, status = 200) =>
   route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(value) });
@@ -73,4 +73,36 @@ test('the approval inbox never offers Approve for a request it cannot fully read
   await expect(dialog.locator('.af-inbox-params')).toContainText('dry_run');
 
   expect(decisions).toEqual([]);
+});
+
+test('the number of waiting approvals follows live events and counts a decision once', async ({ page }) => {
+  await installAetherFlowMocks(page, { authenticated: true, enableWS: true });
+  const live = await installLiveConnection(page);
+  const waiting = [request(51), request(52, { action: 'restart_service:radarr:systemd' })];
+  let holdReads = false;
+  await page.route(/\/api\/v1\/admin\/actions\/pending(\?.*)?$/, async route => {
+    // Never answered, so that only the live event can change the number.
+    if (holdReads) return;
+    await json(route, { actions: waiting, filter: 'pending', count: waiting.length, total: waiting.length, limit: 50, offset: 0 });
+  });
+  await page.route(/\/api\/v1\/admin\/actions\/\d+$/, route => json(route, waiting[0]));
+  await page.route(/\/api\/v1\/admin\/actions\/51\/reject$/, async route => {
+    // The server announces the new number before it answers.
+    holdReads = true;
+    live.push({ type: 'PENDING_ACTIONS', data: { total: 2 } });
+    await json(route, { status: 'rejected', message: 'Action rejected.', action: request(51, { status: 'rejected' }) });
+  });
+
+  await page.goto('/?tab=inbox');
+  await expect(page.getByText('API connected', { exact: true })).toBeVisible();
+  const badge = page.getByTestId('nav-inbox').locator('.af-pending-badge');
+  await expect(badge).toHaveText('2');
+  live.push({ type: 'PENDING_ACTIONS', data: { total: 3 } });
+  await expect(badge).toHaveText('3');
+
+  await page.getByRole('button', { name: /^Inspect action: Restart Sonarr / }).click();
+  const dialog = page.getByRole('dialog', { name: 'Action details', exact: true });
+  await dialog.getByRole('button', { name: 'Reject', exact: true }).click();
+  await expect(page.locator('.af-toasts').getByText('Action rejected.', { exact: true })).toBeVisible();
+  await expect(badge).toHaveText('2');
 });

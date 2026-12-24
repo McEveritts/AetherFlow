@@ -1,6 +1,4 @@
-use crate::state::{
-    app, poll_while_visible_or, use_api_typed_when, ApiResource, AppContext, PeerArea,
-};
+use crate::state::{app, use_api_typed_when, ApiResource, AppContext, PeerArea};
 use crate::tabs::l10n::{fmt_label, tt, tt_with};
 use crate::tabs::l10n::{ActionMenu, Badge, Drawer, Modal, SearchInput, TabPanel, TabsBar};
 use af_web_core::{
@@ -59,6 +57,7 @@ pub fn MarketplaceTab() -> impl IntoView {
         write_epoch: RwSignal::new(0),
         poll_epoch: RwSignal::new(0),
         polling: RwSignal::new(false),
+        silence: StoredValue::new(BTreeMap::new()),
         deployment: RwSignal::new(None),
         drawer: RwSignal::new(false),
     };
@@ -176,19 +175,28 @@ pub fn MarketplaceTab() -> impl IntoView {
                         );
                     }
                     if !job.active {
-                        finished.push((row.id, job.status.clone(), job.error.clone()));
+                        finished.push((row.id, job.clone()));
                     }
                 }
             }
         });
         if !finished.is_empty() {
             untrack(|| {
-                for (id, status, error) in finished {
-                    ops.announce(&id, &status, error);
+                for (id, job) in finished {
+                    ops.ended(&id, &job);
                 }
-                context.marketplace_revision.update(|r| *r += 1);
             });
         }
+    });
+    Effect::new(move |seen: Option<BTreeMap<_, _>>| {
+        let reports = context.package_progress.get();
+        let seen = seen.unwrap_or_default();
+        for (id, report) in &reports {
+            if seen.get(id) != Some(report) {
+                ops.follow(report);
+            }
+        }
+        reports
     });
     let interval = StoredValue::new_local(Some(gloo_timers::callback::Interval::new(
         2000,
@@ -196,30 +204,10 @@ pub fn MarketplaceTab() -> impl IntoView {
             if !context.can_read_area_untracked(PeerArea::Marketplace) {
                 return;
             }
-            ops.poll();
+            ops.tick();
         },
     )));
     on_cleanup(move || interval.set_value(None));
-    // `ops.poll` follows a job to its end by itself. Only a job without an ID, from an
-    // older server, needs the catalog for that.
-    let any_job = move |matches: fn(&PackageJob) -> bool| {
-        ops.jobs.with_untracked(|jobs| {
-            jobs.values()
-                .any(|job| job.active && job.accepted && matches(job))
-        })
-    };
-    poll_while_visible_or(
-        2000,
-        move || any_job(|job| job.job_id.is_empty()),
-        move || {
-            if context.can_read_area_untracked(PeerArea::Marketplace)
-                && any_job(|_| true)
-                && !catalog.loading.get_untracked()
-            {
-                catalog.refresh();
-            }
-        },
-    );
     let confirm_captured = crate::tabs::l10n::guard_modal_server_switch(confirm);
     Effect::new(move |_| {
         context.session_epoch.track();

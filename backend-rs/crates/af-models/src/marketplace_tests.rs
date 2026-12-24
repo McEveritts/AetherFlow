@@ -46,41 +46,6 @@ fn public_entries_send_catalog_metadata_only_and_read_as_apps() {
 }
 
 #[test]
-fn package_progress_events_keep_their_wire_format() {
-    let running = PackageProgressEvent {
-        kind: PACKAGE_PROGRESS_EVENT.into(),
-        package_id: "sonarr".into(),
-        job_id: "job-1".into(),
-        action: "update".into(),
-        status: "updating".into(),
-        progress: 40,
-        line: "Downloading".into(),
-        started_at: "2026-12-01T10:00:00Z".into(),
-        ..Default::default()
-    };
-    let mut before = json!({
-        "type": "package:progress", "package_id": "sonarr", "job_id": "job-1",
-        "action": "update", "status": "updating", "progress": 40, "line": "Downloading",
-        "started_at": "2026-12-01T10:00:00Z",
-    });
-    assert_eq!(to_value(&running).unwrap(), before);
-    before["finished_at"] = json!("2026-12-01T10:01:00Z");
-    before["expected_target_version"] = json!("4.1");
-    before["achieved_version"] = json!("4.1");
-    let finished = PackageProgressEvent {
-        finished_at: Some("2026-12-01T10:01:00Z".into()),
-        expected_target_version: Some("4.1".into()),
-        achieved_version: Some("4.1".into()),
-        ..running
-    };
-    assert_eq!(to_value(&finished).unwrap(), before);
-    assert_eq!(
-        from_value::<PackageProgressEvent>(before).unwrap(),
-        finished
-    );
-}
-
-#[test]
 fn lifecycle_and_channel_answers_keep_their_wire_format() {
     assert_eq!(
         to_value(PackageLifecycleReceipt {

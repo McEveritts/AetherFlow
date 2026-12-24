@@ -7,7 +7,8 @@ use super::tickets::{
 };
 use crate::auth::{AuthUser, PeerPrincipal};
 use crate::peers::{PeerListenerRuntime, PeerRuntime, PeerWsPermit};
-use af_models::api_services::{LiveFrame, LogStreamEntry, LogStreamFilter, LOG_ENTRY_EVENT};
+use af_models::api_services::{LogStreamEntry, LogStreamFilter};
+use af_models::live_events::LiveEvent;
 use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::extract::{Extension, Query};
 use axum::http::{HeaderMap, StatusCode};
@@ -450,9 +451,8 @@ pub async fn handle_log_websocket(
                 let _ = socket.send(Message::Close(None)).await;
                 return;
             }
-            let welcome = LiveFrame::new(
-                LOG_ENTRY_EVENT,
-                LogStreamEntry {
+            let welcome: LiveEvent = LiveEvent::LogEntry {
+                data: LogStreamEntry {
                     timestamp: chrono::Utc::now().to_rfc3339(),
                     source: "aetherflow-api".to_string(),
                     unit: "aetherflow-api.service".to_string(),
@@ -460,7 +460,7 @@ pub async fn handle_log_websocket(
                     message: "Connected to AetherFlow Rust log stream".to_string(),
                     hostname: None,
                 },
-            );
+            };
             if let Ok(txt) = serde_json::to_string(&welcome) {
                 if socket.send(Message::Text(txt)).await.is_err() {
                     return;
@@ -610,7 +610,7 @@ pub async fn handle_log_websocket(
                         if !log_entry_matches_filter(&entry, &filter) {
                             continue;
                         }
-                        let payload = LiveFrame::new(LOG_ENTRY_EVENT, entry);
+                        let payload: LiveEvent = LiveEvent::LogEntry { data: entry };
                         if let Ok(txt) = serde_json::to_string(&payload) {
                             if socket.send(Message::Text(txt)).await.is_err() {
                                 break;
@@ -759,7 +759,10 @@ mod tests {
             "2026-12-01T10:00:00+0000 media sonarr[812]: login failed password=SYNTHETIC_SECRET",
             "journald",
         );
-        let sent = serde_json::to_value(LiveFrame::new(LOG_ENTRY_EVENT, &entry)).unwrap();
+        let event: LiveEvent = LiveEvent::LogEntry {
+            data: entry.clone(),
+        };
+        let sent = serde_json::to_value(event).unwrap();
         assert!(!sent.to_string().contains("SYNTHETIC_SECRET"));
         assert_eq!(
             sent,

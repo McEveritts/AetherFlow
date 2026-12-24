@@ -341,7 +341,8 @@ pub(super) fn PackageCard(
         })
     })
     .into();
-    let job = Signal::derive(move || ops.jobs.with(|jobs| jobs.get(&id.get_value()).cloned()));
+    // A memo, so that a line from one installer updates one card.
+    let job = Memo::new(move |_| ops.jobs.with(|jobs| jobs.get(&id.get_value()).cloned()));
     let busy = Signal::derive(move || {
         job.with(|j| j.as_ref().is_some_and(|j| j.active))
             || ops.submitting.with(|set| set.contains(&id.get_value()))
@@ -863,8 +864,7 @@ pub(super) fn DeploymentStatus(ops: MarketplaceOps) -> impl IntoView {
         let Some(id) = ops.deployment.get() else {
             return MarketplaceApp::default();
         };
-        // Borrow the rows and clone only the match: this reruns on every 2s
-        // catalog refetch while the drawer is open.
+        // Borrow the rows and clone only the match.
         ops.catalog
             .data
             .with(|catalog| catalog.apps.iter().find(|app| app.id == id).cloned())

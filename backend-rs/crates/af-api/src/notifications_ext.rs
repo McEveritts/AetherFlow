@@ -12,6 +12,8 @@ mod tests;
 pub use channels::{
     create_notification_channel, delete_notification_channel, test_notification_channel,
 };
+#[cfg(test)]
+pub(crate) use engine::evaluate_active_rules_once;
 pub use engine::start_notification_engine;
 pub use models::StoredChannel;
 pub use recovery::{get_pending_action, regenerate_2fa_recovery_codes};

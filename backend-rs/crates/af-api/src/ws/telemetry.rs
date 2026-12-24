@@ -1,11 +1,10 @@
 use super::tickets::WsAuthorizationSnapshot;
-use af_models::api_services::{
-    LiveFrame, ServiceInventory, ServicesUpdate, TelemetryUpdate, METRICS_UPDATE_EVENT,
-};
+use af_models::api_notifications::PendingActionsTotal;
+use af_models::api_services::{ServiceInventory, ServicesUpdate, TelemetryUpdate};
 use af_models::crash::Mutex;
+use af_models::live_events::LiveEvent;
 use af_models::SystemMetrics;
 use once_cell::sync::Lazy;
-use serde::Serialize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot, watch, Notify};
@@ -82,6 +81,7 @@ pub(super) struct SentServices(Option<(ServicesView, Option<Arc<ServiceInventory
 pub(super) enum Broadcast {
     /// Each client gets its own frame for this. See [`Telemetry::metrics_frame`].
     Metrics(Arc<SystemMetrics>),
+    /// Any other [`LiveEvent`], before redaction. See [`Telemetry::broadcast_event`].
     Event(String),
 }
 
@@ -129,21 +129,20 @@ impl Telemetry {
             (_, None) => ServicesUpdate::Unchanged,
             (_, Some(services)) => ServicesUpdate::List(services.as_ref()),
         };
-        let frame = serde_json::to_string(&LiveFrame::new(
-            METRICS_UPDATE_EVENT,
-            TelemetryUpdate {
+        let frame = serde_json::to_string(&LiveEvent::Metrics {
+            data: Box::new(TelemetryUpdate {
                 system: metrics,
                 services,
-            },
-        ))
+            }),
+        })
         .inspect_err(|error| tracing::warn!(%error, "WebSocket metrics frame failed to encode"))
         .ok()?;
         sent.0 = Some(next);
         Some(frame)
     }
 
-    pub(super) fn broadcast_message(&self, payload: &impl Serialize) {
-        match serde_json::to_string(payload) {
+    pub(super) fn broadcast_event(&self, event: &LiveEvent) {
+        match serde_json::to_string(event) {
             Ok(text) => {
                 let _ = self.broadcast.send(Broadcast::Event(text));
             }
@@ -278,8 +277,19 @@ impl Telemetry {
 
 pub(super) static TELEMETRY: Lazy<Arc<Telemetry>> = Lazy::new(|| Arc::new(Telemetry::new()));
 
-pub fn broadcast_ws_message(payload: &impl Serialize) {
-    TELEMETRY.broadcast_message(payload);
+/// Sends one event to every connected dashboard. `websocket_message_for_session` and
+/// `websocket_message_for_peer_session` decide who receives it, and how much of it.
+pub fn broadcast_live_event(event: &LiveEvent) {
+    TELEMETRY.broadcast_event(event);
+}
+
+/// Tells open dashboards how many actions wait for approval.
+pub fn broadcast_pending_actions(total: i64) {
+    broadcast_live_event(&LiveEvent::PendingActions {
+        data: PendingActionsTotal {
+            total: total as u64,
+        },
+    });
 }
 
 pub(crate) fn package_diagnostics_allowed(user: &crate::auth::AuthUser) -> bool {
@@ -405,6 +415,8 @@ pub fn sanitize_diagnostic_text_fields(value: &mut serde_json::Value) {
     }
 }
 
+/// The text of a live event that a signed-in account may read, or `None` when it may
+/// not read any of it. An event without a rule here reaches nobody.
 pub(super) fn websocket_message_for_session(
     message: String,
     diagnostics_allowed: bool,
@@ -456,14 +468,11 @@ pub(super) fn websocket_message_for_session(
                 }
             }
         }
-        _ => {
-            if let Some(line) = payload.get("line").and_then(serde_json::Value::as_str) {
-                payload["line"] = sanitize_log_line(line).into();
-            }
-            if let Some(log) = payload.get("log").and_then(serde_json::Value::as_str) {
-                payload["log"] = sanitize_log_line(log).into();
-            }
-        }
+        // Every account may read the notifications that alert rules raise.
+        Some("NOTIFICATION") => {}
+        // The approval inbox is for administrators.
+        Some("PENDING_ACTIONS") if diagnostics_allowed => {}
+        _ => return None,
     }
     sanitize_diagnostic_text_fields(&mut payload);
     serde_json::to_string(&payload).ok()
@@ -502,10 +511,12 @@ pub(super) fn websocket_message_for_peer_session(
             sanitize_diagnostic_text_fields(&mut payload);
             serde_json::to_string(&payload).ok()
         }
-        _ => websocket_message_for_session(
-            message,
-            access.services.allows_read() && access.marketplace.allows_read(),
-        ),
+        Some("NOTIFICATION") => websocket_message_for_session(message, false),
+        // The same access as `GET /api/v1/admin/actions/pending`.
+        Some("PENDING_ACTIONS") => {
+            websocket_message_for_session(message, access.services.allows_read())
+        }
+        _ => None,
     }
 }
 
