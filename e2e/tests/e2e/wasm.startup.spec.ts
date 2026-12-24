@@ -285,6 +285,50 @@ test.describe('application download', () => {
   });
 });
 
+test.describe('an error while the app downloads', () => {
+  const loading = (page: Page) => page.getByRole('status').filter({ hasText: 'Loading AetherFlow' });
+  const failed = (page: Page) => page.getByRole('alert').filter({ hasText: 'AetherFlow could not start' });
+  const reject = (page: Page, stacks: string[]) => page.evaluate((stacks) => {
+    for (const stack of stacks) {
+      const reason = stack && { stack: stack.replace('{origin}', location.origin) };
+      dispatchEvent(new PromiseRejectionEvent('unhandledrejection', { promise: Promise.resolve(), reason }));
+    }
+  }, stacks);
+
+  test.beforeEach(async ({ page }) => {
+    await installAetherFlowMocks(page, { authenticated: false });
+    await page.route(/\/af-web-app_bg-[a-f0-9]+\.wasm$/, () => {}); // Never answered.
+    await page.goto('/login', { waitUntil: 'domcontentloaded' });
+    await expect(loading(page)).toBeVisible();
+  });
+
+  test('is not reported when it belongs to a browser extension', async ({ page }) => {
+    await page.route('**/injected.js', (route) => route.abort());
+    await reject(page, ['f@moz-extension://fixture/content.js:1:1', '@webkit-masked-url://hidden/:1:1']);
+    await page.evaluate(async () => {
+      dispatchEvent(new ErrorEvent('error', { filename: 'chrome-extension://fixture/content.js' }));
+      // Neither is the app's own script: one is no module, the other is blocked by the content policy.
+      const injected = [['/injected.js', 'text/javascript'], ['https://extension.test/injected.js', 'module']];
+      await Promise.all(injected.map(([src, type]) => new Promise((resolve) => {
+        document.head.append(Object.assign(document.createElement('script'), { src, type, onerror: resolve }));
+      })));
+    });
+    await expect(loading(page)).toBeVisible();
+    await expect(failed(page)).toBeHidden();
+  });
+
+  for (const [name, stack] of [
+    ['names no file', ''],
+    ['passed through an extension', 'at fetch (chrome-extension://fixture/content.js:1:1)\nat {origin}/af-boot.js:1:1'],
+  ]) {
+    test(`is reported when it ${name}`, async ({ page }) => {
+      await reject(page, [stack]);
+      await expect(failed(page)).toBeVisible();
+      await expect(loading(page)).toHaveCount(0);
+    });
+  }
+});
+
 test.describe('a page that closes before its next animation frame', () => {
   const closes: Record<string, (page: Page) => Promise<void>> = {
     'the service map': async (page) => {
