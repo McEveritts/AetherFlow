@@ -307,52 +307,64 @@ async fn esc13_refresh_routes_are_rate_limited_and_production_ignores_disable_fl
     env::set_var("AETHERFLOW_ENV", "production");
     env::set_var("ALLOWED_HOSTS", "localhost");
     let app = crate::routes::build_router();
-
-    for path in ["/api/v1/auth/refresh", "/api/auth/refresh"] {
-        let ip = if path.contains("/v1/") {
-            "203.0.113.21"
-        } else {
-            "203.0.113.22"
-        };
-        for _ in 0..10 {
-            let resp = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(Method::POST)
-                        .uri(path)
-                        .header(header::HOST, "localhost")
-                        .header("x-real-ip", ip)
-                        .extension(axum::extract::ConnectInfo(
-                            "127.0.0.1:42000".parse::<std::net::SocketAddr>().unwrap(),
-                        ))
-                        .body(axum::body::Body::empty())
-                        .unwrap(),
-                )
+    let send = |path: &'static str, ip: &'static str, token: Option<&str>| {
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(path)
+            .header(header::HOST, "localhost")
+            .header("x-real-ip", ip)
+            .header("x-requested-with", "XMLHttpRequest")
+            .extension(axum::extract::ConnectInfo(
+                "127.0.0.1:42000".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+        if let Some(token) = token {
+            request = request.header(header::COOKIE, format!("aetherflow_session={token}"));
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(axum::body::Body::empty()).unwrap());
+        async move {
+            let response = response.await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 1024)
                 .await
                 .unwrap();
-            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{path}");
+            (status, String::from_utf8(body.to_vec()).unwrap())
         }
-        let limited = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri(path)
-                    .header(header::HOST, "localhost")
-                    .header("x-real-ip", ip)
-                    .extension(axum::extract::ConnectInfo(
-                        "127.0.0.1:42000".parse::<std::net::SocketAddr>().unwrap(),
-                    ))
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+    };
+    let without_token = |path, ip| {
+        let answer = send(path, ip, None);
+        async move {
+            let (status, body) = answer.await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+            assert!(body.contains("No session token provided"), "{path}: {body}");
+        }
+    };
+
+    for (path, ip) in [
+        ("/api/v1/auth/refresh", "203.0.113.21"),
+        ("/api/auth/refresh", "203.0.113.22"),
+        ("/api/v1/public/auth/refresh", "203.0.113.23"),
+        ("/api/public/auth/refresh", "203.0.113.24"),
+    ] {
+        // Every signed-out visit sends one of these. They must not use up the limit.
+        for _ in 0..30 {
+            without_token(path, ip).await;
+        }
+        for _ in 0..10 {
+            let (status, body) = send(path, ip, Some("invalid")).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+            assert!(!body.contains("No session token provided"), "{path}");
+        }
+        let (status, _) = send(path, ip, Some("invalid")).await;
         assert_eq!(
-            limited.status(),
+            status,
             StatusCode::TOO_MANY_REQUESTS,
             "{path} must enforce auth rate limit even when AF_DISABLE_RATELIMIT=true in production"
         );
+        without_token(path, ip).await;
+        // Sign-in shares the limit and carries no session token either.
+        let (status, _) = send("/api/v1/public/auth/login", ip, None).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{path}");
     }
 }
