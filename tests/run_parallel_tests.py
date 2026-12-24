@@ -52,6 +52,8 @@ SLOWEST_UNITS: Tuple[str, ...] = (
     "test_gitlab_installer.GitLabInstallerTests.test_long_update_stops_between_versions_and_resumes",
     "test_safe_restore_path_from_backup.SafeRestorePathFromBackupTests.test_restore_sigkill_preserves_data_writes_recovery_and_warns_next_runs",
     "test_kiwix_installer.TestKiwixInstaller.test_oci_whiteout_handling",
+    "test_tailremote_installer.TailRemoteInstallerTests.test_changing_ports_moves_the_tailnet_handler",
+    "test_tailremote_installer.TailRemoteInstallerTests.test_update_keeps_ports_and_handler_and_never_downgrades",
 )
 
 

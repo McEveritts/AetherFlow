@@ -158,6 +158,15 @@ fn gitlab_keeps_running_through_its_own_pre_upgrade_backup() {
 }
 
 #[test]
+fn tailremote_runs_one_loopback_unit_published_by_tailscale_serve() {
+    for name in ["tailremote", "af-tailremote", "af-tailremote.service"] {
+        assert_eq!(resolve_canonical_service_id(name), "tailremote", "{name}");
+        assert_eq!(resolve_service_units(name), ["af-tailremote"], "{name}");
+    }
+    assert_eq!(resolve_service_bind_scope("tailremote"), "loopback");
+}
+
+#[test]
 fn mopidy_timer_and_scan_oneshot_policies_match_timer_managed_apps() {
     let mut catalog: Vec<Package> = serde_json::from_str(EMBEDDED_PACKAGES_JSON).unwrap();
     let auto_map: HashMap<String, PackageAutomation> =

@@ -1,6 +1,6 @@
 # AetherMarketplace
 
-AetherMarketplace manages a catalog of **123 native Linux applications** for media streaming, `*Arr` automation, downloaders, mesh VPNs, observability, remote desktops, and culinary AI.
+AetherMarketplace manages a catalog of **124 native Linux applications** for media streaming, `*Arr` automation, downloaders, mesh VPNs, observability, remote desktops, and culinary AI.
 
 ## Key Features
 
@@ -11,7 +11,7 @@ AetherMarketplace manages a catalog of **123 native Linux applications** for med
 
 ---
 
-## Managed Application Library (123 Packages)
+## Managed Application Library (124 Packages)
 
 AetherFlow manages the following packages. The [catalog](../config/packages.json) supplies package IDs, service names, default ports, and web paths. The [automation metadata](../config/package_automation.json) supplies update sources, sandbox profiles, and managed units.
 
@@ -24,7 +24,7 @@ AetherFlow manages the following packages. The [catalog](../config/packages.json
 | Security | Fail2ban, Vaultwarden |
 | Monitoring | Grafana, Prometheus, Netdata, Uptime Kuma, Scrutiny, GoAccess, changedetection.io |
 | Automation | Home Assistant, n8n, Node-RED, Dagu, OliveTin, Ollama, Open WebUI |
-| Utilities | Palate, Organizr, Notifiarr, noVNC, KasmVNC, McVNC, XRDP, X2Go, Kiwix, BookStack, Sshwifty, Stirling-PDF, Readeck, HomeBox, Actual Budget, Glance, PufferPanel, Trilium Notes, ntfy, Memos, Miniflux, Vikunja |
+| Utilities | Palate, Organizr, Notifiarr, noVNC, KasmVNC, McVNC, TailRemote, XRDP, X2Go, Kiwix, BookStack, Sshwifty, Stirling-PDF, Readeck, HomeBox, Actual Budget, Glance, PufferPanel, Trilium Notes, ntfy, Memos, Miniflux, Vikunja |
 | DevOps | Gitea, Gitea Pages, GitLab, Opengist, code-server |
 
 Piped and Invidious are experimental and have [additional installation requirements](./experimental-youtube.md).
@@ -169,6 +169,19 @@ Piped and Invidious are experimental and have [additional installation requireme
 - Uninstalling keeps repositories (`/var/opt/gitlab`), settings and encryption keys (`/etc/gitlab`) and logs. Installing again returns to the same version with everything in place. A purge (`DELETE_DATA=true`) deletes all of it, including the backups.
 - AetherFlow won't take over a GitLab it didn't install.
 
+### TailRemote
+
+- **TailRemote** ([LewisOrton/tailremote](https://github.com/LewisOrton/tailremote), AGPL-3.0) streams a desktop on the server to a web browser. Video and input go peer-to-peer over WebRTC inside your tailnet. AetherFlow runs it with a headless [Sway](https://swaywm.org/) desktop and the `foot` terminal under `af-tailremote.service`, as the unprivileged `tailremote` account (home `/var/lib/tailremote`, no `sudo`).
+- **Before you install:** install the **Tailscale** app and sign this server in. In the Tailscale admin console, turn on **MagicDNS** and **HTTPS Certificates** (DNS page). TailRemote supports Debian 13+ and Ubuntu 24.04+ on `amd64` and `arm64`, because its packages need glibc 2.38. It also needs a software H.264 encoder from APT (`libx264` or OpenH264); on Ubuntu that comes from the `universe` component. The installer checks all of this and stops before changing anything if something is missing.
+- **Opening it:** go to `https://<this server>.<your tailnet>.ts.net:7443` from a device on your tailnet. The installer prints the exact address when it finishes. There is no **Open app** button and no `tailremote.<base domain>` site. TailRemote only accepts connections that `tailscale serve` relays from a tailnet address, so Apache can't publish it. AetherFlow doesn't publish it on the internet, and TailRemote refuses Tailscale Funnel traffic. The first time this tailnet uses Serve, the admin console may ask you to allow it. The installer waits up to a minute for that.
+- **Who can get in:** TailRemote has no password. Anyone who can reach port `7443` on this server through the tailnet gets the desktop, including a terminal running as `tailremote`. Limit that with Tailscale grants or ACLs: a viewer needs `tcp:7443` and UDP (for WebRTC) to this server. The terminal runs on the server itself, so whoever opens the desktop can also reach every app that listens only on `127.0.0.1`, including apps that rely on Apache for their sign-in.
+- **Direct Network is blocked:** this switch in TailRemote's own panel would open a second address outside Tailscale. AetherFlow lets TailRemote listen only on its own local port, so the switch shows an error and opens nothing. This needs Linux 6.7 or newer, which Debian 13 and Ubuntu 24.04 have.
+- **The desktop:** a 1920×1080 Sway session without X11 apps. **Super+Enter** or **Ctrl+Alt+T** opens a terminal (browsers often keep the Super key for themselves), **Super+Shift+Q** closes a window, **Super+1** to **Super+4** switch workspaces and **Super+F** toggles full screen. AetherFlow replaces `/etc/tailremote/sway.conf` on every update. Put your own Sway settings in `/var/lib/tailremote/.config/sway/config.d/*.conf`. To add programs, install them as root with `apt`. There is no audio. Video is encoded in software. TailRemote can use VA-API on Intel and AMD GPUs if you install the driver yourself (`intel-media-va-driver` or `mesa-va-drivers`); the account is already in the `video` and `render` groups. AetherFlow hasn't tested hardware encoding.
+- **Ports:** TailRemote listens on `127.0.0.1:7442`, and `tailscale serve` publishes it on tailnet port `7443`. To use other ports, set `AF_TAILREMOTE_PORT` and `AF_TAILREMOTE_HTTPS_PORT` for the install. The installer refuses a tailnet port that `tailscale serve` already uses for something else, and moves its own handler when you change ports. AetherFlow's port allocation doesn't know about port `7442`.
+- **Updating:** update TailRemote from the Marketplace. It installs upstream's `.deb` from GitHub and checks its published SHA-256 digest. It never downgrades unless you set `AF_ALLOW_DOWNGRADE=1`. TailRemote's own **Update** button can't install anything, because the desktop account has no `sudo`. TailRemote still asks `updates.tailremote.com` whether there is a new version, and the viewer page loads its translations from `dl.tailremote.com`. There is no Nightly channel. A failed install or update rolls back and removes any `tailscale serve` handler it added. If AetherFlow undoes an install that had already finished, the handler stays behind with nothing listening. The next install takes it over, or you can remove it with `sudo tailscale serve --https=7443 off`.
+- **Removing:** uninstalling stops the service and everything else that still runs as `tailremote`. It also removes the `tailscale serve` handler, but only while that handler still points at TailRemote. If Tailscale isn't running, the job log shows the command that removes it later. It keeps `/var/lib/tailremote`, `/etc/tailremote` and the `tailremote` account. Sway, `foot` and the encoder stay installed, because other software may use them. A purge (`DELETE_DATA=true`) also deletes the home, the settings and the account.
+- Logs: `journalctl -u af-tailremote`.
+
 ### Mesh VPN & Subnet Routing
 
 - **Tailscale** installs the upstream `tailscale` package and `tailscaled.service` from `pkgs.tailscale.com` (verified via `/etc/apt/keyrings/tailscale-archive-keyring.gpg`) and enables IPv4/IPv6 forwarding (`/etc/sysctl.d/99-tailscale.conf`). Authenticate after install via **Network → Tailscale Mesh VPN → Up / interactive login** or `sudo tailscale login --auth-key=file:<0600-key-file>`.
@@ -229,6 +242,7 @@ Packages reached through Apache (`znc`, VNC gateways, media servers, `*arr` apps
 - **KasmVNC** installs an XFCE desktop under the dedicated `af-kasmvnc` service account. Log in using KasmVNC's own internal credentials (username `admin`; retrieve its generated password with `sudo cat /etc/kasmvnc/aetherflow-password` — KasmVNC is not gated by the 10-app AetherFlow SSO Gateway). The backend serves HTTPS on `127.0.0.1:6081` (or the allocated fallback port), `/usr/local/bin/af-kasmvnc-start` claims `:20`..`:59`, and existing credentials survive reinstall/updates (use an SSH tunnel trusting the KasmVNC cert directly).
 - KasmVNC uses upstream Debian/Ubuntu `.deb` releases on `amd64` and `arm64`, verifies SHA-256 digests, and fails when no matching OS release asset exists. APT is not permitted to remove conflicting packages automatically; resolve conflicts explicitly before installing.
 - **McVNC** (`McEveritts/McVNC`) compiles and runs the Rust headless GPU remote desktop under `af-mcvnc` (`video` and `render` groups) with EGL/GLES2 GBM `dma-buf` compositing, an embedded Wayland compositor (`WAYLAND_DISPLAY=wayland-mcvnc-0`), VA-API on Intel/AMD, and NVENC on NVIDIA. The dashboard listens on `127.0.0.1:6900` (or the allocated fallback port) and stores paired-client metadata in `/var/lib/mcvnc/.local/share/mcvnc/fleet.json`.
+- **TailRemote** streams a Sway desktop to a browser over Tailscale only; see [TailRemote](#tailremote).
 - **XRDP** uses the distribution's `xrdp` and `xrdp-sesman` services with `xorgxrdp` and XFCE. Connect with an RDP client on TCP **3389** (or your custom port) using an existing non-root Linux account and its Linux password, not the AetherFlow web login. XRDP has no browser interface, HTTP gateway route, or automatic HTTP port allocation. Restrict RDP access to a trusted network or VPN.
 - **Removal & Purge**: Ordinary Bash removal (`DELETE_DATA=false`) preserves desktop configuration and data, and Bash `xrdp` runs `apt-get remove` while restoring its original `/etc/xrdp/startwm.sh` via `rollback_file`. Explicit purge (`DELETE_DATA=true`) never removes shared XFCE packages or interactive Linux user accounts/home directories:
   - **XRDP**: purges `xrdp`/`xorgxrdp` and deletes `/etc/xrdp` and `/var/lib/xrdp`.
@@ -243,7 +257,7 @@ Packages reached through Apache (`znc`, VNC gateways, media servers, `*arr` apps
 
 ### Installing, Updating & Exposing an App
 
-1. **Find an application**: Sign in as an administrator, open **Marketplace**, and use the search box and the Category filter to locate a package in the 123-app catalog (or run `sudo af package list`).
+1. **Find an application**: Sign in as an administrator, open **Marketplace**, and use the search box and the Category filter to locate a package in the 124-app catalog (or run `sudo af package list`).
 
    ![Step 1 — Filter the Marketplace catalog using the search bar and the Category filter](assets/guides/marketplace/01-find-app.png)
 
@@ -370,9 +384,9 @@ The table below lists each package's Nightly selector label and upstream track f
 | **Uptime Kuma** (`uptimekuma`) | Nightly (beta) | Git tags (`louislam/uptime-kuma`) — Uptime Kuma beta releases (currently the 3.0 line; v3 migration is irreversible). |
 | **Vaultwarden** (`vaultwarden`) | Nightly (testing) | GHCR OCI image (`ghcr.io/dani-garcia/vaultwarden:testing`) — Vaultwarden testing images built from main. |
 
-### Apps without a Nightly channel (83 Packages)
+### Apps without a Nightly channel (84 Packages)
 
-The remaining 83 Marketplace packages do not display an **Update channel** selector for the reasons below:
+The remaining 84 Marketplace packages do not display an **Update channel** selector for the reasons below:
 
 | App | Reason |
 | :--- | :--- |
@@ -459,6 +473,7 @@ The remaining 83 Marketplace packages do not display an **Update channel** selec
 | `stash` | upstream's only pre-release is the rolling `latest_develop` tag overwritten in place with unversioned assets |
 | `trilium` | the nightly build is an unversioned rolling tag overwritten daily, and database migrations are one-way |
 | `gitlab` | nightly packages are unsupported for real use, and database migrations are one-way |
+| `tailremote` | upstream publishes no pre-releases |
 
 ---
 

@@ -27,8 +27,8 @@ fn every_catalog_app_has_unique_id_port_managed_units_and_runtime_targets() {
     let entries = catalog();
     assert_eq!(
         entries.len(),
-        123,
-        "expected full 123-app Marketplace catalog"
+        124,
+        "expected full 124-app Marketplace catalog"
     );
 
     let mut seen_ports: HashMap<i32, String> = HashMap::new();
