@@ -1436,7 +1436,7 @@ impl AppContext {
             if let Some(error) = result
                 .as_ref()
                 .err()
-                .filter(|error| !session_check::ends_session(error))
+                .filter(|error| !af_web_core::api::ends_session(error))
             {
                 return self.retry_session_later(error);
             }

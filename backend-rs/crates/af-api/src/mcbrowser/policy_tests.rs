@@ -5,6 +5,7 @@ use axum::http::{Request, StatusCode};
 use axum::middleware;
 use http_body_util::BodyExt;
 use rand::Rng;
+use serde_json::json;
 use std::fs;
 use std::path::PathBuf;
 use tower::ServiceExt;
@@ -99,7 +100,7 @@ fn default_policy_allows_standard_file_ops_without_execute_and_enforces_user_lif
 
     let alice = make_user(1, "alice", "user");
     let policy = load_user_policy_conn(&conn, 1).unwrap();
-    assert_eq!(policy, PolicyDocument::default());
+    assert_eq!(policy, PolicyDocument::standard());
     assert_eq!(effective_scope_with_conn(&conn, 1).unwrap(), "");
 
     let serialized = serde_json::to_value(&policy).unwrap();
@@ -166,46 +167,41 @@ fn segment_aware_prefix_rules_deny_overrides_and_ancestor_protections() {
     //    - "conflict" has both allow=true and allow=false -> deny overrides allow
     //    - "work/locked" is denied under allowed "work" -> ancestor "work" cannot be deleted/renamed
     let policy = PolicyDocument {
-        permissions: PolicyPermissions::default(),
+        permissions: PolicyPermissions::standard(),
         rules: vec![
             PathRule {
-                regex: false,
-                regexp: None,
                 path: "a".to_string(),
                 allow: false,
+                ..Default::default()
             },
             PathRule {
-                regex: false,
-                regexp: None,
                 path: "a/allowed".to_string(),
                 allow: true,
+                ..Default::default()
             },
             PathRule {
-                regex: false,
-                regexp: None,
                 path: "a/allowed/secret".to_string(),
                 allow: false,
+                ..Default::default()
             },
             PathRule {
-                regex: false,
-                regexp: None,
                 path: "conflict".to_string(),
                 allow: true,
+                ..Default::default()
             },
             PathRule {
-                regex: false,
-                regexp: None,
                 path: "conflict".to_string(),
                 allow: false,
+                ..Default::default()
             },
             PathRule {
-                regex: false,
-                regexp: None,
                 path: "work/locked".to_string(),
                 allow: false,
+                ..Default::default()
             },
         ],
         scope: String::new(),
+        ..Default::default()
     };
 
     save_user_policy_conn(&conn, &admin, 2, policy).unwrap();
@@ -322,13 +318,13 @@ fn policy_and_preferences_validation_rejects_invalid_inputs_and_enforces_scopes(
 
     // Non-admin cannot save policy
     assert!(matches!(
-        save_user_policy_conn(&conn, &regular, 2, PolicyDocument::default()),
+        save_user_policy_conn(&conn, &regular, 2, PolicyDocument::standard()),
         Err(McBrowserError::Forbidden(_))
     ));
 
     // Target user must exist
     assert!(matches!(
-        save_user_policy_conn(&conn, &admin, 999, PolicyDocument::default()),
+        save_user_policy_conn(&conn, &admin, 999, PolicyDocument::standard()),
         Err(McBrowserError::NotFound(_))
     ));
 
@@ -345,9 +341,10 @@ fn policy_and_preferences_validation_rejects_invalid_inputs_and_enforces_scopes(
         ".af-upload-tmp.123",
     ] {
         let doc = PolicyDocument {
-            permissions: PolicyPermissions::default(),
+            permissions: PolicyPermissions::standard(),
             rules: Vec::new(),
             scope: bad_scope.to_string(),
+            ..Default::default()
         };
         assert!(
             matches!(
@@ -369,14 +366,14 @@ fn policy_and_preferences_validation_rejects_invalid_inputs_and_enforces_scopes(
         ".af-upload-tmp.999",
     ] {
         let doc = PolicyDocument {
-            permissions: PolicyPermissions::default(),
+            permissions: PolicyPermissions::standard(),
             rules: vec![PathRule {
-                regex: false,
-                regexp: None,
                 path: bad_rule_path.to_string(),
                 allow: false,
+                ..Default::default()
             }],
             scope: String::new(),
+            ..Default::default()
         };
         assert!(
             matches!(
@@ -389,14 +386,14 @@ fn policy_and_preferences_validation_rejects_invalid_inputs_and_enforces_scopes(
 
     // Valid relative scope and rule path are normalized and persisted per user
     let valid_doc = PolicyDocument {
-        permissions: PolicyPermissions::default(),
+        permissions: PolicyPermissions::standard(),
         rules: vec![PathRule {
-            regex: false,
-            regexp: None,
             path: "team//private/".to_string(),
             allow: false,
+            ..Default::default()
         }],
         scope: "projects//alpha/".to_string(),
+        ..Default::default()
     };
     let saved = save_user_policy_conn(&conn, &admin, 2, valid_doc).unwrap();
     assert_eq!(saved.scope, "projects/alpha");
@@ -424,6 +421,7 @@ fn policy_and_preferences_validation_rejects_invalid_inputs_and_enforces_scopes(
         date_format: true,
         editor_theme: "monokai".to_string(),
         locale: "en-US".to_string(),
+        ..Default::default()
     };
     save_user_preferences_conn(&conn, &regular, updated_prefs.clone()).unwrap();
     assert_eq!(load_user_preferences_conn(&conn, 2).unwrap(), updated_prefs);
@@ -472,13 +470,14 @@ fn ordered_regex_rules_persist_last_match_wins_and_reject_invalid_patterns() {
     let member = make_user(2, "member", "user");
 
     let policy = PolicyDocument {
-        permissions: PolicyPermissions::default(),
+        permissions: PolicyPermissions::standard(),
         rules: vec![
             PathRule {
                 path: "/logs/.*\\.log$".to_string(),
                 allow: false,
                 regex: true,
                 regexp: None,
+                ..Default::default()
             },
             PathRule {
                 path: "public-logs".to_string(),
@@ -486,13 +485,14 @@ fn ordered_regex_rules_persist_last_match_wins_and_reject_invalid_patterns() {
                 regex: true,
                 regexp: Some(RuleExpression {
                     raw: "^/logs/public-.*\\.log$".to_string(),
+                    ..Default::default()
                 }),
+                ..Default::default()
             },
             PathRule {
                 path: "logs/public-secret.log".to_string(),
                 allow: false,
-                regex: false,
-                regexp: None,
+                ..Default::default()
             },
             PathRule {
                 path: "override-secret".to_string(),
@@ -500,10 +500,13 @@ fn ordered_regex_rules_persist_last_match_wins_and_reject_invalid_patterns() {
                 regex: true,
                 regexp: Some(RuleExpression {
                     raw: "^/logs/public-secret\\.log$".to_string(),
+                    ..Default::default()
                 }),
+                ..Default::default()
             },
         ],
         scope: String::new(),
+        ..Default::default()
     };
 
     let saved = save_user_policy_conn(&conn, &admin, 2, policy).unwrap();
@@ -513,13 +516,15 @@ fn ordered_regex_rules_persist_last_match_wins_and_reject_invalid_patterns() {
     assert_eq!(
         loaded.rules[0].regexp,
         Some(RuleExpression {
-            raw: "/logs/.*\\.log$".to_string()
+            raw: "/logs/.*\\.log$".to_string(),
+            ..Default::default()
         })
     );
     assert_eq!(
         loaded.rules[1].regexp,
         Some(RuleExpression {
-            raw: "^/logs/public-.*\\.log$".to_string()
+            raw: "^/logs/public-.*\\.log$".to_string(),
+            ..Default::default()
         })
     );
     assert!(!loaded.rules[2].regex);
@@ -533,7 +538,7 @@ fn ordered_regex_rules_persist_last_match_wins_and_reject_invalid_patterns() {
     authorize_with_conn(&conn, &member, Permission::Read, "logs/public-secret.log").unwrap();
 
     let reversed_policy = PolicyDocument {
-        permissions: PolicyPermissions::default(),
+        permissions: PolicyPermissions::standard(),
         rules: vec![
             PathRule {
                 path: "allow-log".to_string(),
@@ -541,7 +546,9 @@ fn ordered_regex_rules_persist_last_match_wins_and_reject_invalid_patterns() {
                 regex: true,
                 regexp: Some(RuleExpression {
                     raw: "^/logs/audit\\.log$".to_string(),
+                    ..Default::default()
                 }),
+                ..Default::default()
             },
             PathRule {
                 path: "deny-all-logs".to_string(),
@@ -549,10 +556,13 @@ fn ordered_regex_rules_persist_last_match_wins_and_reject_invalid_patterns() {
                 regex: true,
                 regexp: Some(RuleExpression {
                     raw: "^/logs/.*\\.log$".to_string(),
+                    ..Default::default()
                 }),
+                ..Default::default()
             },
         ],
         scope: String::new(),
+        ..Default::default()
     };
     save_user_policy_conn(&conn, &admin, 2, reversed_policy).unwrap();
     assert!(matches!(
@@ -566,12 +576,14 @@ fn ordered_regex_rules_persist_last_match_wins_and_reject_invalid_patterns() {
             allow: false,
             regex: true,
             regexp: None,
+            ..Default::default()
         },
         PathRule {
             path: String::new(),
             allow: false,
             regex: true,
             regexp: None,
+            ..Default::default()
         },
         PathRule {
             path: "valid".to_string(),
@@ -579,7 +591,9 @@ fn ordered_regex_rules_persist_last_match_wins_and_reject_invalid_patterns() {
             regex: true,
             regexp: Some(RuleExpression {
                 raw: "a".repeat(2049),
+                ..Default::default()
             }),
+            ..Default::default()
         },
         PathRule {
             path: "docs".to_string(),
@@ -587,13 +601,16 @@ fn ordered_regex_rules_persist_last_match_wins_and_reject_invalid_patterns() {
             regex: false,
             regexp: Some(RuleExpression {
                 raw: "^/docs$".to_string(),
+                ..Default::default()
             }),
+            ..Default::default()
         },
     ] {
         let bad_doc = PolicyDocument {
-            permissions: PolicyPermissions::default(),
+            permissions: PolicyPermissions::standard(),
             rules: vec![invalid_rule],
             scope: String::new(),
+            ..Default::default()
         };
         assert!(matches!(
             save_user_policy_conn(&conn, &admin, 2, bad_doc),
@@ -736,16 +753,15 @@ async fn http_routes_enforce_auth_csrf_admin_policy_preferences_and_usage() {
         .unwrap()
         .to_bytes();
     let alice_policy: PolicyDocument = serde_json::from_slice(&body_bytes).unwrap();
-    assert!(!alice_policy.permissions.delete);
-    assert!(!alice_policy.permissions.rename);
+    assert_eq!(alice_policy.permissions.delete, Some(false));
+    assert_eq!(alice_policy.permissions.rename, Some(false));
     assert_eq!(alice_policy.scope, "tenant/alice");
     assert_eq!(
         alice_policy.rules,
         vec![PathRule {
-            regex: false,
-            regexp: None,
             path: "private/vault".to_string(),
-            allow: false
+            allow: false,
+            ..Default::default()
         }]
     );
 
@@ -767,7 +783,7 @@ async fn http_routes_enforce_auth_csrf_admin_policy_preferences_and_usage() {
         Err(McBrowserError::Forbidden(_))
     ));
     let dir_policy = authorize_directory_listing(&alice, "private").unwrap();
-    assert!(!dir_policy.permissions.delete);
+    assert_eq!(dir_policy.permissions.delete, Some(false));
     let filtered = authorize_and_filter_entries(
         &alice,
         "private",
@@ -875,4 +891,72 @@ async fn http_routes_enforce_auth_csrf_admin_policy_preferences_and_usage() {
         .await
         .unwrap();
     assert_eq!(frozen_usage.status(), StatusCode::FORBIDDEN);
+}
+
+/// The shared types read other releases leniently. What a client asks this server to save
+/// must still be complete and fully understood.
+#[test]
+fn save_requests_refuse_missing_and_unknown_fields() {
+    let policy = json!({
+        "permissions": {
+            "read": true, "create": true, "rename": true, "modify": true,
+            "delete": true, "share": true, "download": true,
+        },
+        "rules": [{"path": "a", "allow": true, "regex": true, "regexp": {"raw": "^/a"}}],
+        "scope": "",
+    });
+    let accepts = |value: &serde_json::Value| parse_policy_request(value.to_string().as_bytes());
+    assert_eq!(
+        accepts(&policy).unwrap().permissions,
+        PolicyPermissions::standard()
+    );
+    for pointer in ["", "/permissions", "/rules/0", "/rules/0/regexp"] {
+        let mut unknown = policy.clone();
+        unknown.pointer_mut(pointer).unwrap()["surprise"] = json!(true);
+        assert!(accepts(&unknown).is_err(), "{pointer}");
+    }
+    for (pointer, field) in [
+        ("", "permissions"),
+        ("/permissions", "share"),
+        ("/rules/0", "allow"),
+        ("/rules/0/regexp", "raw"),
+    ] {
+        let mut missing = policy.clone();
+        let object = missing.pointer_mut(pointer).unwrap().as_object_mut();
+        object.unwrap().remove(field).unwrap();
+        assert!(accepts(&missing).is_err(), "{field}");
+    }
+    let mut no_list = policy;
+    no_list["rules"] = json!(null);
+    assert!(accepts(&no_list).is_err());
+
+    let preferences = json!({
+        "view": "mosaic", "sort": "name", "direction": "asc", "show_hidden": false,
+        "single_click": false, "aceEditorTheme": "github", "locale": "en",
+    });
+    let accepts =
+        |value: &serde_json::Value| parse_preferences_request(value.to_string().as_bytes());
+    assert_eq!(
+        accepts(&preferences).unwrap(),
+        PreferencesDocument {
+            view: ViewMode::Grid,
+            editor_theme: "github".to_string(),
+            ..Default::default()
+        }
+    );
+    for (field, value) in [
+        ("view", json!("timeline")),
+        ("sort", json!("colour")),
+        ("direction", json!("up")),
+        ("surprise", json!(true)),
+    ] {
+        let mut refused = preferences.clone();
+        refused[field] = value;
+        assert!(accepts(&refused).is_err(), "{field}");
+    }
+    for field in ["view", "show_hidden", "locale"] {
+        let mut missing = preferences.clone();
+        missing.as_object_mut().unwrap().remove(field).unwrap();
+        assert!(accepts(&missing).is_err(), "{field}");
+    }
 }

@@ -114,15 +114,15 @@ fn path_and_uuid_validation_normalizes_relative_paths_and_rejects_escapes() {
         McBrowserEventTrigger::EntryRenamed,
     ] {
         assert!(matches!(
-            validate_event_paths_for_trigger(copy_or_rename, "src/a.txt", None),
+            validate_event_paths_for_trigger(&copy_or_rename, "src/a.txt", None),
             Err(McBrowserError::BadRequest(_))
         ));
         assert!(matches!(
-            validate_event_paths_for_trigger(copy_or_rename, "src/a.txt", Some("../escape.txt")),
+            validate_event_paths_for_trigger(&copy_or_rename, "src/a.txt", Some("../escape.txt")),
             Err(McBrowserError::BadRequest(_))
         ));
         let (src, dst) =
-            validate_event_paths_for_trigger(copy_or_rename, "src//a.txt", Some("dst//b.txt/"))
+            validate_event_paths_for_trigger(&copy_or_rename, "src//a.txt", Some("dst//b.txt/"))
                 .unwrap();
         assert_eq!(src, "src/a.txt");
         assert_eq!(dst.as_deref(), Some("dst/b.txt"));
@@ -136,11 +136,15 @@ fn path_and_uuid_validation_normalizes_relative_paths_and_rejects_escapes() {
         McBrowserEventTrigger::ShareRevoked,
     ] {
         assert!(matches!(
-            validate_event_paths_for_trigger(single_path_trigger, "docs/a.txt", Some("docs/b.txt")),
+            validate_event_paths_for_trigger(
+                &single_path_trigger,
+                "docs/a.txt",
+                Some("docs/b.txt")
+            ),
             Err(McBrowserError::BadRequest(_))
         ));
         let (rel, dst) =
-            validate_event_paths_for_trigger(single_path_trigger, "docs//a.txt/", None).unwrap();
+            validate_event_paths_for_trigger(&single_path_trigger, "docs//a.txt/", None).unwrap();
         assert_eq!(rel, "docs/a.txt");
         assert_eq!(dst, None);
     }
@@ -221,12 +225,8 @@ fn durable_two_phase_intent_atomic_queue_and_idempotent_finalization() {
     assert!(!queue_list_disabled.enabled);
     assert!(queue_list_disabled.tasks.is_empty());
 
-    let enabled_settings = save_event_settings_for_admin_with_conn(
-        &conn,
-        &admin,
-        EventSettingsDocument { enabled: true },
-    )
-    .unwrap();
+    let enabled_settings =
+        save_event_settings_for_admin_with_conn(&conn, &admin, event_settings(true)).unwrap();
     assert!(enabled_settings.enabled);
 
     let pending2 = record_pending_intent_with_conn(
@@ -704,4 +704,27 @@ async fn admin_http_routes_enforce_live_lifecycle_no_store_bounds_and_prevent_ow
     let rem_doc: EventQueueListResponse = serde_json::from_slice(&rem_bytes).unwrap();
     assert_eq!(rem_doc.tasks.len(), 1);
     assert_eq!(rem_doc.tasks[0].event_id, c_rename.event.event_id);
+}
+
+#[test]
+fn queued_payloads_must_be_complete_and_known() {
+    let payload = serde_json::json!({
+        "event_id": "e1", "timestamp": "2026-12-01T10:00:00+00:00", "user_id": 7,
+        "username": "ada", "trigger": "entry_deleted", "relative_path": "a.mkv",
+        "destination_path": null, "byte_delta": -42,
+    });
+    let stored = parse_persisted_audit_event(&payload.to_string()).unwrap();
+    assert_eq!(serde_json::to_value(stored).unwrap(), payload);
+    let mut unknown_trigger = payload.clone();
+    unknown_trigger["trigger"] = "entry_archived".into();
+    let mut unknown_field = payload.clone();
+    unknown_field["surprise"] = true.into();
+    let mut missing_field = payload;
+    missing_field.as_object_mut().unwrap().remove("byte_delta");
+    for damaged in [unknown_trigger, unknown_field, missing_field] {
+        assert!(matches!(
+            parse_persisted_audit_event(&damaged.to_string()),
+            Err(McBrowserError::Internal(_))
+        ));
+    }
 }

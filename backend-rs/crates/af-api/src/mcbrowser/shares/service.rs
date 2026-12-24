@@ -562,7 +562,7 @@ pub(crate) fn list_public_entries_at(
         )?;
         return Ok(PublicEntriesResponse {
             path: String::new(),
-            entries: vec![entry],
+            entries: vec![entry].into(),
         });
     }
 
@@ -641,7 +641,7 @@ pub(crate) fn list_public_entries_at(
 
     Ok(PublicEntriesResponse {
         path: normalized_sub_path,
-        entries: filtered_entries,
+        entries: filtered_entries.into(),
     })
 }
 

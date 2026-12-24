@@ -108,6 +108,14 @@ pub async fn refresh_session_with_peer(
     blocking_response(move || refresh_session_for_peer_blocking(headers, peer_ip)).await
 }
 
+pub(crate) fn missing_session_token() -> Response {
+    api_error(
+        StatusCode::UNAUTHORIZED,
+        "UNAUTHORIZED",
+        "No session token provided",
+    )
+}
+
 #[cfg(test)]
 pub async fn refresh_session(headers: HeaderMap) -> Response {
     blocking_response(move || refresh_session_for_peer_blocking(headers, None)).await
@@ -133,11 +141,7 @@ fn refresh_session_for_peer_blocking(
     }
 
     let Some(raw_token) = resolve_raw_token(&headers) else {
-        return api_error(
-            StatusCode::UNAUTHORIZED,
-            "UNAUTHORIZED",
-            "No session token provided",
-        );
+        return missing_session_token();
     };
 
     if crate::plugins::decode_and_verify_plugin_token(&raw_token).is_ok() {

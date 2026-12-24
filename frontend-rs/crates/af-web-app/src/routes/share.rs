@@ -1,10 +1,13 @@
-use crate::state::{
-    app, json_rows, owned_resource_reads, query_param, run_resource_read, ResourceReads,
+use crate::state::{app, owned_resource_reads, query_param, run_resource_read, ResourceReads};
+use crate::tabs::fileshare::unreadable_rows;
+use af_web_core::api::{decode_json, json_body, ApiClient, ApiError, BODY_LIMIT_EXCEEDED};
+use af_web_core::models::{
+    api_files::{Entry, RowList},
+    api_shares::{PublicEntriesResponse, PublicShareMetadataResponse, UnlockShareRequest},
 };
-use af_web_core::api::{ApiClient, ApiError, BODY_LIMIT_EXCEEDED};
 use gloo_events::EventListener;
 use leptos::prelude::*;
-use serde_json::{json, Value};
+use serde::de::DeserializeOwned;
 use wasm_bindgen_futures::spawn_local;
 
 fn normalize_path(path: &str) -> Option<String> {
@@ -26,7 +29,10 @@ fn valid_token(token: &str) -> bool {
             .chars()
             .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#'))
 }
-fn error_text(error: af_web_core::api::ApiError) -> String {
+async fn public_get<T: DeserializeOwned>(path: &str) -> Result<T, ApiError> {
+    decode_json(ApiClient.public_request(path, "GET", None).await?)
+}
+fn error_text(error: ApiError) -> String {
     match error.status {
         404 | 410 => "Share.expired".into(),
         429 => "Share.tooManyAttempts".into(),
@@ -55,11 +61,11 @@ impl ShareDirectory {
 #[derive(Clone)]
 struct ShareListing {
     directory: ShareDirectory,
-    entries: Vec<Value>,
+    entries: RowList<Entry>,
 }
 
-fn listing_entry_path(directory: &str, entry: &Value) -> Option<String> {
-    let path = normalize_path(entry["path"].as_str()?)?;
+fn listing_entry_path(directory: &str, path: &str) -> Option<String> {
+    let path = normalize_path(path)?;
     if path.is_empty() || path.rsplit_once('/').map_or("", |(parent, _)| parent) != directory {
         return None;
     }
@@ -261,7 +267,9 @@ fn ShareContent(token: String) -> impl IntoView {
         "/api/v1/public/mcbrowser/shares/{}",
         js_sys::encode_uri_component(&token)
     ));
-    let metadata = RwSignal::new(Value::Null);
+    let metadata = RwSignal::new(None::<PublicShareMetadataResponse>);
+    let is_directory =
+        move || metadata.with(|share| share.as_ref().is_some_and(|share| share.is_directory));
     let locked = RwSignal::new(false);
     let password = RwSignal::new(String::new());
     let busy = RwSignal::new(valid);
@@ -283,6 +291,9 @@ fn ShareContent(token: String) -> impl IntoView {
                     .is_some_and(|value| value.directory == directory.get())
             })
     };
+    let unreadable_entries = Signal::derive(move || {
+        listing.with(|value| value.as_ref().map_or(0, |value| value.entries.unreadable()))
+    });
     let file = RwSignal::new(String::new());
     let selected_name = RwSignal::new(None::<String>);
     let display_selected_name =
@@ -317,13 +328,12 @@ fn ShareContent(token: String) -> impl IntoView {
         file.set(String::new());
         selected_name.set(None);
     };
-    let transfers_allowed = move || metadata.with(|value| value["allow_download"] == true);
+    let transfers_allowed =
+        move || metadata.with(|share| share.as_ref().is_some_and(|share| share.allow_download));
     let preview_ready = move || {
         !locked.get()
             && transfers_allowed()
-            && metadata.with(|value| {
-                value["is_directory"] != true || (!file.get().is_empty() && listing_ready())
-            })
+            && (!is_directory() || (!file.get().is_empty() && listing_ready()))
     };
     Effect::new(move |_| {
         if !valid {
@@ -335,24 +345,18 @@ fn ShareContent(token: String) -> impl IntoView {
             return;
         };
         spawn_local(async move {
-            let Some(result) =
-                run_resource_read(job, ApiClient.public_request(&base, "GET", None)).await
-            else {
+            let read = public_get::<PublicShareMetadataResponse>(&base);
+            let Some(result) = run_resource_read(job, read).await else {
                 return;
             };
             if busy.try_get_untracked().is_none() {
                 return;
             }
             match result {
-                Ok(data) => {
-                    locked.set(data["password_required"] == true && data["unlocked"] != true);
-                    selected_name.set(
-                        data["name"]
-                            .as_str()
-                            .filter(|name| !name.is_empty())
-                            .map(str::to_string),
-                    );
-                    metadata.set(data);
+                Ok(share) => {
+                    locked.set(share.password_required);
+                    selected_name.set(Some(share.name.clone()).filter(|name| !name.is_empty()));
+                    metadata.set(Some(share));
                 }
                 Err(e) => error.set(error_text(e)),
             }
@@ -360,12 +364,12 @@ fn ShareContent(token: String) -> impl IntoView {
         });
     });
     Effect::new(move |_| {
-        let data = metadata.get();
+        let is_directory = is_directory();
         let requested = directory.get();
         let locked = locked.get();
         listing_generation.update(|generation| *generation += 1);
         let ticket = listing_generation.get_untracked();
-        if data["is_directory"] != true || locked {
+        if !is_directory || locked {
             listing_reads.with_value(ResourceReads::cancel);
             listing_busy.set(false);
             return;
@@ -381,9 +385,8 @@ fn ShareContent(token: String) -> impl IntoView {
             return;
         };
         spawn_local(async move {
-            let Some(result) =
-                run_resource_read(job, ApiClient.public_request(&endpoint, "GET", None)).await
-            else {
+            let read = public_get::<PublicEntriesResponse>(&endpoint);
+            let Some(result) = run_resource_read(job, read).await else {
                 return;
             };
             // The navigation revision rejects same-path round trips as well as
@@ -395,12 +398,10 @@ fn ShareContent(token: String) -> impl IntoView {
             }
             match result {
                 Ok(data) => {
-                    if data["path"].as_str().and_then(normalize_path).as_deref()
-                        == Some(requested.path.as_str())
-                    {
+                    if normalize_path(&data.path).as_deref() == Some(requested.path.as_str()) {
                         listing.set(Some(ShareListing {
                             directory: requested,
-                            entries: json_rows(&data),
+                            entries: data.entries,
                         }));
                     } else {
                         error.set("Share.previewUnavailable".into());
@@ -417,15 +418,14 @@ fn ShareContent(token: String) -> impl IntoView {
             return;
         }
         busy.set(true);
-        let password_value = password.get_untracked();
+        let request = json_body(&UnlockShareRequest {
+            password: password.get_untracked(),
+        });
         let base = base.get_value();
         spawn_local(async move {
+            // Success also sets a cookie that opens the share, so the body is not needed.
             let result = ApiClient
-                .public_request(
-                    &format!("{base}/unlock"),
-                    "POST",
-                    Some(&json!({"password":password_value})),
-                )
+                .public_request(&format!("{base}/unlock"), "POST", Some(&request))
                 .await;
             if busy.try_get_untracked().is_none() {
                 return;
@@ -434,7 +434,6 @@ fn ShareContent(token: String) -> impl IntoView {
                 Ok(_) => {
                     password.set(String::new());
                     locked.set(false);
-                    metadata.update(|meta| meta["unlocked"] = json!(true));
                     error.set(String::new());
                 }
                 Err(e) => error.set(error_text(e)),
@@ -584,7 +583,7 @@ fn ShareContent(token: String) -> impl IntoView {
                         </p>
                         <h1 class="text-2xl font-semibold mt-1">{move || context.t("Routes.shareHeading")}</h1>
                         <p class="text-sm text-slate-400 mt-1 break-all">
-                            {move || metadata.with(|value| value["name"].as_str().unwrap_or_default().to_string())}
+                            {move || metadata.with(|share| share.as_ref().map(|share| share.name.clone()))}
                         </p>
                     </div>
                 </header>
@@ -614,16 +613,17 @@ fn ShareContent(token: String) -> impl IntoView {
                         </form>
                     </af_web_ui::Section>
                 </Show>
-                <Show when=move || !locked.get() && !metadata.with(Value::is_null)>
+                <Show when=move || !locked.get() && metadata.with(Option::is_some)>
                     <p class="text-sm text-slate-400">
-                        {move || metadata.with(|value| {
-                            let kind = context.t(if value["is_directory"] == true { "Share.directory" } else { "Share.file" });
-                            let expiry = value["expires_at"].as_str().map(str::to_string)
+                        {move || metadata.with(|share| {
+                            let share = share.as_ref()?;
+                            let kind = context.t(if share.is_directory { "Share.directory" } else { "Share.file" });
+                            let expiry = share.expires_at.clone()
                                 .unwrap_or_else(|| context.t("Share.noExpiry"));
-                            context.t_with("Share.expires", &[("kind", &kind), ("expiry", &expiry)])
+                            Some(context.t_with("Share.expires", &[("kind", &kind), ("expiry", &expiry)]))
                         })}
                     </p>
-                    <Show when=move || metadata.with(|value| value["is_directory"] == true)>
+                    <Show when=is_directory>
                         <af_web_ui::Section title=Signal::derive(move || context.t("Share.files"))>
                             <div class="flex items-center gap-3 mb-4">
                                 <button
@@ -652,18 +652,23 @@ fn ShareContent(token: String) -> impl IntoView {
                                     {move || context.t("Common.retry")}
                                 </button>
                             </Show>
+                            <Show when=move || { unreadable_entries.get() > 0 }>
+                                <p role="status" class="af-notice af-notice-warn">
+                                    {move || unreadable_rows(context, unreadable_entries.get())}
+                                </p>
+                            </Show>
                             <ul class="divide-y divide-[var(--af-rule-soft)]" aria-busy=move || if listing_busy.get() { "true" } else { "false" }>
                                 {move || {
                                     let snapshot = listing.get();
                                     let snapshot_directory = snapshot.as_ref().map(|value| value.directory.clone()).unwrap_or_default();
                                     snapshot.into_iter().flat_map(|value| value.entries).map(|entry| {
                                         let origin = snapshot_directory.clone();
-                                        let path = listing_entry_path(&origin.path, &entry);
-                                        let selected_entry_name = entry["name"].as_str().filter(|name| !name.is_empty())
+                                        let path = listing_entry_path(&origin.path, &entry.path);
+                                        let selected_entry_name = Some(entry.name.as_str()).filter(|name| !name.is_empty())
                                             .or_else(|| path.as_deref()?.rsplit('/').next()).map(str::to_owned);
                                         let display = selected_entry_name.clone();
                                         let invalid_path = path.is_none();
-                                        let is_directory = entry["is_directory"] == true || entry["kind"] == "directory";
+                                        let is_directory = entry.kind == "directory";
                                         let row_path = path.clone();
                                         view! {
                                             <li class="flex items-center justify-between gap-3">
@@ -694,11 +699,7 @@ fn ShareContent(token: String) -> impl IntoView {
                                                 </button>
                                                 <span class="text-xs text-slate-400">
                                                         {move || {
-                                                            entry["size"]
-                                                                .as_u64()
-                                                                .filter(|_| !is_directory)
-                                                                .map(|count| af_web_core::format::format_bytes(count as f64, &context.locale.get()))
-                                                                .unwrap_or_default()
+                                                            (!is_directory).then(|| af_web_core::format::format_bytes(entry.size as f64, &context.locale.get()))
                                                         }}
                                                 </span>
                                             </li>
@@ -710,7 +711,7 @@ fn ShareContent(token: String) -> impl IntoView {
                     <Show when=transfers_allowed>
                     <div class="af-actions">
                         <Show when=move || preview_ready() && preview_state.get() == PreviewState::Idle
-                            && metadata.with(|data| data["is_directory"] != true)>
+                            && !is_directory()>
                             <button type="button" class="af-btn" on:click=preview_and_focus>
                                 {move || context.t("Share.preview")}
                             </button>
@@ -787,34 +788,26 @@ mod tests {
         TEXT_PREVIEW_MAX_BYTES,
     };
 
-    use serde_json::json;
-
     #[test]
     fn listing_actions_use_share_relative_server_paths() {
+        assert_eq!(listing_entry_path("", "Archive"), Some("Archive".into()));
         assert_eq!(
-            listing_entry_path("", &json!({"name":"Archive", "path":"Archive"})),
-            Some("Archive".into())
-        );
-        assert_eq!(
-            listing_entry_path("資料", &json!({"name":"café.txt", "path":"資料/café.txt"})),
+            listing_entry_path("資料", "資料/café.txt"),
             Some("資料/café.txt".into())
         );
         assert_eq!(
-            listing_entry_path(
-                "alias",
-                &json!({"name":"report.txt", "path":"alias/report.txt"})
-            ),
+            listing_entry_path("alias", "alias/report.txt"),
             Some("alias/report.txt".into())
         );
-        for entry in [
-            json!({"name":"report.txt"}),
-            json!({"path":"report.txt"}),
-            json!({"path":"docs/../report.txt"}),
-            json!({"path":"/docs/report.txt"}),
-            json!({"path":"other/report.txt"}),
-            json!({"path":"docs/sub/report.txt"}),
+        for path in [
+            "",
+            "report.txt",
+            "docs/../report.txt",
+            "/docs/report.txt",
+            "other/report.txt",
+            "docs/sub/report.txt",
         ] {
-            assert_eq!(listing_entry_path("docs", &entry), None, "{entry}");
+            assert_eq!(listing_entry_path("docs", path), None, "{path}");
         }
     }
 

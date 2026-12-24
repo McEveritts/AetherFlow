@@ -1,9 +1,245 @@
 use super::*;
 use crate::tabs::mcbrowser::fx_icons::{FxIcon, FxIconName};
+use af_web_core::models::api_files::{
+    Action, ActionResponse, CopyMoveRequest, CopyMoveResponse, CreateDirectoryRequest,
+    CreateFileRequest, DeleteRecursiveRequest, DeleteSuccessResponse, InfoResponse,
+    MutationSuccessResponse, OperationConflictPolicy,
+};
 use af_web_ui::{Icon, IconName};
+use serde::Serialize;
 
 pub(super) fn action_requires_files_write(kind: &str) -> bool {
     kind != "info"
+}
+
+/// One request of a file operation.
+#[derive(Clone, Debug, PartialEq)]
+enum OperationRequest {
+    CreateFolder(CreateDirectoryRequest),
+    CreateFile(CreateFileRequest),
+    Action(Action),
+    Info { path: String },
+    Copy(CopyMoveRequest),
+    Move(CopyMoveRequest),
+    DeleteTree(DeleteRecursiveRequest),
+    Delete { path: String },
+}
+
+impl OperationRequest {
+    async fn send(&self) -> Result<OperationAnswer, ApiError> {
+        let api = ApiClient;
+        Ok(match self {
+            Self::CreateFolder(request) => OperationAnswer::Created(
+                api.post_typed(&format!("{BASE}/directory"), Some(&json_body(request)))
+                    .await?,
+            ),
+            Self::CreateFile(request) => OperationAnswer::Created(
+                api.post_typed(&format!("{BASE}/file"), Some(&json_body(request)))
+                    .await?,
+            ),
+            Self::Action(request) => OperationAnswer::Action(
+                api.post_typed(&format!("{BASE}/actions"), Some(&json_body(request)))
+                    .await?,
+            ),
+            Self::Info { path } => OperationAnswer::Info(
+                api.get_typed(&format!(
+                    "{BASE}/info?path={}&checksum=sha256",
+                    encode(path)
+                ))
+                .await?,
+            ),
+            Self::Copy(request) => OperationAnswer::CopiedOrMoved(
+                api.post_typed(&format!("{BASE}/copy"), Some(&json_body(request)))
+                    .await?,
+            ),
+            Self::Move(request) => OperationAnswer::CopiedOrMoved(
+                api.post_typed(&format!("{BASE}/rename"), Some(&json_body(request)))
+                    .await?,
+            ),
+            Self::DeleteTree(request) => OperationAnswer::Deleted(
+                api.post_typed(
+                    &format!("{BASE}/delete-recursive"),
+                    Some(&json_body(request)),
+                )
+                .await?,
+            ),
+            Self::Delete { path } => OperationAnswer::Deleted(
+                api.delete_typed(&format!("{BASE}/entry?path={}", encode(path)), None)
+                    .await?,
+            ),
+        })
+    }
+}
+
+/// What the server answered to an [`OperationRequest`]; shown as it is under the file list.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+enum OperationAnswer {
+    Created(MutationSuccessResponse),
+    CopiedOrMoved(CopyMoveResponse),
+    Deleted(DeleteSuccessResponse),
+    Action(ActionResponse),
+    Info(InfoResponse),
+}
+
+impl OperationAnswer {
+    fn accounting_pending(&self) -> bool {
+        match self {
+            Self::CopiedOrMoved(answer) => answer.accounting_pending,
+            Self::Deleted(answer) => answer.accounting_pending,
+            Self::Created(_) | Self::Action(_) | Self::Info(_) => false,
+        }
+    }
+}
+
+/// The outcome of one request of the last operation.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(super) struct OperationResult {
+    pub(super) path: String,
+    status: &'static str,
+    #[serde(flatten)]
+    outcome: OperationOutcome,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+enum OperationOutcome {
+    Done {
+        details: OperationAnswer,
+    },
+    Failed {
+        message: String,
+        code: Option<String>,
+        http_status: u16,
+    },
+}
+
+impl OperationResult {
+    fn new(path: String, answer: Result<OperationAnswer, ApiError>) -> Self {
+        match answer {
+            Ok(details) => Self {
+                path,
+                status: if details.accounting_pending() {
+                    "Saved; accounting pending"
+                } else {
+                    "Success"
+                },
+                outcome: OperationOutcome::Done { details },
+            },
+            Err(failure) => Self {
+                path,
+                status: "Failed",
+                outcome: OperationOutcome::Failed {
+                    message: failure.message,
+                    code: failure.code,
+                    http_status: failure.status,
+                },
+            },
+        }
+    }
+
+    pub(super) fn status(&self) -> &'static str {
+        self.status
+    }
+
+    /// The server's answer, or the whole failed result, as indented JSON.
+    pub(super) fn details(&self) -> String {
+        match &self.outcome {
+            OperationOutcome::Done { details } => serde_json::to_string_pretty(details),
+            OperationOutcome::Failed { .. } => serde_json::to_string_pretty(self),
+        }
+        .unwrap_or_default()
+    }
+}
+
+/// What the dialog collected for an operation. Paths are already validated.
+struct Operation<'a> {
+    kind: &'a str,
+    targets: &'a [String],
+    destination: String,
+    format: String,
+    recursive: bool,
+}
+
+impl Operation<'_> {
+    /// The requests to send, each with the path its result is listed under.
+    fn requests(self) -> Vec<(String, OperationRequest)> {
+        let Self {
+            kind,
+            targets,
+            destination,
+            format,
+            recursive,
+        } = self;
+        let one = |path: &str, request| vec![(path.to_owned(), request)];
+        match (kind, targets) {
+            ("folder", _) => one(
+                &destination,
+                OperationRequest::CreateFolder(CreateDirectoryRequest {
+                    path: destination.clone(),
+                    parents: false,
+                }),
+            ),
+            ("file", _) => one(
+                &destination,
+                OperationRequest::CreateFile(CreateFileRequest {
+                    path: destination.clone(),
+                    content: Some(String::new()),
+                }),
+            ),
+            ("archive", _) => one(
+                &destination,
+                OperationRequest::Action(Action::CreateArchive {
+                    source_paths: targets.to_vec(),
+                    destination_path: destination.clone(),
+                    format,
+                }),
+            ),
+            ("extract", [archive, ..]) => one(
+                archive,
+                OperationRequest::Action(Action::ExtractArchive {
+                    archive_path: archive.clone(),
+                    destination_dir: destination,
+                }),
+            ),
+            ("checksums", [path, ..]) => one(
+                path,
+                OperationRequest::Action(Action::ComputeChecksums {
+                    path: path.clone(),
+                    algorithms: ["sha256", "md5", "sha1", "sha512"]
+                        .map(str::to_owned)
+                        .to_vec(),
+                }),
+            ),
+            ("info", [path, ..]) => one(path, OperationRequest::Info { path: path.clone() }),
+            _ => targets
+                .iter()
+                .filter_map(|source| {
+                    let to = |target: String| CopyMoveRequest {
+                        from: source.clone(),
+                        to: target,
+                        conflict: Some(OperationConflictPolicy::Error),
+                        ..CopyMoveRequest::default()
+                    };
+                    let request = match kind {
+                        "rename" => OperationRequest::Move(to(destination.clone())),
+                        "move" => OperationRequest::Move(to(join(&destination, leaf(source)))),
+                        "copy" => OperationRequest::Copy(to(join(&destination, leaf(source)))),
+                        "delete" if recursive => {
+                            OperationRequest::DeleteTree(DeleteRecursiveRequest {
+                                path: source.clone(),
+                            })
+                        }
+                        "delete" => OperationRequest::Delete {
+                            path: source.clone(),
+                        },
+                        _ => return None,
+                    };
+                    Some((source.clone(), request))
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -20,7 +256,7 @@ pub(super) struct Actions {
     pub(super) write_ticket: RwSignal<u64>,
     pub(super) read_ticket: RwSignal<u64>,
     pub(super) failure: RwSignal<String>,
-    pub(super) results: RwSignal<Vec<Value>>,
+    pub(super) results: RwSignal<Vec<OperationResult>>,
     pub(super) selected: RwSignal<BTreeSet<String>>,
     pub(super) on_change: Callback<()>,
 }
@@ -145,51 +381,36 @@ impl Actions {
         let mut busy_guard =
             crate::tabs::busy::BusyGuard::for_generation(self.busy, ticket_signal, ticket);
         spawn_local(async move {
-            let mut requests: Vec<(String, String, &'static str, Option<Value>)> = vec![];
-            match kind.as_str() {
-                "folder" => requests.push((destination.clone(), format!("{BASE}/directory"), "POST", Some(json!({"path":destination})))),
-                "file" => requests.push((destination.clone(), format!("{BASE}/file"), "POST", Some(json!({"path":destination, "content":""})))),
-                "archive" => requests.push((destination.clone(), format!("{BASE}/actions"), "POST", Some(json!({"action":"create_archive", "source_paths":targets, "destination_path":destination, "format":format})))),
-                "extract" => requests.push((targets[0].clone(), format!("{BASE}/actions"), "POST", Some(json!({"action":"extract_archive", "archive_path":targets[0], "destination_dir":destination})))),
-                "checksums" => requests.push((targets[0].clone(), format!("{BASE}/actions"), "POST", Some(json!({"action":"compute_checksums", "path":targets[0], "algorithms":["sha256","md5","sha1","sha512"]})))),
-                "info" => requests.push((targets[0].clone(), format!("{BASE}/info?path={}&checksum=sha256", encode(&targets[0])), "GET", None)),
-                _ => for source in targets {
-                    let request = match kind.as_str() {
-                        "rename" | "move" | "copy" => {
-                            let target = if kind == "rename" { destination.clone() } else { join(&destination, leaf(&source)) };
-                            (format!("{BASE}/{}", if kind == "copy" { "copy" } else { "rename" }), "POST", Some(json!({"from":source, "to":target, "conflict":"error"})))
-                        }
-                        "delete" if recursive => (format!("{BASE}/delete-recursive"), "POST", Some(json!({"path":source}))),
-                        "delete" => (format!("{BASE}/entry?path={}", encode(&source)), "DELETE", None),
-                        _ => continue,
-                    };
-                    requests.push((source, request.0, request.1, request.2));
-                }
+            let requests = Operation {
+                kind: &kind,
+                targets: &targets,
+                destination,
+                format,
+                recursive,
             }
+            .requests();
             let mut failed = false;
-            let mut failed_paths = vec![];
-            for (path, endpoint, method, payload) in requests {
+            let mut retry_paths = vec![];
+            for (path, request) in requests {
                 if self.busy.try_get_untracked().is_none() || !fence.is_valid() {
                     return;
                 }
-                let result = ApiClient.request(&endpoint, method, payload.as_ref()).await;
+                let answer = request.send().await;
                 if self.busy.try_get_untracked().is_none() || !fence.is_valid() {
                     return;
                 }
-                let record = match result {
-                    Ok(data) => {
-                        self.selected.update(|selection| {
-                            selection.remove(&path);
-                        });
-                        json!({"path":path, "status": if data["accounting_pending"] == true { "Saved; accounting pending" } else { "Success" }, "details":data})
-                    }
-                    Err(failure) => {
-                        failed = true;
-                        failed_paths.push(path.clone());
-                        json!({"path":path, "status":"Failed", "message":failure.to_string(), "code":failure.code, "http_status":failure.status})
-                    }
-                };
-                self.results.update(|rows| rows.push(record));
+                failed |= answer.is_err();
+                // A change is made even when its answer cannot be read, so it must not be
+                // offered again.
+                if answer.as_ref().err().is_none_or(is_decode_error) {
+                    self.selected.update(|selection| {
+                        selection.remove(&path);
+                    });
+                } else {
+                    retry_paths.push(path.clone());
+                }
+                self.results
+                    .update(|results| results.push(OperationResult::new(path, answer)));
             }
             if self.busy.try_get_untracked().is_none() || !fence.is_valid() {
                 return;
@@ -199,7 +420,7 @@ impl Actions {
             self.on_change.run(());
             if failed {
                 if matches!(kind.as_str(), "rename" | "copy" | "move" | "delete") {
-                    self.targets.set(failed_paths);
+                    self.targets.set(retry_paths);
                 }
                 self.failure.set("Some operations failed. Review the per-item results; successful changes have been retained.".into());
                 context.toast(
@@ -473,5 +694,142 @@ pub(super) fn ActionsDialog(actions: Actions) -> impl IntoView {
                     }
                 })
         }}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn requests(kind: &str, targets: &[&str], destination: &str, recursive: bool) -> Vec<Value> {
+        let targets: Vec<_> = targets.iter().map(|path| (*path).to_owned()).collect();
+        Operation {
+            kind,
+            targets: &targets,
+            destination: destination.into(),
+            format: "zip".into(),
+            recursive,
+        }
+        .requests()
+        .into_iter()
+        .map(|(path, request)| {
+            let (endpoint, body) = match &request {
+                OperationRequest::CreateFolder(body) => ("directory", json_body(body)),
+                OperationRequest::CreateFile(body) => ("file", json_body(body)),
+                OperationRequest::Action(body) => ("actions", json_body(body)),
+                OperationRequest::Copy(body) => ("copy", json_body(body)),
+                OperationRequest::Move(body) => ("rename", json_body(body)),
+                OperationRequest::DeleteTree(body) => ("delete-recursive", json_body(body)),
+                OperationRequest::Info { path } => ("info", json!(path)),
+                OperationRequest::Delete { path } => ("entry", json!(path)),
+            };
+            json!([path, endpoint, body])
+        })
+        .collect()
+    }
+
+    #[test]
+    fn operations_send_the_same_bodies_as_before() {
+        assert_eq!(
+            requests("folder", &[], "docs/new", false),
+            [json!(["docs/new", "directory", {"path": "docs/new"}])]
+        );
+        assert_eq!(
+            requests("file", &[], "a.txt", false),
+            [json!(["a.txt", "file", {"path": "a.txt", "content": ""}])]
+        );
+        assert_eq!(
+            requests("archive", &["a", "b"], "all.zip", false),
+            [json!(["all.zip", "actions", {
+                "action": "create_archive",
+                "source_paths": ["a", "b"],
+                "destination_path": "all.zip",
+                "format": "zip",
+            }])]
+        );
+        assert_eq!(
+            requests("extract", &["a.zip"], "a", false),
+            [json!(["a.zip", "actions", {
+                "action": "extract_archive",
+                "archive_path": "a.zip",
+                "destination_dir": "a",
+            }])]
+        );
+        assert_eq!(
+            requests("checksums", &["a"], "", false),
+            [json!(["a", "actions", {
+                "action": "compute_checksums",
+                "path": "a",
+                "algorithms": ["sha256", "md5", "sha1", "sha512"],
+            }])]
+        );
+        assert_eq!(
+            requests("rename", &["docs/a"], "docs/b", false),
+            [json!(["docs/a", "rename", {"from": "docs/a", "to": "docs/b", "conflict": "error"}])]
+        );
+        assert_eq!(
+            requests("move", &["a", "docs/b"], "new", false),
+            [
+                json!(["a", "rename", {"from": "a", "to": "new/a", "conflict": "error"}]),
+                json!(["docs/b", "rename", {"from": "docs/b", "to": "new/b", "conflict": "error"}]),
+            ]
+        );
+        assert_eq!(
+            requests("copy", &["a"], "", false),
+            [json!(["a", "copy", {"from": "a", "to": "a", "conflict": "error"}])]
+        );
+        assert_eq!(
+            requests("delete", &["a"], "", true),
+            [json!(["a", "delete-recursive", {"path": "a"}])]
+        );
+        assert_eq!(
+            requests("delete", &["a"], "", false),
+            [json!(["a", "entry", "a"])]
+        );
+        assert_eq!(requests("extract", &[], "a", false), Vec::<Value>::new());
+    }
+
+    #[test]
+    fn results_say_when_accounting_is_pending_or_the_request_failed() {
+        let deleted = |accounting_pending| {
+            OperationAnswer::Deleted(DeleteSuccessResponse {
+                success: true,
+                accounting_pending,
+            })
+        };
+        assert_eq!(
+            OperationResult::new("a".into(), Ok(deleted(false))).status(),
+            "Success"
+        );
+        let pending = OperationResult::new("a".into(), Ok(deleted(true)));
+        assert_eq!(pending.status(), "Saved; accounting pending");
+        assert_eq!(
+            json_body(&pending),
+            json!({
+                "path": "a",
+                "status": "Saved; accounting pending",
+                "details": {"success": true, "accounting_pending": true},
+            })
+        );
+        let failed = OperationResult::new(
+            "a".into(),
+            Err(ApiError {
+                status: 409,
+                message: "exists".into(),
+                code: Some("CONFLICT".into()),
+            }),
+        );
+        assert_eq!(
+            json_body(&failed),
+            json!({
+                "path": "a",
+                "status": "Failed",
+                "message": "exists",
+                "code": "CONFLICT",
+                "http_status": 409,
+            })
+        );
+        assert!(failed.details().contains("\"http_status\": 409"));
     }
 }

@@ -486,18 +486,20 @@ pub fn should_refresh_on_401(input: &str) -> bool {
         .any(|p| path.starts_with(p))
 }
 
+/// Only the API can end a session: 401, or 403 with one of its error codes (a
+/// suspended account). A proxy's own 403 page carries no code.
+pub fn ends_session(error: &ApiError) -> bool {
+    error.status == 401 || (error.status == 403 && error.code.is_some())
+}
+
 /// Whether a refresh answer renewed the session (`true`) or refused to (`false`).
-/// A gateway error, a rate limit or a lost connection says nothing about the
-/// session, so it is an error and the caller must not sign anyone out.
-fn refresh_outcome(answer: Result<u16, ApiError>) -> Result<bool, ApiError> {
-    match answer? {
-        200..=299 => Ok(true),
-        status @ (408 | 429 | 500..) => Err(ApiError {
-            status,
-            message: "Session refresh failed".into(),
-            code: None,
-        }),
-        _ => Ok(false),
+/// Any other answer says nothing about the session, so it stays an error and the
+/// caller must not sign anyone out.
+fn refresh_outcome(answer: Result<(), ApiError>) -> Result<bool, ApiError> {
+    match answer {
+        Ok(()) => Ok(true),
+        Err(error) if ends_session(&error) => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -1169,10 +1171,23 @@ mod browser {
                             Some(&signal),
                         )
                         .await;
+                        let answer = match response {
+                            Ok(response) if !response.ok() => {
+                                Err(match response_json(&response).await {
+                                    Ok(body) => rejected_response(
+                                        response.status(),
+                                        &body,
+                                        "Session refresh failed",
+                                    ),
+                                    Err(error) => error,
+                                })
+                            }
+                            other => other.map(drop),
+                        };
                         request.ensure_active(origin_epoch)?;
                         REFRESH.with(|slot| slot.replace(None));
                         request.finish();
-                        refresh_outcome(response.map(|response| response.status()))
+                        refresh_outcome(answer)
                     }
                     .boxed_local()
                     .shared()
@@ -1901,22 +1916,42 @@ mod tests {
         assert!(!retries.take_csrf_retry(200, "PUT", path, None, &rejection));
     }
     #[test]
-    fn a_refresh_that_gets_no_answer_is_not_a_refusal() {
-        for status in [200, 204] {
-            assert_eq!(refresh_outcome(Ok(status)), Ok(true), "{status}");
-        }
-        for status in [400, 401, 403, 404] {
-            assert_eq!(refresh_outcome(Ok(status)), Ok(false), "{status}");
-        }
-        for status in [408, 429, 500, 502, 503, 504] {
-            assert_eq!(refresh_outcome(Ok(status)).unwrap_err().status, status);
-        }
-        let offline = ApiError {
-            status: 0,
-            message: "Network request failed".into(),
-            code: None,
+    fn only_an_answer_from_the_api_ends_the_session() {
+        let error = |status, code: Option<&str>| ApiError {
+            status,
+            code: code.map(str::to_string),
+            message: String::new(),
         };
-        assert_eq!(refresh_outcome(Err(offline.clone())), Err(offline));
+        assert_eq!(refresh_outcome(Ok(())), Ok(true));
+        for (status, code) in [
+            (401, None),
+            (401, Some("UNAUTHORIZED")),
+            // A revalidation answered without an identity must not be retried
+            // into the previous account's shell.
+            (401, Some("SESSION_UNCONFIRMED")),
+            (403, Some("ACCOUNT_SUSPENDED")),
+        ] {
+            let refusal = error(status, code);
+            assert!(ends_session(&refusal), "{status} {code:?}");
+            assert_eq!(refresh_outcome(Err(refusal)), Ok(false));
+        }
+        for (status, code) in [
+            (0, None),
+            (0, Some("TIMEOUT")),
+            (200, None), // An HTML page served in place of the API.
+            (200, Some(INVALID_RESPONSE)),
+            (403, None),
+            (404, None),
+            (429, Some("RATE_LIMITED")),
+            (500, Some("INTERNAL_ERROR")),
+            (502, None),
+            (503, Some("SESSION_UNAVAILABLE")),
+            (504, None),
+        ] {
+            let unanswered = error(status, code);
+            assert!(!ends_session(&unanswered), "{status} {code:?}");
+            assert_eq!(refresh_outcome(Err(unanswered.clone())), Err(unanswered));
+        }
     }
     #[test]
     fn csrf_recovery_can_precede_a_single_session_refresh() {

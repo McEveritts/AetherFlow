@@ -1,6 +1,6 @@
 use super::types::{ContentResponse, CreateFileRequest, PutContentRequest, PutContentResponse};
 use super::{EDITOR_SEMAPHORE, MAX_EDITOR_CONTENT_BYTES};
-use crate::auth::AuthUser;
+use crate::auth::{api_error, AuthUser};
 use crate::mcbrowser::{
     check_fd_free_space, load_active_quota_conn, map_fs_io_error, normalize_relative_path,
     open_authorized_file_with_conn, open_configured_user_browser_fs_with_conn,
@@ -20,15 +20,15 @@ use std::os::fd::AsRawFd;
 pub(super) async fn limit_editor_requests(request: Request, next: Next) -> Response {
     let Ok(_permit) = EDITOR_SEMAPHORE.try_acquire() else {
         return (
-            StatusCode::TOO_MANY_REQUESTS,
             [
                 (header::CACHE_CONTROL, "no-store"),
                 (header::RETRY_AFTER, "1"),
             ],
-            Json(serde_json::json!({
-                "code": "EDITOR_BUSY",
-                "message": "Editor capacity is busy; retry shortly"
-            })),
+            api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "EDITOR_BUSY",
+                "Editor capacity is busy; retry shortly",
+            ),
         )
             .into_response();
     };
