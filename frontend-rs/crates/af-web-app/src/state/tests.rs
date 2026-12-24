@@ -2,6 +2,7 @@ use super::{
     clamp_tab_for_role, confirmed_session_identity, run_resource_read, same_authenticated_identity,
     AppContext, ResourceReads, TabId,
 };
+use af_models::api_notifications::Notification;
 use af_web_core::models::{
     api_services::{ServiceInventory, ServiceStatusItem},
     SystemMetrics, User,
@@ -150,6 +151,10 @@ fn all_service_http_writers_share_request_and_account_ordering() {
 
 fn session_user(value: Value) -> User {
     serde_json::from_value(value).expect("session body")
+}
+
+fn notification(value: Value) -> Notification {
+    serde_json::from_value(value).expect("a notification")
 }
 
 #[test]
@@ -645,9 +650,9 @@ fn same_user_role_demotion_and_promotion_reset_role_scoped_state_without_logout(
         context.tab.set(TabId::Cluster);
         assert!(context.select_server(Some("peer-b".into())));
         context.publish_metrics(metrics(64.5));
-        context
-            .notifications
-            .set(vec![json!({"id": 99, "title": "Peer beta alert"})]);
+        context.notifications.set(vec![notification(
+            json!({"id": 99, "title": "Peer beta alert"}),
+        )]);
         assert_eq!(context.metrics.get_untracked(), Some(metrics(64.5)));
         assert!(!context.live_samples.get_untracked().is_empty());
         assert!(!context.notifications.get_untracked().is_empty());
@@ -694,9 +699,9 @@ fn same_user_role_demotion_and_promotion_reset_role_scoped_state_without_logout(
             .settings
             .set(json!({"baseDomain": "admin-only.example.com"}));
         context.publish_metrics(metrics(31.0));
-        context
-            .notifications
-            .set(vec![json!({"id": 101, "title": "Admin notice"})]);
+        context.notifications.set(vec![notification(
+            json!({"id": 101, "title": "Admin notice"}),
+        )]);
         assert!(!context.live_samples.get_untracked().is_empty());
         context.pending.set(3);
         context.tab.set(TabId::Audit);
@@ -727,9 +732,9 @@ fn same_user_role_demotion_and_promotion_reset_role_scoped_state_without_logout(
         // Promotion (user -> admin) also bumps epochs and resets role-scoped cache cleanly without logout.
         context.settings.set(json!({"theme": "user-cached"}));
         context.publish_metrics(metrics(12.0));
-        context
-            .notifications
-            .set(vec![json!({"id": 102, "title": "User notice"})]);
+        context.notifications.set(vec![notification(
+            json!({"id": 102, "title": "User notice"}),
+        )]);
         assert!(!context.live_samples.get_untracked().is_empty());
         let promo_epoch_before = context.server_epoch.get_untracked();
         let promo_session_before = context.session_epoch.get_untracked();

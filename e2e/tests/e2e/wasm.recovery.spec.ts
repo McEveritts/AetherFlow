@@ -223,7 +223,8 @@ test('a pushed notification shows up without waiting for the next refresh', asyn
   const live = await installConnectedMocks(page);
   const pushed = { id: 7, title: 'Backup finished', message: 'Nightly backup', level: 'info', read: false, created_at: '2026-12-24T03:00:00Z' };
   let stored: object[] = [];
-  await page.route('**/api/v1/auth/notifications', route => route.fulfill({ json: stored }));
+  await page.route('**/api/v1/auth/notifications', route =>
+    route.fulfill({ json: { notifications: stored, unread_count: stored.length } }));
   await page.goto('/');
   await expect(connected(page)).toBeVisible();
   await expect(page.getByRole('button', { name: 'Notifications', exact: true })).toBeVisible();

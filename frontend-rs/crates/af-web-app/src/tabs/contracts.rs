@@ -251,64 +251,6 @@ pub struct AuditLog {
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
-pub struct ActionApprovalRequest {
-    pub id: i64,
-    pub action: String,
-    pub status: String,
-    pub source: String,
-    pub reason: String,
-    #[serde(alias = "riskLevel")]
-    pub risk_level: String,
-    pub classification: String,
-    pub created_at: String,
-    pub job_unit: Option<String>,
-    pub target: Option<Value>,
-    pub resource: Option<Value>,
-    pub service: Option<Value>,
-    pub targets: Option<Value>,
-    pub payload: Value,
-    pub parameters: Value,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct ActionScope {
-    pub target: Option<Value>,
-    pub resource: Option<Value>,
-    pub service: Option<Value>,
-    pub targets: Option<Value>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct NotificationChannel {
-    pub id: i64,
-    pub name: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub enabled: bool,
-    pub config: BTreeMap<String, Value>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct NotificationRule {
-    pub id: i64,
-    pub name: String,
-    #[serde(alias = "conditionType")]
-    pub condition_type: String,
-    #[serde(alias = "conditionValue", deserialize_with = "string")]
-    pub condition_value: String,
-    pub level: String,
-    pub enabled: bool,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
 pub struct SharePolicyRecord {
     #[serde(deserialize_with = "string")]
     pub id: String,

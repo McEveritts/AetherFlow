@@ -10,41 +10,42 @@ pub(super) fn cli_enabled_field(provider: &str) -> Option<&'static str> {
     }
 }
 
-/// One provider's entry in the status payload (null when absent).
-pub(super) fn status_entry(status: &Value, provider: &str) -> Value {
-    status["providers"]
-        .as_array()
-        .and_then(|items| items.iter().find(|item| item["id"] == provider))
-        .cloned()
-        .unwrap_or(Value::Null)
+/// One provider's entry in the status answer.
+pub(super) fn status_entry<'a>(
+    status: Option<&'a AiProvidersStatus>,
+    provider: &str,
+) -> Option<&'a AiProviderStatus> {
+    status?
+        .providers
+        .iter()
+        .find(|entry| entry.id() == Some(provider))
 }
 
 /// `(translation key, badge tone)` for a CLI row. `enabled` is the draft switch.
 pub(super) fn cli_badge(
     enabled: bool,
-    entry: &Value,
+    entry: Option<&CliProviderStatus>,
     checking: bool,
 ) -> (&'static str, &'static str) {
     if !enabled {
         return ("FlowAISettings.statusOff", "");
     }
-    match entry["installed"].as_bool() {
+    let installed = entry.and_then(|entry| Some((entry.installed?, entry.auth.state)));
+    match installed {
         None if checking => ("FlowAISettings.statusChecking", ""),
         None => ("FlowAISettings.statusUnknown", ""),
-        Some(false) => ("FlowAISettings.statusNotInstalled", "danger"),
-        Some(true) => match entry["auth"]["state"].as_str() {
-            Some("logged_in") => ("FlowAISettings.statusReady", "success"),
-            Some("logged_out") => ("FlowAISettings.statusSignedOut", "warning"),
-            _ => ("FlowAISettings.statusSignInUnknown", "warning"),
-        },
+        Some((false, _)) => ("FlowAISettings.statusNotInstalled", "danger"),
+        Some((true, CliAuthState::LoggedIn)) => ("FlowAISettings.statusReady", "success"),
+        Some((true, CliAuthState::LoggedOut)) => ("FlowAISettings.statusSignedOut", "warning"),
+        Some((true, CliAuthState::Unknown)) => ("FlowAISettings.statusSignInUnknown", "warning"),
     }
 }
 
-pub(super) fn sign_in_key(entry: &Value) -> &'static str {
-    match entry["auth"]["state"].as_str() {
-        Some("logged_in") => "FlowAISettings.signedIn",
-        Some("logged_out") => "FlowAISettings.statusSignedOut",
-        _ => "FlowAISettings.statusSignInUnknown",
+pub(super) fn sign_in_key(state: CliAuthState) -> &'static str {
+    match state {
+        CliAuthState::LoggedIn => "FlowAISettings.signedIn",
+        CliAuthState::LoggedOut => "FlowAISettings.statusSignedOut",
+        CliAuthState::Unknown => "FlowAISettings.statusSignInUnknown",
     }
 }
 
@@ -54,17 +55,17 @@ pub(super) fn local_badge(
     endpoint: &str,
     dirty: bool,
     configured: bool,
-    entry: &Value,
+    entry: Option<&LocalProviderStatus>,
 ) -> (&'static str, &'static str) {
     if dirty {
         return ("FlowAISettings.statusUnsaved", "warning");
     }
-    match entry["reachable"].as_bool() {
+    match entry.and_then(|entry| entry.reachable) {
         Some(true) => ("FlowAISettings.statusReachable", "success"),
         Some(false)
             if configured
                 || !endpoint.is_empty()
-                || entry["configured"].as_bool() == Some(true) =>
+                || entry.is_some_and(|entry| entry.configured == Some(true)) =>
         {
             ("FlowAISettings.statusUnreachable", "warning")
         }
@@ -97,4 +98,59 @@ pub(super) fn chip_has_dot(label_key: &str) -> bool {
             | "FlowAISettings.statusReachable"
             | "FlowAISettings.statusAvailable"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(value: Value) -> AiProvidersStatus {
+        serde_json::from_value(value).expect("a status answer decodes")
+    }
+
+    #[test]
+    fn a_missing_answer_is_unknown_never_not_installed() {
+        let status = status(json!({"providers": [
+            {"kind": "cli", "id": "codex-cli"},
+            {"kind": "cli", "id": "claude-cli", "installed": true, "auth": {"state": "logged_in"}},
+            {"kind": "cli", "id": "gemini-acp", "installed": true, "auth": {"state": "expired"}},
+            {"kind": "hosted", "id": "new-kind"},
+        ]}));
+        let badge = |provider: &str, checking| {
+            let entry = match status_entry(Some(&status), provider) {
+                Some(AiProviderStatus::Cli(entry)) => Some(entry),
+                _ => None,
+            };
+            cli_badge(true, entry, checking).0
+        };
+        assert_eq!(badge("codex-cli", false), "FlowAISettings.statusUnknown");
+        assert_eq!(badge("codex-cli", true), "FlowAISettings.statusChecking");
+        assert_eq!(badge("claude-cli", false), "FlowAISettings.statusReady");
+        assert_eq!(
+            badge("gemini-acp", false),
+            "FlowAISettings.statusSignInUnknown"
+        );
+        assert_eq!(cli_badge(false, None, true).0, "FlowAISettings.statusOff");
+        assert!(status_entry(Some(&status), "new-kind").is_none());
+        assert!(status_entry(None, "claude-cli").is_none());
+    }
+
+    #[test]
+    fn a_local_runtime_is_unreachable_only_when_the_server_says_so() {
+        let entry = |reachable: Option<bool>| LocalProviderStatus {
+            id: "ollama".into(),
+            configured: Some(true),
+            source: AiProviderSource::Endpoint,
+            endpoint: None,
+            reachable,
+        };
+        let badge = |reachable| local_badge("", false, false, Some(&entry(reachable))).0;
+        assert_eq!(badge(Some(true)), "FlowAISettings.statusReachable");
+        assert_eq!(badge(Some(false)), "FlowAISettings.statusUnreachable");
+        assert_eq!(badge(None), "FlowAISettings.keyNotConfigured");
+        assert_eq!(
+            local_badge("http://127.0.0.1:1", false, false, None).0,
+            "FlowAISettings.statusConfigured"
+        );
+    }
 }

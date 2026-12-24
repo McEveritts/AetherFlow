@@ -6,8 +6,8 @@ use af_web_core::{
     api::ApiClient,
     charts::{ChartTimeFormat, ChartValueFormat},
     models::{
-        api_services::{
-            BandwidthFailure, BandwidthLimits, BandwidthReceipt, BandwidthRecommendation,
+        api_assistant::{
+            ApplyBandwidthRequest, BandwidthApplied, BandwidthApplyError, BandwidthRecommendation,
         },
         CapacitySample, ResourcePredictions,
     },
@@ -17,11 +17,11 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 /// The limits to apply, or `None` for a recommendation that must not be applied. Zero
-/// means "unlimited" to the torrent clients, and is also what a missing limit reads as.
-fn bandwidth_limits(recommendation: &BandwidthRecommendation) -> Option<BandwidthLimits> {
+/// means "unlimited" to the torrent clients.
+fn bandwidth_limits(recommendation: &BandwidthRecommendation) -> Option<ApplyBandwidthRequest> {
     let upload_kbps = recommendation.recommended_upload_kbps;
     let download_kbps = recommendation.recommended_download_kbps;
-    (upload_kbps > 0 && download_kbps > 0).then_some(BandwidthLimits {
+    (upload_kbps > 0 && download_kbps > 0).then_some(ApplyBandwidthRequest {
         upload_kbps,
         download_kbps,
         client: None,
@@ -82,13 +82,16 @@ fn bandwidth_apply_outcome(
 ) -> BandwidthApplyOutcome {
     if (200..300).contains(&status) {
         let applied = tt(context, "Bandwidth limits applied");
-        return match serde_json::from_str::<BandwidthReceipt>(body) {
+        return match serde_json::from_str::<BandwidthApplied>(body) {
             Ok(receipt) => {
-                let limits = limits_text(context, receipt.download_kbps, receipt.upload_kbps);
+                let limits = receipt.download_kbps.zip(receipt.upload_kbps);
+                let limits = limits.map(|(rx, tx)| limits_text(context, rx, tx));
                 BandwidthApplyOutcome {
-                    message: match receipt.client.trim() {
-                        "" => format!("{applied} ({limits})"),
-                        client => format!("{applied} ({client}: {limits})"),
+                    message: match (receipt.client.trim(), limits) {
+                        ("", None) => applied,
+                        ("", Some(limits)) => format!("{applied} ({limits})"),
+                        (client, None) => format!("{applied} ({client})"),
+                        (client, Some(limits)) => format!("{applied} ({client}: {limits})"),
                     },
                     is_error: false,
                     is_partial: false,
@@ -109,7 +112,7 @@ fn bandwidth_apply_outcome(
             &[("status", &status.to_string())],
         )
     };
-    let (reason, is_partial) = match serde_json::from_str::<BandwidthFailure>(body) {
+    let (reason, is_partial) = match serde_json::from_str::<BandwidthApplyError>(body) {
         Ok(failure) if failure.message.trim().is_empty() => (http_failure(), failure.partial_apply),
         Ok(failure) => (tt(context, failure.message.trim()), failure.partial_apply),
         // A proxy between the browser and the server answers in plain text or HTML.
@@ -755,11 +758,13 @@ mod tests {
         let advice = |recommended_upload_kbps, recommended_download_kbps| BandwidthRecommendation {
             recommended_upload_kbps,
             recommended_download_kbps,
-            ..Default::default()
+            reasoning: String::new(),
+            confidence: None,
+            swarm_health: String::new(),
+            suggestions: Vec::new(),
         };
         let limits = bandwidth_limits(&advice(100, 200)).unwrap();
         assert_eq!((limits.upload_kbps, limits.download_kbps), (100, 200));
-        // Zero is "unlimited", and also what a limit that was not sent reads as.
         for invalid in [advice(0, 200), advice(100, 0), advice(-1, 200)] {
             assert_eq!(bandwidth_limits(&invalid), None);
         }

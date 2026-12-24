@@ -1,3 +1,4 @@
+use crate::api::{ApiError, INVALID_RESPONSE};
 pub use crate::models::api_services::LogStreamFilter;
 use crate::models::api_services::{
     LiveFrame, LogStreamEntry, ServiceInventory, TelemetryUpdate, LOG_ENTRY_EVENT,
@@ -83,19 +84,16 @@ fn read_telemetry_frame(text: &str, emit: impl Fn(TransportEvent)) {
 /// The event for a polled response. A failed request is not reported here: the
 /// connection state already shows it.
 fn polled<T>(
-    response: Result<T, crate::api::ApiError>,
+    response: Result<T, ApiError>,
     event: impl FnOnce(T) -> TransportEvent,
 ) -> Option<TransportEvent> {
     match response {
         Ok(data) => Some(event(data)),
-        Err(error) if is_unreadable(&error) => Some(TransportEvent::Unreadable(error.message)),
+        Err(error) if error.code.as_deref() == Some(INVALID_RESPONSE) => {
+            Some(TransportEvent::Unreadable(error.message))
+        }
         Err(_) => None,
     }
-}
-
-/// Whether the server answered, but with a body that does not match its type.
-pub fn is_unreadable(error: &crate::api::ApiError) -> bool {
-    (200..300).contains(&error.status)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -812,7 +810,7 @@ pub use browser::*;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::ApiError;
+    use crate::api::{invalid_response, ApiError};
     use serde_json::json;
 
     #[test]
@@ -960,20 +958,19 @@ mod tests {
 
     #[test]
     fn polling_reports_a_mismatch_but_not_a_failed_request() {
-        let error = |status| -> Result<SystemMetrics, ApiError> {
-            Err(ApiError {
+        let event = |metrics| TransportEvent::Metrics(Box::new(metrics));
+        assert!(matches!(
+            polled(Err(invalid_response("why")), event),
+            Some(TransportEvent::Unreadable(reason)) if reason == "Invalid API response: why"
+        ));
+        for status in [0, 503] {
+            let failed = ApiError {
                 status,
                 message: "reason".into(),
                 code: None,
-            })
-        };
-        let event = |metrics| TransportEvent::Metrics(Box::new(metrics));
-        assert!(matches!(
-            polled(error(200), event),
-            Some(TransportEvent::Unreadable(reason)) if reason == "reason"
-        ));
-        assert!(polled(error(0), event).is_none());
-        assert!(polled(error(503), event).is_none());
+            };
+            assert!(polled(Err(failed), event).is_none());
+        }
     }
 
     #[test]

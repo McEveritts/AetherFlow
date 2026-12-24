@@ -30,7 +30,8 @@ pub(crate) struct ChatState {
     /// unready provider list is real. See [`catalog_loaded_memo`].
     pub catalog_loaded: Memo<bool>,
     /// Conversations for this account and server, newest first (at most 40).
-    /// Each is `{id, title, messages: [{role, text, at?, model?, provider?, payload?, pending_actions?}], createdAt}`.
+    /// Each is `{id, title, messages: [{role, text, at?, model?, provider?, payload?}], createdAt}`.
+    /// `payload` is the `ProposedAction` of an answer.
     pub threads: RwSignal<Vec<Value>>,
     /// The id of the open conversation.
     pub active: RwSignal<String>,

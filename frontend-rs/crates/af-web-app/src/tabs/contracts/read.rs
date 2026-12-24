@@ -34,18 +34,6 @@ pub struct RecordEnvelope<T> {
     pub extra: BTreeMap<String, Value>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct PendingCount {
-    pub total: Option<u64>,
-    pub count: Option<u64>,
-}
-impl PendingCount {
-    pub fn reported_total(&self) -> Option<u64> {
-        self.total.or(self.count)
-    }
-}
-
 /// Existing grids and feedback widgets share JSON presentation state. They only
 /// receive snapshots that have passed the endpoint's typed serde contract.
 pub fn grid_resource<T: Clone + Serialize + Send + Sync + 'static>(

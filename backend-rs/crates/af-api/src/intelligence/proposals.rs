@@ -1,5 +1,5 @@
-use super::ai_providers::ProposedAction;
 use crate::routes::services::{validate_service_control_target, ServiceControlReq};
+use af_models::api_assistant::ProposedAction;
 use serde::Deserialize;
 use std::fmt;
 

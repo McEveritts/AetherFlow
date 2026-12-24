@@ -459,65 +459,6 @@ pub struct PluginControlReceipt {
     pub plugin: PluginRuntimeView,
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Bandwidth advisor. All limits are KiB/s.
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `POST /api/v1/admin/ai/bandwidth/analyze`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-#[serde(default)]
-pub struct BandwidthRecommendation {
-    pub recommended_upload_kbps: i64,
-    pub recommended_download_kbps: i64,
-    pub reasoning: String,
-    /// From 0 to 1.
-    pub confidence: f64,
-    /// `healthy`, `congested` or `underutilized`.
-    pub swarm_health: String,
-    pub suggestions: Vec<String>,
-}
-
-/// `POST /api/v1/admin/ai/bandwidth/apply`. Zero means "unlimited" to the torrent
-/// clients, so a limit that was left out is an error and never reads as zero.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BandwidthLimits {
-    pub upload_kbps: i64,
-    pub download_kbps: i64,
-    /// `transmission`, `qbittorrent` or `deluge`. Absent means the running one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(default)]
-pub struct BandwidthReceipt {
-    pub message: String,
-    pub client: String,
-    /// The same value as `client`.
-    pub applied_client: String,
-    pub upload_kbps: i64,
-    pub download_kbps: i64,
-    /// The same values as `upload_kbps` and `download_kbps`.
-    pub upload_limit_kbps: i64,
-    pub download_limit_kbps: i64,
-    pub rpc_response: String,
-}
-
-/// Why the limits were not applied, or cannot be confirmed.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(default)]
-pub struct BandwidthFailure {
-    pub code: String,
-    pub message: String,
-    /// The torrent client may or may not have changed its limits.
-    pub outcome_unknown: bool,
-    /// Only one of the two limits was changed.
-    pub partial_apply: bool,
-    /// Whether the previous limits were confirmed after a failure. Null when no
-    /// rollback was needed.
-    pub rollback_verified: Option<bool>,
-}
-
 #[cfg(test)]
 #[path = "api_services_tests.rs"]
 mod tests;

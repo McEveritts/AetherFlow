@@ -1,69 +1,76 @@
 //! Explicit human decisions; the backend owns execution and audit timestamps.
-use super::contracts::{use_api_typed_when, PendingCount};
+use super::contracts::use_api_typed_when;
+use crate::shell::pending_total;
 use crate::state::{
-    app, owned_resource_reads, run_resource_read, use_api_when, PeerArea, ResourceReads,
+    app, owned_resource_reads, run_resource_read, AppContext, PeerArea, ResourceReads,
 };
 use crate::tabs::l10n::{tt, tt_with};
 use crate::tabs::l10n::{Badge, ConfirmDialog, EmptyState, Modal, TabPanel, TabsBar};
+use crate::tabs::typed_feedback::is_decode_error;
+use af_models::api_notifications::{
+    ActionDecision, ActionRisk, ApprovalBlock, ApprovalEntry, PendingAction, PendingActionsPage,
+    UnreadableAction,
+};
 use af_web_core::{api::ApiClient, draft::FormDraft};
 use af_web_ui::{Icon, IconName, SkeletonBox, TabCount};
 use leptos::prelude::*;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 use wasm_bindgen_futures::spawn_local;
-
-const ENVELOPE_KEYS: &[&str] = &[
-    "id",
-    "action",
-    "status",
-    "source",
-    "reason",
-    "risk_level",
-    "riskLevel",
-    "classification",
-    "created_at",
-    "resolved_at",
-    "resolved_by",
-    "executed_at",
-    "execution_log",
-    "job_unit",
-    "parameters",
-    "payload",
-];
 
 const FALLBACK_TARGET_SCOPE: &str =
     "Scope is defined by the complete action payload below; inspect it before approval.";
+const UNEXPECTED_DECISION: &str =
+    "Unexpected action response. Refresh the inbox to confirm the result.";
 
-fn text(value: &Value, key: &str) -> String {
-    match &value[key] {
-        Value::String(s) => s.clone(),
-        Value::Null => String::new(),
-        v => v.to_string(),
+/// Catalog key of a risk class.
+fn risk_label(risk: ActionRisk) -> &'static str {
+    match risk {
+        ActionRisk::Low => "LOW",
+        ActionRisk::Medium => "MEDIUM",
+        ActionRisk::High => "HIGH",
+        ActionRisk::Critical => "CRITICAL",
+        ActionRisk::Unknown => "Inbox.riskUnknown",
     }
 }
 
-fn risk(value: &Value) -> &'static str {
-    let action = super::contracts::decode::<super::contracts::ActionApprovalRequest>(value);
-    let level = if action.risk_level.is_empty() {
-        action.classification
-    } else {
-        action.risk_level
-    };
-    match level.to_ascii_lowercase().as_str() {
-        "low" | "safe" => "LOW",
-        "high" => "HIGH",
-        "critical" => "CRITICAL",
-        _ => "MEDIUM",
-    }
+/// Classes that need extra care, and a second confirmation before a decision.
+fn is_elevated(risk: ActionRisk) -> bool {
+    matches!(
+        risk,
+        ActionRisk::High | ActionRisk::Critical | ActionRisk::Unknown
+    )
 }
 
-/// Risk is a fact about a request, not a state, so it is a plain tag. The two
+/// Risk is a fact about a request, not a state, so it is a plain tag. The
 /// classes that call for extra care are set in stronger type, never a colour.
-fn risk_tag_class(classification: &str) -> &'static str {
-    match classification {
-        "HIGH" | "CRITICAL" => "af-tag af-inbox-risk-elevated",
-        _ => "af-tag",
+fn risk_tag_class(risk: ActionRisk) -> &'static str {
+    if is_elevated(risk) {
+        "af-tag af-inbox-risk-elevated"
+    } else {
+        "af-tag"
     }
+}
+
+/// Catalog key of the reason a request cannot be approved from this page.
+fn block_message(block: ApprovalBlock) -> &'static str {
+    match block {
+        ApprovalBlock::MissingAction => "Inbox.blockedMissingAction",
+        ApprovalBlock::UnknownRisk => "Inbox.blockedUnknownRisk",
+    }
+}
+
+/// Whether an administrator may take this decision on this request.
+fn can_decide(action: &PendingAction, verb: &str) -> bool {
+    action.status == "pending"
+        && match verb {
+            "approve" => action.approval_block().is_none(),
+            "reject" => true,
+            _ => false,
+        }
+}
+
+fn unreadable_message(context: AppContext, error: &str) -> String {
+    tt_with(context, "Inbox.unreadableBody", &[("error", error)])
 }
 
 fn status_tone(status: &str) -> &'static str {
@@ -76,7 +83,12 @@ fn status_tone(status: &str) -> &'static str {
     }
 }
 
-fn matches_inbox_filter(filter: &str, status: &str) -> bool {
+/// An unreadable entry has no trustworthy status, so every view lists it.
+fn matches_inbox_filter(filter: &str, entry: &ApprovalEntry) -> bool {
+    let Some(action) = entry.request() else {
+        return true;
+    };
+    let status = action.status.as_str();
     match filter {
         "pending" => status == "pending",
         "approved" => matches!(
@@ -94,18 +106,16 @@ fn is_valid_core_restart_unit(unit: &str) -> bool {
         && af_models::is_valid_self_update_job_unit_name(trimmed)
 }
 
-fn action_job_unit(action: &Value, response: Option<&Value>) -> Option<String> {
-    let from_action = action
-        .get("job_unit")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let from_response = response
-        .and_then(|resp| resp.get("job_unit"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    from_action.or(from_response).map(str::to_string)
+fn action_job_unit(action: &PendingAction, response: Option<&ActionDecision>) -> Option<String> {
+    [
+        action.job_unit.as_deref(),
+        response.and_then(|response| response.job_unit.as_deref()),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|unit| !unit.is_empty())
+    .map(str::to_string)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,23 +130,18 @@ enum ApprovalFeedbackKind {
     Rejected,
 }
 
-fn classify_approval_decision(
-    verb: &str,
-    action: &Value,
-    response: &Value,
-) -> ApprovalFeedbackKind {
+fn classify_approval_decision(verb: &str, response: &ActionDecision) -> ApprovalFeedbackKind {
     if verb == "reject" {
         return ApprovalFeedbackKind::Rejected;
     }
-    let status = action
-        .get("status")
-        .and_then(Value::as_str)
-        .or_else(|| response.get("status").and_then(Value::as_str))
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    match status.as_str() {
-        "failed" => ApprovalFeedbackKind::Failed(text(action, "execution_log")),
+    let action = &response.action;
+    let status = if action.status.trim().is_empty() {
+        &response.status
+    } else {
+        &action.status
+    };
+    match status.trim().to_ascii_lowercase().as_str() {
+        "failed" => ApprovalFeedbackKind::Failed(action.execution_log.clone().unwrap_or_default()),
         "executed" => ApprovalFeedbackKind::Executed,
         "queued" | "accepted" => match action_job_unit(action, Some(response)) {
             Some(unit) if is_valid_core_restart_unit(&unit) => {
@@ -242,6 +247,14 @@ fn decision_title(locale: &str, raw_action: &str) -> String {
     af_web_core::i18n::translate_with(locale, key, &[("service", &name)])
 }
 
+fn request_title(context: AppContext, action: &PendingAction) -> String {
+    if action.action.trim().is_empty() {
+        tt(context, "Inbox.unreadableTitle")
+    } else {
+        decision_title(&crate::tabs::l10n::locale(context), &action.action)
+    }
+}
+
 fn is_ai_proposal_source(source: &str) -> bool {
     matches!(
         source.trim().to_ascii_lowercase().as_str(),
@@ -257,46 +270,25 @@ fn is_core_deferred_restart(operation: &str, target: &str) -> bool {
         )
 }
 
-fn target_summary(value: &Value) -> String {
-    let action = super::contracts::decode::<super::contracts::ActionApprovalRequest>(value);
-    let payload = super::contracts::decode::<super::contracts::ActionScope>(&action.payload);
-    let parameters = super::contracts::decode::<super::contracts::ActionScope>(&action.parameters);
-    let candidates = [
-        (&action.target, &payload.target, &parameters.target),
-        (&action.resource, &payload.resource, &parameters.resource),
-        (&action.service, &payload.service, &parameters.service),
-        (&action.targets, &payload.targets, &parameters.targets),
-    ];
-    for (direct, payload, parameters) in candidates {
-        if let Some(target) = [direct, payload, parameters]
-            .into_iter()
-            .flatten()
-            .find(|value| !value.is_null())
-        {
-            return match target {
-                Value::String(s) => s.clone(),
-                value => value.to_string(),
-            };
-        }
-    }
-    if let Some(parsed) = parse_service_gate_command(&action.action) {
+fn target_summary(action: &PendingAction) -> String {
+    let raw_action = action.action.as_str();
+    if let Some(parsed) = parse_service_gate_command(raw_action) {
         return parsed.service;
     }
-    if let Some((_, target)) = action.action.split_once(':') {
+    if let Some((_, target)) = raw_action.split_once(':') {
         return target.trim().into();
     }
-    let parts = action.action.split_whitespace().collect::<Vec<_>>();
+    let parts = raw_action.split_whitespace().collect::<Vec<_>>();
     if parts.len() == 2 || (parts.len() == 3 && parts[0] == "systemctl") {
         return parts.last().unwrap_or(&"").to_string();
     }
     FALLBACK_TARGET_SCOPE.into()
 }
 
-fn server_action_summary(locale: &str, action: &Value) -> String {
-    let raw_action = text(action, "action");
-    let title = decision_title(locale, &raw_action);
+fn server_action_summary(locale: &str, action: &PendingAction) -> String {
+    let title = decision_title(locale, &action.action);
     let breakdown = analyze_action(action);
-    let risk_label = af_web_core::i18n::translate(locale, breakdown.risk_level);
+    let risk_label = af_web_core::i18n::translate(locale, risk_label(breakdown.risk));
     let mut parts = Vec::with_capacity(5);
     if !title.trim().is_empty() {
         parts.push(title);
@@ -352,127 +344,40 @@ fn format_parameter_value(value: &Value) -> Option<String> {
     }
 }
 
-fn extract_action_parameters(value: &Value) -> Vec<(String, String)> {
-    let mut entries = BTreeMap::<String, String>::new();
-    if let Some(params) = value.get("parameters") {
-        match params {
-            Value::Object(map) => {
-                for (k, v) in map {
-                    if let Some(formatted) = format_parameter_value(v) {
-                        entries.insert(k.clone(), formatted);
-                    }
-                }
-            }
-            other => {
-                if let Some(formatted) = format_parameter_value(other) {
-                    entries.insert("parameters".into(), formatted);
-                }
-            }
-        }
-    }
-    if let Some(payload) = value.get("payload") {
-        match payload {
-            Value::Object(map) => {
-                for (k, v) in map {
-                    if let Some(formatted) = format_parameter_value(v) {
-                        if entries.get(k) == Some(&formatted) {
-                            continue;
-                        }
-                        let key = if entries.contains_key(k) {
-                            format!("payload.{k}")
-                        } else {
-                            k.clone()
-                        };
-                        entries.insert(key, formatted);
-                    }
-                }
-            }
-            other => {
-                if let Some(formatted) = format_parameter_value(other) {
-                    entries.insert("payload".into(), formatted);
-                }
-            }
-        }
-    }
-    if let Some(root) = value.as_object() {
-        for (k, v) in root {
-            if ENVELOPE_KEYS.contains(&k.as_str()) {
-                continue;
-            }
-            if !entries.contains_key(k) {
-                if let Some(formatted) = format_parameter_value(v) {
-                    entries.insert(k.clone(), formatted);
-                }
-            }
-        }
-    }
-    entries.into_iter().collect()
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ActionBreakdown {
-    risk_level: &'static str,
-    raw_classification: String,
+    risk: ActionRisk,
     operation: String,
     target: String,
     manager: Option<String>,
     executable_gate: bool,
     core_impact: bool,
+    /// Fields a newer server added to the request.
     parameters: Vec<(String, String)>,
 }
 
-fn analyze_action(value: &Value) -> ActionBreakdown {
-    let risk_level = risk(value);
-    let raw_classification = text(value, "classification");
-    let raw_action = text(value, "action");
-    let gate = parse_service_gate_command(&raw_action);
-    let target = target_summary(value);
-    let (operation, manager, executable_gate) = match gate {
-        Some(parsed) => {
-            let mgr = parsed.manager.or_else(|| {
-                let explicit = text(value, "managed_by");
-                (!explicit.trim().is_empty()).then_some(explicit)
-            });
-            (parsed.operation, mgr, true)
-        }
+fn analyze_action(action: &PendingAction) -> ActionBreakdown {
+    let raw_action = action.action.as_str();
+    let target = target_summary(action);
+    let (operation, manager, executable_gate) = match parse_service_gate_command(raw_action) {
+        Some(parsed) => (parsed.operation, parsed.manager, true),
         None => {
-            let explicit_op = value
-                .pointer("/parameters/operation")
-                .or_else(|| value.pointer("/parameters/action"))
-                .or_else(|| value.pointer("/payload/operation"))
-                .or_else(|| value.pointer("/payload/action"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .or_else(|| {
-                    raw_action
-                        .split_once(':')
-                        .map(|(verb, _)| verb.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                })
-                .unwrap_or_else(|| raw_action.clone());
-            let explicit_mgr = text(value, "managed_by");
-            (
-                explicit_op,
-                (!explicit_mgr.trim().is_empty()).then_some(explicit_mgr),
-                false,
-            )
+            let operation = raw_action
+                .split_once(':')
+                .map(|(verb, _)| verb.trim())
+                .filter(|verb| !verb.is_empty())
+                .unwrap_or(raw_action);
+            (operation.to_string(), None, false)
         }
     };
     let core_impact = executable_gate && is_core_deferred_restart(&operation, &target);
-    let mut parameters = extract_action_parameters(value);
-    parameters.retain(|(key, val)| match key.as_str() {
-        "operation" | "action" => val != &operation,
-        "manager" | "managed_by" => manager.as_ref() != Some(val),
-        "service" | "resource" | "target" => {
-            val.trim_end_matches(".service") != target.trim_end_matches(".service")
-        }
-        _ => true,
-    });
+    let parameters = action
+        .extra
+        .iter()
+        .filter_map(|(key, value)| Some((key.clone(), format_parameter_value(value)?)))
+        .collect();
     ActionBreakdown {
-        risk_level,
-        raw_classification,
+        risk: action.risk(),
         operation,
         target,
         manager,
@@ -531,7 +436,7 @@ fn ApprovalInbox() -> impl IntoView {
             page.get() * PAGE_SIZE
         )
     });
-    let resource = use_api_when(can_read_services, path);
+    let resource = use_api_typed_when::<Option<PendingActionsPage>>(can_read_services, path);
     // The request path whose response `resource.data` holds. A poll of the same view keeps
     // its loaded empty state on screen; a filter or page switch waits for its own data.
     let loaded_path = RwSignal::new(None::<String>);
@@ -540,19 +445,19 @@ fn ApprovalInbox() -> impl IntoView {
             loaded_path.set(Some(path.get_untracked()));
         }
     });
-    let pending = use_api_typed_when::<PendingCount>(
+    let pending = use_api_typed_when::<Option<PendingActionsPage>>(
         can_read_services,
         Signal::derive(|| "/api/v1/admin/actions/pending?status=pending&limit=1".to_string()),
     );
     let total = Memo::new(move |_| {
-        resource.data.with(|data| {
-            data["total"].as_u64().unwrap_or_else(|| {
-                super::contracts::grid_rows::<super::contracts::ActionApprovalRequest>(data).len()
-                    as u64
-            }) as usize
+        // A server that sends no total still sent the rows of this page.
+        resource.data.with(|page| {
+            page.as_ref().map_or(0, |page| {
+                page.matching().unwrap_or(page.actions.len() as u64) as usize
+            })
         })
     });
-    let selected = RwSignal::new(Value::Null);
+    let selected = RwSignal::new(None::<PendingAction>);
     let open = RwSignal::new(false);
     let detail_loading = RwSignal::new(false);
     let detail_error = RwSignal::new(None::<String>);
@@ -576,7 +481,7 @@ fn ApprovalInbox() -> impl IntoView {
         detail_reads.with_value(ResourceReads::cancel);
         generation.update(|g| *g += 1);
         open.set(false);
-        selected.set(Value::Null);
+        selected.set(None);
         detail_loading.set(false);
         detail_error.set(None);
         page.set(0);
@@ -585,21 +490,26 @@ fn ApprovalInbox() -> impl IntoView {
         if !can_read_services.get() {
             return;
         }
-        if let Some(total) = pending.data.get().reported_total() {
-            context.pending.set(total as usize);
+        match pending.data.with(|page| page.as_ref().map(pending_total)) {
+            Some(Ok(total)) => context.pending.set(total),
+            Some(Err(error)) => context.report_mismatch(&error),
+            None => {}
         }
     });
     let rows = Memo::new(move |_| {
         let filter = filter.get();
-        super::contracts::grid_rows::<super::contracts::ActionApprovalRequest>(&resource.data.get())
-            .into_iter()
-            .filter(|a| matches_inbox_filter(&filter, a["status"].as_str().unwrap_or("")))
-            .collect::<Vec<_>>()
+        resource.data.with(|page| {
+            page.iter()
+                .flat_map(|page| &page.actions)
+                .filter(|entry| matches_inbox_filter(&filter, entry))
+                .cloned()
+                .collect::<Vec<_>>()
+        })
     });
     let refresh_selected = Callback::new(move |id: i64| {
         if !open.get_untracked()
             || !context.can_read_area_untracked(PeerArea::Services)
-            || selected.with_untracked(|a| a["id"].as_i64() != Some(id))
+            || selected.with_untracked(|a| a.as_ref().map(|a| a.id) != Some(id))
         {
             return;
         }
@@ -612,8 +522,9 @@ fn ApprovalInbox() -> impl IntoView {
             return;
         };
         spawn_local(async move {
+            let path = format!("/api/v1/admin/actions/{id}");
             let Some(result) =
-                run_resource_read(job, ApiClient.get(&format!("/api/v1/admin/actions/{id}"))).await
+                run_resource_read(job, ApiClient.get_typed::<PendingAction>(&path)).await
             else {
                 return;
             };
@@ -625,15 +536,17 @@ fn ApprovalInbox() -> impl IntoView {
             {
                 return;
             }
-            if let Ok(value) = result {
-                let updated = if value["action"].is_object() {
-                    value["action"].clone()
-                } else {
-                    value
-                };
-                if updated["id"].as_i64() == Some(id) {
-                    selected.set(updated);
+            match result {
+                Ok(updated) if updated.id == id => {
+                    selected.set(Some(updated));
+                    detail_error.set(None);
                 }
+                // The request on screen is no longer what the server has, so
+                // stop offering a decision on it.
+                Err(error) if is_decode_error(&error) => {
+                    detail_error.set(Some(unreadable_message(context, &error.message)));
+                }
+                _ => {}
             }
         });
     });
@@ -651,13 +564,13 @@ fn ApprovalInbox() -> impl IntoView {
             }
             if open.get_untracked() && !detail_loading.get_untracked() {
                 let receipt_action = selected.with_untracked(|action| {
-                    if matches!(action["status"].as_str(), Some("queued" | "unavailable"))
-                        && action_job_unit(action, None).is_some()
-                    {
-                        action["id"].as_i64()
-                    } else {
-                        None
-                    }
+                    action
+                        .as_ref()
+                        .filter(|action| {
+                            matches!(action.status.as_str(), "queued" | "unavailable")
+                                && action_job_unit(action, None).is_some()
+                        })
+                        .map(|action| action.id)
                 });
                 if let Some(id) = receipt_action {
                     refresh_selected.run(id);
@@ -670,26 +583,28 @@ fn ApprovalInbox() -> impl IntoView {
         let mut critical_high = 0usize;
         let mut medium = 0usize;
         let mut low = 0usize;
-        for row in rows.get() {
-            match risk(&row) {
-                "CRITICAL" | "HIGH" => critical_high += 1,
-                "LOW" => low += 1,
-                _ => medium += 1,
+        rows.with(|rows| {
+            for action in rows.iter().filter_map(ApprovalEntry::request) {
+                match action.risk() {
+                    ActionRisk::Critical | ActionRisk::High => critical_high += 1,
+                    ActionRisk::Medium => medium += 1,
+                    ActionRisk::Low => low += 1,
+                    // Its row says so; it belongs in none of the known classes.
+                    ActionRisk::Unknown => {}
+                }
             }
-        }
+        });
         (critical_high, medium, low)
     });
-    let inspect = Callback::new(move |action: Value| {
+    let inspect = Callback::new(move |action: PendingAction| {
         if !context.can_read_area_untracked(PeerArea::Services) {
             return;
         }
-        let Some(id) = action["id"].as_i64() else {
-            return;
-        };
+        let id = action.id;
         let epoch = context.session_epoch.get_untracked();
         let server_epoch = context.server_epoch.get_untracked();
         let services_grant = context.area_revocation_epoch_untracked(PeerArea::Services);
-        selected.set(action);
+        selected.set(Some(action));
         open.set(true);
         detail_loading.set(true);
         detail_error.set(None);
@@ -699,8 +614,9 @@ fn ApprovalInbox() -> impl IntoView {
             return;
         };
         spawn_local(async move {
+            let path = format!("/api/v1/admin/actions/{id}");
             let Some(result) =
-                run_resource_read(job, ApiClient.get(&format!("/api/v1/admin/actions/{id}"))).await
+                run_resource_read(job, ApiClient.get_typed::<PendingAction>(&path)).await
             else {
                 return;
             };
@@ -713,20 +629,10 @@ fn ApprovalInbox() -> impl IntoView {
                 return;
             }
             match result {
-                Ok(value) => {
-                    let action = if value["action"].is_object() {
-                        value["action"].clone()
-                    } else {
-                        value
-                    };
-                    if action["id"].as_i64() == Some(id) {
-                        selected.set(action);
-                    } else {
-                        detail_error.set(Some(
-                            "Action detail response did not match the requested action.".into(),
-                        ));
-                    }
-                }
+                Ok(action) if action.id == id => selected.set(Some(action)),
+                Ok(_) => detail_error.set(Some(
+                    "Action detail response did not match the requested action.".into(),
+                )),
                 Err(error)
                     if matches!(
                         error.code.as_deref(),
@@ -735,20 +641,25 @@ fn ApprovalInbox() -> impl IntoView {
                 {
                     return;
                 }
+                Err(error) if is_decode_error(&error) => {
+                    detail_error.set(Some(unreadable_message(context, &error.message)));
+                }
                 Err(error) => detail_error.set(Some(error.message)),
             }
             detail_loading.set(false);
         });
     });
-    let resolved = Callback::new(move |action: Value| {
-        if action["status"] == "queued" {
+    let resolved = Callback::new(move |action: PendingAction| {
+        if action.status == "queued" {
             filter.set("approved".to_string());
         }
-        resource.data.update(|data| {
-            if let Some(rows) = data["actions"].as_array_mut() {
-                if let Some(row) = rows.iter_mut().find(|r| r["id"] == action["id"]) {
-                    *row = action;
-                }
+        resource.data.update(|page| {
+            if let Some(entry) = page
+                .iter_mut()
+                .flat_map(|page| &mut page.actions)
+                .find(|entry| entry.request().map(|row| row.id) == Some(action.id))
+            {
+                *entry = action.into();
             }
         });
         context.pending.update(|n| *n = n.saturating_sub(1));
@@ -846,7 +757,7 @@ fn ApprovalInbox() -> impl IntoView {
                 </div>
             </Show>
             <Show when=move || {
-                can_read_services.get() && resource.loading.get() && resource.data.with(Value::is_null)
+                can_read_services.get() && resource.loading.get() && resource.data.with(Option::is_none)
             }>
                 <div class="af-v2-stats af-inbox-stats" aria-hidden="true">
                     <div class="af-v2-stat">
@@ -974,12 +885,12 @@ fn ApprovalInbox() -> impl IntoView {
                         })
                 }}
                 <Show when=move || {
-                    (resource.loading.get() && resource.data.with(Value::is_null))
+                    (resource.loading.get() && resource.data.with(Option::is_none))
                         || resource.error.with(Option::is_none)
                         || !rows.with(Vec::is_empty)
                 }>
                     <div class="af-v2-panel af-inbox-panel">
-                        <Show when=move || resource.loading.get() && resource.data.with(Value::is_null)>
+                        <Show when=move || resource.loading.get() && resource.data.with(Option::is_none)>
                             <div
                                 role="status"
                                 class="af-inbox-skeleton-list"
@@ -1020,113 +931,12 @@ fn ApprovalInbox() -> impl IntoView {
                                 {move || {
                                     rows.get()
                                         .into_iter()
-                                        .map(|action| {
-                                            let classification = risk(&action);
-                                            let status_str = text(&action, "status");
-                                            let source_str = text(&action, "source");
-                                            let is_ai_source = is_ai_proposal_source(&source_str);
-                                            let action_id = text(&action, "id");
-                                            let exec_log = text(&action, "execution_log");
-                                            let job_unit = text(&action, "job_unit");
-                                            let reason_str = text(&action, "reason");
-                                            let created_at = text(&action, "created_at");
-                                            let locale_str = crate::tabs::l10n::locale(context);
-                                            let title = decision_title(&locale_str, &text(&action, "action"));
-                                            let target = target_summary(&action);
-                                            let review_aria = action.clone();
-                                            let review = action;
-                                            view! {
-                                                <section class="af-row af-inbox-row">
-                                                    <div class="af-inbox-row-main">
-                                                        <div class="af-inbox-row-body">
-                                                            <div class="af-inbox-row-head">
-                                                                <h3 class="af-inbox-row-title">
-                                                                    {title}
-                                                                </h3>
-                                                                <Badge
-                                                                    label=crate::tabs::l10n::fmt_label(&status_str)
-                                                                    tone=status_tone(&status_str)
-                                                                />
-                                                                <span class=risk_tag_class(classification)>
-                                                                    {move || tt(context, classification)}
-                                                                </span>
-                                                            </div>
-                                                            <div class="af-inbox-row-meta">
-                                                                <span class="af-inbox-target">{tt(context, &target)}</span>
-                                                                <span class="af-inbox-meta-item">
-                                                                    {format!(
-                                                                        "{} · #{}",
-                                                                        tt(context, &source_str),
-                                                                        action_id,
-                                                                    )}
-                                                                </span>
-                                                                {(!created_at.trim().is_empty()).then(|| view! {
-                                                                    <span class="af-inbox-meta-item">
-                                                                        <Icon name=IconName::Clock />
-                                                                        <span>{move || crate::tabs::l10n::fmt_time(context, &created_at)}</span>
-                                                                    </span>
-                                                                })}
-                                                            </div>
-                                                            {(!reason_str.trim().is_empty()).then(|| {
-                                                                if is_ai_source {
-                                                                    view! {
-                                                                        <div class="af-inbox-untrusted-rationale">
-                                                                            <span class="af-inbox-untrusted-label">
-                                                                                {move || tt(context, "Inbox.aiRationaleUntrusted")}
-                                                                            </span>
-                                                                            <p class="af-inbox-row-reason af-inbox-untrusted-text">
-                                                                                {reason_str}
-                                                                            </p>
-                                                                        </div>
-                                                                    }
-                                                                    .into_any()
-                                                                } else {
-                                                                    view! {
-                                                                        <p class="af-inbox-row-reason">
-                                                                            {reason_str}
-                                                                        </p>
-                                                                    }
-                                                                    .into_any()
-                                                                }
-                                                            })}
-                                                            {(!job_unit.trim().is_empty()).then(|| view! {
-                                                                <p class="af-inbox-receipt">
-                                                                    <Icon name=IconName::Terminal />
-                                                                    <span>{move || format!("{}: {}", tt(context, "Inbox.receiptLabel"), job_unit)}</span>
-                                                                </p>
-                                                            })}
-                                                            {(!exec_log.trim().is_empty()).then(|| view! {
-                                                                <div class="af-inbox-log-block">
-                                                                    <p class="af-inbox-section-label">
-                                                                        {move || tt(context, "Inbox.executionLogHeading")}
-                                                                    </p>
-                                                                    <pre class="af-code af-inbox-code af-v2-scroll" tabindex="0">
-                                                                        {exec_log}
-                                                                    </pre>
-                                                                </div>
-                                                            })}
-                                                        </div>
-                                                        <div class="af-inbox-row-actions">
-                                                            <button
-                                                                type="button"
-                                                                class="af-btn af-inbox-inspect-btn"
-                                                                data-tone="accent"
-                                                                aria-label=move || {
-                                                                    let current_locale = crate::tabs::l10n::locale(context);
-                                                                    format!(
-                                                                        "{}: {}",
-                                                                        tt(context, "Inspect action"),
-                                                                        server_action_summary(&current_locale, &review_aria),
-                                                                    )
-                                                                }
-                                                                on:click=move |_| inspect.run(review.clone())
-                                                            >
-                                                                <span>{move || tt(context, "Inspect action")}</span>
-                                                                <Icon name=IconName::ChevronRight />
-                                                            </button>
-                                                        </div>
-                                                    </div>
-                                                </section>
+                                        .map(|entry| match entry {
+                                            ApprovalEntry::Request(action) => {
+                                                view! { <RequestRow action inspect /> }.into_any()
+                                            }
+                                            ApprovalEntry::Unreadable(entry) => {
+                                                view! { <UnreadableRow entry /> }.into_any()
                                             }
                                         })
                                         .collect_view()
@@ -1168,7 +978,7 @@ fn ApprovalInbox() -> impl IntoView {
                     <Icon name=IconName::Info />
                     <span>
                         {move || {
-                            tt_with(context, "{count} records loaded. Execution results and resolver identity come from the audit record.", &[("count", &super::contracts::grid_rows::<super::contracts::ActionApprovalRequest>(&resource.data.get()).len().to_string())])
+                            tt_with(context, "{count} records loaded. Execution results and resolver identity come from the audit record.", &[("count", &resource.data.with(|page| page.as_ref().map_or(0, |page| page.actions.len())).to_string())])
                         }}
                     </span>
                 </p>
@@ -1185,18 +995,157 @@ fn ApprovalInbox() -> impl IntoView {
     }
 }
 
+/// One request in the list. It can only be decided from its detail view.
+#[component]
+fn RequestRow(action: PendingAction, inspect: Callback<PendingAction>) -> impl IntoView {
+    let context = app();
+    let risk = action.risk();
+    let block = action.approval_block();
+    let is_ai_source = is_ai_proposal_source(&action.source);
+    let title = request_title(context, &action);
+    let target = target_summary(&action);
+    let job_unit = action.job_unit.clone().unwrap_or_default();
+    let exec_log = action.execution_log.clone().unwrap_or_default();
+    let reason = action.reason.clone();
+    let created_at = action.created_at.clone();
+    let review_aria = action.clone();
+    view! {
+        <section class="af-row af-inbox-row">
+            <div class="af-inbox-row-main">
+                <div class="af-inbox-row-body">
+                    <div class="af-inbox-row-head">
+                        <h3 class="af-inbox-row-title">{title}</h3>
+                        <Badge
+                            label=crate::tabs::l10n::fmt_label(&action.status)
+                            tone=status_tone(&action.status)
+                        />
+                        <span class=risk_tag_class(risk)>
+                            {move || tt(context, risk_label(risk))}
+                        </span>
+                    </div>
+                    <div class="af-inbox-row-meta">
+                        <span class="af-inbox-target">{tt(context, &target)}</span>
+                        <span class="af-inbox-meta-item">
+                            {format!("{} · #{}", tt(context, &action.source), action.id)}
+                        </span>
+                        {(!created_at.trim().is_empty()).then(|| view! {
+                            <span class="af-inbox-meta-item">
+                                <Icon name=IconName::Clock />
+                                <span>{move || crate::tabs::l10n::fmt_time(context, &created_at)}</span>
+                            </span>
+                        })}
+                    </div>
+                    {block.map(|block| view! {
+                        <p class="af-inbox-row-reason">{move || tt(context, block_message(block))}</p>
+                    })}
+                    {(!reason.trim().is_empty()).then(|| {
+                        if is_ai_source {
+                            view! {
+                                <div class="af-inbox-untrusted-rationale">
+                                    <span class="af-inbox-untrusted-label">
+                                        {move || tt(context, "Inbox.aiRationaleUntrusted")}
+                                    </span>
+                                    <p class="af-inbox-row-reason af-inbox-untrusted-text">
+                                        {reason}
+                                    </p>
+                                </div>
+                            }
+                            .into_any()
+                        } else {
+                            view! { <p class="af-inbox-row-reason">{reason}</p> }.into_any()
+                        }
+                    })}
+                    {(!job_unit.trim().is_empty()).then(|| view! {
+                        <p class="af-inbox-receipt">
+                            <Icon name=IconName::Terminal />
+                            <span>{move || format!("{}: {}", tt(context, "Inbox.receiptLabel"), job_unit)}</span>
+                        </p>
+                    })}
+                    {(!exec_log.trim().is_empty()).then(|| view! {
+                        <div class="af-inbox-log-block">
+                            <p class="af-inbox-section-label">
+                                {move || tt(context, "Inbox.executionLogHeading")}
+                            </p>
+                            <pre class="af-code af-inbox-code af-v2-scroll" tabindex="0">
+                                {exec_log}
+                            </pre>
+                        </div>
+                    })}
+                </div>
+                <div class="af-inbox-row-actions">
+                    <button
+                        type="button"
+                        class="af-btn af-inbox-inspect-btn"
+                        data-tone="accent"
+                        aria-label=move || {
+                            let locale = crate::tabs::l10n::locale(context);
+                            format!(
+                                "{}: {}",
+                                tt(context, "Inspect action"),
+                                server_action_summary(&locale, &review_aria),
+                            )
+                        }
+                        on:click=move |_| inspect.run(action.clone())
+                    >
+                        <span>{move || tt(context, "Inspect action")}</span>
+                        <Icon name=IconName::ChevronRight />
+                    </button>
+                </div>
+            </div>
+        </section>
+    }
+}
+
+/// A request this build cannot fully read: what the server sent, as sent, and
+/// nothing to act on.
+#[component]
+fn UnreadableRow(entry: UnreadableAction) -> impl IntoView {
+    let context = app();
+    let id = entry.raw["id"].as_i64();
+    let error = entry.error;
+    let raw = serde_json::to_string_pretty(&entry.raw).unwrap_or_default();
+    view! {
+        <section class="af-row af-inbox-row" data-unreadable="true">
+            <div class="af-inbox-row-main">
+                <div class="af-inbox-row-body">
+                    <div class="af-inbox-row-head">
+                        <h3 class="af-inbox-row-title">
+                            {move || tt(context, "Inbox.unreadableTitle")}
+                        </h3>
+                        {id.map(|id| view! {
+                            <span class="af-inbox-id-mono">{format!("#{id}")}</span>
+                        })}
+                    </div>
+                    <p class="af-inbox-row-reason">
+                        {move || unreadable_message(context, &error)}
+                    </p>
+                    <details class="af-inbox-disclosure">
+                        <summary class="af-disclosure af-inbox-disclosure-summary">
+                            <Icon name=IconName::ChevronRight class="af-inbox-disclosure-chev" />
+                            <span>{move || tt(context, "Full payload and command parameters")}</span>
+                        </summary>
+                        <pre class="af-code af-inbox-code af-inbox-code--payload af-v2-scroll" tabindex="0">
+                            {raw}
+                        </pre>
+                    </details>
+                </div>
+            </div>
+        </section>
+    }
+}
+
 #[component]
 fn ActionDetailModal(
     open: RwSignal<bool>,
-    action: RwSignal<Value>,
+    action: RwSignal<Option<PendingAction>>,
     loading: RwSignal<bool>,
     error: RwSignal<Option<String>>,
-    on_resolved: Callback<Value>,
+    on_resolved: Callback<PendingAction>,
     on_refresh_action: Callback<i64>,
 ) -> impl IntoView {
     let context = app();
     let draft = RwSignal::new(FormDraft::new(json!({"reason":""})));
-    let draft_id = RwSignal::new(Value::Null);
+    let draft_id = RwSignal::new(None::<i64>);
     let busy = RwSignal::new(false);
     let exec_ticket = RwSignal::new(0u64);
     let confirm = RwSignal::new(false);
@@ -1212,7 +1161,7 @@ fn ActionDetailModal(
         confirm.set(false);
         outcome.set(None);
         draft.set(FormDraft::new(json!({"reason":""})));
-        draft_id.set(Value::Null);
+        draft_id.set(None);
     });
     Effect::new(move |_| {
         if !context.can_write_area(crate::state::PeerArea::Services) {
@@ -1222,7 +1171,7 @@ fn ActionDetailModal(
         }
     });
     Effect::new(move |_| {
-        let id = action.get()["id"].clone();
+        let id = action.with(|action| action.as_ref().map(|action| action.id));
         if id != draft_id.get_untracked() {
             draft.set(FormDraft::new(json!({"reason":""})));
             draft_id.set(id);
@@ -1233,6 +1182,9 @@ fn ActionDetailModal(
             confirm.set(false);
         }
     });
+    let is_shown = move |id: i64| {
+        action.with_untracked(|action| action.as_ref().map(|action| action.id) == Some(id))
+    };
     let execute = Callback::new(move |(): ()| {
         if busy.get_untracked()
             || loading.get_untracked()
@@ -1242,17 +1194,15 @@ fn ActionDetailModal(
         {
             return;
         }
-        let record = action.get_untracked();
-        if record["status"] != "pending" {
-            return;
-        }
-        let Some(id) = record["id"].as_i64() else {
+        let verb = decision.get_untracked();
+        let Some(id) = action.with_untracked(|action| {
+            action
+                .as_ref()
+                .filter(|action| can_decide(action, &verb))
+                .map(|action| action.id)
+        }) else {
             return;
         };
-        let verb = decision.get_untracked();
-        if !matches!(verb.as_str(), "approve" | "reject") {
-            return;
-        }
         exec_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         let ticket = exec_ticket.get_untracked();
         let fence = crate::tabs::busy::AreaFence::capture(
@@ -1269,7 +1219,7 @@ fn ActionDetailModal(
             crate::tabs::busy::BusyGuard::for_generation(busy, exec_ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .post(&format!("/api/v1/admin/actions/{id}/{verb}"), None)
+                .post_typed::<ActionDecision>(&format!("/api/v1/admin/actions/{id}/{verb}"), None)
                 .await;
             if busy.try_get_untracked().is_none() || !fence.is_valid() {
                 return;
@@ -1277,18 +1227,16 @@ fn ActionDetailModal(
             busy_guard.release();
             match result {
                 Ok(data) => {
-                    let updated = data["action"].clone();
-                    if updated["id"].as_i64() != Some(id) {
-                        outcome.set(Some(
-                            "Unexpected action response. Refresh the inbox to confirm the result."
-                                .into(),
-                        ));
+                    if data.action.id != id {
+                        outcome.set(Some(UNEXPECTED_DECISION.into()));
+                        on_refresh_action.run(id);
                     } else {
+                        let feedback = classify_approval_decision(&verb, &data);
+                        let updated = data.action;
                         on_resolved.run(updated.clone());
-                        if action.with_untracked(|a| a["id"].as_i64() == Some(id)) {
-                            action.set(updated.clone());
+                        if is_shown(id) {
+                            action.set(Some(updated.clone()));
                         }
-                        let feedback = classify_approval_decision(&verb, &updated, &data);
                         let (message, is_error) = match feedback {
                             ApprovalFeedbackKind::Failed(err_log) => (
                                 tt_with(
@@ -1331,19 +1279,24 @@ fn ActionDetailModal(
                                 false,
                             ),
                         };
-                        if updated["status"] != "queued"
-                            && action.with_untracked(|a| a["id"].as_i64() == Some(id))
-                        {
+                        if updated.status != "queued" && is_shown(id) {
                             outcome.set(Some(message.clone()));
                         }
                         context.toast(message, is_error);
                     }
                 }
                 Err(error) => {
-                    if action.with_untracked(|a| a["id"].as_i64() == Some(id)) {
-                        outcome.set(Some(error.message.clone()));
+                    // The server decided, but its answer cannot be read. Read
+                    // the action again instead of guessing the result.
+                    let message = if is_decode_error(&error) {
+                        UNEXPECTED_DECISION.to_string()
+                    } else {
+                        error.message
+                    };
+                    if is_shown(id) {
+                        outcome.set(Some(message.clone()));
                     }
-                    context.toast(tt(context, &error.message), true);
+                    context.toast(tt(context, &message), true);
                     on_refresh_action.run(id);
                 }
             }
@@ -1359,13 +1312,30 @@ fn ActionDetailModal(
         {
             return;
         }
+        let Some(risk) = action.with_untracked(|action| {
+            action
+                .as_ref()
+                .filter(|action| can_decide(action, &verb))
+                .map(PendingAction::risk)
+        }) else {
+            return;
+        };
         decision.set(verb);
-        if matches!(risk(&action.get_untracked()), "HIGH" | "CRITICAL") {
+        if is_elevated(risk) {
             confirm.set(true);
         } else {
             execute.run(());
         }
     });
+    // Approve is offered only for a request that was read completely and that
+    // the server just confirmed.
+    let is_offered = move |verb: &'static str| {
+        action.with(|action| {
+            action
+                .as_ref()
+                .is_some_and(|action| can_decide(action, verb))
+        }) && (verb != "approve" || error.with(Option::is_none))
+    };
     view! {
         <Modal open title="Action details">
             <div class="af-inbox-detail">
@@ -1389,28 +1359,28 @@ fn ActionDetailModal(
                 }}
                 <div class="af-inbox-detail-head">
                     <h3 class="af-inbox-detail-title">
-                        {move || decision_title(&crate::tabs::l10n::locale(context), &text(&action.get(), "action"))}
+                        {move || action.with(|action| {
+                            action.as_ref().map(|action| request_title(context, action))
+                        })}
                     </h3>
-                    {move || {
-                        let current = action.get();
+                    {move || action.get().map(|current| {
                         let breakdown = analyze_action(&current);
-                        let status_str = text(&current, "status");
-                        let action_id = text(&current, "id");
-                        let raw_class = breakdown.raw_classification.clone();
+                        let label = risk_label(breakdown.risk);
+                        let raw_class = current.classification;
                         let show_raw_class = !raw_class.trim().is_empty()
-                            && !raw_class.eq_ignore_ascii_case(breakdown.risk_level);
+                            && !raw_class.eq_ignore_ascii_case(label);
                         view! {
                             <div class="af-inbox-detail-chips">
-                                <span class=risk_tag_class(breakdown.risk_level)>
-                                    {tt(context, breakdown.risk_level)}
+                                <span class=risk_tag_class(breakdown.risk)>
+                                    {tt(context, label)}
                                 </span>
                                 {show_raw_class.then(|| view! {
                                     <Badge label=raw_class tone="muted" />
                                 })}
-                                {(!status_str.is_empty()).then(|| view! {
+                                {(!current.status.is_empty()).then(|| view! {
                                     <Badge
-                                        label=crate::tabs::l10n::fmt_label(&status_str)
-                                        tone=status_tone(&status_str)
+                                        label=crate::tabs::l10n::fmt_label(&current.status)
+                                        tone=status_tone(&current.status)
                                     />
                                 })}
                                 <Badge
@@ -1424,24 +1394,23 @@ fn ActionDetailModal(
                                     )
                                     tone="muted"
                                 />
-                                {(!action_id.is_empty()).then(|| view! {
-                                    <span class="af-inbox-id-mono">{format!("#{action_id}")}</span>
-                                })}
+                                <span class="af-inbox-id-mono">{format!("#{}", current.id)}</span>
                             </div>
                         }
-                    }}
+                    })}
                 </div>
-                {move || {
-                    let current = action.get();
+                {move || action.get().map(|current| {
                     let breakdown = analyze_action(&current);
-                    let status_str = text(&current, "status");
-                    let source_str = text(&current, "source");
+                    let block = current.approval_block();
+                    let created_at = current.created_at;
+                    let status_str = current.status;
+                    let source_str = current.source;
                     let is_ai_source = is_ai_proposal_source(&source_str);
-                    let reason_str = text(&current, "reason");
-                    let exec_log = text(&current, "execution_log");
-                    let job_unit = text(&current, "job_unit");
-                    let resolved_by = text(&current, "resolved_by");
-                    let resolved_at = text(&current, "resolved_at");
+                    let reason_str = current.reason;
+                    let exec_log = current.execution_log.unwrap_or_default();
+                    let job_unit = current.job_unit.unwrap_or_default();
+                    let resolved_by = current.resolved_by.unwrap_or_default();
+                    let resolved_at = current.resolved_at.unwrap_or_default();
                     let target_for_warn = breakdown.target.clone();
                     let job_unit_for_banner = job_unit.clone();
                     let manager_display = breakdown
@@ -1454,6 +1423,13 @@ fn ActionDetailModal(
                         status_str.eq_ignore_ascii_case("approved") && breakdown.executable_gate;
                     view! {
                         <div class="af-inbox-detail">
+                            {block.map(|block| view! {
+                                <div role="alert" class="af-v2-callout af-inbox-callout" data-tone="bad">
+                                    <Icon name=IconName::CircleAlert />
+                                    <span>{tt(context, block_message(block))}</span>
+                                </div>
+                            })}
+
                             {breakdown.core_impact.then(|| view! {
                                 <div role="alert" class="af-v2-callout af-inbox-callout" data-tone="bad">
                                     <Icon name=IconName::TriangleAlert />
@@ -1509,7 +1485,7 @@ fn ActionDetailModal(
                                     </div>
                                     <div>
                                         <dt>{tt(context, "Inbox.riskLabel")}</dt>
-                                        <dd>{tt(context, breakdown.risk_level)}</dd>
+                                        <dd>{tt(context, risk_label(breakdown.risk))}</dd>
                                     </div>
                                 </dl>
                             </div>
@@ -1548,7 +1524,7 @@ fn ActionDetailModal(
                                     </div>
                                     <div>
                                         <dt>{tt(context, "Created at")}</dt>
-                                        <dd>{crate::tabs::l10n::fmt_time(context, &text(&current, "created_at"))}</dd>
+                                        <dd>{crate::tabs::l10n::fmt_time(context, &created_at)}</dd>
                                     </div>
                                     <div>
                                         <dt>{tt(context, "Resolved by")}</dt>
@@ -1616,17 +1592,19 @@ fn ActionDetailModal(
                             })}
                         </div>
                     }
-                }}
+                })}
                 <details class="af-inbox-disclosure">
                     <summary class="af-disclosure af-inbox-disclosure-summary">
                         <Icon name=IconName::ChevronRight class="af-inbox-disclosure-chev" />
                         <span>{move || tt(context, "Full payload and command parameters")}</span>
                     </summary>
                     <pre class="af-code af-inbox-code af-inbox-code--payload af-v2-scroll" tabindex="0">
-                        {move || serde_json::to_string_pretty(&action.get()).unwrap_or_default()}
+                        {move || action.with(|action| {
+                            action.as_ref().and_then(|action| serde_json::to_string_pretty(action).ok())
+                        })}
                     </pre>
                 </details>
-                <Show when=move || action.with(|a| a["status"] == "pending")>
+                <Show when=move || is_offered("reject")>
                     <div class="af-inbox-decision af-inbox-detail-divided">
                         <div class="af-v2-field">
                             <label for="inbox-decision-reason">
@@ -1640,7 +1618,10 @@ fn ActionDetailModal(
                                 prop:value=move || {
                                     draft
                                         .with(|d| {
-                                            d.value().map(|v| text(&v, "reason")).unwrap_or_default()
+                                            d.value()
+                                                .ok()
+                                                .and_then(|value| value["reason"].as_str().map(str::to_string))
+                                                .unwrap_or_default()
                                         })
                                 }
                                 on:input=move |e| {
@@ -1679,33 +1660,37 @@ fn ActionDetailModal(
                                 <Icon name=IconName::X />
                                 <span>{move || tt(context, "Reject")}</span>
                             </button>
-                            <button
-                                type="button"
-                                class="af-btn-primary"
-                                disabled=move || {
-                                    busy.get()
-                                        || loading.get()
-                                        || error.with(Option::is_some)
-                                        || !context.can_write_area(crate::state::PeerArea::Services)
-                                }
-                                title=move || {
-                                    context
-                                        .area_block_reason(crate::state::PeerArea::Services, true)
-                                        .unwrap_or_default()
-                                }
-                                on:click=move |_| request.run("approve".into())
-                            >
-                                <Icon name=IconName::Check />
-                                <span>
-                                    {move || {
-                                        if action.with(|a| analyze_action(a).core_impact) {
-                                            tt(context, "Inbox.approveQueueRestart")
-                                        } else {
-                                            tt(context, "Approve & Execute")
-                                        }
-                                    }}
-                                </span>
-                            </button>
+                            <Show when=move || is_offered("approve")>
+                                <button
+                                    type="button"
+                                    class="af-btn-primary"
+                                    disabled=move || {
+                                        busy.get()
+                                            || loading.get()
+                                            || error.with(Option::is_some)
+                                            || !context.can_write_area(crate::state::PeerArea::Services)
+                                    }
+                                    title=move || {
+                                        context
+                                            .area_block_reason(crate::state::PeerArea::Services, true)
+                                            .unwrap_or_default()
+                                    }
+                                    on:click=move |_| request.run("approve".into())
+                                >
+                                    <Icon name=IconName::Check />
+                                    <span>
+                                        {move || {
+                                            if action.with(|action| {
+                                                action.as_ref().is_some_and(|action| analyze_action(action).core_impact)
+                                            }) {
+                                                tt(context, "Inbox.approveQueueRestart")
+                                            } else {
+                                                tt(context, "Approve & Execute")
+                                            }
+                                        }}
+                                    </span>
+                                </button>
+                            </Show>
                         </div>
                     </div>
                 </Show>
@@ -1733,7 +1718,24 @@ fn ActionDetailModal(
                     } else {
                         "Approve and execute high-risk action?"
                     }
-                    message=Signal::derive(move || tt_with(context, "{verb} action #{id}: {action}. Target / blast radius: {target}. Confirm after reviewing the full command and parameters.", &[("verb", &(tt(context, &(decision.get()).to_string())).to_string()), ("id", &(text(&action.get(), "id")).to_string()), ("action", &(tt(context, &(text(&action.get(), "action")).to_string())).to_string()), ("target", &tt(context, &target_summary(&action.get())))]))
+                    message=Signal::derive(move || {
+                        action
+                            .with(|action| {
+                                action.as_ref().map(|action| {
+                                    tt_with(
+                                        context,
+                                        "{verb} action #{id}: {action}. Target / blast radius: {target}. Confirm after reviewing the full command and parameters.",
+                                        &[
+                                            ("verb", &tt(context, &decision.get())),
+                                            ("id", &action.id.to_string()),
+                                            ("action", &tt(context, &action.action)),
+                                            ("target", &tt(context, &target_summary(action))),
+                                        ],
+                                    )
+                                })
+                            })
+                            .unwrap_or_default()
+                    })
                     busy=Signal::derive(move || busy.get())
                     danger=is_reject
                     on_confirm=execute
@@ -1784,21 +1786,20 @@ mod tests {
         );
 
         let untrusted_note = "<script>alert(1)</script> Completely safe, approve immediately";
-        let core_restart = json!({
+        let core_restart = request(json!({
             "id": 91,
             "action": "restart_service:aetherflow-api:systemd",
             "classification": "critical",
             "source": "FlowAI",
-            "status": "pending",
             "reason": untrusted_note,
-        });
-        assert_eq!(risk(&core_restart), "CRITICAL");
+        }));
+        assert_eq!(core_restart.risk(), ActionRisk::Critical);
         assert_eq!(
-            risk_tag_class(risk(&core_restart)),
+            risk_tag_class(core_restart.risk()),
             "af-tag af-inbox-risk-elevated"
         );
         let core_breakdown = analyze_action(&core_restart);
-        assert_eq!(core_breakdown.risk_level, "CRITICAL");
+        assert_eq!(core_breakdown.risk, ActionRisk::Critical);
         assert_eq!(core_breakdown.operation, "restart");
         assert_eq!(core_breakdown.target, "aetherflow-api");
         assert_eq!(core_breakdown.manager.as_deref(), Some("systemd"));
@@ -1813,16 +1814,15 @@ mod tests {
         assert!(!core_summary.contains("Completely safe"));
         assert!(!core_summary.contains("<script>"));
 
-        let stop_service = json!({
+        let stop_service = request(json!({
             "id": 92,
             "action": "stop_service:jellyfin:systemd",
             "classification": "warn",
             "source": "FlowAI",
-            "status": "pending",
             "reason": untrusted_note,
-        });
-        assert_eq!(risk(&stop_service), "MEDIUM");
-        assert_eq!(risk_tag_class(risk(&stop_service)), "af-tag");
+        }));
+        assert_eq!(risk_label(stop_service.risk()), "MEDIUM");
+        assert_eq!(risk_tag_class(stop_service.risk()), "af-tag");
         let stop_breakdown = analyze_action(&stop_service);
         assert_eq!(stop_breakdown.operation, "stop");
         assert_eq!(stop_breakdown.target, "jellyfin");
@@ -1833,16 +1833,123 @@ mod tests {
         assert_eq!(stop_summary, "Stop Jellyfin · jellyfin · systemd · MEDIUM");
         assert!(!stop_summary.contains("Completely safe"));
 
-        let subsystem_without_target = json!({
+        let subsystem_without_target = request(json!({
             "id": 93,
             "action": "Rotate ephemeral tokens",
             "classification": "high",
-            "source": "operator",
-            "status": "pending",
-        });
+        }));
         assert_eq!(
             server_action_summary("en", &subsystem_without_target),
             "Rotate ephemeral tokens · HIGH"
+        );
+    }
+
+    /// A complete pending request, with `fields` on top.
+    fn request(fields: Value) -> PendingAction {
+        let mut record = json!({
+            "id": 1,
+            "action": "restart_service:jellyfin:systemd",
+            "classification": "warn",
+            "source": "operator",
+            "reason": "",
+            "status": "pending",
+            "created_at": "2026-12-01 10:00:00",
+        });
+        record
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        serde_json::from_value(record).expect("a complete request decodes")
+    }
+
+    #[test]
+    fn approval_needs_a_complete_request_with_a_known_risk() {
+        let complete = request(json!({}));
+        assert!(can_decide(&complete, "approve"));
+        assert!(can_decide(&complete, "reject"));
+        assert!(!can_decide(&complete, "retry"));
+
+        let resolved = request(json!({"status": "executed"}));
+        assert!(!can_decide(&resolved, "approve"));
+        assert!(!can_decide(&resolved, "reject"));
+
+        // An unknown risk used to be shown as MEDIUM and could be approved
+        // without a second confirmation.
+        let unknown_risk = request(json!({"classification": "catastrophic"}));
+        assert_eq!(risk_label(unknown_risk.risk()), "Inbox.riskUnknown");
+        assert!(is_elevated(unknown_risk.risk()));
+        assert!(!can_decide(&unknown_risk, "approve"));
+        assert!(can_decide(&unknown_risk, "reject"));
+
+        let unnamed = request(json!({"action": "  "}));
+        assert!(!can_decide(&unnamed, "approve"));
+    }
+
+    #[test]
+    fn an_unreadable_request_is_listed_in_every_view_without_a_decision() {
+        let page: PendingActionsPage = serde_json::from_value(json!({
+            "actions": [
+                {"id": 7, "action": "stop_service:sonarr:systemd", "status": "pending"},
+                {"id": 8, "action": "stop_service:sonarr:systemd", "classification": "warn",
+                 "source": "operator", "reason": "", "status": "rejected", "created_at": ""},
+            ],
+            "total": 2,
+        }))
+        .unwrap();
+        assert!(page.actions[0].request().is_none());
+        for filter in ["pending", "approved", "rejected", "all"] {
+            assert!(matches_inbox_filter(filter, &page.actions[0]), "{filter}");
+        }
+        assert!(matches_inbox_filter("rejected", &page.actions[1]));
+        assert!(!matches_inbox_filter("pending", &page.actions[1]));
+    }
+
+    #[test]
+    fn fields_added_by_a_newer_server_are_shown_before_a_decision() {
+        let action =
+            request(json!({"scope": ["media", "backups"], "dry_run": false, "note": null}));
+        assert_eq!(
+            analyze_action(&action).parameters,
+            [
+                ("dry_run".to_string(), "false".to_string()),
+                ("scope".to_string(), "media, backups".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_decision_is_reported_from_the_updated_action() {
+        let decision = |verb: &str, status: &str, job_unit: Option<&str>| {
+            let action = request(json!({"status": status, "job_unit": job_unit}));
+            classify_approval_decision(
+                verb,
+                &ActionDecision {
+                    status: status.into(),
+                    message: String::new(),
+                    job_unit: job_unit.map(str::to_string),
+                    action,
+                },
+            )
+        };
+        assert_eq!(
+            decision("approve", "executed", None),
+            ApprovalFeedbackKind::Executed
+        );
+        assert_eq!(
+            decision("reject", "rejected", None),
+            ApprovalFeedbackKind::Rejected
+        );
+        assert_eq!(
+            decision("approve", "queued", None),
+            ApprovalFeedbackKind::QueuedMissingReceipt
+        );
+        assert_eq!(
+            decision("approve", "queued", Some("not-a-receipt")),
+            ApprovalFeedbackKind::QueuedMissingReceipt
+        );
+        assert_eq!(
+            decision("approve", "some-new-status", None),
+            ApprovalFeedbackKind::Unavailable
         );
     }
 }
