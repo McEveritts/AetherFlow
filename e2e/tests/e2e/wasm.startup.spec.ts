@@ -13,6 +13,11 @@ const badGateway: Answer = (route) => route.fulfill({
   status: 502, contentType: 'text/html', body: '<html><h1>502 Bad Gateway</h1></html>',
 });
 
+// A proxy in front of AetherFlow refuses the request itself.
+const proxyRefusal: Answer = (route) => route.fulfill({
+  status: 403, contentType: 'text/html', body: '<html><h1>403 Forbidden</h1></html>',
+});
+
 const badge = (page: Page) => page.locator('.af-user-badge');
 const unreachable = (page: Page) => page.getByRole('alert').filter({ hasText: "Can't reach the server" });
 const unreadable = (page: Page) => page.getByRole('alert').filter({ hasText: "Can't read the server's answer" });
@@ -89,22 +94,24 @@ test.describe('session check without an answer', () => {
     await expect(badge(page)).toHaveText('alice');
   });
 
-  test('a refresh without an answer does not end an expired session', async ({ page }) => {
-    const documents = trackDocuments(page);
-    const server = await sessionServer(page, answer({ code: 'UNAUTHORIZED', message: 'Unauthorized' }, 401));
-    let up = false;
-    await page.route('**/api/v1/auth/refresh', (route) => {
-      if (!up) return badGateway(route);
-      server.set(answer(alice));
-      return answer({ status: 'success' })(route);
+  for (const [name, outage] of [['a gateway error', badGateway], ['a proxy refusal', proxyRefusal]] as const) {
+    test(`a refresh answered by ${name} does not end an expired session`, async ({ page }) => {
+      const documents = trackDocuments(page);
+      const server = await sessionServer(page, answer({ code: 'UNAUTHORIZED', message: 'Unauthorized' }, 401));
+      let up = false;
+      await page.route('**/api/v1/auth/refresh', (route) => {
+        if (!up) return outage(route);
+        server.set(answer(alice));
+        return answer({ status: 'success' })(route);
+      });
+      await page.goto('/');
+      await expect(unreachable(page)).toBeVisible();
+      expect(await page.evaluate(() => localStorage.getItem('af_logout_sync'))).toBeNull();
+      up = true;
+      await expect(badge(page)).toHaveText('alice');
+      expect(documents).toEqual(['/']);
     });
-    await page.goto('/');
-    await expect(unreachable(page)).toBeVisible();
-    expect(await page.evaluate(() => localStorage.getItem('af_logout_sync'))).toBeNull();
-    up = true;
-    await expect(badge(page)).toHaveText('alice');
-    expect(documents).toEqual(['/']);
-  });
+  }
 
   for (const next of ['another account', 'no confirmed identity'] as const) {
     test(`an outage during an account change never resumes the old account: ${next}`, async ({ page }) => {
