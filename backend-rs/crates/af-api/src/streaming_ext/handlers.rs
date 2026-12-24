@@ -1,7 +1,6 @@
 use super::config::{
-    persist_verified_source_with_key, try_get_stored_emby_config_fail_closed,
+    load_provider_source, persist_verified_source_with_key, try_get_stored_emby_config_fail_closed,
     try_get_stored_jellyfin_config, try_get_stored_plex_config_fail_closed,
-    try_get_stored_provider_config,
 };
 use super::dashboard::{invalidate_provider_telemetry_cache, try_build_streaming_dashboard};
 use super::emby::{fetch_emby_artwork_response, finalize_emby_server_test};
@@ -71,12 +70,13 @@ pub async fn get_streaming_artwork(
     if !matches!(provider.as_str(), "jellyfin" | "emby" | "plex") {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let authorization = (|| -> anyhow::Result<bool> {
-        let conn = af_db::get_conn()?;
+    let (scope_provider, scope_item) = (provider.clone(), trimmed.to_string());
+    let authorization = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        let conn = af_db::get_read_conn()?;
         let Some(server_id): Option<String> = conn
             .query_row(
                 "SELECT server_id FROM streaming_servers WHERE provider=?1 AND enabled=1 AND COALESCE(server_id,'')!=''",
-                [&provider],
+                [&scope_provider],
                 |row| row.get(0),
             )
             .optional()?
@@ -99,10 +99,12 @@ pub async fn get_streaming_artwork(
             &format!(
                 "SELECT EXISTS(SELECT 1 FROM streaming_history h CROSS JOIN streaming_tracking_policies p WHERE p.id=1 AND h.provider=?1 AND h.server_id=?2 AND h.item_id=?3 AND ({included}) AND EXISTS(SELECT 1 FROM streaming_user_links identity WHERE identity.af_user_id=?4 AND identity.provider=h.provider AND identity.server_id=h.server_id AND identity.provider_user_id=h.user_id))"
             ),
-            params![provider, server_id, trimmed, user.user_id],
+            params![scope_provider, server_id, scope_item, user.user_id],
             |row| row.get(0),
         )?)
-    })();
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.into()));
 
     let authorized = match authorization {
         Ok(allowed) => allowed,
@@ -123,9 +125,9 @@ pub async fn get_streaming_artwork(
         );
     }
 
-    let (_, selected_url, selected_key, selected_enabled) = match try_get_stored_provider_config(
-        &provider,
-    ) {
+    let (_, selected_url, selected_key, selected_enabled, _) = match load_provider_source(&provider)
+        .await
+    {
         Ok(cfg) => cfg,
         Err(error) => {
             tracing::error!(%error, provider = %provider, "failed to load streaming provider config for artwork");
