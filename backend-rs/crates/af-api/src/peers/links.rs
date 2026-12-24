@@ -8,6 +8,7 @@ use super::pairing::{
     has_active_pending_expiry, is_active_expiry, is_valid_credential_id, map_runner_error,
     pending_issuer_credential_id, remove_owned_wg_peer_locked, validate_endpoint_host,
 };
+use super::views::{export_view, mount_view, transcode_worker_view};
 use super::{
     capabilities, detect_local_endpoints, is_live_link_state, is_pending_link_state,
     is_revoked_or_revoking_state, is_revoked_state, is_revoking_state, public_link_state,
@@ -15,7 +16,11 @@ use super::{
 };
 use crate::auth::AuthUser;
 use crate::ws::{extract_client_ip_for_peer, PeerIp};
-use af_db::peers::{self as db_peers, AccessMap, PeerExport, PeerLink, PeerMount, TranscodeWorker};
+use af_db::peers::{self as db_peers, PeerLink};
+use af_models::api_cluster::{
+    PairingAttemptView, PairingWindowSummary, PeerIdentityView, PeerLinkView, PeersSnapshot,
+    RevokePeerResponse, UpdateEndpointRequest, UpdateEndpointResponse,
+};
 use af_runner::{PeerCredentialSlot, PeerNetworkError, PeerNetworkRequest};
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::rejection::JsonRejection;
@@ -23,64 +28,11 @@ use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
-use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 const REVOKE_NOTICE_TIMEOUT: Duration = Duration::from_secs(3);
-
-#[derive(Debug, Serialize)]
-pub struct GrantSummaryView {
-    pub id: String,
-    pub run_as_user_id: i64,
-    pub access: AccessMap,
-    pub created_by: String,
-    pub created_at: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct LinkGrantsView {
-    pub inbound: Option<GrantSummaryView>,
-    pub outbound: Option<GrantSummaryView>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct PeerLinkView {
-    pub id: String,
-    pub name: String,
-    pub wg_pubkey: String,
-    pub tunnel_ip: String,
-    pub endpoint: String,
-    pub wg_port: u16,
-    pub state: String,
-    pub peer_version: Option<String>,
-    pub peer_protocol: Option<i64>,
-    pub capabilities: Vec<String>,
-    pub compatibility: &'static str,
-    pub missing_capabilities: Vec<String>,
-    pub rtt_ms: Option<f64>,
-    pub high_latency: bool,
-    pub last_ok_at: Option<String>,
-    pub last_error: Option<String>,
-    pub consecutive_failures: i64,
-    pub pending_attempt_id: Option<String>,
-    pub pending_expires_at: Option<i64>,
-    pub created_at: String,
-    pub updated_at: String,
-    pub grants: LinkGrantsView,
-    pub exports: Vec<PeerExport>,
-    pub mounts: Vec<PeerMount>,
-    pub transcode_worker: Option<TranscodeWorker>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UpdateEndpointReq {
-    pub endpoint: String,
-    #[serde(default)]
-    pub wg_port: Option<u16>,
-}
 
 fn build_link_view(
     conn: &rusqlite::Connection,
@@ -94,15 +46,21 @@ fn build_link_view(
         .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
         .unwrap_or_default();
     let compat = evaluate_compatibility(link.peer_protocol, &parsed_caps);
-    let grants = super::grants::load_link_grants_view(conn, &link.id).unwrap_or(LinkGrantsView {
-        inbound: None,
-        outbound: None,
-    });
-    let exports = db_peers::list_peer_exports_for_link(conn, &link.id).unwrap_or_default();
-    let mounts = db_peers::list_peer_mounts_for_link(conn, &link.id).unwrap_or_default();
+    let grants = super::grants::load_link_grants_view(conn, &link.id).unwrap_or_default();
+    let exports = db_peers::list_peer_exports_for_link(conn, &link.id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(export_view)
+        .collect();
+    let mounts = db_peers::list_peer_mounts_for_link(conn, &link.id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(mount_view)
+        .collect();
     let transcode_worker = db_peers::get_transcode_worker(conn, &link.id)
         .ok()
-        .flatten();
+        .flatten()
+        .map(transcode_worker_view);
     let high_latency = link.rtt_ms.is_some_and(|r| r > rtt_warn_ms);
     let state = public_link_state(&link.state).to_string();
     let pending_pairing = state == "pending"
@@ -120,7 +78,7 @@ fn build_link_view(
         peer_version: link.peer_version,
         peer_protocol: link.peer_protocol,
         capabilities: parsed_caps,
-        compatibility: compat.status.as_str(),
+        compatibility: compat.status.as_str().to_string(),
         missing_capabilities: compat.missing_capabilities,
         rtt_ms: link.rtt_ms,
         high_latency,
@@ -166,25 +124,23 @@ pub async fn list_peers(State(runtime): State<Arc<PeerRuntime>>) -> Response {
                     format!("Failed listing peer links: {err}"),
                 )
             })?;
-            let peer_views: Vec<PeerLinkView> = links
+            let peers = links
                 .into_iter()
                 .map(|link| build_link_view(conn, link, rtt_warn_ms, now_ts))
                 .collect();
 
-            let open_windows: Vec<serde_json::Value> = db_peers::list_pairing_windows(conn)
+            let pairing_windows = db_peers::list_pairing_windows(conn)
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|w| w.consumed_at.is_none() && is_active_expiry(w.expires_at, now_ts))
-                .map(|w| {
-                    serde_json::json!({
-                        "id": w.id,
-                        "expires_at": w.expires_at,
-                    })
+                .map(|w| PairingWindowSummary {
+                    id: w.id,
+                    expires_at: w.expires_at,
                 })
                 .collect();
 
             let local_pubkey = identity.as_ref().map(|i| i.wg_pubkey.clone());
-            let pending_attempts: Vec<serde_json::Value> = db_peers::list_pairing_attempts(conn)
+            let pairing_attempts = db_peers::list_pairing_attempts(conn)
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|a| {
@@ -197,42 +153,38 @@ pub async fn list_peers(State(runtime): State<Arc<PeerRuntime>>) -> Response {
                             (Some(a_pk), Some(b_pk)) => Some(derive_comparison_code(a_pk, b_pk)),
                             _ => None,
                         };
-                    serde_json::json!({
-                        "id": a.id,
-                        "window_id": a.window_id,
-                        "remote_name": a.remote_name,
-                        "remote_pubkey": a.remote_pubkey,
-                        "remote_tunnel_ip": a.remote_tunnel_ip,
-                        "remote_endpoint": a.remote_endpoint,
-                        "source_ip": a.source_ip,
-                        "status": a.status,
-                        "comparison_code": comparison_code,
-                        "expires_at": a.expires_at,
-                        "created_at": a.created_at,
-                    })
+                    PairingAttemptView {
+                        id: a.id,
+                        window_id: a.window_id,
+                        remote_name: a.remote_name,
+                        remote_pubkey: a.remote_pubkey,
+                        remote_tunnel_ip: a.remote_tunnel_ip,
+                        remote_endpoint: a.remote_endpoint,
+                        source_ip: a.source_ip,
+                        status: a.status,
+                        comparison_code,
+                        expires_at: a.expires_at,
+                        created_at: a.created_at,
+                    }
                 })
                 .collect();
 
-            let identity_json = identity.map(|id| {
-                serde_json::json!({
-                    "wg_pubkey": id.wg_pubkey,
-                    "tunnel_ip": id.tunnel_ip,
-                    "wg_port": id.wg_port,
-                    "listen_port": listen_port,
-                    "created_at": id.created_at,
-                })
-            });
-
-            Ok(serde_json::json!({
-                "identity": identity_json,
-                "peer_protocol": PEER_PROTOCOL_VERSION,
-                "capabilities": capabilities(),
-                "rtt_warn_ms": rtt_warn_ms,
-                "peers": peer_views,
-                "pairing_windows": open_windows,
-                "pairing_attempts": pending_attempts,
-                "detected_endpoints": detected_endpoints,
-            }))
+            Ok(PeersSnapshot {
+                identity: identity.map(|id| PeerIdentityView {
+                    wg_pubkey: id.wg_pubkey,
+                    tunnel_ip: id.tunnel_ip,
+                    wg_port: id.wg_port,
+                    listen_port,
+                    created_at: id.created_at,
+                }),
+                peer_protocol: PEER_PROTOCOL_VERSION,
+                capabilities: capabilities().into_iter().map(str::to_string).collect(),
+                rtt_warn_ms,
+                peers,
+                pairing_windows,
+                pairing_attempts,
+                detected_endpoints,
+            })
         })
         .await;
 
@@ -257,7 +209,7 @@ pub async fn update_peer_endpoint(
     PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     Path(link_id): Path<String>,
-    payload: Result<Json<UpdateEndpointReq>, JsonRejection>,
+    payload: Result<Json<UpdateEndpointRequest>, JsonRejection>,
 ) -> Response {
     let req = match payload {
         Ok(Json(req)) => req,
@@ -287,8 +239,8 @@ async fn update_peer_endpoint_inner(
     peer_ip: Option<IpAddr>,
     headers: &HeaderMap,
     link_id: &str,
-    req: UpdateEndpointReq,
-) -> Result<serde_json::Value, PeerError> {
+    req: UpdateEndpointRequest,
+) -> Result<UpdateEndpointResponse, PeerError> {
     let server = runtime.local_server_name();
     let step = "update_peer_endpoint";
 
@@ -506,10 +458,10 @@ async fn update_peer_endpoint_inner(
         )
         .await;
 
-    Ok(serde_json::json!({
-        "peer": view,
-        "updated": true,
-    }))
+    Ok(UpdateEndpointResponse {
+        peer: view,
+        updated: true,
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1043,7 +995,7 @@ async fn delete_peer_inner(
     peer_ip: Option<IpAddr>,
     headers: &HeaderMap,
     link_id: &str,
-) -> Result<serde_json::Value, PeerError> {
+) -> Result<RevokePeerResponse, PeerError> {
     let server = runtime.local_server_name();
     let step = "revoke_peer_link";
 
@@ -1131,12 +1083,12 @@ async fn delete_peer_inner(
                 .await;
         }
 
-        return Ok(serde_json::json!({
-            "revoked": true,
-            "link_id": current.id,
-            "name": current.name,
-            "notice_delivered": false,
-        }));
+        return Ok(RevokePeerResponse {
+            revoked: true,
+            link_id: current.id,
+            name: current.name,
+            notice_delivered: false,
+        });
     }
 
     // Phase A: Under link_lock, immediately disable incoming authorization and persist
@@ -1351,12 +1303,12 @@ async fn delete_peer_inner(
         }
     }
 
-    Ok(serde_json::json!({
-        "revoked": true,
-        "link_id": link.id,
-        "name": link.name,
-        "notice_delivered": notice_delivered,
-    }))
+    Ok(RevokePeerResponse {
+        revoked: true,
+        link_id: link.id,
+        name: link.name,
+        notice_delivered,
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

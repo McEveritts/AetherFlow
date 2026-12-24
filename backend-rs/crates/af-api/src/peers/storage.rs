@@ -32,11 +32,12 @@
 
 use super::errors::{
     bytes_rejection_to_peer_error, parse_required_json_bytes, redact_sensitive_text, PeerError,
-    PeerErrorBody, PeerErrorDetail,
+    PeerErrorDetail,
 };
 use super::health::{evaluate_compatibility, CompatibilityStatus, WG_HANDSHAKE_STALE_SECS};
 use super::listener::authenticate_active_link;
 use super::pairing::{is_valid_credential_id, map_runner_error};
+use super::views::{error_envelope, export_view, mount_view};
 use super::{
     is_active_link_state, is_down_link_state, is_live_link_state, is_pending_link_state,
     is_revoked_or_revoking_state, PeerRuntime, TunnelHttpError,
@@ -45,6 +46,11 @@ use crate::auth::AuthUser;
 use crate::routes::{get_allowed_fs_roots, is_fs_path_allowed};
 use crate::ws::{extract_client_ip_for_peer, PeerIp};
 use af_db::peers::{self as db_peers, PeerExport, PeerLink, PeerMount};
+use af_models::api_cluster::{
+    CreatePeerExportRequest, CreatePeerExportResponse, CreatePeerMountRequest,
+    CreatePeerMountResponse, DeletePeerExportRequest, DeletePeerMountRequest,
+    PeerExportListResponse, PeerMountListResponse,
+};
 use af_runner::{
     derive_peer_mount_path, is_managed_peer_mount_unit, validate_peer_mount_path,
     validate_peer_mount_segment, PeerCredentialSecret, PeerCredentialSlot, PeerNetworkError,
@@ -256,45 +262,11 @@ async fn probe_mount_sentinel_via_runner(
 // Request & Response Wire Types
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreatePeerExportReq {
-    path: String,
-    #[serde(default)]
-    writable: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DeletePeerExportReq {
-    export_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreatePeerMountReq {
-    export_id: String,
-    #[serde(default)]
-    writable: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DeletePeerMountReq {
-    mount_id: String,
-}
-
+/// Peer-protocol body of `GET /peer/v1/exports`. The admin API has its own types in
+/// `af_models::api_cluster`.
 #[derive(Debug, Serialize, Deserialize)]
 struct PeerExportListPayload {
     exports: Vec<PeerExport>,
-}
-
-#[derive(Debug, Serialize)]
-struct PeerMountListPayload {
-    mounts: Vec<PeerMount>,
-    available_exports: Vec<PeerExport>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    exports_error: Option<PeerErrorBody>,
 }
 
 fn parse_bounded_json<T: serde::de::DeserializeOwned>(
@@ -1005,7 +977,7 @@ pub async fn list_peer_exports(
 async fn list_peer_exports_inner(
     runtime: &PeerRuntime,
     link_id: &str,
-) -> Result<PeerExportListPayload, PeerError> {
+) -> Result<PeerExportListResponse, PeerError> {
     let server = runtime.local_server_name();
     let step = "list_peer_exports";
 
@@ -1036,7 +1008,9 @@ async fn list_peer_exports_inner(
         })
         .await?;
 
-    Ok(PeerExportListPayload { exports })
+    Ok(PeerExportListResponse {
+        exports: exports.into_iter().map(export_view).collect(),
+    })
 }
 
 pub async fn create_peer_export(
@@ -1062,7 +1036,9 @@ pub async fn create_peer_export(
         Ok(export) => (
             StatusCode::CREATED,
             [(header::CACHE_CONTROL, "no-store")],
-            Json(serde_json::json!({ "export": export })),
+            Json(CreatePeerExportResponse {
+                export: export_view(export),
+            }),
         )
             .into_response(),
         Err(err) => err.into_response(),
@@ -1089,7 +1065,7 @@ async fn create_peer_export_inner(
         ));
     }
 
-    let req: CreatePeerExportReq = parse_bounded_json(
+    let req: CreatePeerExportRequest = parse_bounded_json(
         headers,
         raw_body,
         &server,
@@ -1434,7 +1410,7 @@ async fn delete_peer_export_inner(
         ));
     }
 
-    let req: DeletePeerExportReq = parse_bounded_json(
+    let req: DeletePeerExportRequest = parse_bounded_json(
         headers,
         raw_body,
         &server,
@@ -1582,7 +1558,7 @@ pub async fn list_peer_mounts(
 async fn list_peer_mounts_inner(
     runtime: &PeerRuntime,
     link_id: &str,
-) -> Result<PeerMountListPayload, PeerError> {
+) -> Result<PeerMountListResponse, PeerError> {
     let server = runtime.local_server_name();
     let step = "list_peer_mounts";
 
@@ -1613,21 +1589,22 @@ async fn list_peer_mounts_inner(
                 })?
                 .into_iter()
                 .filter(|m| m.purpose == MOUNT_PURPOSE_MEDIA)
+                .map(mount_view)
                 .collect();
             Ok((link, mounts))
         })
         .await?;
 
     match fetch_remote_export_catalog(runtime, &link, step).await {
-        Ok(available_exports) => Ok(PeerMountListPayload {
+        Ok(available_exports) => Ok(PeerMountListResponse {
             mounts,
-            available_exports,
+            available_exports: available_exports.into_iter().map(export_view).collect(),
             exports_error: None,
         }),
-        Err(err) => Ok(PeerMountListPayload {
+        Err(err) => Ok(PeerMountListResponse {
             mounts,
             available_exports: Vec::new(),
-            exports_error: Some(err.body()),
+            exports_error: Some(error_envelope(err.body())),
         }),
     }
 }
@@ -1655,7 +1632,9 @@ pub async fn create_peer_mount(
         Ok(mount) => (
             StatusCode::CREATED,
             [(header::CACHE_CONTROL, "no-store")],
-            Json(serde_json::json!({ "mount": mount })),
+            Json(CreatePeerMountResponse {
+                mount: mount_view(mount),
+            }),
         )
             .into_response(),
         Err(err) => err.into_response(),
@@ -1761,7 +1740,7 @@ async fn create_peer_mount_inner(
         ));
     }
 
-    let req: CreatePeerMountReq = parse_bounded_json(
+    let req: CreatePeerMountRequest = parse_bounded_json(
         headers,
         raw_body,
         &server,
@@ -2141,7 +2120,7 @@ async fn delete_peer_mount_inner(
         ));
     }
 
-    let req: DeletePeerMountReq = parse_bounded_json(
+    let req: DeletePeerMountRequest = parse_bounded_json(
         headers,
         raw_body,
         &server,

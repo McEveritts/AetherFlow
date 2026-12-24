@@ -333,7 +333,7 @@ impl LaunchTarget<'_> {
         }
         let resolved = self.launch_url.unwrap_or_default();
         if !resolved.trim().is_empty() || !scope.is_empty() {
-            return valid_launch_url(resolved, is_remote, false).then(|| resolved.to_string());
+            return valid_launch_url(resolved, is_remote).then(|| resolved.to_string());
         }
 
         // The server did not resolve a route, so derive one from what it reported.
@@ -389,15 +389,7 @@ impl LaunchTarget<'_> {
     }
 }
 
-fn valid_launch_url(raw: &str, is_remote: bool, allow_relative_local: bool) -> bool {
-    if !is_remote
-        && allow_relative_local
-        && raw.starts_with('/')
-        && !raw.starts_with("//")
-        && !raw.contains('\\')
-    {
-        return true;
-    }
+fn valid_launch_url(raw: &str, is_remote: bool) -> bool {
     url::Url::parse(raw).ok().is_some_and(|url| {
         matches!(url.scheme(), "http" | "https")
             && url.has_host()
@@ -443,77 +435,6 @@ fn field(value: &Value, keys: &[&str]) -> String {
         .to_string()
 }
 
-/// [`LaunchTarget::url`] for the MediaFlow apps. That page passes JSON, accepts more
-/// field names, and never guesses a port on this host.
-pub(crate) fn mediaflow_launch_url_for_server(
-    info: &Value,
-    settings: &Value,
-    is_remote: bool,
-) -> Option<String> {
-    let scope = field(info, &["launch_scope"]);
-    let scope = scope.trim();
-    if !scope_allows_launch(scope, is_remote) {
-        return None;
-    }
-    let resolved = field(info, &["launch_url", "launchUrl"]);
-    if !resolved.is_empty() || !scope.is_empty() {
-        return valid_launch_url(&resolved, is_remote, true).then_some(resolved);
-    }
-    let alias = field(info, &["web_ui_url", "webUiUrl", "public_url", "url"]);
-    if !alias.is_empty() {
-        return valid_launch_url(&alias, is_remote, true).then_some(alias);
-    }
-    let raw_path = field(info, &["web_path", "webPath"]);
-    let path = af_models::app_metadata::validate_app_web_path(&raw_path).unwrap_or_default();
-    let public = field(info, &["public_domain", "publicDomain"]);
-    let external = info["external_access_enabled"] != false;
-    if external && !public.is_empty() {
-        if public.starts_with("http://") || public.starts_with("https://") {
-            return valid_launch_url(&public, is_remote, true).then_some(public);
-        }
-        let tls = info["tls_enabled"] != false;
-        if let Some(url) = public_domain_url(&public, tls, &path, is_remote) {
-            return Some(url);
-        }
-        if is_remote {
-            return None;
-        }
-    }
-    if ["id", "slug", "process", "name"]
-        .iter()
-        .any(|key| info[*key].as_str().is_some_and(is_core_unit))
-        || info["has_web_ui"] == false
-        || info["default_port"].as_u64() == Some(0)
-        || matches!(
-            info["service_type"].as_str(),
-            Some("cli" | "daemon" | "oneshot")
-        )
-    {
-        return None;
-    }
-    if external && public.is_empty() && info["bind_scope"] != "loopback" {
-        let id = field(info, &["id", "slug"]);
-        if let Some(url) = base_domain_url(settings, &id, &path, is_remote) {
-            return Some(url);
-        }
-    }
-    if is_remote {
-        return None;
-    }
-    let local = field(
-        info,
-        &[
-            "local_domain",
-            "localDomain",
-            "internal_domain",
-            "internalDomain",
-        ],
-    );
-    if local.starts_with("http://") || local.starts_with("https://") {
-        return valid_launch_url(&local, false, true).then_some(local);
-    }
-    valid_domain(&local).then(|| format!("http://{local}{path}"))
-}
 pub(super) fn valid_domain(value: &str) -> bool {
     !value.is_empty()
         && value
@@ -924,11 +845,6 @@ mod tests {
                 remote_launch_url(&blocked, &remote_settings),
                 None,
                 "remote services/marketplace launch must block: {blocked}"
-            );
-            assert_eq!(
-                mediaflow_launch_url_for_server(&blocked, &remote_settings, true),
-                None,
-                "remote mediaflow launch must block: {blocked}"
             );
         }
 

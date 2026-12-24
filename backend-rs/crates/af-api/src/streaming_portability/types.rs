@@ -5,9 +5,11 @@ use super::{
 use crate::auth::api_error;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+
+pub(super) use af_models::api_streaming::portability::*;
 
 pub(super) type PortabilityResult<T> = Result<T, PortabilityError>;
 
@@ -97,193 +99,6 @@ impl From<rusqlite::Error> for PortabilityError {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct RecordCounts {
-    pub(super) history: usize,
-    pub(super) labels: usize,
-    pub(super) session_samples: usize,
-    pub(super) bandwidth_samples: usize,
-    pub(super) tracking_policies: usize,
-}
-
-impl RecordCounts {
-    pub(super) fn total(&self) -> Option<usize> {
-        self.history
-            .checked_add(self.labels)?
-            .checked_add(self.session_samples)?
-            .checked_add(self.bandwidth_samples)?
-            .checked_add(self.tracking_policies)
-    }
-
-    pub(super) fn zero() -> Self {
-        Self {
-            history: 0,
-            labels: 0,
-            session_samples: 0,
-            bandwidth_samples: 0,
-            tracking_policies: 0,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct HistoryRecord {
-    pub(super) id: i64,
-    pub(super) session_key: String,
-    pub(super) provider: String,
-    pub(super) server_name: String,
-    pub(super) user_id: String,
-    pub(super) user_name: String,
-    pub(super) client_name: String,
-    pub(super) item_id: String,
-    pub(super) item_name: String,
-    pub(super) item_type: String,
-    pub(super) series_name: String,
-    pub(super) series_id: String,
-    pub(super) season_number: Option<i64>,
-    pub(super) episode_number: Option<i64>,
-    pub(super) production_year: Option<i64>,
-    pub(super) play_method: String,
-    pub(super) container: String,
-    pub(super) video_codec: String,
-    pub(super) video_resolution: String,
-    pub(super) audio_codec: String,
-    pub(super) audio_channels: Option<i64>,
-    pub(super) subtitle_codec: String,
-    pub(super) hw_accel: String,
-    pub(super) transcode_reasons: String,
-    pub(super) bitrate_bps: Option<i64>,
-    pub(super) duration_secs: Option<i64>,
-    pub(super) watched_secs: Option<i64>,
-    pub(super) data_used_bytes: Option<i64>,
-    pub(super) completion_pct: Option<f64>,
-    pub(super) started_at: Option<String>,
-    pub(super) last_seen_at: Option<String>,
-    pub(super) ended_at: Option<String>,
-    pub(super) is_active: Option<i64>,
-    pub(super) provenance: String,
-    pub(super) server_id: String,
-    pub(super) source_event_id: Option<String>,
-    pub(super) timestamp_certainty: String,
-    pub(super) byte_accuracy: String,
-    pub(super) policy_status: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct HistoryLabel {
-    pub(super) history_id: i64,
-    pub(super) kind: String,
-    pub(super) value: String,
-    pub(super) name: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct SessionSample {
-    pub(super) history_id: i64,
-    pub(super) sampled_at: i64,
-    pub(super) observed_secs: i64,
-    pub(super) playing: bool,
-    pub(super) bitrate_bps: i64,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct BandwidthSample {
-    pub(super) id: i64,
-    pub(super) timestamp: Option<String>,
-    pub(super) provider: String,
-    pub(super) active_streams: Option<i64>,
-    pub(super) direct_play_count: Option<i64>,
-    pub(super) direct_stream_count: Option<i64>,
-    pub(super) transcode_count: Option<i64>,
-    pub(super) total_bitrate_bps: Option<i64>,
-    pub(super) bytes_delta: Option<i64>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct TrackingPolicy {
-    pub(super) minimum_watch_secs: i64,
-    pub(super) excluded_users: String,
-    pub(super) excluded_libraries: String,
-    pub(super) reconnect_window_secs: i64,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct ArchiveData {
-    pub(super) history: Vec<HistoryRecord>,
-    pub(super) labels: Vec<HistoryLabel>,
-    pub(super) session_samples: Vec<SessionSample>,
-    pub(super) bandwidth_samples: Vec<BandwidthSample>,
-    pub(super) tracking_policy: TrackingPolicy,
-}
-
-impl ArchiveData {
-    pub(super) fn counts(&self) -> RecordCounts {
-        RecordCounts {
-            history: self.history.len(),
-            labels: self.labels.len(),
-            session_samples: self.session_samples.len(),
-            bandwidth_samples: self.bandwidth_samples.len(),
-            tracking_policies: 1,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct OmittedSamples {
-    pub(super) session_samples: usize,
-    pub(super) bandwidth_samples: usize,
-}
-
-impl OmittedSamples {
-    pub(super) fn is_empty(&self) -> bool {
-        self.session_samples == 0 && self.bandwidth_samples == 0
-    }
-}
-
-pub(super) fn deserialize_present_omitted_samples<'de, D>(
-    deserializer: D,
-) -> Result<Option<OmittedSamples>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    OmittedSamples::deserialize(deserializer).map(Some)
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct ArchiveManifest {
-    pub(super) format: String,
-    pub(super) format_version: u16,
-    pub(super) schema_version: u16,
-    pub(super) provenance_version: u16,
-    pub(super) exported_at: String,
-    pub(super) record_counts: RecordCounts,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_present_omitted_samples",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub(super) omitted_samples: Option<OmittedSamples>,
-    pub(super) redacted_fields: Vec<String>,
-    pub(super) omitted_tables: Vec<String>,
-    pub(super) sha256: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct StreamingArchive {
-    pub(super) manifest: ArchiveManifest,
-    pub(super) data: ArchiveData,
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ArchiveDigestView<'a> {
@@ -300,8 +115,16 @@ pub(super) struct ArchiveDigestView<'a> {
     pub(super) data: &'a ArchiveData,
 }
 
-impl StreamingArchive {
-    pub(super) fn digest(&self) -> PortabilityResult<String> {
+/// Checks on an archive that need this server's limits and format versions.
+pub(super) trait ArchiveIntegrity {
+    /// SHA-256 over the manifest (without its own digest) and the data.
+    fn digest(&self) -> PortabilityResult<String>;
+    fn validate(&self) -> PortabilityResult<()>;
+    fn validate_rows(&self) -> PortabilityResult<()>;
+}
+
+impl ArchiveIntegrity for StreamingArchive {
+    fn digest(&self) -> PortabilityResult<String> {
         let view = ArchiveDigestView {
             format: &self.manifest.format,
             format_version: self.manifest.format_version,
@@ -318,7 +141,7 @@ impl StreamingArchive {
         Ok(hex::encode(Sha256::digest(bytes)))
     }
 
-    pub(super) fn validate(&self) -> PortabilityResult<()> {
+    fn validate(&self) -> PortabilityResult<()> {
         if self.manifest.format != ARCHIVE_FORMAT
             || self.manifest.format_version != ARCHIVE_FORMAT_VERSION
             || self.manifest.schema_version != DATABASE_SCHEMA_VERSION
@@ -368,7 +191,7 @@ impl StreamingArchive {
         Ok(())
     }
 
-    pub(super) fn validate_rows(&self) -> PortabilityResult<()> {
+    fn validate_rows(&self) -> PortabilityResult<()> {
         let mut history_ids = HashSet::with_capacity(self.data.history.len());
         let mut session_keys = HashSet::with_capacity(self.data.history.len());
         let mut event_keys = HashSet::with_capacity(self.data.history.len());
@@ -529,89 +352,6 @@ pub(super) fn json_array(value: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(value)
         .ok()
         .is_some_and(|parsed| parsed.is_array())
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum RestoreMode {
-    Merge,
-    Replace,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct PreviewRequest {
-    pub(super) mode: RestoreMode,
-    pub(super) archive: StreamingArchive,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct RestoreRequest {
-    pub(super) mode: RestoreMode,
-    pub(super) archive: StreamingArchive,
-    pub(super) approval_token: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct Conflict {
-    pub(super) table: String,
-    pub(super) archive_key: String,
-    pub(super) existing_key: Option<String>,
-    pub(super) reason: String,
-    pub(super) action: String,
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct PlanCounts {
-    pub(super) insert: RecordCounts,
-    pub(super) exact_duplicate: RecordCounts,
-    pub(super) conflict: RecordCounts,
-}
-
-impl Default for RecordCounts {
-    fn default() -> Self {
-        Self::zero()
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct PreviewResponse {
-    pub(super) mode: RestoreMode,
-    pub(super) archive_sha256: String,
-    pub(super) preview_sha256: String,
-    pub(super) expires_at: String,
-    pub(super) archive_counts: RecordCounts,
-    pub(super) target_counts: RecordCounts,
-    pub(super) plan: PlanCounts,
-    pub(super) replacement_counts: Option<RecordCounts>,
-    pub(super) replacement_notice: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) omitted_samples: Option<OmittedSamples>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) partial_telemetry_notice: Option<String>,
-    pub(super) conflicts: Vec<Conflict>,
-    pub(super) approval_token: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct RestoreResponse {
-    pub(super) mode: RestoreMode,
-    pub(super) archive_sha256: String,
-    pub(super) preview_sha256: String,
-    pub(super) backup_verified: bool,
-    pub(super) archive_counts: RecordCounts,
-    pub(super) resulting_counts: RecordCounts,
-    pub(super) plan: PlanCounts,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) omitted_samples: Option<OmittedSamples>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) partial_telemetry_notice: Option<String>,
-    pub(super) conflicts: Vec<Conflict>,
 }
 
 #[derive(Clone, Debug, Serialize)]

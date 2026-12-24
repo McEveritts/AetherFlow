@@ -10,7 +10,7 @@ mod service_credentials;
 pub(in crate::tabs) use self::card::ReleaseVersion;
 use self::card::ServiceCard;
 use self::helpers::*;
-pub(crate) use self::helpers::{mediaflow_launch_url_for_server, LaunchTarget, LogTarget};
+pub(crate) use self::helpers::{LaunchTarget, LogTarget};
 pub(crate) use self::launch::launch_app;
 pub(crate) use self::logs::ServiceLogsModal;
 pub(crate) use self::outline::OutlineManagerAccess;

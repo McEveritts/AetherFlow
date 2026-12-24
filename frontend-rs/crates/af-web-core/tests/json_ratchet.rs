@@ -7,9 +7,9 @@
 use std::{fs, path::Path};
 
 /// `value["key"]`, `.get("key")`, `.pointer(..)` and the `.as_u64()` family.
-const RAW_ACCESSOR_CEILING: usize = 643;
-/// Calls to `decode`, `rows` and `grid_rows` in `tabs/contracts.rs`.
-const SILENT_DECODE_CEILING: usize = 35;
+const RAW_ACCESSOR_CEILING: usize = 536;
+/// Calls to `decode` and `rows` in `tabs/contracts.rs`.
+const SILENT_DECODE_CEILING: usize = 12;
 
 const RAW_ACCESSORS: [&str; 8] = [
     ".get(\"",
@@ -21,7 +21,7 @@ const RAW_ACCESSORS: [&str; 8] = [
     ".as_i64()",
     ".as_u64()",
 ];
-const SILENT_DECODERS: [&str; 3] = ["decode", "rows", "grid_rows"];
+const SILENT_DECODERS: [&str; 2] = ["decode", "rows"];
 
 #[test]
 fn raw_json_access_does_not_grow() {
@@ -161,7 +161,7 @@ fn page(value: &Value, map: &Map) {
     let found = map.get("key").and_then(|item| item.as_bool());
     let user = decode::<User>(value);
     let list: Vec<Row> = contracts::rows(value);
-    let lists = values.map(contracts::grid_rows::<Row>);
+    let lists = values.map(contracts::rows::<Row>);
     let shown = try_decode::<User>(value);
     let rows = percent_decode(name);
 }
@@ -187,6 +187,6 @@ fn after(value: &Value) -> Option<&Value> {
     assert!(!code.contains("test"), "{code}");
     // name, a, b, as_u64, get, as_bool, pointer
     assert_eq!(raw_accessors(&code), 7);
-    // decode, rows, grid_rows
+    // decode, rows, rows
     assert_eq!(silent_decodes(&code), 3);
 }
