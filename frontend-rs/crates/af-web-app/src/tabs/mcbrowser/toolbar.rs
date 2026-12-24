@@ -13,7 +13,7 @@ pub(super) struct ToolbarState {
     pub(super) search_query: RwSignal<String>,
     pub(super) search_submitted: RwSignal<String>,
     pub(super) search_type: RwSignal<String>,
-    pub(super) search_data: RwSignal<Option<Value>>,
+    pub(super) search_data: RwSignal<Option<SearchResponse>>,
     pub(super) search_busy: RwSignal<bool>,
     pub(super) search_error: RwSignal<String>,
     pub(super) search_generation: RwSignal<u64>,
@@ -22,8 +22,8 @@ pub(super) struct ToolbarState {
     pub(super) actions: Actions,
     pub(super) share_open: RwSignal<bool>,
     pub(super) share_path: RwSignal<String>,
-    pub(super) policy: ApiResource,
-    pub(super) sorted: Memo<Vec<Value>>,
+    pub(super) policy: ApiResource<Loaded<PolicyDocument>>,
+    pub(super) sorted: Memo<Vec<BrowserEntry>>,
     pub(super) can_read_files: Signal<bool>,
     pub(super) refresh: Callback<()>,
     pub(super) search: Callback<web_sys::SubmitEvent>,
@@ -113,15 +113,7 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
     // tab-lifetime ref would keep the detached Workspace (and every tile) alive while
     // "Audit events" or "Storage policy" is open.
     let file_input = NodeRef::<leptos::html::Input>::new();
-    let can = move |permission: &str| {
-        crate::tabs::contracts::decode::<crate::tabs::contracts::McBrowserPolicy>(
-            &policy.data.get(),
-        )
-        .permissions
-        .get(permission)
-        .copied()
-        .unwrap_or(false)
-    };
+    let can = move |permission: Permission| allows(policy, permission);
     let run_selected = move |kind: &str| {
         actions.show(
             kind,
@@ -160,15 +152,15 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
                         || (matches!(kind, "rename" | "extract" | "checksums" | "info")
                             && count != 1)
                         || !match kind {
-                            "rename" | "move" => can("rename"),
-                            "copy" => can("read") && can("create"),
-                            "delete" => can("delete"),
+                            "rename" | "move" => can(|p| p.rename),
+                            "copy" => can(|p| p.read) && can(|p| p.create),
+                            "delete" => can(|p| p.delete),
                             "archive" => {
-                                can("execute") && can("read") && can("create") && can("download")
+                                can(|p| p.execute) && can(|p| p.read) && can(|p| p.create) && can(|p| p.download)
                             }
-                            "extract" => can("execute") && can("read") && can("create"),
-                            "checksums" => can("execute") && can("read"),
-                            _ => can("read"),
+                            "extract" => can(|p| p.execute) && can(|p| p.read) && can(|p| p.create),
+                            "checksums" => can(|p| p.execute) && can(|p| p.read),
+                            _ => can(|p| p.read),
                         }
                 }
                 title=move || {
@@ -186,7 +178,7 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
     let ai_interpretation = Memo::new(move |_| {
         search_data.with(|data| {
             data.as_ref()
-                .and_then(|d| d["ai_interpretation"].as_str())
+                .and_then(|found| found.ai_interpretation.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
@@ -272,7 +264,7 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
                     type="button"
                     class="af-v2-btn-primary"
                     disabled=move || {
-                        !can("create") || !context.can_write_area(crate::state::PeerArea::Files)
+                        !can(|p| p.create) || !context.can_write_area(crate::state::PeerArea::Files)
                     }
                     title=move || {
                         context
@@ -338,7 +330,7 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
                     class="af-v2-btn"
                     data-tone="accent"
                     disabled=move || {
-                        search_busy.get() || search_query.get().trim().is_empty() || !can("read")
+                        search_busy.get() || search_query.get().trim().is_empty() || !can(|p| p.read)
                     }
                 >
                     {move || {
@@ -364,7 +356,7 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
                     <span>{move || ai_interpretation.get().unwrap_or_default()}</span>
                 </p>
             </Show>
-            <Show when=move || search_data.with(|data| data.as_ref().is_some_and(|d| d["truncated"] == true))>
+            <Show when=move || search_data.with(|data| data.as_ref().is_some_and(|found| found.truncated))>
                 <p class="af-mcb-trunc" role="status">
                     <Icon name=IconName::CircleAlert />
                     <span>{move || tt(context, "Search results were truncated. Narrow the query.")}</span>
@@ -393,7 +385,7 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
                             type="button"
                             class="af-v2-btn af-v2-btn--sm"
                             disabled=move || {
-                                !can("create")
+                                !can(|p| p.create)
                                     || actions.busy.get()
                                     || !context.can_write_area(crate::state::PeerArea::Files)
                             }
@@ -411,7 +403,7 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
                             type="button"
                             class="af-v2-btn af-v2-btn--sm"
                             disabled=move || {
-                                !can("create")
+                                !can(|p| p.create)
                                     || actions.busy.get()
                                     || !context.can_write_area(crate::state::PeerArea::Files)
                             }
@@ -572,7 +564,7 @@ pub(super) fn WorkspaceToolbar(state: ToolbarState) -> impl IntoView {
                             data-variant="ghost"
                             disabled=move || {
                                 selected.with(BTreeSet::len) != 1
-                                    || !can("share")
+                                    || !can(|p| p.share)
                                     || !context.can_write_area(crate::state::PeerArea::Files)
                                     || !crate::tabs::fileshare::share_origin_available(context)
                             }

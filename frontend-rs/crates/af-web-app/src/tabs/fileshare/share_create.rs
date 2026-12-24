@@ -4,16 +4,15 @@ use super::share_links::{
     copy_url, share_origin_available, share_origin_available_untracked, share_origin_block_reason,
     share_url_for_context_untracked,
 };
-use super::types::CreatedShare;
+use super::typed::json_body;
 use super::{remember_url, CreatedShareUrls, SHARES, SHARE_GRANT_AREAS};
 use crate::state::{app, PeerArea};
-use crate::tabs::contracts;
 use crate::tabs::l10n::{fmt_time, tt, tt_with, Modal};
 use crate::tabs::mcbrowser::fx_icons::{FxIcon, FxIconName};
 use af_web_core::api::ApiClient;
+use af_web_core::models::api_shares::{CreateShareRequest, CreateShareResponse, ShareRecord};
 use af_web_ui::{Icon, IconName, QrCodeSvg};
 use leptos::prelude::*;
-use serde_json::{json, Value};
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::spawn_local;
 
@@ -119,13 +118,11 @@ pub(crate) fn ShareLinkDetails(
     }
 }
 
-/// The payload follows CreateShareRequest exactly. Unsupported counters and
-/// download limits must not be inferred or sent as ignored JSON fields.
 #[component]
 pub(crate) fn ShareCreateModal(
     open: RwSignal<bool>,
     initial_path: RwSignal<String>,
-    on_created: Callback<Value>,
+    on_created: Callback<ShareRecord>,
 ) -> impl IntoView {
     let context = app();
     let urls = use_context::<CreatedShareUrls>();
@@ -224,20 +221,25 @@ pub(crate) fn ShareCreateModal(
             );
             return;
         }
-        let mut body = json!({"path": target, "allow_download": allow_download.get_untracked()});
-        if !secret.is_empty() {
-            body["password"] = json!(secret);
-        }
-        if let Ok(seconds) = lifetime.get_untracked().parse::<u64>() {
-            if seconds > 0 {
-                body["expires_at"] = json!(js_sys::Date::new(&JsValue::from_f64(
-                    js_sys::Date::now() + seconds as f64 * 1000.0
+        let expires_at = lifetime
+            .get_untracked()
+            .parse::<u64>()
+            .ok()
+            .filter(|seconds| *seconds > 0)
+            .map(|seconds| {
+                js_sys::Date::new(&JsValue::from_f64(
+                    js_sys::Date::now() + seconds as f64 * 1000.0,
                 ))
                 .to_iso_string()
                 .as_string()
-                .unwrap_or_default());
-            }
-        }
+                .unwrap_or_default()
+            });
+        let body = json_body(&CreateShareRequest {
+            path: target,
+            password: (!secret.is_empty()).then_some(secret),
+            expires_at,
+            allow_download: Some(allow_download.get_untracked()),
+        });
         busy.set(true);
         error.set(String::new());
         let ticket = generation.get_untracked();
@@ -246,7 +248,9 @@ pub(crate) fn ShareCreateModal(
         let grant_epoch = context.areas_revocation_epoch_untracked(&SHARE_GRANT_AREAS);
         let mut busy_guard = crate::tabs::busy::BusyGuard::for_generation(busy, generation, ticket);
         spawn_local(async move {
-            let result = ApiClient.post(SHARES, Some(&body)).await;
+            let result = ApiClient
+                .post_typed::<CreateShareResponse>(SHARES, Some(&body))
+                .await;
             if generation.try_get_untracked() != Some(ticket)
                 || context.session_epoch.try_get_untracked() != Some(auth)
                 || context.server_epoch.try_get_untracked() != Some(server_epoch)
@@ -257,33 +261,25 @@ pub(crate) fn ShareCreateModal(
             {
                 return;
             }
-            if let Ok(data) = &result {
-                let created: CreatedShare = contracts::decode(data);
-                let share = serde_json::to_value(&created.share).unwrap_or_default();
-                remember_url(context, urls, auth, server_epoch, grant_epoch, &share);
-                on_created.run(share.clone());
+            if let Ok(created) = &result {
+                remember_url(
+                    context,
+                    urls,
+                    auth,
+                    server_epoch,
+                    grant_epoch,
+                    &created.share,
+                );
+                on_created.run(created.share.clone());
             }
             busy_guard.release();
             password.set(String::new());
             match result {
-                Ok(data) => {
-                    let created: CreatedShare = contracts::decode(&data);
-                    let share = serde_json::to_value(&created.share).unwrap_or_default();
-                    let display_path = if created.share.path.is_empty() {
-                        target.clone()
-                    } else {
-                        created.share.path.clone()
-                    };
-                    created_path.set(display_path);
-                    created_expires_at.set(
-                        created
-                            .share
-                            .expires_at
-                            .clone()
-                            .filter(|ts| !ts.trim().is_empty()),
-                    );
-                    created_url
-                        .set(share_url_for_context_untracked(context, &share).unwrap_or_default());
+                Ok(CreateShareResponse { share }) => {
+                    let url = share_url_for_context_untracked(context, &share).unwrap_or_default();
+                    created_path.set(share.path);
+                    created_expires_at.set(share.expires_at.filter(|ts| !ts.trim().is_empty()));
+                    created_url.set(url);
                     context.toast(tt(context, "Share created"), false);
                     if created_url.get_untracked().is_empty() {
                         error.set(

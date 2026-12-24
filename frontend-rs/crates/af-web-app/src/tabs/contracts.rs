@@ -445,25 +445,6 @@ pub struct NotificationRule {
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct SharePolicyRecord {
-    #[serde(deserialize_with = "string")]
-    pub id: String,
-    pub path: String,
-    pub url: Option<String>,
-    #[serde(alias = "expiresAt")]
-    pub expires_at: Option<String>,
-    #[serde(alias = "passwordRequired")]
-    pub password_required: bool,
-    #[serde(alias = "allowDownload")]
-    pub allow_download: bool,
-    pub revoked: bool,
-    pub download_count: u64,
-    pub max_downloads: Option<u64>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
 fn lenient_network_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     Ok(match Value::deserialize(deserializer)? {
         Value::String(s) => s,
@@ -667,47 +648,6 @@ impl IngressConfig {
             ..Default::default()
         }
     }
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct McBrowserPolicy {
-    pub scope: String,
-    pub permissions: BTreeMap<String, bool>,
-    pub rules: Vec<McBrowserRule>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct McBrowserRule {
-    pub path: String,
-    pub allow: bool,
-    pub regex: bool,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct ShareCreatedEnvelope {
-    pub share: SharePolicyRecord,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct TusUploadLookup {
-    #[serde(alias = "id")]
-    pub upload_id: String,
-    pub offset: Option<u64>,
-    pub length: Option<u64>,
-    pub exists: Option<bool>,
-    pub path: String,
-    pub fingerprint: String,
-    pub status: String,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]

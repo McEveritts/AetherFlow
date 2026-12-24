@@ -1,17 +1,13 @@
 use super::*;
+use af_web_core::models::api_files::{
+    AcknowledgeQueueTaskResponse, AuditEventsListResponse, EventQueueListResponse,
+    EventQueueStatus, EventSettingsDocument, McBrowserAuditRecord, McBrowserEventTrigger,
+    McBrowserQueuedEventTask,
+};
 use af_web_ui::{Icon, IconName};
 
 fn trigger_translation_key(raw: &str) -> String {
     raw.trim().replace('_', " ")
-}
-
-fn with_trigger_label_value(mut row: Value, label: String) -> Value {
-    if !label.is_empty() {
-        if let Some(object) = row.as_object_mut() {
-            object.insert("trigger_label".to_owned(), json!(label));
-        }
-    }
-    row
 }
 
 /// The McBrowser audit trigger ids the catalogs translate, in Trigger-filter order. The
@@ -36,16 +32,33 @@ pub(crate) fn audit_trigger_key(trigger: &str) -> Option<String> {
         .then(|| trigger_translation_key(trigger))
 }
 
-fn with_trigger_label(row: Value, context: AppContext) -> Value {
-    let raw = text(&row, "trigger");
-    // Unknown ids are humanized too, so the table never shows snake_case.
-    let key = trigger_translation_key(&raw);
-    let label = if key.is_empty() {
-        String::new()
+/// The trigger in words. Ids the catalogs do not know are humanized too, so the table never
+/// shows snake_case.
+fn trigger_label(context: AppContext, trigger: &McBrowserEventTrigger) -> String {
+    let key = trigger_translation_key(trigger.as_str());
+    if key.is_empty() {
+        key
     } else {
         tt(context, &key)
-    };
-    with_trigger_label_value(row, label)
+    }
+}
+
+/// `DataGrid` shows columns of a JSON object, so the typed row is written out again.
+fn audit_grid_row(record: &McBrowserAuditRecord, trigger_label: String) -> Value {
+    let mut row = json_body(record);
+    row["trigger_label"] = trigger_label.into();
+    row
+}
+
+/// The task's own columns take the place of the event's in the queue table.
+fn queue_grid_row(task: &McBrowserQueuedEventTask, trigger_label: String) -> Value {
+    let mut row = json_body(&task.event);
+    row["event_id"] = task.event_id.as_str().into();
+    row["status"] = task.status.as_str().into();
+    row["enqueued_at"] = task.enqueued_at.as_str().into();
+    row["acknowledged_at"] = json!(task.acknowledged_at);
+    row["trigger_label"] = trigger_label.into();
+    row
 }
 
 #[component]
@@ -56,7 +69,7 @@ pub(super) fn EventsAdmin() -> impl IntoView {
     let trigger = RwSignal::new(String::new());
     let user = RwSignal::new(String::new());
     let limit = RwSignal::new("100".to_owned());
-    let audit = use_api_when(
+    let audit = use_api_typed_when::<Loaded<AuditEventsListResponse>>(
         can_read_files,
         Signal::derive(move || {
             let mut url = format!("{BASE}/events?limit={}", encode(&limit.get()));
@@ -72,13 +85,19 @@ pub(super) fn EventsAdmin() -> impl IntoView {
             url
         }),
     );
-    let queue = use_api_when(can_read_files, format!("{BASE}/events/queue?limit=100"));
-    let settings = use_api_when(can_read_files, format!("{BASE}/events/settings"));
-    let settings_draft = RwSignal::new(None::<FormDraft<Value>>);
+    let queue = use_api_typed_when::<Loaded<EventQueueListResponse>>(
+        can_read_files,
+        Signal::stored(format!("{BASE}/events/queue?limit=100")),
+    );
+    let settings = use_api_typed_when::<Loaded<EventSettingsDocument>>(
+        can_read_files,
+        Signal::stored(format!("{BASE}/events/settings")),
+    );
+    let settings_draft = RwSignal::new(None::<FormDraft<EventSettingsDocument>>);
     let busy = RwSignal::new(false);
     let action_ticket = RwSignal::new(0u64);
     let failure = RwSignal::new(String::new());
-    let selected = RwSignal::new(Value::Null);
+    let selected = RwSignal::new(None::<McBrowserQueuedEventTask>);
     Effect::new(move |_| {
         context.session_epoch.track();
         context.server_epoch.track();
@@ -86,7 +105,7 @@ pub(super) fn EventsAdmin() -> impl IntoView {
         action_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         busy.set(false);
         settings_draft.set(None);
-        selected.set(Value::Null);
+        selected.set(None);
         failure.set(String::new());
     });
     Effect::new(move |_| {
@@ -96,10 +115,9 @@ pub(super) fn EventsAdmin() -> impl IntoView {
         }
     });
     Effect::new(move |_| {
-        let server = settings.data.get();
-        if !server["enabled"].is_boolean() {
+        let Some(server) = settings.data.with(|settings| (**settings).clone()) else {
             return;
-        }
+        };
         settings_draft.update(|draft| {
             if let Some(draft) = draft {
                 draft.apply_server_refresh(server);
@@ -113,10 +131,9 @@ pub(super) fn EventsAdmin() -> impl IntoView {
         {
             return;
         }
-        let sent = draft_value(settings_draft);
-        if !sent["enabled"].is_boolean() {
+        let Some(sent) = draft_value(settings_draft) else {
             return;
-        }
+        };
         action_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         let ticket = action_ticket.get_untracked();
         busy.set(true);
@@ -127,7 +144,10 @@ pub(super) fn EventsAdmin() -> impl IntoView {
             crate::tabs::busy::BusyGuard::for_generation(busy, action_ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .put(&format!("{BASE}/events/settings"), Some(&sent))
+                .put_typed::<EventSettingsDocument>(
+                    &format!("{BASE}/events/settings"),
+                    Some(&json_body(&sent)),
+                )
                 .await;
             if busy.try_get_untracked().is_none()
                 || action_ticket.try_get_untracked() != Some(ticket)
@@ -158,10 +178,9 @@ pub(super) fn EventsAdmin() -> impl IntoView {
         {
             return;
         }
-        let id = text(&selected.get_untracked(), "event_id");
-        if id.is_empty() {
+        let Some(McBrowserQueuedEventTask { event_id: id, .. }) = selected.get_untracked() else {
             return;
-        }
+        };
         action_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         let ticket = action_ticket.get_untracked();
         busy.set(true);
@@ -172,7 +191,7 @@ pub(super) fn EventsAdmin() -> impl IntoView {
             crate::tabs::busy::BusyGuard::for_generation(busy, action_ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .post(
+                .post_typed::<AcknowledgeQueueTaskResponse>(
                     &format!("{BASE}/events/queue/{}/ack", encode(&id)),
                     Some(&json!({})),
                 )
@@ -189,7 +208,7 @@ pub(super) fn EventsAdmin() -> impl IntoView {
             busy_guard.release();
             match result {
                 Ok(_) => {
-                    selected.set(Value::Null);
+                    selected.set(None);
                     queue.refresh();
                     context.toast(tt(context, "Event acknowledged"), false);
                 }
@@ -198,32 +217,40 @@ pub(super) fn EventsAdmin() -> impl IntoView {
         });
     };
     let audit_rows = Memo::new(move |_| {
-        audit.data.get()["events"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|row| with_trigger_label(row, context))
-            .collect::<Vec<_>>()
+        audit.data.with(|page| {
+            page.iter()
+                .flat_map(|page| &page.events)
+                .map(|record| audit_grid_row(record, trigger_label(context, &record.event.trigger)))
+                .collect::<Vec<_>>()
+        })
     });
     let queue_rows = Memo::new(move |_| {
-        queue.data.get()["tasks"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|task| {
-                let mut row = task["event"].clone();
-                if !row.is_object() {
-                    row = json!({});
-                }
-                for key in ["event_id", "status", "enqueued_at", "acknowledged_at"] {
-                    row[key] = task[key].clone();
-                }
-                with_trigger_label(row, context)
-            })
-            .collect::<Vec<_>>()
+        queue.data.with(|page| {
+            page.iter()
+                .flat_map(|page| &page.tasks)
+                .map(|task| queue_grid_row(task, trigger_label(context, &task.event.trigger)))
+                .collect::<Vec<_>>()
+        })
     });
+    let unreadable_events = Signal::derive(move || {
+        audit
+            .data
+            .with(|page| page.as_ref().map_or(0, |page| page.events.unreadable()))
+    });
+    let unreadable_tasks = Signal::derive(move || {
+        queue
+            .data
+            .with(|page| page.as_ref().map_or(0, |page| page.tasks.unreadable()))
+    });
+    let select_task = move |row: Value| {
+        selected.set(queue.data.with_untracked(|page| {
+            page.as_ref()?
+                .tasks
+                .iter()
+                .find(|task| row["event_id"] == task.event_id.as_str())
+                .cloned()
+        }));
+    };
     view! {
         <div class="af-fx-sec af-fx-events-sec">
             // DataGrid shows its "Filter rows" search only when it has rows; the panel
@@ -234,7 +261,9 @@ pub(super) fn EventsAdmin() -> impl IntoView {
             >
                 <div class="af-fx-head">
                     <h2>{move || tt(context, "McBrowser.auditEventsTitle")}</h2>
-                    <Show when=move || audit.data.get()["truncated"] == true>
+                    <Show when=move || {
+                        audit.data.with(|page| page.as_ref().is_some_and(|page| page.truncated))
+                    }>
                         <span class="af-fx-trunc" role="status">
                             <Icon name=IconName::CircleAlert />
                             <span>
@@ -394,6 +423,11 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                         }
                     })
                 }}
+                <Show when=move || { unreadable_events.get() > 0 }>
+                    <div class="af-fx-panel-alert">
+                        <UnreadableRows count=unreadable_events />
+                    </div>
+                </Show>
                 <div class="af-fx-grid-wrap af-fx-events-grid">
                     <DataGrid
                         label="McBrowser audit events"
@@ -428,11 +462,12 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                                     || settings_draft.with(Option::is_none)
                                     || !context.can_write_area(crate::state::PeerArea::Files)
                             }
-                            prop:checked=move || draft_value(settings_draft)["enabled"] == true
+                            prop:checked=move || {
+                                draft_value(settings_draft).is_some_and(|settings| settings.enabled)
+                            }
                             on:change=move |event| {
                                 let enabled = event_target_checked(&event);
-                                draft_edit(settings_draft, "enabled", json!(enabled));
-                                draft_edit(settings_draft, "queue_enabled", json!(enabled));
+                                draft_update(settings_draft, |settings| settings.enabled = enabled);
                             }
                         />
                         <span>{move || tt(context, "Enable event queue")}</span>
@@ -462,7 +497,10 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                             class="af-v2-btn af-v2-btn--sm"
                             disabled=move || {
                                 busy.get()
-                                    || selected.get()["status"] != "queued"
+                                    || !selected.with(|task| {
+                                        task.as_ref()
+                                            .is_some_and(|task| task.status == EventQueueStatus::Queued)
+                                    })
                                     || !context.can_write_area(crate::state::PeerArea::Files)
                             }
                             title=move || {
@@ -504,21 +542,30 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                             }
                         })
                 }}
+                <Show when=move || { unreadable_tasks.get() > 0 }>
+                    <div class="af-fx-panel-alert">
+                        <UnreadableRows count=unreadable_tasks />
+                    </div>
+                </Show>
                 <Show
                     when=move || !queue_rows.with(Vec::is_empty)
                     fallback=move || {
                         view! {
-                            <div class="af-fx-queue-empty" role="status">
-                                <Icon name=IconName::History class="af-fx-queue-empty-icon" />
-                                <span>{move || tt(context, "No events are waiting for delivery")}</span>
-                            </div>
+                            <Show when=move || unreadable_tasks.get() == 0>
+                                <div class="af-fx-queue-empty" role="status">
+                                    <Icon name=IconName::History class="af-fx-queue-empty-icon" />
+                                    <span>
+                                        {move || tt(context, "No events are waiting for delivery")}
+                                    </span>
+                                </div>
+                            </Show>
                         }
                     }
                 >
                     <div
                         class="af-fx-grid-wrap af-fx-queue-grid"
                         data-has-selection=move || {
-                            (!selected.with(Value::is_null)).then_some("true")
+                            selected.with(Option::is_some).then_some("true")
                         }
                     >
                         <DataGrid
@@ -531,12 +578,65 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                                 GridColumn::new("enqueued_at", "Queued at"),
                             ]
                             rows=queue_rows
-                            on_select=Callback::new(move |row| selected.set(row))
+                            on_select=Callback::new(select_task)
                             split_footer_hint=true
                         />
                     </div>
                 </Show>
             </section>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_translated_trigger_is_one_the_server_sends() {
+        for id in AUDIT_TRIGGER_IDS {
+            let trigger = McBrowserEventTrigger::known(id).expect(id);
+            assert_eq!(trigger.as_str(), id);
+            assert!(audit_trigger_key(id).is_some());
+        }
+        assert_eq!(audit_trigger_key("something_new"), None);
+    }
+
+    #[test]
+    fn grid_rows_carry_the_columns_the_tables_show() {
+        let event = json!({
+            "event_id": "event",
+            "timestamp": "2026-12-01T00:00:00Z",
+            "user_id": 1,
+            "username": "admin",
+            "trigger": "file_saved",
+            "relative_path": "a.txt",
+            "destination_path": null,
+            "byte_delta": -3,
+        });
+        let mut record = event.clone();
+        record["status"] = json!("completed");
+        record["updated_at"] = json!("2026-12-01T00:00:01Z");
+        let row = audit_grid_row(
+            &serde_json::from_value(record.clone()).unwrap(),
+            "File saved".into(),
+        );
+        record["trigger_label"] = json!("File saved");
+        assert_eq!(row, record);
+
+        let task = json!({
+            "queue_id": 7,
+            "event_id": "task",
+            "status": "queued",
+            "event": event,
+            "enqueued_at": "2026-12-01T00:00:02Z",
+        });
+        let row = queue_grid_row(&serde_json::from_value(task).unwrap(), "File saved".into());
+        assert_eq!(row["event_id"], "task");
+        assert_eq!(row["status"], "queued");
+        assert_eq!(row["enqueued_at"], "2026-12-01T00:00:02Z");
+        assert_eq!(row["acknowledged_at"], Value::Null);
+        assert_eq!(row["relative_path"], "a.txt");
+        assert_eq!(row["trigger_label"], "File saved");
     }
 }
