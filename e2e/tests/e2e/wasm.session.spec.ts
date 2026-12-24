@@ -219,3 +219,127 @@ test('SESSION_CHANGED terminates the quota batch without a success notification'
   await expect(page.getByText('Quota reconciliation completed')).toHaveCount(0);
 });
 
+/** A signed-in page whose session is valid (200), ended (401) or cut off by an outage (502). */
+async function agingSession(page: Page) {
+  await page.clock.install();
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+  const server = { session: 200, checks: 0, refreshes: 0, uses: 0 };
+  await page.route('**/api/v1/auth/session', async (route) => {
+    server.checks += 1;
+    await json(route, { id: 1, username: 'alice', role: 'admin' }, server.session);
+  });
+  await page.route('**/api/v1/auth/refresh', async (route) => {
+    server.refreshes += 1;
+    await json(route, { status: 'success' }, server.session);
+  });
+  await page.route('**/api/v1/auth/sessions/activity', async (route) => {
+    server.uses += 1;
+    // In an outage the access token has run out too, so a report needs the refresh.
+    await route.fulfill({ status: server.session === 200 ? 204 : 401 });
+  });
+  return server;
+}
+
+const unreachable = (page: Page) => page.getByRole('alert').filter({ hasText: "Can't reach the server" });
+
+test('an open tab refreshes its session but only a person counts as use', async ({ page }) => {
+  const server = await agingSession(page);
+  await page.goto('/');
+  await expect.poll(() => server.uses).toBe(1); // Opening the page.
+
+  await page.clock.fastForward('10:01');
+  await expect.poll(() => server.refreshes).toBeGreaterThan(0);
+  expect(server.uses).toBe(1);
+
+  await page.keyboard.press('Shift');
+  await expect.poll(() => server.uses).toBe(2);
+  await page.keyboard.press('Shift');
+  await browserTurns(page);
+  expect(server.uses).toBe(2);
+
+  // Without an answer a report is repeated after 15 seconds and signs nobody out.
+  server.session = 502;
+  await page.clock.fastForward('05:01');
+  await page.keyboard.press('Shift');
+  await expect.poll(() => server.uses).toBe(3);
+  await page.clock.fastForward('00:05');
+  await page.keyboard.press('Shift');
+  await browserTurns(page);
+  expect(server.uses).toBe(3);
+  await page.clock.fastForward('00:15');
+  await expect.poll(async () => {
+    await page.keyboard.press('Shift');
+    return server.uses;
+  }).toBe(4);
+  await expect(page.locator('.af-user-badge')).toHaveText('alice');
+
+  // A page that waited out a long outage was not used in the meantime.
+  await page.goto('/');
+  await expect(unreachable(page)).toBeVisible();
+  await page.clock.fastForward('05:01');
+  server.session = 200;
+  await page.clock.fastForward('01:00');
+  await expect(page.locator('.af-user-badge')).toHaveText('alice');
+  await browserTurns(page);
+  expect(server.uses).toBe(4);
+});
+
+test('an ended session opens the sign-in page, also when it ends during an outage', async ({ page }) => {
+  const server = await agingSession(page);
+  const signIn = page.getByRole('heading', { name: 'Sign in', exact: true });
+  await page.goto('/');
+  await expect.poll(() => server.uses).toBe(1);
+  server.session = 401;
+  await page.clock.fastForward('10:01'); // Nobody touches the tab.
+  await expect(signIn).toBeVisible();
+
+  // It ends seconds after the page opened, so a request is refused at once.
+  server.session = 200;
+  await page.goto('/');
+  await expect(page.locator('.af-user-badge')).toHaveText('alice');
+  await expect.poll(() => server.uses).toBe(2);
+  server.session = 401;
+  server.checks = 0;
+  await page.evaluate(() => dispatchEvent(new CustomEvent('af:session-expired')));
+  await expect(signIn).toBeVisible();
+  expect(server.checks).toBe(1);
+
+  server.session = 200;
+  await page.goto('/');
+  await expect.poll(() => server.uses).toBe(3);
+  server.session = 502;
+  await page.evaluate(() => dispatchEvent(new StorageEvent('storage', { key: 'af_login_sync' })));
+  await expect(unreachable(page)).toBeVisible();
+  // The tab still holds the account, but may not speak for it until it is confirmed.
+  await page.clock.fastForward('05:01');
+  await page.keyboard.press('Shift');
+  await browserTurns(page);
+  expect(server.uses).toBe(3);
+  await expect(unreachable(page)).toBeVisible();
+
+  server.session = 401;
+  await page.clock.fastForward('01:00');
+  await expect(signIn).toBeVisible();
+  await expect(page).toHaveURL(/\/login\?returnTo=/);
+  await expect(unreachable(page)).toHaveCount(0);
+});
+
+test('signed-out tabs do not keep telling each other', async ({ context, baseURL }) => {
+  let checks = 0;
+  const tabs = [await context.newPage(), await context.newPage()];
+  for (const tab of tabs) {
+    await installAetherFlowMocks(tab, { authenticated: false, setupRequired: false });
+    await tab.route('**/api/v1/auth/refresh', (route) => json(route, { code: 'UNAUTHORIZED' }, 401));
+    await tab.route('**/api/v1/auth/session', async (route) => {
+      checks += 1;
+      await json(route, { code: 'UNAUTHORIZED' }, 401);
+    });
+    await tab.goto('/login');
+    await tab.locator('input[type="password"]').waitFor();
+  }
+  checks = 0;
+  await signalFromAnotherTab(tabs[0], new URL(baseURL!).origin, 'storage');
+  await expect.poll(() => checks).toBeGreaterThanOrEqual(tabs.length);
+  await tabs[0].waitForTimeout(1_000);
+  expect(checks).toBe(tabs.length);
+});

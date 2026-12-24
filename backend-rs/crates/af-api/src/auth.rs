@@ -1,3 +1,4 @@
+mod activity;
 mod mfa;
 mod middleware;
 mod revocation;
@@ -10,7 +11,11 @@ mod mfa_tests;
 #[cfg(test)]
 mod middleware_tests;
 #[cfg(test)]
+mod session_lifetime_tests;
+#[cfg(test)]
 mod session_tests;
+
+pub use activity::record_session_activity;
 
 #[cfg(test)]
 pub(crate) use mfa::match_recovery_in_connection;

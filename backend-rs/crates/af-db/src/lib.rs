@@ -11,6 +11,7 @@ mod pending_actions;
 mod pool;
 mod retained_ingress;
 mod schema;
+mod session_lifetime;
 pub mod streaming;
 
 #[cfg(test)]
@@ -111,6 +112,10 @@ pub use retained_ingress::{
     update_retained_app_ingress_config_in_tx, PendingBaseDomainSync,
 };
 pub use schema::{ensure_mediaflow_schema_invariants, ensure_notification_schema_invariants};
+pub use session_lifetime::{
+    record_session_use, session_deadline, session_last_used, ACCESS_TOKEN_LIFETIME, REVOCATION_TTL,
+    SESSION_ABSOLUTE_LIFETIME, SESSION_IDLE_LIMIT,
+};
 
 // NOTE: `init_db` stays in `lib.rs` so downstream streaming migration tests that inspect
 // core schema and migration 19 blocks via `include_str!("../../af-db/src/lib.rs")` continue

@@ -13,8 +13,10 @@ use sha2::{Digest, Sha256};
 use std::env;
 use uuid::Uuid;
 
-pub(super) const SESSION_COOKIE_MAX_AGE: i64 = 86400;
-pub(super) const SESSION_ABSOLUTE_LIFETIME: i64 = 30 * 86400;
+/// As long as a refresh can accept the token inside. The server decides when the session ends.
+pub(super) const SESSION_COOKIE_MAX_AGE: i64 =
+    af_db::ACCESS_TOKEN_LIFETIME + af_db::SESSION_IDLE_LIMIT;
+pub(super) const SESSION_ABSOLUTE_LIFETIME: i64 = af_db::SESSION_ABSOLUTE_LIFETIME;
 
 static AUTH_BLOCKING_LIMIT: Lazy<tokio::sync::Semaphore> =
     Lazy::new(|| tokio::sync::Semaphore::new(16));
@@ -602,9 +604,32 @@ pub(crate) fn create_session_jwt_in_conn(
     credential_ver: i64,
 ) -> anyhow::Result<(String, SessionClaims)> {
     let now = Utc::now().timestamp();
-    let absolute_exp = auth_time.saturating_add(SESSION_ABSOLUTE_LIFETIME);
-    anyhow::ensure!(now < absolute_exp, "Absolute session lifetime exceeded");
-    let exp = (now + 900).min(absolute_exp);
+    // Signing in counts as use.
+    mint_session_jwt_in_conn(
+        conn,
+        user_id,
+        headers,
+        auth_time,
+        family_id,
+        credential_ver,
+        now,
+    )
+}
+
+/// Mints a session token that keeps `last_used`, the time the person last used the session.
+pub(super) fn mint_session_jwt_in_conn(
+    conn: &rusqlite::Connection,
+    user_id: i64,
+    headers: &HeaderMap,
+    auth_time: i64,
+    family_id: Option<&str>,
+    credential_ver: i64,
+    last_used: i64,
+) -> anyhow::Result<(String, SessionClaims)> {
+    let now = Utc::now().timestamp();
+    let deadline = af_db::session_deadline(last_used, auth_time);
+    anyhow::ensure!(now < deadline, "Session lifetime exceeded");
+    let exp = (now + af_db::ACCESS_TOKEN_LIFETIME).min(deadline);
     let jti = Uuid::new_v4().to_string();
     let effective_family = family_id
         .map(str::trim)
@@ -640,20 +665,20 @@ pub(crate) fn create_session_jwt_in_conn(
 
     af_db::prune_expired_active_sessions(conn, Utc::now().timestamp())?;
     // Track the full refresh window; otherwise a still-refreshable session disappears from revocation UI.
-    let exp_rfc3339 = chrono::DateTime::from_timestamp((exp + 7200).min(absolute_exp), 0)
+    let exp_rfc3339 = chrono::DateTime::from_timestamp(deadline, 0)
         .ok_or_else(|| anyhow::anyhow!("Invalid session expiry"))?
         .to_rfc3339();
     if column_exists(conn, "active_sessions", "family_id")? {
         conn.execute(
             "INSERT OR REPLACE INTO active_sessions (jti, user_id, ip_address, user_agent, expires_at, last_active, family_id) \
-             VALUES (?1, ?2, ?3, ?4, ?5, CURRENT_TIMESTAMP, ?6)",
-            params![jti, user_id, ip, ua, exp_rfc3339, effective_family],
+             VALUES (?1, ?2, ?3, ?4, ?5, datetime(?6, 'unixepoch'), ?7)",
+            params![jti, user_id, ip, ua, exp_rfc3339, last_used, effective_family],
         )?;
     } else {
         conn.execute(
             "INSERT OR REPLACE INTO active_sessions (jti, user_id, ip_address, user_agent, expires_at, last_active) \
-             VALUES (?1, ?2, ?3, ?4, ?5, CURRENT_TIMESTAMP)",
-            params![jti, user_id, ip, ua, exp_rfc3339],
+             VALUES (?1, ?2, ?3, ?4, ?5, datetime(?6, 'unixepoch'))",
+            params![jti, user_id, ip, ua, exp_rfc3339, last_used],
         )?;
     }
 

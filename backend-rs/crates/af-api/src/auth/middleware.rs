@@ -151,7 +151,7 @@ pub async fn auth_middleware(mut req: Request, next: Next) -> Response {
         let now = Utc::now().timestamp();
         if claims.user_id <= 0
             || claims.jti.trim().is_empty()
-            || now.saturating_sub(claims.exp) > 7200
+            || now.saturating_sub(claims.exp) > af_db::SESSION_IDLE_LIMIT
         {
             return attach_logout_clear_cookie(api_error(
                 StatusCode::UNAUTHORIZED,

@@ -11,7 +11,7 @@ Core paths and typed schemas (`config/openapi-v1.yaml`) are maintained in the bu
 
 ## Authentication & Security Headers
 
-All API endpoints under `/api/v1/auth/*` and `/api/v1/admin/*` require an active session, except the session refresh route (`POST /api/v1/auth/refresh`), which accepts an expired session cookie within its 2-hour refresh grace window when paired with `X-Requested-With: XMLHttpRequest`. AetherFlow enforces `HttpOnly` cookies (or `Authorization: Bearer`), SQLite-backed token revocation, `ALLOWED_HOSTS` checks, and double-submit CSRF protection.
+All API endpoints under `/api/v1/auth/*` and `/api/v1/admin/*` require an active session, except the session refresh route (`POST /api/v1/auth/refresh`), which accepts an expired session cookie until 7 days after AetherFlow was last used when paired with `X-Requested-With: XMLHttpRequest`. AetherFlow enforces `HttpOnly` cookies (or `Authorization: Bearer`), SQLite-backed token revocation, `ALLOWED_HOSTS` checks, and double-submit CSRF protection.
 
 ### Session Cookie & Bearer Token
 
@@ -47,6 +47,7 @@ Handles initial admin bootstrap, CSRF token issuance, login, TOTP 2FA verificati
 | `GET` | `/api/v1/auth/session` | Returns the authenticated user's session profile, role, and 2FA status. |
 | `POST` | `/api/v1/auth/refresh` | Rotates the current session (rate-limited at 10 req/min/IP alongside legacy `/api/auth/refresh` and `/api/v1/public/auth/refresh`; requests without a session token get `401` and do not count; fails closed with `401` if `active_sessions` row was deleted). Cookie clients send `X-Requested-With: XMLHttpRequest`. |
 | `GET` | `/api/v1/auth/sessions` | Lists active sessions for the authenticated user (`DELETE /api/v1/auth/sessions/{jti}` revokes a specific session). |
+| `POST` | `/api/v1/auth/sessions/activity` | Records that the person is using AetherFlow, which keeps the session signed in for another 7 days, up to 30 days after sign-in. Returns `204`. Refreshing a session does not count as use. |
 | `PUT` | `/api/v1/auth/profile` | Updates the authenticated user's profile details (`PUT /api/v1/auth/profile/password`, `PUT`/`DELETE /api/v1/auth/profile/avatar`). |
 | `POST` | `/api/v1/auth/user/2fa/setup` | Initiates TOTP 2FA enrollment (`POST /api/v1/auth/user/2fa/verify`, `POST /api/v1/auth/user/2fa/disable`, `POST /api/v1/auth/user/2fa/recovery/regenerate`). |
 | `GET` | `/api/v1/auth/user/quota` | Returns the authenticated user's storage quota status and usage. |

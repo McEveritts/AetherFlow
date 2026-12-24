@@ -255,12 +255,18 @@ pub fn install_session(context: AppContext) {
                 context.revalidate_external_session();
             }
         });
+        // The check started below. When the server refuses that one too, this event
+        // fires again, and the check itself signs out instead of starting another.
+        let mut deciding_check = 0;
         let expired = EventListener::new(&window, "af:session-expired", move |_| {
             if context.auth_loading.get_untracked() {
                 return;
             }
             if js_sys::Date::now() - context.authenticated_at.get_untracked() < 10_000.0 {
-                context.refresh_session();
+                if context.auth_generation.get_untracked() != deciding_check {
+                    context.refresh_session();
+                    deciding_check = context.auth_generation.get_untracked();
+                }
             } else {
                 if context.user.with_untracked(Option::is_some) {
                     context.reset_account_scoped_state();
@@ -337,6 +343,8 @@ pub fn install_session(context: AppContext) {
             }
         });
     });
+    super::activity::install_activity_reports(context);
+    // Keeps live data flowing in an open tab. It does not count as use.
     let interval = StoredValue::new_local(Some(gloo_timers::callback::Interval::new(
         600_000,
         move || {

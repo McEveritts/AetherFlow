@@ -915,6 +915,11 @@ mod browser {
         storage_set(LOGIN_SYNC, &js_sys::Date::now().to_string());
     }
     pub fn broadcast_expired() {
+        // This tab is only checking what another tab announced. Announcing it
+        // again would send two signed-out tabs back and forth forever.
+        if auth_revalidation_pending() {
+            return;
+        }
         storage_set(LOGOUT_SYNC, &js_sys::Date::now().to_string());
         if let (Some(window), Ok(event)) = (
             web_sys::window(),

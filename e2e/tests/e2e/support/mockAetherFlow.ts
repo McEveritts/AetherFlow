@@ -189,6 +189,10 @@ export async function installAetherFlowMocks(page: Page, options: MockOptions = 
     await json(route, buildUser(state.userRole));
   });
 
+  // Every signed-in page reports use when it opens. Register this after the
+  // session route, whose pattern matches this path too.
+  await page.route('**/api/v1/auth/sessions/activity', (route: Route) => route.fulfill({ status: 204 }));
+
   await page.route(/\/api(\/v1)?(\/public)?\/auth\/login/, async (route: Route) => {
     state.authenticated = true;
     await json(route, { message: 'Login successful', user: buildUser(state.userRole) });
