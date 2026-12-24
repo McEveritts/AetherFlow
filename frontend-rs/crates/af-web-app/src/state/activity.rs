@@ -28,10 +28,13 @@ pub(super) fn install_activity_reports(context: AppContext) {
     };
 
     // Opening the page is use, once the server has confirmed who is signed in.
-    // A tab the browser restores in the background is not.
+    // A tab the browser restores in the background is not, and neither is one
+    // that has been waiting for an unreachable server since it was opened.
+    let opened_at = js_sys::Date::now();
     Effect::new(move |opened: Option<bool>| {
         let signed_in = context.user.with(Option::is_some);
-        if opened != Some(true) && signed_in && document_is_visible() {
+        let just_opened = js_sys::Date::now() - opened_at < REPORT_INTERVAL_MS;
+        if opened != Some(true) && signed_in && just_opened && document_is_visible() {
             report();
         }
         opened == Some(true) || signed_in
