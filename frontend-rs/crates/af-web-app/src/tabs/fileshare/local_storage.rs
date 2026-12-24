@@ -10,6 +10,7 @@ use crate::tabs::mcbrowser::fx_icons::{
     file_icon_for, is_shown_extension, split_display_name, FxIcon, FxIconName,
 };
 use crate::tabs::settings::bytes;
+use crate::tabs::typed_feedback::is_decode_error;
 use af_web_core::api::{api_url, ApiClient};
 use af_web_core::models::api_files::{RowList, SharedFileDeleteResponse, SharedFileEntry};
 use af_web_ui::{Icon, IconName};
@@ -235,11 +236,13 @@ pub(super) fn LocalStorage() -> impl IntoView {
                             ),
                             false,
                         );
-                        if context.can_read_area_untracked(PeerArea::Files) {
-                            listing.refresh();
-                        }
                     }
                     Err(error) => context.toast(tt(context, &error), true),
+                }
+                // Also after an error: the file may be there although the answer to the
+                // last chunk could not be read.
+                if context.can_read_area_untracked(PeerArea::Files) {
+                    listing.refresh();
                 }
             }
             progress.set(0);
@@ -308,7 +311,16 @@ pub(super) fn LocalStorage() -> impl IntoView {
                         listing.refresh();
                     }
                 }
-                Err(error) => context.toast(tt(context, &error.message), true),
+                Err(error) => {
+                    // The file is gone even when the answer cannot be read.
+                    if is_decode_error(&error) {
+                        delete_open.set(false);
+                        if context.can_read_area_untracked(PeerArea::Files) {
+                            listing.refresh();
+                        }
+                    }
+                    context.toast(tt(context, &error.message), true);
+                }
             }
         });
     });

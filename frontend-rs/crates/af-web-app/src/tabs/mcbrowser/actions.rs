@@ -389,7 +389,8 @@ impl Actions {
                 recursive,
             }
             .requests();
-            let mut failed_paths = vec![];
+            let mut failed = false;
+            let mut retry_paths = vec![];
             for (path, request) in requests {
                 if self.busy.try_get_untracked().is_none() || !fence.is_valid() {
                     return;
@@ -398,12 +399,15 @@ impl Actions {
                 if self.busy.try_get_untracked().is_none() || !fence.is_valid() {
                     return;
                 }
-                if answer.is_ok() {
+                failed |= answer.is_err();
+                // A change is made even when its answer cannot be read, so it must not be
+                // offered again.
+                if answer.as_ref().err().is_none_or(is_decode_error) {
                     self.selected.update(|selection| {
                         selection.remove(&path);
                     });
                 } else {
-                    failed_paths.push(path.clone());
+                    retry_paths.push(path.clone());
                 }
                 self.results
                     .update(|results| results.push(OperationResult::new(path, answer)));
@@ -414,9 +418,9 @@ impl Actions {
             busy_guard.release();
             self.confirm.set(false);
             self.on_change.run(());
-            if !failed_paths.is_empty() {
+            if failed {
                 if matches!(kind.as_str(), "rename" | "copy" | "move" | "delete") {
-                    self.targets.set(failed_paths);
+                    self.targets.set(retry_paths);
                 }
                 self.failure.set("Some operations failed. Review the per-item results; successful changes have been retained.".into());
                 context.toast(

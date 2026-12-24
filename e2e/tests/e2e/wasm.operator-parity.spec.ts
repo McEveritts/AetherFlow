@@ -27,8 +27,6 @@ test.describe('WASM operator parity workflows', () => {
       json(route, {
         'aetherflow-api': {
           id: 'aetherflow-api',
-          name: 'AetherFlow API',
-          slug: 'aetherflow-api',
           status: 'running',
           managed_by: 'systemd',
           process: 'aetherflow-api',
@@ -176,28 +174,22 @@ test.describe('WASM operator parity workflows', () => {
 
     await page.route('**/api/v1/auth/services', route =>
       json(route, {
-        fail2ban: {
+        'Fail2Ban': {
           id: 'fail2ban',
-          name: 'Fail2Ban',
-          slug: 'fail2ban',
           status: 'running',
           default_port: 0,
           managed_by: 'systemd',
           process: 'fail2ban',
         },
-        'aetherflow-runner': {
+        'AetherFlow Runner': {
           id: 'aetherflow-runner',
-          name: 'AetherFlow Runner',
-          slug: 'aetherflow-runner',
           status: 'running',
           default_port: 0,
           managed_by: 'systemd',
           process: 'aetherflow-runner',
         },
-        rutorrent: {
+        'ruTorrent': {
           id: 'rutorrent',
-          name: 'ruTorrent',
-          slug: 'rutorrent',
           status: 'running',
           default_port: 8087,
           active_port: 8087,
@@ -206,10 +198,8 @@ test.describe('WASM operator parity workflows', () => {
           managed_by: 'systemd',
           process: 'rutorrent',
         },
-        sonarr: {
+        'Sonarr': {
           id: 'sonarr',
-          name: 'Sonarr',
-          slug: 'sonarr',
           status: 'running',
           default_port: 8989,
           active_port: 8989,
@@ -292,6 +282,49 @@ test.describe('WASM operator parity workflows', () => {
     await expect(page.locator('article').filter({ hasText: 'Sonarr' }).getByRole('link', { name: 'Open app' })).toHaveAttribute('href', 'https://sonarr.apps.example.com');
   });
 
+  test('a log analysis without text is an error, and a readable one names the queued action', async ({ page }) => {
+    await installAetherFlowMocks(page);
+    await page.route('**/api/v1/auth/services', route =>
+      json(route, { sonarr: { id: 'sonarr', name: 'Sonarr', status: 'running', managed_by: 'systemd', process: 'sonarr' } }));
+    await page.route('**/api/v1/admin/logs?*', route =>
+      json(route, {
+        count: 1,
+        logs: [{ timestamp: '2026-01-01T12:00:00Z', source: 'app', service: 'sonarr', level: 'ERROR', message: 'Database is locked' }],
+      }));
+    const requests: Array<Record<string, unknown>> = [];
+    const replies = [
+      { text: 'A field this dashboard does not know' },
+      {
+        reply: 'The database is locked.',
+        proposed_action: { type: 'restart_service', action_id: 7, title: 'Restart Sonarr', description: 'Restart Sonarr to release the lock.' },
+      },
+    ];
+    await page.route('**/api/v1/auth/ai/support', route => {
+      requests.push(route.request().postDataJSON());
+      return json(route, replies[requests.length - 1]);
+    });
+
+    await page.goto('/?tab=services');
+    const service = page.locator('article').filter({ has: page.getByRole('heading', { name: 'Sonarr', exact: true }) });
+    await service.getByRole('button', { name: /^Logs$/ }).click();
+    const dialog = page.getByRole('dialog', { name: /Service logs/i });
+    await expect(dialog.getByText('Database is locked')).toBeVisible();
+
+    const analyze = dialog.getByRole('button', { name: 'AI auto-debug', exact: true });
+    const result = dialog.getByRole('region', { name: 'FlowAI diagnostic result' });
+    await analyze.click();
+    await expect(page.getByRole('alert').filter({ hasText: 'missing field `reply`' })).toBeVisible();
+    await expect(result).toHaveCount(0);
+
+    await analyze.click();
+    await expect(result).toContainText('The database is locked.');
+    await expect(result).toContainText('Restart Sonarr to release the lock.');
+
+    expect(requests).toHaveLength(2);
+    expect(requests[0].context_mode).toBe('logs');
+    expect(requests[0].message).toContain('Database is locked');
+  });
+
   test('launches direct and ticket-protected public apps without cross-realm popup closure', async ({ page }) => {
     await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
 
@@ -306,10 +339,8 @@ test.describe('WASM operator parity workflows', () => {
 
     await page.route('**/api/v1/auth/services', route =>
       json(route, {
-        librespeed: {
+        'LibreSpeed': {
           id: 'librespeed',
-          name: 'LibreSpeed',
-          slug: 'librespeed',
           status: 'running',
           default_port: 8980,
           active_port: 8980,
@@ -319,10 +350,8 @@ test.describe('WASM operator parity workflows', () => {
           managed_by: 'systemd',
           process: 'librespeed',
         },
-        netdata: {
+        'Netdata': {
           id: 'netdata',
-          name: 'Netdata',
-          slug: 'netdata',
           status: 'running',
           default_port: 19999,
           active_port: 19999,
@@ -397,6 +426,94 @@ test.describe('WASM operator parity workflows', () => {
     await expect(page.getByText('Unable to open application')).toHaveCount(0);
   });
 
+  test('shows an error when live telemetry cannot be read and keeps the last good sessions', async ({ page }) => {
+    await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+    const good = {
+      servers: [{ provider: 'jellyfin', name: 'Atlas Jellyfin', status: 'connected', serverId: 'jf-1' }],
+      liveSummary: { activeStreams: 1, directPlayCount: 1 },
+      activeSessions: [
+        { provider: 'jellyfin', sessionId: 'sess-1', itemName: 'Signal Lost', playMethod: 'DirectPlay', state: 'playing' },
+      ],
+      updatedAt: '2026-11-19T05:00:00Z',
+    };
+    const unreadable = { ...good, liveSummary: { activeStreams: 'one' } };
+    let answer: unknown = unreadable;
+    await page.route('**/api/v1/auth/streaming/dashboard?*', route => json(route, answer));
+
+    await page.goto('/?tab=streaming');
+    const alert = page.getByRole('alert').filter({ hasText: 'Live telemetry: Invalid API response' });
+    const card = page.getByTestId('live-session-card').filter({ hasText: 'Signal Lost' });
+    await expect(alert).toBeVisible();
+
+    answer = good;
+    const refresh = page.getByRole('button', { name: 'Refresh live sessions', exact: true });
+    await refresh.click();
+    await expect(card).toBeVisible();
+    await expect(alert).toHaveCount(0);
+
+    answer = unreadable;
+    await refresh.click();
+    await expect(alert).toBeVisible();
+    await expect(card).toBeVisible();
+  });
+
+  test('drops the transcode progress when the MediaFlow stream is lost', async ({ page }) => {
+    await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+    await page.route('**/api/v1/admin/mediaflow/queue', route => json(route, []));
+    // One progress event, then the connection ends without a final event.
+    await page.route('**/api/v1/auth/deploy/stream?*', route =>
+      route.fulfill({
+        contentType: 'text/event-stream',
+        body: `data: ${JSON.stringify({ status: 'running', file: '/media/Pilot.mkv', progress: 40, message: 'Transcoding (40%)' })}\n\n`,
+      }),
+    );
+
+    await page.goto('/?tab=mediaflow');
+    await page.getByText('Scan and live telemetry').click();
+    await page.getByRole('button', { name: 'Connect Live Stream' }).click();
+    await expect(page.getByText('No active deployment stream. Connect again after starting work.')).toBeVisible();
+    await expect(page.getByText('/media/Pilot.mkv')).toHaveCount(0);
+  });
+
+  test('reports a MediaFlow blueprint sync the dashboard cannot read as an error, and shows a readable one', async ({ page }) => {
+    await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+    let serviceReads = 0;
+    await page.route('**/api/v1/auth/services', route => {
+      serviceReads += 1;
+      return json(route, { Sonarr: { id: 'sonarr', status: 'running', version: '4.0', uptime: '1h' } });
+    });
+    await page.route('**/api/v1/auth/blueprints', route =>
+      json(route, { blueprints: [{ app_name: 'sonarr', default_port: 8989, active_port: 8989 }] }),
+    );
+    const readable = {
+      message: 'Blueprint synchronized successfully',
+      result: { app_name: 'sonarr', config_applied: true, ingress_synced: true, hosts_synced: false, network_dns_synced: false },
+    };
+    let answer: unknown = { ...readable, result: { ...readable.result, config_applied: 'yes' } };
+    await page.route('**/api/v1/admin/blueprints/sonarr/sync', route => json(route, answer));
+
+    await page.goto('/?tab=mediaflow');
+    // A stage without problems starts closed.
+    await page.locator('#mediaflow-stage-3 > summary').click();
+    const app = page.getByRole('article').filter({ has: page.getByRole('heading', { name: 'Sonarr', exact: true }) });
+    const sync = app.getByRole('button', { name: 'Sync zero-touch configuration', exact: true, includeHidden: true });
+    const outcome = app.getByText('Configuration: ');
+    await expect(app).toBeVisible();
+    const readsBefore = serviceReads;
+
+    await clickAction(sync);
+    await expect(page.getByText('Invalid API response')).toBeVisible();
+    await expect(page.getByText('Application configuration synchronized.')).toHaveCount(0);
+    await expect(outcome).toHaveCount(0);
+    // The server did make the change, so the page loads its state again.
+    await expect.poll(() => serviceReads).toBeGreaterThan(readsBefore);
+
+    answer = readable;
+    await clickAction(sync);
+    await expect(page.getByText('Application configuration synchronized.')).toBeVisible();
+    await expect(outcome).toBeVisible();
+  });
+
   test('hides Device ID and IP address in Playback details drawer for non-admins while keeping device name visible', async ({ page }) => {
     await installAetherFlowMocks(page, { authenticated: true, setupRequired: false, userRole: 'user' });
 
@@ -412,13 +529,11 @@ test.describe('WASM operator parity workflows', () => {
           lanStreams: 1,
           wanStreams: 0,
           isDemoMode: false,
-          updatedAt: '2026-11-19T05:00:00Z',
         },
         activeSessions: [
           {
             provider: 'jellyfin',
             sessionId: 'sess-r5-nonadmin',
-            serverId: 'jf-1',
             serverName: 'Atlas Jellyfin',
             userName: 'viewer',
             clientName: 'Roku',
@@ -433,7 +548,7 @@ test.describe('WASM operator parity workflows', () => {
             progressPct: 35,
             positionSecs: 1050,
             durationSecs: 3000,
-            bandwidthMbps: '12.4',
+            bandwidthMbps: 12.4,
             startedAt: '2026-11-19T04:40:00Z',
             startedAtObserved: true,
             supportsMediaControl: true,

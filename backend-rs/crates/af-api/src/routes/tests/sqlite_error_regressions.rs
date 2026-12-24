@@ -1,4 +1,6 @@
 use super::*;
+use af_models::api_settings::SettingsPayload;
+use af_models::api_users::ChangePasswordRequest;
 use axum::extract::{Extension, Path, Query};
 
 #[tokio::test]
@@ -61,7 +63,7 @@ async fn route_handlers_report_sqlite_failures_instead_of_returning_empty_ok() {
         handle_streaming_demo(
             Extension(admin.clone()),
             HeaderMap::new(),
-            Json(DemoReq {
+            Json(af_models::api_streaming::StreamingDemoRequest {
                 action: "clear".into(),
             }),
         )
@@ -119,7 +121,7 @@ async fn route_handlers_report_sqlite_failures_instead_of_returning_empty_ok() {
         handle_streaming_demo(
             Extension(admin.clone()),
             HeaderMap::new(),
-            Json(DemoReq {
+            Json(af_models::api_streaming::StreamingDemoRequest {
                 action: "clear".into(),
             }),
         )
@@ -193,11 +195,11 @@ async fn route_handlers_report_sqlite_failures_instead_of_returning_empty_ok() {
             Extension(admin.clone()),
             None,
             Json(SettingsPayload {
-                ai_model: "gemini-4-argon".into(),
-                language: "en".into(),
-                timezone: "UTC".into(),
-                update_channel: "stable".into(),
-                default_dashboard: "overview".into(),
+                ai_model: Some("gemini-4-argon".into()),
+                language: Some("en".into()),
+                timezone: Some("UTC".into()),
+                update_channel: Some("stable".into()),
+                default_dashboard: Some("overview".into()),
                 ..SettingsPayload::default()
             }),
         )
@@ -221,7 +223,7 @@ async fn route_handlers_report_sqlite_failures_instead_of_returning_empty_ok() {
         update_password_blocking(
             admin,
             HeaderMap::new(),
-            ChangePasswordReq {
+            ChangePasswordRequest {
                 current_password: "old-password".into(),
                 new_password: "new-password-123".into(),
             },

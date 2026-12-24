@@ -10,6 +10,12 @@ pub(super) fn text(value: &Value, key: &str) -> String {
         v => v.to_string(),
     }
 }
+/// Indented JSON with sorted keys, for the evidence panels.
+pub(super) fn pretty_json(value: &impl serde::Serialize) -> String {
+    serde_json::to_value(value)
+        .and_then(|value| serde_json::to_string_pretty(&value))
+        .unwrap_or_default()
+}
 pub(super) fn recorded(locale: &str, value: &Value, key: &str) -> String {
     let value = text(value, key);
     af_web_core::i18n::translate(

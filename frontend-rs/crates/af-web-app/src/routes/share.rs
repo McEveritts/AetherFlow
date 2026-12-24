@@ -1,6 +1,6 @@
 use crate::state::{app, owned_resource_reads, query_param, run_resource_read, ResourceReads};
-use crate::tabs::fileshare::{json_body, read_body, unreadable_rows};
-use af_web_core::api::{ApiClient, ApiError, BODY_LIMIT_EXCEEDED};
+use crate::tabs::fileshare::unreadable_rows;
+use af_web_core::api::{decode_json, json_body, ApiClient, ApiError, BODY_LIMIT_EXCEEDED};
 use af_web_core::models::{
     api_files::{Entry, RowList},
     api_shares::{PublicEntriesResponse, PublicShareMetadataResponse, UnlockShareRequest},
@@ -30,7 +30,7 @@ fn valid_token(token: &str) -> bool {
             .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#'))
 }
 async fn public_get<T: DeserializeOwned>(path: &str) -> Result<T, ApiError> {
-    read_body(ApiClient.public_request(path, "GET", None).await?)
+    decode_json(ApiClient.public_request(path, "GET", None).await?)
 }
 fn error_text(error: ApiError) -> String {
     match error.status {

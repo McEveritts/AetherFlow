@@ -3,12 +3,14 @@ use crate::{
     state::{app, navigate, query_param},
 };
 use af_web_core::{
-    api::{ApiClient, ApiError},
+    api::{json_body, ApiClient, ApiError},
+    models::api_session::{
+        DeviceConsentRequest, DeviceDecision, DeviceGrant, DeviceGrantStatus, DeviceVerifyRequest,
+    },
     navigation::safe_login_return_to,
 };
 use af_web_ui::{Badge, Section};
 use leptos::prelude::*;
-use serde_json::{json, Value};
 use wasm_bindgen_futures::spawn_local;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,41 +77,28 @@ pub(super) fn scope_description_key(scope: &str) -> Option<&'static str> {
 
 pub fn parse_verified_grant(
     submitted_code: &str,
-    data: &Value,
+    grant: &DeviceGrant,
 ) -> Result<VerifiedDeviceGrant, &'static str> {
-    if data["status"].as_str() != Some("pending") {
+    if grant.status != DeviceGrantStatus::Pending {
         return Err("OidcDevice.invalidCode");
     }
-    let client_id = data["client_id"].as_str().unwrap_or_default().trim();
+    let client_id = grant.client_id.trim();
     if client_id.is_empty() {
         return Err("OidcDevice.invalidClient");
     }
-    let client_name = data["client_name"]
-        .as_str()
-        .map(str::trim)
+    let client_name = Some(grant.client_name.trim())
         .filter(|name| !name.is_empty())
         .unwrap_or(client_id)
         .to_string();
-    let scopes: Vec<String> = data["scope"]
-        .as_str()
-        .unwrap_or_default()
-        .split_whitespace()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
+    let scopes: Vec<String> = grant.scope.split_whitespace().map(str::to_string).collect();
     if scopes.is_empty() {
         return Err("Consent.invalidRequest");
     }
     let scope = scopes.join(" ");
-    let user_code = data["user_code"]
-        .as_str()
-        .and_then(|raw| normalize_user_code(raw).ok())
-        .or_else(|| normalize_user_code(submitted_code).ok())
-        .ok_or("OidcDevice.invalidFormat")?;
-    let expires_at = data["expires_at"]
-        .as_str()
-        .map(str::trim)
+    let user_code = normalize_user_code(&grant.user_code)
+        .or_else(|_| normalize_user_code(submitted_code))
+        .map_err(|_| "OidcDevice.invalidFormat")?;
+    let expires_at = Some(grant.expires_at.trim())
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let critical = scopes.iter().any(|s| scope_is_critical(s));
@@ -229,10 +218,12 @@ pub fn DevicePage() -> impl IntoView {
         verifying.set(true);
         error.set(String::new());
         outcome.set(None);
-        let body = json!({ "user_code": normalized });
+        let body = json_body(&DeviceVerifyRequest {
+            user_code: normalized.clone(),
+        });
         spawn_local(async move {
             match ApiClient
-                .post("/api/v1/auth/oidc/device/verify", Some(&body))
+                .post_typed::<DeviceGrant>("/api/v1/auth/oidc/device/verify", Some(&body))
                 .await
             {
                 Ok(data) => match parse_verified_grant(&normalized, &data) {
@@ -285,29 +276,30 @@ pub fn DevicePage() -> impl IntoView {
         };
         submitting.set(true);
         error.set(String::new());
-        let body = json!({
-            "user_code": grant.user_code,
-            "client_id": grant.client_id,
-            "scope": grant.scope,
-            "approved": approved,
+        let body = json_body(&DeviceConsentRequest {
+            user_code: grant.user_code.clone(),
+            client_id: grant.client_id,
+            scope: grant.scope,
+            approved: Some(approved),
         });
         let client_label = grant.client_name.clone();
         let fallback_code = grant.user_code.clone();
         spawn_local(async move {
             match ApiClient
-                .post("/api/v1/auth/oidc/device/consent", Some(&body))
+                .post_typed::<DeviceDecision>("/api/v1/auth/oidc/device/consent", Some(&body))
                 .await
             {
-                Ok(data) => {
-                    let status = data["status"].as_str().unwrap_or(if approved {
-                        "approved"
-                    } else {
-                        "denied"
-                    });
+                Ok(decision) => {
                     sync_device_url_code(None);
                     verified.set(None);
                     code_input.set(String::new());
-                    outcome.set(Some(if status == "approved" {
+                    let approved = match decision.status {
+                        DeviceGrantStatus::Approved => true,
+                        DeviceGrantStatus::Denied => false,
+                        // The server accepted the decision, so it took effect as sent.
+                        DeviceGrantStatus::Pending | DeviceGrantStatus::Unknown => approved,
+                    };
+                    outcome.set(Some(if approved {
                         DeviceDecisionOutcome::Approved { client_label }
                     } else {
                         DeviceDecisionOutcome::Denied { client_label }
@@ -559,19 +551,24 @@ pub fn DevicePage() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
+
+    fn grant(body: Value) -> DeviceGrant {
+        serde_json::from_value(body).unwrap()
+    }
 
     #[test]
     fn parse_verified_grant_requires_server_confirmed_pending_client_and_scopes() {
         let valid = parse_verified_grant(
             "bcdf2345",
-            &json!({
+            &grant(json!({
                 "status": "pending",
                 "user_code": "BCDF-2345",
                 "client_id": "jellyfin-tv",
                 "client_name": "Jellyfin Living Room",
                 "scope": "openid profile email",
                 "expires_at": "2026-11-19T08:00:00Z"
-            }),
+            })),
         )
         .unwrap();
         assert_eq!(valid.user_code, "BCDF-2345");
@@ -582,12 +579,12 @@ mod tests {
 
         let fallback_name = parse_verified_grant(
             "BCDF-2345",
-            &json!({
+            &grant(json!({
                 "status": "pending",
                 "client_id": "cli-tool",
                 "client_name": " ",
                 "scope": "openid admin"
-            }),
+            })),
         )
         .unwrap();
         assert_eq!(fallback_name.client_name, "cli-tool");
@@ -596,21 +593,21 @@ mod tests {
         assert_eq!(
             parse_verified_grant(
                 "BCDF-2345",
-                &json!({"status": "approved", "client_id": "c", "scope": "openid"})
+                &grant(json!({"status": "approved", "client_id": "c", "scope": "openid"}))
             ),
             Err("OidcDevice.invalidCode")
         );
         assert_eq!(
             parse_verified_grant(
                 "BCDF-2345",
-                &json!({"status": "pending", "client_id": "", "scope": "openid"})
+                &grant(json!({"status": "pending", "client_id": "", "scope": "openid"}))
             ),
             Err("OidcDevice.invalidClient")
         );
         assert_eq!(
             parse_verified_grant(
                 "BCDF-2345",
-                &json!({"status": "pending", "client_id": "c", "scope": "   "})
+                &grant(json!({"status": "pending", "client_id": "c", "scope": "   "}))
             ),
             Err("Consent.invalidRequest")
         );

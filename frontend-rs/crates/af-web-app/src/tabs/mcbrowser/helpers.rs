@@ -1,6 +1,9 @@
 use super::*;
-use af_web_core::api::{api_url, api_url_for_server, RawResponse};
-use af_web_core::models::api_files::{SortDirection, SortField, ViewMode};
+use af_web_core::api::{api_url, api_url_for_server, decode_json, invalid_response, RawResponse};
+use af_web_core::models::{
+    api_files::{SortDirection, SortField, ViewMode},
+    api_session::ApiErrorBody,
+};
 use serde::de::DeserializeOwned;
 
 pub(super) const BASE: &str = "/api/v1/auth/mcbrowser";
@@ -78,30 +81,21 @@ pub(super) fn js_error(value: JsValue) -> ApiError {
             .unwrap_or_else(|| "Browser operation failed".into()),
     )
 }
-/// The JSON of a response, whatever it holds; an empty body reads as `null`.
-fn parse_json(context: AppContext, status: u16, raw: &str) -> Result<Value, ApiError> {
+/// The error in the body of a failed response.
+fn response_error(status: u16, body: &Value) -> ApiError {
+    let body = ApiErrorBody::from_value(body);
+    ApiError {
+        status,
+        message: body.text().unwrap_or("Request failed").to_owned(),
+        code: body.code,
+    }
+}
+/// The JSON of a response; an empty body reads as `null`.
+fn parse_json(raw: &str) -> serde_json::Result<Value> {
     if raw.is_empty() {
         return Ok(Value::Null);
     }
-    serde_json::from_str(raw).map_err(|_| {
-        error(tt_with(
-            context,
-            "Invalid server response (HTTP {status})",
-            &[("status", &(tt(context, &(status).to_string())).to_string())],
-        ))
-    })
-}
-/// The error in the body of a failed response.
-fn response_error(status: u16, body: &Value) -> ApiError {
-    ApiError {
-        status,
-        message: body["message"]
-            .as_str()
-            .or_else(|| body["error"].as_str())
-            .unwrap_or("Request failed")
-            .to_owned(),
-        code: body["code"].as_str().map(str::to_owned),
-    }
+    serde_json::from_str(raw)
 }
 /// The body of a response read as `T`, and its ETag header.
 pub(super) async fn response_body<T: DeserializeOwned>(
@@ -109,10 +103,9 @@ pub(super) async fn response_body<T: DeserializeOwned>(
     response: RawResponse,
 ) -> Result<(T, Option<String>), ApiError> {
     let response = checked(context, response).await?;
-    let status = response.status();
     let etag = response.headers().get("ETag").ok().flatten();
-    let body = parse_json(context, status, &response.text().await?)?;
-    Ok((read_body(body)?, etag))
+    let body = parse_json(&response.text().await?).map_err(invalid_response)?;
+    Ok((decode_json(body)?, etag))
 }
 /// Passes a successful response on, and turns a failed one into its error.
 pub(super) async fn checked(
@@ -123,7 +116,13 @@ pub(super) async fn checked(
         return Ok(response);
     }
     let status = response.status();
-    let body = parse_json(context, status, &response.text().await?)?;
+    let body = parse_json(&response.text().await?).map_err(|_| {
+        error(tt_with(
+            context,
+            "Invalid server response (HTTP {status})",
+            &[("status", &(tt(context, &(status).to_string())).to_string())],
+        ))
+    })?;
     Err(response_error(status, &body))
 }
 pub(super) fn header_u64(

@@ -166,9 +166,14 @@ async fn actual_http_discovers_durable_jobs_and_fences_identity_action_and_autho
         StatusCode::OK,
         "fresh authenticated client must reach runner discovery: {discovered}"
     );
-    assert_eq!(discovered["active_job_unit"], unit);
-    assert_eq!(discovered["action"], "deploy");
-    assert_eq!(discovered["state"], "running");
+    assert_eq!(
+        discovered,
+        json!({
+            "state":"running","action":"deploy","operationId":unit,"job_unit":unit,
+            "active_job_unit":unit,"status":"running","completed":false,"success":false,
+            "error":"","exit_code":null,
+        })
+    );
     assert_eq!(fixture.requests.lock().unwrap()[0]["job_unit"], "");
     let suffix = format!("?job_unit={unit}&action=deploy");
     assert_eq!(
@@ -217,8 +222,13 @@ async fn actual_http_discovers_durable_jobs_and_fences_identity_action_and_autho
     fixture.status(json!({"job_unit":"","status":"succeeded","completed":true,"success":true,"error":"","exit_code":0}));
     let (status, idle) = request(&router, "", Some(&token)).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(idle["state"], "idle");
-    assert_eq!(idle["active_job_unit"], "");
+    assert_eq!(
+        idle,
+        json!({
+            "state":"idle","action":null,"operationId":null,"job_unit":"","active_job_unit":"",
+            "status":"idle","completed":true,"success":false,"error":"","exit_code":null,
+        })
+    );
     fixture.status(json!({"job_unit":"","status":"recovery_required","completed":false,"success":false,"error":"private /root/recovery.json","exit_code":null}));
     let (_, recovery) = request(&router, "", Some(&token)).await;
     assert_eq!(recovery["state"], "interrupted");

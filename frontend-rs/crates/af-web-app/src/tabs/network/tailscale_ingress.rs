@@ -1,6 +1,7 @@
 use super::*;
 use crate::state::AppContext;
 use crate::tabs::busy::BusyGuard;
+use af_models::api_network::{IngressConfig, IngressUpdateRequest, IngressUpdateResponse};
 use af_web_ui::{Icon, IconName};
 use std::collections::HashMap;
 
@@ -52,10 +53,10 @@ pub(super) fn normalize_ingress_target(target: String) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-pub(super) fn filter_ingress_names(rows: &[Value], focused: Option<&str>) -> Vec<String> {
+pub(super) fn filter_ingress_names(rows: &[IngressConfig], focused: Option<&str>) -> Vec<String> {
     let names = rows
         .iter()
-        .map(|v| text(v, "appName"))
+        .map(|config| config.app_name.clone())
         .filter(|name| !name.is_empty());
     match focused.and_then(|s| normalize_ingress_target(s.to_string())) {
         Some(target) => names
@@ -65,13 +66,8 @@ pub(super) fn filter_ingress_names(rows: &[Value], focused: Option<&str>) -> Vec
     }
 }
 
-pub(super) fn ingress_rows(value: &Value) -> Vec<Value> {
-    crate::tabs::contracts::grid_rows::<crate::tabs::contracts::IngressConfig>(&value["configs"])
-}
-
-pub(super) fn ingress_form(value: &Value) -> Value {
-    let config: AppIngressConfig =
-        crate::tabs::contracts::decode::<crate::tabs::contracts::IngressConfig>(value).config();
+/// The draft of an app's form, which is JSON like every other form draft.
+pub(super) fn ingress_form(config: &IngressConfig) -> Value {
     json!({
         "publicDomain": config.public_domain,
         "externalAccessEnabled": config.external_access_enabled,
@@ -130,7 +126,7 @@ pub(super) fn save_may_move_focus(origin: Option<&web_sys::Element>) -> bool {
 
 #[component]
 pub(super) fn ExternalAccessSettings(
-    configs: ApiResource,
+    configs: ApiResource<Option<IngressConfigList>>,
     focused_app: RwSignal<Option<String>>,
 ) -> impl IntoView {
     let context = app();
@@ -143,12 +139,16 @@ pub(super) fn ExternalAccessSettings(
     });
     let sync = IngressWrite::new(context);
     let parsed_configs = Memo::new(move |_| {
-        let rows = ingress_rows(&configs.data.get());
+        let rows = configs
+            .data
+            .with(|list| list.as_ref().map(|list| list.configs.clone()))
+            .unwrap_or_default();
         let mut by_name = HashMap::with_capacity(rows.len());
         for row in &rows {
-            let name = text(row, "appName");
-            if !name.is_empty() {
-                by_name.entry(name).or_insert_with(|| row.clone());
+            if !row.app_name.is_empty() {
+                by_name
+                    .entry(row.app_name.clone())
+                    .or_insert_with(|| row.clone());
             }
         }
         (rows, by_name)
@@ -207,7 +207,7 @@ pub(super) fn ExternalAccessSettings(
                                     let _guard = guard;
                                     let result = async {
                                         let latest = ApiClient
-                                            .get("/api/v1/admin/ingress/configs")
+                                            .get_typed::<IngressConfigList>("/api/v1/admin/ingress/configs")
                                             .await
                                             .map_err(|e| e.message)?;
                                         if !is_current() {
@@ -215,23 +215,25 @@ pub(super) fn ExternalAccessSettings(
                                                 "Server changed; request cancelled".to_string(),
                                             );
                                         }
-                                        let name = latest["configs"]
-                                            .as_array()
-                                            .and_then(|rows| {
-                                                rows.iter().find(|v| v["tlsEnabled"] == true)
-                                            })
-                                            .map(|value| text(value, "appName"))
+                                        let name = latest
+                                            .configs
+                                            .into_iter()
+                                            .find(|config| config.tls_enabled)
+                                            .map(|config| config.app_name)
                                             .ok_or_else(|| {
                                                 "Enable TLS for an application before synchronizing certificates"
                                                     .to_string()
                                             })?;
                                         ApiClient
-                                            .put(
+                                            .put_typed::<IngressUpdateResponse>(
                                                 &format!(
                                                     "/api/v1/admin/ingress/apps/{}",
                                                     encode(&name)
                                                 ),
-                                                Some(&json!({"tlsEnabled":true})),
+                                                Some(&json!(IngressUpdateRequest {
+                                                    tls_enabled: Some(true),
+                                                    ..Default::default()
+                                                })),
                                             )
                                             .await
                                             .map_err(|e| e.message)?;
@@ -478,7 +480,7 @@ pub(super) fn ExternalAccessSettings(
                                     let value = Memo::new(move |_| {
                                         parsed_configs.with(|(_, by_name)| {
                                             key.with_value(|k| by_name.get(k).cloned())
-                                                .unwrap_or(Value::Null)
+                                                .unwrap_or_default()
                                         })
                                     });
                                     view! { <IngressRow name value configs /> }
@@ -492,7 +494,7 @@ pub(super) fn ExternalAccessSettings(
                     focused_app.get().is_some_and(|target| {
                         !configs.loading.get()
                             && parsed_configs.with(|(rows, _)| {
-                                rows.iter().any(|v| !text(v, "appName").is_empty())
+                                rows.iter().any(|row| !row.app_name.is_empty())
                                     && filter_ingress_names(rows, Some(&target)).is_empty()
                             })
                     })
@@ -517,9 +519,9 @@ pub(super) fn ExternalAccessSettings(
 
                 <Show when=move || {
                     !configs.loading.get()
-                        && configs.data.get()["configs"]
-                            .as_array()
-                            .is_some_and(Vec::is_empty)
+                        && configs.data.with(|list| {
+                            list.as_ref().is_some_and(|list| list.configs.is_empty())
+                        })
                 }>
                     <div class="af-v2-panel af-v2-empty">
                         <EmptyState
@@ -534,10 +536,14 @@ pub(super) fn ExternalAccessSettings(
 }
 
 #[component]
-pub(super) fn IngressRow(name: String, value: Memo<Value>, configs: ApiResource) -> impl IntoView {
+pub(super) fn IngressRow(
+    name: String,
+    value: Memo<IngressConfig>,
+    configs: ApiResource<Option<IngressConfigList>>,
+) -> impl IntoView {
     let context = app();
     let name = StoredValue::new(name);
-    let draft: JsonDraft = RwSignal::new(FormDraft::new(ingress_form(&value.get_untracked())));
+    let draft: JsonDraft = RwSignal::new(FormDraft::new(value.with_untracked(ingress_form)));
     let write = IngressWrite::new(context);
     let busy = write.busy;
     let access_switch_ref = NodeRef::<leptos::html::Input>::new();
@@ -546,7 +552,7 @@ pub(super) fn IngressRow(name: String, value: Memo<Value>, configs: ApiResource)
             let _ = el.focus();
         }
     };
-    Effect::new(move |_| draft.update(|d| d.apply_server_refresh(ingress_form(&value.get()))));
+    Effect::new(move |_| draft.update(|d| d.apply_server_refresh(value.with(ingress_form))));
     let save = Callback::new(move |origin: Option<web_sys::Element>| {
         if busy.get_untracked() || !context.can_write_area_untracked(PeerArea::Network) {
             return;
@@ -560,8 +566,12 @@ pub(super) fn IngressRow(name: String, value: Memo<Value>, configs: ApiResource)
             );
             return;
         }
-        let mut payload = sent.clone();
-        payload["publicDomain"] = json!(domain);
+        let payload = json!(IngressUpdateRequest {
+            public_domain: Some(domain),
+            external_access_enabled: sent["externalAccessEnabled"].as_bool(),
+            tls_enabled: sent["tlsEnabled"].as_bool(),
+            listen_port: None,
+        });
         let app = name.get_value();
         let (guard, is_current) = write.begin(context);
         spawn_local(async move {
@@ -570,7 +580,7 @@ pub(super) fn IngressRow(name: String, value: Memo<Value>, configs: ApiResource)
                 return;
             }
             let result = ApiClient
-                .put(
+                .put_typed::<IngressUpdateResponse>(
                     &format!("/api/v1/admin/ingress/apps/{}", encode(&app)),
                     Some(&payload),
                 )
@@ -579,12 +589,8 @@ pub(super) fn IngressRow(name: String, value: Memo<Value>, configs: ApiResource)
                 return;
             }
             match result {
-                Ok(value) => {
-                    let saved = if value["config"].is_object() {
-                        ingress_form(&value["config"])
-                    } else {
-                        payload
-                    };
+                Ok(updated) => {
+                    let saved = ingress_form(&updated.config);
                     if draft.with_untracked(|d| d.value().ok().as_ref() == Some(&sent))
                         && save_may_move_focus(origin.as_ref())
                     {
@@ -606,7 +612,7 @@ pub(super) fn IngressRow(name: String, value: Memo<Value>, configs: ApiResource)
                 <div class="af-net-ingress-title-row">
                     <h4 class="af-v2-row-title break-all">{name.get_value()}</h4>
                     {move || {
-                        if value.with(|v| v["externalAccessEnabled"].as_bool() == Some(true)) {
+                        if value.with(|config| config.external_access_enabled) {
                             view! {
                                 <span class="af-v2-chip" data-tone="ok">
                                     <span class="af-v2-dot" data-tone="ok" aria-hidden="true"></span>
@@ -623,7 +629,7 @@ pub(super) fn IngressRow(name: String, value: Memo<Value>, configs: ApiResource)
                             .into_any()
                         }
                     }}
-                    <Show when=move || value.with(|v| v["tlsEnabled"].as_bool() == Some(true))>
+                    <Show when=move || value.with(|config| config.tls_enabled)>
                         <span class="af-v2-chip">{move || tt(context, "TLS")}</span>
                     </Show>
                 </div>
@@ -641,16 +647,14 @@ pub(super) fn IngressRow(name: String, value: Memo<Value>, configs: ApiResource)
                 </p>
                 <p class="af-net-ingress-meta break-all">
                     {move || {
-                        value.with(|v| {
-                            let port = fmt_or_dash(&text(v, "listenPort"));
-                            let binding = format!("127.0.0.1:{port}");
-                            let full = tt_with(
-                                context,
-                                "Host binding 127.0.0.1:{port}",
-                                &[("port", &port)],
-                            );
-                            render_with_mono_token(full, binding)
-                        })
+                        let port = value.with(|config| config.listen_port).to_string();
+                        let binding = format!("127.0.0.1:{port}");
+                        let full = tt_with(
+                            context,
+                            "Host binding 127.0.0.1:{port}",
+                            &[("port", &port)],
+                        );
+                        render_with_mono_token(full, binding)
                     }}
                 </p>
             </div>

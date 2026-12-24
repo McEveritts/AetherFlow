@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -172,6 +173,73 @@ printf 'locale' > dist/locales/en.json.gz
                 self.assertEqual((source / "app.wasm").read_bytes(), b"wasm")
                 self.assertEqual(sentinel.read_text(), "existing output")
                 self.assertTrue((self.root / "scripts/build_wasm_frontend.sh").is_file())
+
+
+class WasmSizeLimitTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("check_wasm_size", ROOT / "scripts/check_wasm_size.py")
+        cls.check = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.check)
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="af-wasm-size-")
+        self.addCleanup(temporary.cleanup)
+        self.dist = Path(temporary.name)
+
+    def build(self, raw, brotli):
+        """A build output of the given sizes, without writing the bytes."""
+        for name, size in (("af-web-app_bg-0123.wasm", raw), ("af-web-app_bg-0123.wasm.br", brotli)):
+            with (self.dist / name).open("wb") as output:
+                output.truncate(size)
+        (self.dist / "af-web-worker_bg-4567.wasm").write_bytes(b"worker")
+
+    def run_check(self, *options):
+        return subprocess.run([sys.executable, str(ROOT / "scripts/check_wasm_size.py"), *options, str(self.dist)],
+                              capture_output=True, text=True, timeout=30)
+
+    def test_growth_up_to_the_limit_passes(self):
+        self.build(self.check.limit_for(self.check.RECORDED_RAW_BYTES),
+                   self.check.limit_for(self.check.RECORDED_BROTLI_BYTES))
+        result = self.run_check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_either_size_over_the_limit_fails_and_says_how_to_raise_it(self):
+        recorded = {"raw": self.check.RECORDED_RAW_BYTES, "Brotli": self.check.RECORDED_BROTLI_BYTES}
+        for name in recorded:
+            with self.subTest(size=name):
+                sizes = dict(recorded)
+                sizes[name] = self.check.limit_for(recorded[name]) + 1
+                self.build(sizes["raw"], sizes["Brotli"])
+                result = self.run_check()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"{sizes[name]:,} bytes {name}", result.stderr)
+                self.assertIn(f"{self.check.limit_for(recorded[name]):,}", result.stderr)
+                self.assertIn(f"RECORDED_RAW_BYTES = {sizes['raw']:_}", result.stderr)
+                self.assertIn(f"RECORDED_BROTLI_BYTES = {sizes['Brotli']:_}", result.stderr)
+
+    def test_other_builds_only_report_their_size(self):
+        self.build(self.check.RECORDED_RAW_BYTES * 2, self.check.RECORDED_BROTLI_BYTES * 2)
+        result = self.run_check("--report-only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"{self.check.RECORDED_RAW_BYTES * 2:,} bytes raw", result.stdout)
+
+    def test_a_build_without_the_app_or_its_compressed_copy_fails(self):
+        for options in ((), ("--report-only",)):
+            with self.subTest(options=options):
+                self.assertNotEqual(self.run_check(*options).returncode, 0)
+        self.build(1, 1)
+        (self.dist / "af-web-app_bg-0123.wasm.br").unlink()
+        self.assertIn(".br is missing", self.run_check().stderr)
+
+    def test_only_the_release_build_enforces_the_limit(self):
+        enforced = "python3 scripts/check_wasm_size.py web/dist"
+        reported = "python3 scripts/check_wasm_size.py --report-only web/dist"
+        self.assertIn(enforced, (ROOT / ".github/workflows/release.yml").read_text())
+        for pipeline in (".github/workflows/ci.yml", ".gitlab-ci.yml"):
+            source = (ROOT / pipeline).read_text()
+            self.assertIn(reported, source, pipeline)
+            self.assertNotIn(enforced, source, pipeline)
 
 
 if __name__ == "__main__":

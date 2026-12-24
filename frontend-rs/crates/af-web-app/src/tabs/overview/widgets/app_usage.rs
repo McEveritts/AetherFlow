@@ -1,10 +1,10 @@
 //! Apps that moved the most network traffic, from per-service counters.
-use crate::state::{app, use_api_when, PeerArea};
+use crate::state::{app, use_api_typed_when, PeerArea};
 use crate::tabs::l10n::{tt, tt_with};
 use crate::tabs::overview::telemetry::*;
+use af_web_core::models::api_network::{AppTraffic, AppTrafficReport, AppTrafficStatus};
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
-use serde_json::Value;
 
 const COLLAPSED_APPS: usize = 5;
 
@@ -22,17 +22,23 @@ impl AppUsage {
 }
 
 /// Apps with measured traffic, busiest first.
-fn decode_app_usage(payload: &Value) -> Vec<AppUsage> {
-    let mut apps: Vec<AppUsage> = list(payload, &["/apps"])
+fn rank_apps(report: &AppTrafficReport) -> Vec<AppUsage> {
+    let mut apps: Vec<AppUsage> = report
+        .apps
         .iter()
-        .filter_map(|app| {
-            let count = |pointer| number(app, &[pointer]).filter(|v| v.is_finite() && *v >= 0.0);
-            Some(AppUsage {
-                name: raw_text(app, &["/name", "/id"])?,
-                downloaded: count("/rx_bytes")?,
-                uploaded: count("/tx_bytes")?,
-            })
-        })
+        .map(
+            |AppTraffic {
+                 id,
+                 name,
+                 rx_bytes,
+                 tx_bytes,
+                 ..
+             }| AppUsage {
+                name: if name.is_empty() { id } else { name }.clone(),
+                downloaded: *rx_bytes as f64,
+                uploaded: *tx_bytes as f64,
+            },
+        )
         .filter(|app| app.total() > 0.0)
         .collect();
     apps.sort_by(|a, b| b.total().total_cmp(&a.total()));
@@ -40,18 +46,22 @@ fn decode_app_usage(payload: &Value) -> Vec<AppUsage> {
 }
 
 /// Explains an empty list.
-fn empty_reason(status: &str) -> &'static str {
+fn empty_reason(status: &AppTrafficStatus) -> &'static str {
     match status {
-        "unsupported" => "This host does not support per-app traffic measurement.",
-        "disabled" => "Per-app traffic measurement is turned off on this server.",
-        "unavailable" => "Per-app traffic is unavailable right now.",
-        _ => "No app traffic measured yet. The first results appear within a few minutes.",
+        AppTrafficStatus::Unsupported => "This host does not support per-app traffic measurement.",
+        AppTrafficStatus::Disabled => "Per-app traffic measurement is turned off on this server.",
+        AppTrafficStatus::Unavailable | AppTrafficStatus::Other(_) => {
+            "Per-app traffic is unavailable right now."
+        }
+        AppTrafficStatus::Starting | AppTrafficStatus::Active => {
+            "No app traffic measured yet. The first results appear within a few minutes."
+        }
     }
 }
 
 /// Explains why listed totals no longer grow.
-fn stopped_reason(status: &str) -> Option<&'static str> {
-    (status == "disabled").then(|| empty_reason(status))
+fn stopped_reason(status: &AppTrafficStatus) -> Option<&'static str> {
+    (*status == AppTrafficStatus::Disabled).then(|| empty_reason(status))
 }
 
 /// Width of a bar segment in percent of the busiest app.
@@ -67,19 +77,15 @@ fn share(bytes: f64, busiest: f64) -> f64 {
 pub(super) fn AppNetworkUsage(days: RwSignal<u32>) -> impl IntoView {
     let context = app();
     let can_read = Signal::derive(move || context.can_read_area(PeerArea::Services));
-    let usage = use_api_when(
+    let usage = use_api_typed_when::<AppTrafficReport>(
         can_read,
         Signal::derive(move || {
             context.history_revision.track();
             format!("/api/v1/auth/system/network/apps?days={}", days.get())
         }),
     );
-    let apps = Memo::new(move |_| usage.data.with(decode_app_usage));
-    let status = Memo::new(move |_| {
-        usage
-            .data
-            .with(|v| raw_text(v, &["/status"]).unwrap_or_default())
-    });
+    let apps = Memo::new(move |_| usage.data.with(rank_apps));
+    let status = Memo::new(move |_| usage.data.with(|report| report.status.clone()));
     let expanded = RwSignal::new(false);
     let busiest = move || apps.with(|apps| apps.first().map_or(0.0, AppUsage::total));
     let visible = move || {
@@ -94,7 +100,7 @@ pub(super) fn AppNetworkUsage(days: RwSignal<u32>) -> impl IntoView {
         if usage.error.get().is_some() {
             return None;
         }
-        let raw = usage.data.with(|v| raw_text(v, &["/measured_since"]))?;
+        let raw = usage.data.with(|report| report.measured_since.clone())?;
         let at = af_web_core::charts::parse_utc_timestamp_str_ms(&raw)?;
         let date = af_web_core::format::format_date_ms(at, &crate::tabs::l10n::locale(context));
         Some(tt_with(
@@ -117,11 +123,11 @@ pub(super) fn AppNetworkUsage(days: RwSignal<u32>) -> impl IntoView {
                         <p role="note" class="af-ov-empty-note">
                             {move || {
                                 if usage.error.get().is_some() {
-                                    tt(context, empty_reason("unavailable"))
+                                    tt(context, empty_reason(&AppTrafficStatus::Unavailable))
                                 } else if usage.loading.get() {
                                     tt(context, "Loading selected history window…")
                                 } else {
-                                    tt(context, status.with(|status| empty_reason(status)))
+                                    status.with(|status| tt(context, empty_reason(status)))
                                 }
                             }}
                         </p>
@@ -192,7 +198,7 @@ pub(super) fn AppNetworkUsage(days: RwSignal<u32>) -> impl IntoView {
                                 context,
                                 "Includes traffic between apps on this server, so the sum can exceed the totals above. VPN tunnels and network file sharing are not listed.",
                             );
-                            match status.with(|status| stopped_reason(status)) {
+                            match status.with(stopped_reason) {
                                 Some(reason) => format!("{} {note}", tt(context, reason)),
                                 None => note,
                             }
@@ -207,27 +213,34 @@ pub(super) fn AppNetworkUsage(days: RwSignal<u32>) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
-    fn apps_are_ranked_by_total_and_incomplete_or_idle_rows_are_dropped() {
-        let apps = decode_app_usage(&json!({"apps": [
-            {"id": "jellyfin", "name": "Jellyfin", "rx_bytes": 10, "tx_bytes": 500},
-            {"id": "qbittorrent", "name": "qBittorrent", "rx_bytes": 900, "tx_bytes": 100},
-            {"id": "sonarr", "name": "Sonarr", "rx_bytes": 0, "tx_bytes": 0},
-            {"id": "radarr", "name": "Radarr", "rx_bytes": 5},
-            {"id": "plex", "rx_bytes": 1, "tx_bytes": 1}
-        ]}));
+    fn apps_are_ranked_by_total_and_idle_ones_are_dropped() {
+        let app = |id: &str, name: &str, rx_bytes, tx_bytes| AppTraffic {
+            id: id.into(),
+            name: name.into(),
+            rx_bytes,
+            tx_bytes,
+            ..Default::default()
+        };
+        let apps = rank_apps(&AppTrafficReport {
+            apps: vec![
+                app("jellyfin", "Jellyfin", 10, 500),
+                app("qbittorrent", "qBittorrent", 900, 100),
+                app("sonarr", "Sonarr", 0, 0),
+                app("plex", "", 1, 1),
+            ],
+            ..Default::default()
+        });
         let names: Vec<_> = apps.iter().map(|app| app.name.as_str()).collect();
         assert_eq!(names, ["qBittorrent", "Jellyfin", "plex"]);
-        assert!(decode_app_usage(&Value::Null).is_empty());
     }
 
     #[test]
     fn stored_totals_say_when_measurement_is_turned_off() {
-        assert_eq!(stopped_reason("disabled"), Some(empty_reason("disabled")));
-        assert_eq!(stopped_reason("active"), None);
-        assert_eq!(stopped_reason("starting"), None);
+        assert!(stopped_reason(&AppTrafficStatus::Disabled).is_some());
+        assert_eq!(stopped_reason(&AppTrafficStatus::Active), None);
+        assert_eq!(stopped_reason(&AppTrafficStatus::Starting), None);
     }
 
     #[test]

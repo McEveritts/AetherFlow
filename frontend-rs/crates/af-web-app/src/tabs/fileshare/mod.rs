@@ -27,7 +27,7 @@ pub(super) use share_links::{
     share_url_for_context_untracked,
 };
 use shares::PublicShareLinks;
-pub(crate) use typed::{json_body, read_body, unreadable_rows, Loaded, UnreadableRows};
+pub(crate) use typed::{unreadable_rows, Loaded, UnreadableRows};
 pub(crate) use upload::upload_id;
 const SHARES: &str = "/api/v1/auth/mcbrowser/shares";
 const SHARES_CHANGED: &str = "af:mcbrowser-shares-changed";
@@ -83,6 +83,11 @@ fn remember_url(
             cache.3.insert(share.id.clone(), url);
         });
     }
+    announce_shares_changed();
+}
+
+/// Makes a mounted share list load again.
+fn announce_shares_changed() {
     if let (Some(window), Ok(event)) = (web_sys::window(), web_sys::Event::new(SHARES_CHANGED)) {
         let _ = window.dispatch_event(&event);
     }

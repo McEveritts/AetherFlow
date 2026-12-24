@@ -1,20 +1,23 @@
 //! Expiring server previews and reviewed reconciliation mutations.
 use super::common::*;
-use super::types::*;
 use crate::state::app;
-use crate::tabs::contracts;
 use crate::tabs::l10n::{tt, tt_with, ConfirmDialog};
-use af_web_core::api::ApiClient;
+use crate::tabs::typed_feedback::is_decode_error;
+use af_models::api_streaming::imports::{
+    ReconciliationApplyRequest, ReconciliationApplyResponse, ReconciliationPreviewRequest,
+    ReconciliationPreviewResponse,
+};
+use af_web_core::api::{json_body, ApiClient};
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
-use serde_json::{json, Value};
+use serde_json::json;
 use wasm_bindgen_futures::spawn_local;
 #[component]
 pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
     let context = app();
     let ids = RwSignal::new(String::new());
     let limit = RwSignal::new("1000".to_string());
-    let preview = RwSignal::new(Value::Null);
+    let preview = RwSignal::new(None::<ReconciliationPreviewResponse>);
     let approved = RwSignal::new(false);
     let busy = RwSignal::new(false);
     let op_ticket = RwSignal::new(0u64);
@@ -22,7 +25,7 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
     let result = RwSignal::new(None::<String>);
     let generation = RwSignal::new(0u64);
     let invalidate = Callback::new(move |(): ()| {
-        preview.set(Value::Null);
+        preview.set(None);
         approved.set(false);
         confirm.set(false);
         generation.update(|n| *n = n.wrapping_add(1));
@@ -94,9 +97,12 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
         let mut busy_guard = crate::tabs::busy::BusyGuard::for_generation(busy, op_ticket, ticket);
         spawn_local(async move {
             let response = ApiClient
-                .post(
+                .post_typed::<ReconciliationPreviewResponse>(
                     "/api/v1/admin/streaming/reconciliation/preview",
-                    Some(&json!({"candidateIds":candidate_ids,"limit":limit_value})),
+                    Some(&json_body(&ReconciliationPreviewRequest {
+                        candidate_ids,
+                        limit: limit_value,
+                    })),
                 )
                 .await;
             if busy.try_get_untracked().is_none()
@@ -108,7 +114,7 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
             busy_guard.release();
             match response {
                 Ok(data) => {
-                    preview.set(data);
+                    preview.set(Some(data));
                     result.set(None);
                 }
                 Err(e) => result.set(Some(e.message)),
@@ -123,10 +129,9 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
         {
             return;
         }
-        let data = contracts::decode::<ReconciliationPreview>(&preview.get_untracked());
-        if data.approval_token.is_empty() || data.preview_hash.is_empty() {
+        let Some(data) = preview.get_untracked() else {
             return;
-        }
+        };
         if timestamp(&data.expires_at).is_none_or(|expires| expires as f64 <= js_sys::Date::now()) {
             invalidate.run(());
             result.set(Some(
@@ -134,7 +139,10 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
             ));
             return;
         }
-        let body = json!({"previewHash":data.preview_hash,"approvalToken":data.approval_token});
+        let body = json_body(&ReconciliationApplyRequest {
+            preview_hash: data.preview_hash,
+            approval_token: data.approval_token,
+        });
         let draft_ticket = generation.get_untracked();
         op_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         let ticket = op_ticket.get_untracked();
@@ -150,7 +158,10 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
         let mut busy_guard = crate::tabs::busy::BusyGuard::for_generation(busy, op_ticket, ticket);
         spawn_local(async move {
             let response = ApiClient
-                .post("/api/v1/admin/streaming/reconciliation/apply", Some(&body))
+                .post_typed::<ReconciliationApplyResponse>(
+                    "/api/v1/admin/streaming/reconciliation/apply",
+                    Some(&body),
+                )
                 .await;
             if busy.try_get_untracked().is_none()
                 || generation.try_get_untracked() != Some(draft_ticket)
@@ -161,23 +172,27 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
             busy_guard.release();
             match response {
                 Ok(data) => {
-                    result.set(Some(
-                        serde_json::to_string_pretty(&data).unwrap_or_default(),
-                    ));
+                    result.set(Some(pretty_json(&data)));
                     on_changed.run(());
                     context.toast(tt(context, "Reviewed reconciliation applied. Inspect its audit and backup receipt."),
                         false,
                     );
                 }
-                Err(e) => result.set(Some(if e.status == 409 {
-                    tt_with(
-                        context,
-                        "Preview is stale; generate a new diff. {error}",
-                        &[("error", &(e.message).to_string())],
-                    )
-                } else {
-                    e.message
-                })),
+                Err(e) => {
+                    // The changes are applied even when the answer cannot be read.
+                    if is_decode_error(&e) {
+                        on_changed.run(());
+                    }
+                    result.set(Some(if e.status == 409 {
+                        tt_with(
+                            context,
+                            "Preview is stale; generate a new diff. {error}",
+                            &[("error", &(e.message).to_string())],
+                        )
+                    } else {
+                        e.message
+                    }));
+                }
             }
             invalidate.run(());
         });
@@ -242,40 +257,35 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
                     {move || tt(context, "Generate server dry-run diff")}
                 </button>
             </div>
-            <Show when=move || preview.with(|v| v["previewHash"].is_string())>
+            <Show when=move || preview.with(Option::is_some)>
                 <div class="af-st-preview-block">
                     <p class="af-v2-meta break-all">
                         {move || {
                             preview.with(|p| {
-                                tt_with(
-                                    context,
-                                    "Preview {preview} · {affected} affected rows · expires {expires}",
-                                    &[
-                                        ("preview", &(text(p, "previewHash")).to_string()),
-                                        (
-                                            "affected",
-                                            &(recorded(
-                                                &crate::tabs::l10n::locale(context),
-                                                p,
-                                                "totalAffectedRows",
-                                            ))
-                                            .to_string(),
-                                        ),
-                                        ("expires", &(text(p, "expiresAt")).to_string()),
-                                    ],
-                                )
+                                p.as_ref().map(|p| {
+                                    tt_with(
+                                        context,
+                                        "Preview {preview} · {affected} affected rows · expires {expires}",
+                                        &[
+                                            ("preview", &p.preview_hash),
+                                            ("affected", &p.total_affected_rows.to_string()),
+                                            ("expires", &p.expires_at),
+                                        ],
+                                    )
+                                })
                             })
                         }}
                     </p>
                     <pre class="af-v2-code af-code af-st-code-preview">
                         {move || {
                             preview.with(|p| {
-                                serde_json::to_string_pretty(&json!({
-                                    "before": p["countsBefore"],
-                                    "after": p["countsAfter"],
-                                    "changes": p["affectedRows"]
-                                }))
-                                .unwrap_or_default()
+                                p.as_ref().map(|p| {
+                                    pretty_json(&json!({
+                                        "before": p.counts_before,
+                                        "after": p.counts_after,
+                                        "changes": p.affected_rows
+                                    }))
+                                })
                             })
                         }}
                     </pre>

@@ -1,6 +1,8 @@
 use super::keys::oidc_server_error;
 use crate::auth::{blocking_response, decode_session_claims, AuthUser, SubjectStatusError};
 use crate::ws::extract_cookie;
+use af_models::api_session::ConsentRedirect;
+pub use af_models::api_session::ConsentRequest;
 use axum::extract::{Query, Request};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Json, Redirect, Response};
@@ -425,25 +427,6 @@ fn oidc_authorize_blocking(q: AuthorizeQuery, req: Request) -> Response {
     Redirect::temporary(&consent_url).into_response()
 }
 
-#[derive(Deserialize)]
-pub struct ConsentRequest {
-    pub client_id: String,
-    pub redirect_uri: String,
-    pub response_type: String,
-    #[serde(default)]
-    pub scope: String,
-    #[serde(default)]
-    pub state: String,
-    #[serde(default)]
-    pub nonce: String,
-    #[serde(default)]
-    pub code_challenge: String,
-    #[serde(default)]
-    pub code_challenge_method: String,
-    #[serde(default)]
-    pub approved: bool,
-}
-
 pub async fn oidc_consent(req: Request) -> Response {
     let Some(user) = req.extensions().get::<AuthUser>().cloned() else {
         return (
@@ -514,11 +497,7 @@ fn oidc_consent_blocking(user: AuthUser, payload: ConsentRequest) -> Response {
         if !payload.state.is_empty() {
             redirect_url.push_str(&format!("&state={}", urlencoding::encode(&payload.state)));
         }
-        return Json(serde_json::json!({
-            "redirect_uri": redirect_url,
-            "redirect_url": redirect_url,
-        }))
-        .into_response();
+        return Json(ConsentRedirect::to(redirect_url)).into_response();
     }
 
     if payload.response_type != "code" {
@@ -619,9 +598,5 @@ fn oidc_consent_blocking(user: AuthUser, payload: ConsentRequest) -> Response {
         redirect_url.push_str(&format!("&state={}", urlencoding::encode(&payload.state)));
     }
 
-    Json(serde_json::json!({
-        "redirect_uri": redirect_url,
-        "redirect_url": redirect_url,
-    }))
-    .into_response()
+    Json(ConsentRedirect::to(redirect_url)).into_response()
 }

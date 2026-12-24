@@ -10,6 +10,7 @@ pub mod proxy;
 pub mod scopes;
 pub mod storage;
 pub mod transcode;
+mod views;
 
 #[cfg(test)]
 mod proxy_tests;
@@ -20,6 +21,7 @@ mod tests;
 #[cfg(test)]
 mod transcode_tests;
 
+use af_models::api_cluster::DetectedEndpointView;
 use af_runner::{PeerCredentialSecret, PeerNetworkError, PeerNetworkRequest, PeerNetworkResponse};
 use axum::extract::Request;
 use axum::http::{HeaderName, HeaderValue, Method, StatusCode};
@@ -30,7 +32,6 @@ use chrono::{DateTime, Utc};
 use errors::{redact_sensitive_text, PeerError};
 use futures::future::BoxFuture;
 use once_cell::sync::Lazy;
-use serde::Serialize;
 use std::collections::HashMap;
 use std::env;
 use std::net::{IpAddr, SocketAddr};
@@ -152,15 +153,6 @@ pub enum RevocationEvent {
         grant_id: String,
         run_as_user_id: i64,
     },
-}
-
-/// Detected non-loopback local network address candidate for the WireGuard endpoint picker.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct DetectedEndpoint {
-    pub interface: String,
-    pub address: String,
-    pub family: &'static str,
-    pub recommended: bool,
 }
 
 /// Privileged runner abstraction so production calls `af_runner::dispatch_peer_network`
@@ -1694,8 +1686,8 @@ pub(crate) fn is_virtual_or_overlay_interface(iface: &str) -> bool {
         .any(|prefix| lower.starts_with(prefix))
 }
 
-fn classify_and_sort_endpoints(raw: Vec<(String, IpAddr)>) -> Vec<DetectedEndpoint> {
-    let mut ranked: Vec<(u8, DetectedEndpoint)> = Vec::new();
+fn classify_and_sort_endpoints(raw: Vec<(String, IpAddr)>) -> Vec<DetectedEndpointView> {
+    let mut ranked: Vec<(u8, DetectedEndpointView)> = Vec::new();
     for (iface, ip) in raw {
         if iface == "lo" || iface == af_runner::peer_network::PEER_WG_INTERFACE {
             continue;
@@ -1739,10 +1731,10 @@ fn classify_and_sort_endpoints(raw: Vec<(String, IpAddr)>) -> Vec<DetectedEndpoi
             };
             ranked.push((
                 tier,
-                DetectedEndpoint {
+                DetectedEndpointView {
                     interface: iface,
                     address: ip.to_string(),
-                    family,
+                    family: family.to_string(),
                     recommended,
                 },
             ));
@@ -1752,12 +1744,12 @@ fn classify_and_sort_endpoints(raw: Vec<(String, IpAddr)>) -> Vec<DetectedEndpoi
     ranked.sort_by(|(tier_a, a), (tier_b, b)| {
         tier_a
             .cmp(tier_b)
-            .then_with(|| a.family.cmp(b.family))
+            .then_with(|| a.family.cmp(&b.family))
             .then_with(|| a.interface.cmp(&b.interface))
             .then_with(|| a.address.cmp(&b.address))
     });
 
-    let mut results: Vec<DetectedEndpoint> = Vec::with_capacity(ranked.len());
+    let mut results: Vec<DetectedEndpointView> = Vec::with_capacity(ranked.len());
     for (_, endpoint) in ranked {
         if !results.iter().any(|e| e.address == endpoint.address) {
             results.push(endpoint);
@@ -1769,7 +1761,7 @@ fn classify_and_sort_endpoints(raw: Vec<(String, IpAddr)>) -> Vec<DetectedEndpoi
 /// Enumerates non-loopback local interface addresses for the WireGuard endpoint picker,
 /// flagging RFC 1918 / RFC 4193 private (VLAN) addresses on real host interfaces as recommended
 /// and sorting VPN/overlay/container interfaces below physical/host interfaces.
-pub(crate) fn detect_local_endpoints() -> Vec<DetectedEndpoint> {
+pub(crate) fn detect_local_endpoints() -> Vec<DetectedEndpointView> {
     #[cfg(unix)]
     {
         use std::ffi::CStr;

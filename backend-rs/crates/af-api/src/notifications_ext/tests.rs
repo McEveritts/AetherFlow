@@ -12,6 +12,9 @@ use super::webhook::{
     ChannelDispatchError, PreparedChannelRequest,
 };
 use super::*;
+use af_models::api_notifications::{
+    CreateNotificationRuleRequest, NotificationRule, UpdateNotificationRuleRequest,
+};
 use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::response::Json;
@@ -28,7 +31,7 @@ async fn notification_rule_create_and_partial_update_validate_the_resulting_rule
     ensure_shared_test_db();
 
     for value in ["85%", "> 90", "NaN", "inf", "-1", "101"] {
-        let response = create_notification_rule(Json(CreateRuleReq {
+        let response = create_notification_rule(Json(CreateNotificationRuleRequest {
             name: "Test".into(),
             condition_type: "disk_usage".into(),
             condition_value: value.into(),
@@ -43,7 +46,7 @@ async fn notification_rule_create_and_partial_update_validate_the_resulting_rule
             .unwrap()
             .contains("VALIDATION_ERROR"));
     }
-    let response = create_notification_rule(Json(CreateRuleReq {
+    let response = create_notification_rule(Json(CreateNotificationRuleRequest {
         name: "Test".into(),
         condition_type: "service_down".into(),
         condition_value: "netdata".into(),
@@ -64,7 +67,7 @@ async fn notification_rule_create_and_partial_update_validate_the_resulting_rule
 
     let response = update_notification_rule(
         Path(id),
-        Json(UpdateRuleReq {
+        Json(UpdateNotificationRuleRequest {
             condition_type: Some("memory_usage".into()),
             ..Default::default()
         }),
@@ -73,7 +76,7 @@ async fn notification_rule_create_and_partial_update_validate_the_resulting_rule
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let response = update_notification_rule(
         Path(id),
-        Json(UpdateRuleReq {
+        Json(UpdateNotificationRuleRequest {
             condition_type: Some("memory_usage".into()),
             condition_value: Some("100".into()),
             level: Some("INFO".into()),
@@ -84,7 +87,7 @@ async fn notification_rule_create_and_partial_update_validate_the_resulting_rule
     assert_eq!(response.status(), StatusCode::OK);
     let response = update_notification_rule(
         Path(id),
-        Json(UpdateRuleReq {
+        Json(UpdateNotificationRuleRequest {
             level: Some("error".into()),
             ..Default::default()
         }),
@@ -93,7 +96,7 @@ async fn notification_rule_create_and_partial_update_validate_the_resulting_rule
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
     // Duplicate rule name (case-insensitive) returns 409 CONFLICT.
-    let dup_response = create_notification_rule(Json(CreateRuleReq {
+    let dup_response = create_notification_rule(Json(CreateNotificationRuleRequest {
         name: "  test  ".into(),
         condition_type: "disk_usage".into(),
         condition_value: "90".into(),
@@ -402,13 +405,13 @@ fn restart_recovery_resumes_unsent_deliveries_enforces_durable_cooldown_and_sani
     )
     .unwrap();
 
-    let rule = af_services::NotificationRule {
+    let rule = NotificationRule {
         id: 1,
         name: "CPU High".into(),
         condition_type: "cpu_usage".into(),
         condition_value: "90".into(),
         level: "warning".into(),
-        enabled: true,
+        enabled: Some(true),
         created_at: String::new(),
     };
 
@@ -480,9 +483,9 @@ fn restart_recovery_resumes_unsent_deliveries_enforces_durable_cooldown_and_sani
     let (pending_20, last_20) = channel_delivery_overview_in_conn(&conn, 20);
     assert_eq!(pending_20, 1);
     let last_20 = last_20.unwrap();
-    assert_eq!(last_20["status"], "pending");
-    assert_eq!(last_20["attempts"], 1);
-    let err_20 = last_20["last_error"].as_str().unwrap();
+    assert_eq!(last_20.status, "pending");
+    assert_eq!(last_20.attempts, Some(1));
+    let err_20 = last_20.last_error.as_str();
     assert!(!err_20.contains("hook-secret-123"));
     assert!(!err_20.contains("super-secret-bearer"));
     assert!(err_20.contains("503"));
@@ -490,8 +493,8 @@ fn restart_recovery_resumes_unsent_deliveries_enforces_durable_cooldown_and_sani
     let (pending_21, last_21) = channel_delivery_overview_in_conn(&conn, 21);
     assert_eq!(pending_21, 0);
     let last_21 = last_21.unwrap();
-    assert_eq!(last_21["status"], "failed");
-    assert!(last_21["last_error"].as_str().unwrap().contains("disabled"));
+    assert_eq!(last_21.status, "failed");
+    assert!(last_21.last_error.contains("disabled"));
 
     // Before backoff elapses (T+34s, next_attempt_at is 10_035), nothing is claimed.
     let early_pass = drain_with_fake_sender(&conn, 10_034, |_ch, _req| Ok(()));
@@ -511,8 +514,8 @@ fn restart_recovery_resumes_unsent_deliveries_enforces_durable_cooldown_and_sani
     let (pending_after, last_after) = channel_delivery_overview_in_conn(&conn, 20);
     assert_eq!(pending_after, 0);
     let last_after = last_after.unwrap();
-    assert_eq!(last_after["status"], "delivered");
-    assert_eq!(last_after["attempts"], 2);
+    assert_eq!(last_after.status, "delivered");
+    assert_eq!(last_after.attempts, Some(2));
 
     // Once the 15-minute cooldown expires (T + 900s), the rule can fire again.
     let second_trigger = commit_rule_trigger_in_conn(
@@ -561,13 +564,13 @@ fn competing_claims_respect_lease_fencing_and_handle_ambiguous_interval() {
         )
         .unwrap();
 
-    let rule = af_services::NotificationRule {
+    let rule = NotificationRule {
         id: 1,
         name: "Service Down".into(),
         condition_type: "service_down".into(),
         condition_value: "netdata".into(),
         level: "critical".into(),
-        enabled: true,
+        enabled: Some(true),
         created_at: String::new(),
     };
 

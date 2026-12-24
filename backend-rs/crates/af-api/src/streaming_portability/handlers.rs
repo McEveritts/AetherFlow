@@ -3,7 +3,8 @@ use super::planning::{inspect_restore, response_from_preview};
 use super::restore::restore_connection;
 use super::snapshot::build_archive;
 use super::types::{
-    PortabilityError, PortabilityResult, PreviewRequest, RestoreRequest, StreamingArchive,
+    ArchiveIntegrity, PortabilityError, PortabilityResult, PreviewRequest, RestoreRequest,
+    StreamingArchive,
 };
 use super::{
     HEADER_ARCHIVE_TELEMETRY, HEADER_OMITTED_BANDWIDTH_SAMPLES, HEADER_OMITTED_SESSION_SAMPLES,
@@ -147,12 +148,12 @@ pub async fn preview_handler(
     let encoded = match serde_json::to_vec(&body) {
         Ok(encoded) => encoded,
         Err(_) => {
-            revoke_approval(&body.approval_token);
+            revoke_approval(body.approval_token.expose_secret());
             return PortabilityError::invalid().into_response();
         }
     };
     if encoded.len() > MAX_BODY_BYTES {
-        revoke_approval(&body.approval_token);
+        revoke_approval(body.approval_token.expose_secret());
         return PortabilityError::too_large().into_response();
     }
     (
@@ -196,7 +197,7 @@ pub async fn restore_handler(
             actor_id,
             request.mode,
             &request.archive,
-            &request.approval_token,
+            request.approval_token.expose_secret(),
             Utc::now().timestamp(),
         )
     })

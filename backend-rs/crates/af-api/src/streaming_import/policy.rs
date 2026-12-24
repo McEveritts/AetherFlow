@@ -10,13 +10,15 @@ use crate::auth::AuthUser;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::BTreeMap;
 
-const POLICY_SEMANTICS: PolicyScopeSemantics = PolicyScopeSemantics {
-    minimum_watch_secs_effect: "Applies dynamically to analytical inclusion of observed_session and imported_event rows (COALESCE(watched_secs, 0) >= minimum_watch_secs). Item summaries and raw stored rows are never deleted.",
-    excluded_users_effect: "Excludes matching (provider, serverId, userId) rows from standard analytics and included cohorts while preserving raw rows for admin includeExcluded inspection.",
-    excluded_libraries_effect: "Excludes rows tagged in streaming_history_labels with matching (provider, serverId, libraryId) from standard analytics while preserving raw rows.",
-    reconnect_window_secs_effect: "Configures the session-continuity window (0..=300s) used to merge/classify brief collector disconnects and imported event overlap windows.",
-    raw_evidence_preserved: true,
-};
+fn policy_semantics() -> PolicyScopeSemantics {
+    PolicyScopeSemantics {
+        minimum_watch_secs_effect: "Applies dynamically to analytical inclusion of observed_session and imported_event rows (COALESCE(watched_secs, 0) >= minimum_watch_secs). Item summaries and raw stored rows are never deleted.".to_string(),
+        excluded_users_effect: "Excludes matching (provider, serverId, userId) rows from standard analytics and included cohorts while preserving raw rows for admin includeExcluded inspection.".to_string(),
+        excluded_libraries_effect: "Excludes rows tagged in streaming_history_labels with matching (provider, serverId, libraryId) from standard analytics while preserving raw rows.".to_string(),
+        reconnect_window_secs_effect: "Configures the session-continuity window (0..=300s) used to merge/classify brief collector disconnects and imported event overlap windows.".to_string(),
+        raw_evidence_preserved: true,
+    }
+}
 
 fn normalize_policy_targets(
     raw: Vec<PolicyScopeTarget>,
@@ -90,7 +92,7 @@ pub fn get_tracking_policy(
         excluded_libraries,
         policy_revision: policy_rev,
         history_revision,
-        semantics: POLICY_SEMANTICS,
+        semantics: policy_semantics(),
     })
 }
 
@@ -192,7 +194,7 @@ pub fn list_user_links(
     Ok(StreamingUserLinksResponse {
         links,
         history_revision,
-        identity_semantics: "Non-admin users can view only rows matching an explicit (af_user_id, provider, server_id, provider_user_id) link; display names are never used for implicit matching.",
+        identity_semantics: "Non-admin users can view only rows matching an explicit (af_user_id, provider, server_id, provider_user_id) link; display names are never used for implicit matching.".to_string(),
     })
 }
 

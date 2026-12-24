@@ -10,6 +10,7 @@ use super::{cached_url, CreatedShareUrls, SHARES, SHARES_CHANGED};
 use crate::state::{app, use_api_typed_when, PeerArea};
 use crate::tabs::l10n::{tt, tt_with, ActionMenu, ConfirmDialog, EmptyState, Modal, SearchInput};
 use crate::tabs::mcbrowser::fx_icons::{FxIcon, FxIconName};
+use crate::tabs::typed_feedback::is_decode_error;
 use af_web_core::api::ApiClient;
 use af_web_core::models::{
     api_files::MutationSuccessResponse,
@@ -202,6 +203,10 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                     context.toast(tt(context, "Share revoked"), false);
                 }
                 Err(failure) => {
+                    // The link is revoked even when the answer cannot be read.
+                    if is_decode_error(&failure) {
+                        resource.refresh();
+                    }
                     revoke_error.set(failure.to_string());
                     context.toast(tt(context, &failure.to_string()), true);
                 }

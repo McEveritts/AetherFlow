@@ -1,7 +1,7 @@
 //! Bounded 5 MiB chunk uploads with explicit publication acknowledgements.
 use crate::tabs::l10n::{tt, tt_with};
-use af_web_core::api::ApiClient;
-use af_web_core::models::api_files::SharedFileUploadResponse;
+use af_web_core::api::{invalid_response, ApiClient};
+use af_web_core::models::{api_files::SharedFileUploadResponse, api_session::ApiErrorBody};
 use leptos::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsCast;
@@ -111,10 +111,9 @@ pub(super) async fn stream_upload(
         if !response.ok() {
             let status = response.status();
             let message = response.text().await.ok().and_then(|body| {
-                let body: serde_json::Value = serde_json::from_str(&body).ok()?;
-                ["message", "error"]
-                    .iter()
-                    .find_map(|key| body[key].as_str().filter(|text| !text.is_empty()))
+                let body = ApiErrorBody::from_value(&serde_json::from_str(&body).ok()?);
+                body.text()
+                    .filter(|text| !text.is_empty())
                     .map(str::to_owned)
             });
             return Err(message.unwrap_or_else(|| {
@@ -127,7 +126,7 @@ pub(super) async fn stream_upload(
         }
         let acknowledgement = response.text().await.map_err(|error| error.message)?;
         let acknowledgement: SharedFileUploadResponse = serde_json::from_str(&acknowledgement)
-            .map_err(|_| "Invalid chunk upload response".to_owned())?;
+            .map_err(|error| invalid_response(error).message)?;
         if acknowledgement.complete != (index + 1 == chunks) {
             return Err("Unexpected chunk upload completion state".into());
         }

@@ -30,7 +30,6 @@ use super::errors::{
     bytes_rejection_to_peer_error, parse_optional_json_bytes, parse_required_json_bytes,
     redact_sensitive_text, PeerError,
 };
-use super::links::{GrantSummaryView, LinkGrantsView};
 use super::listener::authenticate_active_link;
 use super::pairing::{
     is_valid_credential_id, map_runner_error, mint_secret_token, sha256_prefixed,
@@ -42,6 +41,9 @@ use super::{
 use crate::auth::AuthUser;
 use crate::ws::{extract_client_ip_for_peer, PeerIp};
 use af_db::peers::{self as db_peers, AccessMap, PeerGrant, PeerLink, PeerReceivedGrant};
+use af_models::api_cluster::{
+    GrantSummaryView, LinkGrantsView, SaveGrantRequest, SendGrantOfferResponse,
+};
 use af_models::secret_zeroize::{SecretBytes, SecretString};
 use af_runner::{PeerCredentialSecret, PeerCredentialSlot, PeerNetworkError, PeerNetworkRequest};
 use axum::body::Bytes;
@@ -64,12 +66,6 @@ const GRANT_REVOKE_NOTICE_TIMEOUT: Duration = Duration::from_secs(3);
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmptyGrantOfferReq {}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PutGrantReq {
-    access: AccessMap,
-}
 
 #[derive(Serialize, Deserialize)]
 struct GrantTokenDeliveryPayload {
@@ -637,7 +633,7 @@ async fn put_peer_grant_inner(
             "Send only the access map payload",
         ));
     }
-    let req: PutGrantReq = parse_required_json_bytes(headers, raw_body, &server, step)?;
+    let req: SaveGrantRequest = parse_required_json_bytes(headers, raw_body, &server, step)?;
 
     if !req.access.has_any_access() {
         return Err(PeerError::invalid_request(
@@ -1210,7 +1206,7 @@ pub async fn send_grant_offer(
         Ok(()) => (
             StatusCode::OK,
             [(axum::http::header::CACHE_CONTROL, "no-store")],
-            Json(serde_json::json!({ "sent": true })),
+            Json(SendGrantOfferResponse { sent: true }),
         )
             .into_response(),
         Err(err) => err.into_response(),

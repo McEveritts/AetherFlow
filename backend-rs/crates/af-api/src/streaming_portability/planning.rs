@@ -608,6 +608,6 @@ pub(super) fn response_from_preview(
             .as_ref()
             .map(|omitted| partial_telemetry_notice(preview.mode, omitted)),
         conflicts: preview.conflicts.clone(),
-        approval_token,
+        approval_token: approval_token.into(),
     }
 }

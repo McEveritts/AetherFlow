@@ -1,6 +1,17 @@
 use super::*;
+use crate::tabs::services::LaunchTarget;
+use af_models::api_mediaflow::MediaflowApproveRequest;
+use af_models::api_services::{BlueprintStatusView, ServiceStatusItem};
+use af_models::api_session::ApiErrorBody;
+use af_web_core::api::{decode_json, ApiError};
+use af_web_core::topology::is_failing_service;
 
 pub(super) const DEFAULT_SCAN_DIRECTORY: &str = "/mnt";
+
+/// A media file is being transcoded; scan and idle events carry no file.
+pub(super) fn is_running_mediaflow_event(event: &MediaflowProgressEvent) -> bool {
+    event.status == "running" && event.file.is_some()
+}
 
 pub(super) fn is_terminal_mediaflow_event(status: &str) -> bool {
     matches!(
@@ -29,18 +40,12 @@ pub(super) fn queue_status_tone(status: &str) -> &'static str {
     }
 }
 
-pub(super) fn source_fingerprint(value: &Value) -> Option<String> {
-    value["sourceFingerprint"]
-        .as_str()
-        .or_else(|| value["source_fingerprint"].as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-pub(super) fn short_source_fingerprint(value: &Value) -> Option<String> {
-    let raw = source_fingerprint(value)?;
-    let trimmed = raw.strip_prefix("v1:").unwrap_or(&raw);
+pub(super) fn short_source_fingerprint(fingerprint: &str) -> Option<String> {
+    let raw = fingerprint.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let trimmed = raw.strip_prefix("v1:").unwrap_or(raw);
     if let Some(hex_part) = trimmed.strip_prefix("sha256:") {
         let short: String = hex_part.chars().take(12).collect();
         return Some(format!("sha256:{short}"));
@@ -48,37 +53,50 @@ pub(super) fn short_source_fingerprint(value: &Value) -> Option<String> {
     Some(trimmed.chars().take(16).collect())
 }
 
-pub(super) fn approve_payload_for_row(row: &Value) -> Option<Value> {
-    source_fingerprint(row).map(|fp| json!({ "sourceFingerprint": fp }))
-}
-
+/// Approvals name the source the operator reviewed, so a file replaced since then is refused.
+/// Rows from before source identity checks have no fingerprint and send no body.
 pub(super) fn decision_endpoint_and_payload(
-    id: i64,
     verb: &str,
-    row: &Value,
+    row: &MediaflowQueueItem,
 ) -> (String, Option<Value>) {
+    let id = row.id;
     if verb == "approve" {
+        let fingerprint = row.source_fingerprint.trim();
         (
             format!("/api/v1/admin/mediaflow/approve/{id}"),
-            approve_payload_for_row(row),
+            (!fingerprint.is_empty()).then(|| {
+                json_body(&MediaflowApproveRequest {
+                    source_fingerprint: Some(fingerprint.to_string()),
+                })
+            }),
         )
     } else {
         (format!("/api/v1/admin/mediaflow/decline/{id}"), None)
     }
 }
 
-pub(super) fn format_live_transcode_metrics(locale: &str, item: &MediaFlowLiveProgress) -> String {
-    af_web_core::i18n::translate_with(
-        locale,
-        "Frame {frame} · {fps} fps · {speed} · {time} · {size}",
-        &[
-            ("frame", &item.frame),
-            ("fps", &item.fps),
-            ("speed", &item.speed),
-            ("time", &item.time),
-            ("size", &item.size),
-        ],
-    )
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct QueueSummary {
+    pub queued: usize,
+    pub pending: usize,
+    pub processing: usize,
+    pub saved_bytes: f64,
+}
+
+impl QueueSummary {
+    pub fn from_jobs(jobs: &[MediaflowQueueItem]) -> Self {
+        let with_status = |status: &str| jobs.iter().filter(|job| job.status == status).count();
+        Self {
+            queued: jobs.len(),
+            pending: with_status("PENDING_APPROVAL"),
+            processing: with_status("PROCESSING"),
+            saved_bytes: jobs
+                .iter()
+                .filter(|job| job.status == "COMPLETED")
+                .map(|job| (job.original_size as f64 - job.new_size as f64).max(0.0))
+                .sum(),
+        }
+    }
 }
 
 pub(super) const STAGES: [(&str, &[&str]); 5] = [
@@ -94,105 +112,125 @@ pub(super) const STAGES: [(&str, &[&str]); 5] = [
     ),
     ("5 · Media Server", &["jellyfin", "plex", "emby"]),
 ];
+/// One application of the service inventory.
+#[derive(Clone, PartialEq)]
+pub(super) struct PipelineService {
+    /// The name the server lists it under.
+    pub name: String,
+    /// Its `id` is never blank.
+    pub item: ServiceStatusItem,
+}
+
+pub(super) fn services(inventory: &ServiceInventory) -> Vec<PipelineService> {
+    inventory
+        .iter()
+        .map(|(name, item)| {
+            let mut item = item.clone();
+            if item.id.is_empty() {
+                item.id = name.to_ascii_lowercase();
+            }
+            PipelineService {
+                name: name.clone(),
+                item,
+            }
+        })
+        .collect()
+}
+
+impl PipelineService {
+    fn is_one_of(&self, ids: &[&str]) -> bool {
+        ids.contains(&self.item.id.to_ascii_lowercase().as_str())
+    }
+
+    fn installed(&self) -> bool {
+        !matches!(
+            self.item.status.as_str(),
+            "" | "not_installed" | "not-installed" | "uninstalled" | "available"
+        )
+    }
+
+    fn running(&self) -> bool {
+        matches!(
+            self.item.status.to_ascii_lowercase().as_str(),
+            "running" | "active"
+        )
+    }
+
+    pub fn launch_url(&self, settings: &Value, is_remote: bool) -> Option<String> {
+        LaunchTarget::from(&self.item).url(settings, is_remote)
+    }
+}
+
+/// An installed application, shown under its pipeline stage.
 #[derive(Clone, PartialEq)]
 pub(super) struct StageService {
-    pub service: Value,
+    pub service: PipelineService,
     pub has_blueprint: bool,
-    pub wired: Option<bool>,
-    pub has_key: bool,
     pub running: bool,
     pub issue: Option<String>,
 }
 
+pub(super) fn stage_services(
+    services: &[PipelineService],
+    ids: &[&str],
+    blueprints: &[BlueprintStatusView],
+) -> Vec<StageService> {
+    services
+        .iter()
+        .filter(|service| service.is_one_of(ids) && service.installed())
+        .map(|service| StageService::new(service, blueprints))
+        .collect()
+}
+
 impl StageService {
-    pub fn new(service: &Value, blueprints: &Value) -> Self {
-        let contract = crate::tabs::contracts::decode::<
-            crate::tabs::contracts::MediaFlowServiceContract,
-        >(service);
-        let blueprint = blueprints["blueprints"].as_array().and_then(|all| {
-            all.iter().find(|entry| {
-                let spec = entry.get("blueprint").unwrap_or(entry);
-                spec["app_name"] == contract.id || spec["appName"] == contract.id
-            })
-        });
-        let wired = contract
-            .wired
-            .or(contract.auto_configured)
-            .or_else(|| blueprint.and_then(|b| b["config_applied"].as_bool()));
-        let status = contract.status.to_ascii_lowercase();
-        let running = matches!(status.as_str(), "running" | "active");
-        let health = service["health"]
-            .as_str()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let issue = if matches!(status.as_str(), "stalled" | "stalleddl") || health == "stalled" {
-            Some("Stalled")
-        } else if matches!(status.as_str(), "stopped" | "inactive") {
-            Some("Stopped")
-        } else if matches!(status.as_str(), "failed" | "install_failed") || health == "failed" {
-            Some("Failed")
-        } else if matches!(health.as_str(), "degraded" | "unhealthy") {
-            Some("Degraded")
-        } else if af_web_core::topology::is_service_exception(service)
-            || service["needs_attention"] == true
-        {
-            Some("Needs attention")
-        } else if !running && !status.is_empty() && status != "installed" {
-            Some(contract.status.as_str())
-        } else if wired == Some(false) {
-            Some("API wiring requires configuration")
-        } else {
-            None
+    fn new(service: &PipelineService, blueprints: &[BlueprintStatusView]) -> Self {
+        let status = service.item.status.to_ascii_lowercase();
+        let running = service.running();
+        let issue = match status.as_str() {
+            "stalled" | "stalleddl" => Some("Stalled"),
+            "stopped" | "inactive" => Some("Stopped"),
+            "failed" | "install_failed" => Some("Failed"),
+            _ if is_failing_service(&service.item) => Some("Needs attention"),
+            _ if !running && status != "installed" => Some(service.item.status.as_str()),
+            _ => None,
         };
         Self {
-            service: service.clone(),
-            has_blueprint: blueprint.is_some(),
-            has_key: contract
-                .api_key
-                .as_deref()
-                .is_some_and(|key| !key.is_empty()),
-            wired,
+            has_blueprint: blueprints
+                .iter()
+                .any(|entry| entry.blueprint.app_name == service.item.id),
             running,
             issue: issue.map(str::to_owned),
+            service: service.clone(),
         }
     }
 }
 
-pub(super) fn text(value: &Value, key: &str) -> String {
-    value[key].as_str().unwrap_or_default().to_string()
+/// What a blueprint sync reported.
+#[derive(Debug, PartialEq)]
+pub(super) enum SyncReply {
+    Done(BlueprintSyncReceipt),
+    /// The server made the change, but this build cannot read its answer.
+    Unreadable(ApiError),
+    Failed {
+        message: Option<String>,
+        /// Set when the sync stopped partway.
+        progress: Option<BlueprintSyncFailure>,
+    },
 }
-pub(super) fn services(value: &Value) -> Vec<Value> {
-    if let Some(entries) = value.as_object() {
-        if value["services"].is_array() {
-            return json_rows(value);
-        }
-        return entries
-            .iter()
-            .filter(|(_, v)| v.is_object())
-            .map(|(name, v)| {
-                let mut v = v.clone();
-                if !v["id"].is_string() {
-                    v["id"] = json!(name.to_ascii_lowercase());
-                }
-                if !v["name"].is_string() {
-                    v["name"] = json!(name);
-                }
-                v
-            })
-            .collect();
+
+pub(super) fn read_sync_reply(ok: bool, body: &str) -> SyncReply {
+    let body = serde_json::from_str::<Value>(body).unwrap_or_default();
+    if ok {
+        return decode_json(body).map_or_else(SyncReply::Unreadable, SyncReply::Done);
     }
-    json_rows(value)
+    SyncReply::Failed {
+        message: ApiErrorBody::from_value(&body).text().map(str::to_owned),
+        progress: decode_json::<BlueprintSyncFailure>(body)
+            .ok()
+            .filter(|failure| !failure.failed_phase.is_empty()),
+    }
 }
-pub(super) fn installed(service: &Value) -> bool {
-    let service =
-        crate::tabs::contracts::decode::<crate::tabs::contracts::MediaFlowServiceContract>(service);
-    service.installed.unwrap_or({
-        !matches!(
-            service.status.as_str(),
-            "" | "not_installed" | "not-installed" | "uninstalled" | "available"
-        )
-    })
-}
+
 pub(super) const DOWNLOAD_CLIENT_IDS: &[&str] = &[
     "qbittorrent",
     "sabnzbd",
@@ -212,40 +250,15 @@ pub(super) const AUTOMATION_APP_IDS: &[&str] = &[
     "jellyseerr",
 ];
 
-pub(super) fn pipeline_service_counts(rows: &[Value], ids: &[&str]) -> (usize, usize) {
-    let mut active = 0usize;
-    let mut installed_count = 0usize;
-    for service in rows {
-        let id = text(service, "id").to_ascii_lowercase();
-        if !ids.contains(&id.as_str()) || !installed(service) {
-            continue;
-        }
-        installed_count += 1;
-        let contract = crate::tabs::contracts::decode::<
-            crate::tabs::contracts::MediaFlowServiceContract,
-        >(service);
-        if matches!(
-            contract.status.to_ascii_lowercase().as_str(),
-            "running" | "active"
-        ) {
-            active += 1;
-        }
-    }
-    (active, installed_count)
+pub(super) fn pipeline_service_counts(rows: &[PipelineService], ids: &[&str]) -> (usize, usize) {
+    let installed = || {
+        rows.iter()
+            .filter(|service| service.is_one_of(ids) && service.installed())
+    };
+    let active = installed().filter(|service| service.running()).count();
+    (active, installed().count())
 }
 
-pub(super) fn safe_launch_url_for_server(
-    service: &Value,
-    settings: &Value,
-    is_remote: bool,
-) -> Option<String> {
-    crate::tabs::services::mediaflow_launch_url_for_server(service, settings, is_remote)
-}
-
-#[cfg(test)]
-pub(super) fn safe_launch_url(service: &Value) -> Option<String> {
-    safe_launch_url_for_server(service, &Value::Null, false)
-}
 pub(super) fn bytes(bytes: f64) -> String {
     if !bytes.is_finite() || bytes <= 0.0 {
         return "0 B".into();

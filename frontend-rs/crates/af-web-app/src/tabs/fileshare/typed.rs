@@ -1,13 +1,12 @@
-//! Shared plumbing for the file pages' typed API bodies: request bodies, resources that
-//! are not loaded yet, and the notices for data that could not be shown.
+//! Shared plumbing for the file pages' typed API bodies: resources that are not loaded
+//! yet, and the notices for data that could not be shown.
 use crate::state::{app, ApiResource, AppContext};
 use crate::tabs::l10n::tt_with;
 use crate::tabs::settings::ResourceFeedback;
-use af_web_core::api::ApiError;
+use crate::tabs::typed_feedback::feedback_when;
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use serde_json::Value;
+use serde::Deserialize;
 use std::ops::Deref;
 
 /// The document of a resource, or `None` while it has not been loaded.
@@ -40,23 +39,6 @@ impl<T> Deref for Loaded<T> {
     fn deref(&self) -> &Option<T> {
         &self.0
     }
-}
-
-/// A typed request as the JSON value the API client sends. The request types are plain
-/// structs that always serialize; if one ever did not, the server refuses the `null` body
-/// and the page shows that error.
-pub(crate) fn json_body(request: &impl Serialize) -> Value {
-    serde_json::to_value(request).unwrap_or_default()
-}
-
-/// Reads a body that did not come through a `*_typed` client method, with the same error.
-/// Its status is that of the answer: 0 would mean that the server was not reached.
-pub(crate) fn read_body<T: DeserializeOwned>(body: Value) -> Result<T, ApiError> {
-    serde_json::from_value(body).map_err(|error| ApiError {
-        status: 200,
-        message: format!("Invalid API response: {error}"),
-        code: None,
-    })
 }
 
 fn unreadable_rows_key(count: usize) -> &'static str {
@@ -102,30 +84,15 @@ pub(crate) fn UnreadableRows(#[prop(into)] count: Signal<usize>) -> impl IntoVie
 pub(crate) fn LoadedFeedback<T: Clone + Send + Sync + 'static>(
     resource: ApiResource<Loaded<T>>,
 ) -> impl IntoView {
-    // `ResourceFeedback` only asks whether there is any data yet.
-    let data = RwSignal::new(Value::Null);
-    Effect::new(move |_| {
-        data.set(if resource.data.with(|document| document.is_some()) {
-            Value::Bool(true)
-        } else {
-            Value::Null
-        });
-    });
-    view! {
-        <ResourceFeedback resource=ApiResource {
-            data,
-            loading: resource.loading,
-            error: resource.error,
-            revision: resource.revision,
-        } />
-    }
+    let feedback = feedback_when(resource, |document| document.is_some());
+    view! { <ResourceFeedback resource=feedback /> }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use af_web_core::models::api_files::EntriesResponse;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     #[test]
     fn an_empty_answer_is_an_error_and_not_a_page_that_is_still_loading() {
@@ -135,15 +102,6 @@ mod tests {
         let listing: Loaded<EntriesResponse> =
             serde_json::from_value(json!({"path": "", "entries": []})).unwrap();
         assert!(listing.is_some());
-    }
-
-    #[test]
-    fn unreadable_bodies_say_what_is_wrong() {
-        let error = read_body::<EntriesResponse>(json!({"path": ""})).unwrap_err();
-        assert_eq!(
-            error.message,
-            "Invalid API response: missing field `entries`"
-        );
     }
 
     #[test]

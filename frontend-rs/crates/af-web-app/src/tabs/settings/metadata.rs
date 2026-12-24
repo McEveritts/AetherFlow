@@ -1,4 +1,7 @@
 use super::*;
+use af_models::api_assistant::{
+    MediaMetadataRecord, MetadataScanRequest, MetadataScanStarted, MetadataScanStatus,
+};
 use af_web_ui::{Icon, IconName};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,20 +28,25 @@ enum MetadataPhase {
     Error,
 }
 
-fn metadata_status(value: &Value) -> MetadataStatus {
-    let err = text(value, "error");
-    if !err.is_empty() {
-        return MetadataStatus::Error(err);
+fn metadata_status(status: &Option<MetadataScanStatus>) -> MetadataStatus {
+    let Some(status) = status else {
+        return MetadataStatus::Idle;
+    };
+    if !status.error.is_empty() {
+        return MetadataStatus::Error(status.error.clone());
     }
-    let scanning = value["scanning"] == true;
-    let total_num = value["total"].as_u64().unwrap_or(0);
-    if !scanning && total_num == 0 {
+    if !status.scanning && status.total.unwrap_or(0) == 0 {
         return MetadataStatus::Idle;
     }
-    let done = text(value, "done");
-    let total = text(value, "total");
-    let progress = text(value, "progress");
-    if scanning {
+    // A count the server left out stays blank instead of reading as zero.
+    let count = |value: Option<u64>| value.map(|value| value.to_string()).unwrap_or_default();
+    let done = count(status.done);
+    let total = count(status.total);
+    let progress = status
+        .progress
+        .map(|progress| format!("{progress:.0}"))
+        .unwrap_or_default();
+    if status.scanning {
         MetadataStatus::Scanning {
             done,
             total,
@@ -67,14 +75,19 @@ pub(super) fn MetadataSettings() -> impl IntoView {
     let context = app();
     let can_read_settings = Signal::derive(move || context.can_read_area(PeerArea::Settings));
     let can_read_files = Signal::derive(move || context.can_read_area(PeerArea::Files));
-    let results = use_api_when(
+    let results = use_api_typed_when::<Option<Vec<MediaMetadataRecord>>>(
         can_read_settings,
-        "/api/v1/admin/ai/metadata/results".to_string(),
+        Signal::stored("/api/v1/admin/ai/metadata/results".to_string()),
     );
-    let status = use_api_when(
+    let status = use_api_typed_when::<Option<MetadataScanStatus>>(
         can_read_settings,
-        "/api/v1/admin/ai/metadata/status".to_string(),
+        Signal::stored("/api/v1/admin/ai/metadata/status".to_string()),
     );
+    let is_scanning = move || {
+        status
+            .data
+            .with(|status| status.as_ref().is_some_and(|status| status.scanning))
+    };
     poll_resource_when(status, 2000, move || {
         context.can_read_area_untracked(PeerArea::Settings)
     });
@@ -110,7 +123,7 @@ pub(super) fn MetadataSettings() -> impl IntoView {
             was_scanning.set(false);
             return;
         }
-        let scanning = status.data.with(|v| v["scanning"] == true);
+        let scanning = is_scanning();
         if was_scanning.get_untracked() && !scanning {
             results.refresh();
         }
@@ -215,7 +228,10 @@ pub(super) fn MetadataSettings() -> impl IntoView {
                         if busy.get_untracked() || !context.can_write_area(PeerArea::Settings) {
                             return;
                         }
-                        let sent = draft_value(draft);
+                        let request = json_body(&MetadataScanRequest {
+                            path: text(&draft_value(draft), "path"),
+                            ..Default::default()
+                        });
                         let session_epoch = context.session_epoch.get_untracked();
                         let server_epoch = context.server_epoch.get_untracked();
                         let settings_grant =
@@ -230,7 +246,10 @@ pub(super) fn MetadataSettings() -> impl IntoView {
                         );
                         spawn_local(async move {
                             let result = ApiClient
-                                .post("/api/v1/admin/ai/metadata/scan", Some(&sent))
+                                .post_typed::<MetadataScanStarted>(
+                                    "/api/v1/admin/ai/metadata/scan",
+                                    Some(&request),
+                                )
                                 .await;
                             if busy.try_get_untracked().is_none()
                                 || scan_ticket.try_get_untracked() != Some(ticket)
@@ -297,7 +316,7 @@ pub(super) fn MetadataSettings() -> impl IntoView {
                             class="af-btn-primary af-v2-btn-primary"
                             disabled=move || {
                                 busy.get()
-                                    || status.data.with(|v| v["scanning"] == true)
+                                    || is_scanning()
                                     || !context.can_write_area(PeerArea::Settings)
                             }
                             title=move || {
@@ -395,7 +414,11 @@ pub(super) fn MetadataSettings() -> impl IntoView {
                         GridColumn::new("quality", "Quality"),
                         GridColumn::new("enriched_at", "Enriched"),
                     ]
-                    rows=Signal::derive(move || json_rows(&results.data.get()))
+                    rows=Signal::derive(move || {
+                        results
+                            .data
+                            .with(|records| records.iter().flatten().map(json_body).collect())
+                    })
                     cell_view=Callback::new(|(key, row): (String, Value)| {
                         (key == "title").then(|| {
                             let title = text(&row, "title");
@@ -411,5 +434,47 @@ pub(super) fn MetadataSettings() -> impl IntoView {
             </div>
         </SettingsGroup>
         </Show>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(body: Value) -> MetadataStatus {
+        metadata_status(&Some(serde_json::from_value(body).unwrap()))
+    }
+
+    #[test]
+    fn a_scan_shows_its_counts_and_a_missing_count_stays_blank() {
+        assert_eq!(metadata_status(&None), MetadataStatus::Idle);
+        let idle = json!({"scanning": false, "status": "completed", "total": 0, "progress": 0.0});
+        assert_eq!(read(idle), MetadataStatus::Idle);
+        let running = json!({
+            "scanning": true, "status": "scanning", "done": 1, "total": 3,
+            "progress": 33.333333333333336, "error": "",
+        });
+        assert_eq!(
+            read(running),
+            MetadataStatus::Scanning {
+                done: "1".into(),
+                total: "3".into(),
+                progress: "33".into(),
+            }
+        );
+        let older = json!({"scanning": false, "status": "partial", "total": 3});
+        assert_eq!(
+            read(older),
+            MetadataStatus::Complete {
+                done: String::new(),
+                total: "3".into(),
+                progress: String::new(),
+            }
+        );
+        let failed = json!({"scanning": false, "status": "error", "error": "Folder not found"});
+        assert_eq!(
+            read(failed),
+            MetadataStatus::Error("Folder not found".into())
+        );
     }
 }

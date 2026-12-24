@@ -169,7 +169,14 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                     queue.refresh();
                     context.toast(tt(context, "Event settings saved"), false);
                 }
-                Err(error) => failure.set(error.to_string()),
+                Err(error) => {
+                    // The settings are saved even when the answer cannot be read.
+                    if is_decode_error(&error) {
+                        settings.refresh();
+                        queue.refresh();
+                    }
+                    failure.set(error.to_string());
+                }
             }
         });
     };
@@ -212,7 +219,14 @@ pub(super) fn EventsAdmin() -> impl IntoView {
                     queue.refresh();
                     context.toast(tt(context, "Event acknowledged"), false);
                 }
-                Err(error) => failure.set(error.to_string()),
+                Err(error) => {
+                    // The event is acknowledged even when the answer cannot be read.
+                    if is_decode_error(&error) {
+                        selected.set(None);
+                        queue.refresh();
+                    }
+                    failure.set(error.to_string());
+                }
             }
         });
     };

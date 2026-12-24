@@ -158,9 +158,8 @@ async function mountPeerDefaults(page: Page, peerId: string, overrides?: {
     }
     if (pathname === `${prefix}/auth/services`) {
       await json(route, overrides?.services ?? {
-        sonarr: {
+        'Beta Sonarr': {
           id: 'sonarr',
-          name: 'Beta Sonarr',
           status: 'running',
           managed_by: 'systemd',
           process: 'sonarr',
@@ -180,11 +179,12 @@ async function mountPeerDefaults(page: Page, peerId: string, overrides?: {
       return;
     }
     if (pathname === `${prefix}/auth/system/metrics/history`) {
-      await json(route, { points: [], days: [] });
+      const url = new URL(route.request().url());
+      await json(route, url.searchParams.get('aggregate') === 'daily_transfer' ? { days: [] } : []);
       return;
     }
     if (pathname === `${prefix}/auth/system/hardware`) {
-      await json(route, { cpu: { model: 'Peer Xeon' }, memory: { total_gb: 64 }, storage: [] });
+      await json(route, { cpu: { model: 'Peer Xeon' }, memory: { total_bytes: 64 * 1024 ** 3 }, storage: [] });
       return;
     }
     if (pathname === `${prefix}/auth/system/topology`) {
@@ -192,7 +192,7 @@ async function mountPeerDefaults(page: Page, peerId: string, overrides?: {
       return;
     }
     if (pathname === `${prefix}/auth/notifications`) {
-      await json(route, []);
+      await json(route, { notifications: [], unread_count: 0 });
       return;
     }
     if (pathname === `${prefix}/admin/actions/pending`) {
@@ -208,7 +208,7 @@ async function mountPeerDefaults(page: Page, peerId: string, overrides?: {
       return;
     }
     if (pathname === `${prefix}/auth/plugins`) {
-      await json(route, []);
+      await json(route, { plugins: [], rejected: [] });
       return;
     }
     if (pathname === `${prefix}/admin/marketplace` || pathname === `${prefix}/auth/marketplace`) {
@@ -310,7 +310,7 @@ async function mountPeerDefaults(page: Page, peerId: string, overrides?: {
       return;
     }
     if (pathname === `${prefix}/admin/mediaflow/queue`) {
-      await json(route, { items: [], jobs: [] });
+      await json(route, []);
       return;
     }
     if (pathname === `${prefix}/admin/mediaflow/config`) {
@@ -336,7 +336,7 @@ test('cancels stale in-flight responses and isolates telemetry WebSockets across
 
   await mountPeerDefaults(page, 'peer-beta', {
     services: {
-      beta_svc: { id: 'beta_svc', name: 'Beta Probe', status: 'running', managed_by: 'systemd' },
+      'Beta Probe': { id: 'beta_svc', status: 'running', managed_by: 'systemd' },
     },
   });
 
@@ -375,12 +375,12 @@ test('cancels stale in-flight responses and isolates telemetry WebSockets across
       localHeld.resolve();
       await releaseLocal.promise;
       delayedLocalState.outcome = await fulfillDelayedRoute(route, {
-        stale_local: { id: 'stale_local', name: 'Stale Local Probe', status: 'running', managed_by: 'systemd' },
+        'Stale Local Probe': { id: 'stale_local', status: 'running', managed_by: 'systemd' },
       });
       return;
     }
     await json(route, {
-      local_svc: { id: 'local_svc', name: 'Local Probe', status: 'running', managed_by: 'systemd' },
+      'Local Probe': { id: 'local_svc', status: 'running', managed_by: 'systemd' },
     });
   });
 
@@ -400,15 +400,16 @@ test('cancels stale in-flight responses and isolates telemetry WebSockets across
   // Release delayed local HTTP response and emit stale local WS frame -> must not contaminate peer-beta.
   releaseLocal.resolve();
   try {
-    sendLocalWs?.({ services: { leaked_ws: { id: 'leaked_ws', name: 'Leaked WS', status: 'failed' } } });
+    sendLocalWs?.({ system: {}, services: { 'Leaked WS': { id: 'leaked_ws', status: 'failed' } } });
   } catch {
     // Old socket already closed by server switch.
   }
 
   // Peer WS update applies cleanly to peer-beta.
   sendPeerWs!({
+    system: { cpu_usage: 44.5 },
     services: {
-      beta_svc: { id: 'beta_svc', name: 'Beta Probe', status: 'stopped', managed_by: 'systemd' },
+      'Beta Probe': { id: 'beta_svc', status: 'stopped', managed_by: 'systemd' },
     },
   });
   await expect(page.getByRole('heading', { name: 'Beta Probe', exact: true })).toBeVisible();
@@ -498,8 +499,9 @@ test('streams peer live logs over WebSocket and surfaces close code 4403 revocat
 
   sendLogEntry!({
     timestamp: '2026-11-23T18:00:00Z',
+    source: 'sonarr',
     unit: 'sonarr',
-    level: 'INFO',
+    priority: 'info',
     message: 'Peer beta live log line 42',
   });
   await expect(dialog.getByText(/Peer beta live log line 42/)).toBeVisible();

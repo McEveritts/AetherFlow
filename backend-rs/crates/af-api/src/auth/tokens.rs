@@ -1,4 +1,5 @@
 use crate::ws::{build_set_cookie, extract_client_ip, extract_cookie};
+use af_models::api_session::ApiErrorBody;
 use af_models::secret_zeroize::{SecretBytes, SecretString};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
@@ -23,14 +24,7 @@ static AUTH_BLOCKING_LIMIT: Lazy<tokio::sync::Semaphore> =
 // ─────────────────────────────────────────────────────────────────────────────
 
 pub fn api_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
-    (
-        status,
-        Json(serde_json::json!({
-            "code": code,
-            "message": message.into(),
-        })),
-    )
-        .into_response()
+    (status, Json(ApiErrorBody::coded(code, message))).into_response()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,8 +1,7 @@
 use super::analytics::{parse_window_days, try_query_streaming_analytics};
 use super::config::{
-    query_stored_provider_server_id, try_get_stored_emby_config_fail_closed,
-    try_get_stored_jellyfin_config, try_get_stored_plex_config_fail_closed,
-    try_get_stored_provider_config,
+    load_provider_source, try_get_stored_emby_config_fail_closed, try_get_stored_jellyfin_config,
+    try_get_stored_plex_config_fail_closed,
 };
 use super::demo::{
     get_synthetic_demo_scheduled_tasks, get_synthetic_demo_sessions, is_demo_mode_active,
@@ -15,7 +14,7 @@ use super::jellyfin::{
 use super::models::{mask_api_key, sort_scheduled_tasks};
 use super::monitor::enrich_all_sessions_with_observed_metrics;
 use super::plex::{fetch_plex_live_sessions_raw, test_plex_connection};
-use af_services::{
+use af_models::api_streaming::{
     ActiveStreamSession, StreamingDashboardResponse, StreamingLibraryCounts, StreamingLiveSummary,
     StreamingScheduledTask, StreamingServerStatus,
 };
@@ -40,6 +39,10 @@ struct CachedTelemetry {
 static TELEMETRY_CACHE: Lazy<tokio::sync::Mutex<HashMap<String, CachedTelemetry>>> =
     Lazy::new(|| tokio::sync::Mutex::new(HashMap::new()));
 
+/// History queries take a while on a large history. Leave half of the shared read
+/// connections to other requests, sign-in checks included.
+static HISTORY_QUERIES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
 pub(super) async fn invalidate_provider_telemetry_cache(provider: &str) {
     let mut cache = TELEMETRY_CACHE.lock().await;
     cache.remove(provider.trim().to_ascii_lowercase().as_str());
@@ -49,15 +52,11 @@ pub(super) async fn cached_provider_telemetry(
     provider: &str,
 ) -> anyhow::Result<CachedTelemetryPayload> {
     use sha2::Digest;
-    let (name, url, key, enabled) = try_get_stored_provider_config(provider)?;
+    let (name, url, key, enabled, server_id) = load_provider_source(provider).await?;
     anyhow::ensure!(
         enabled && !key.is_empty(),
         "Provider disabled or unconfigured"
     );
-    let server_id = {
-        let connection = af_db::get_conn()?;
-        query_stored_provider_server_id(&connection, provider)?
-    };
     anyhow::ensure!(
         !server_id.is_empty(),
         "Server identity is unverified; test the saved connection first"
@@ -110,12 +109,8 @@ pub(super) async fn cached_provider_telemetry(
         } else {
             Vec::new()
         };
-        let (_, current_url, current_key, current_enabled) =
-            try_get_stored_provider_config(provider)?;
-        let current_server_id = {
-            let connection = af_db::get_conn()?;
-            query_stored_provider_server_id(&connection, provider)?
-        };
+        let (_, current_url, current_key, current_enabled, current_server_id) =
+            load_provider_source(provider).await?;
         anyhow::ensure!(
             current_enabled
                 && current_url == url
@@ -146,7 +141,15 @@ pub(super) async fn try_build_streaming_dashboard(
     is_admin: bool,
 ) -> anyhow::Result<StreamingDashboardResponse> {
     let (window_days, _) = parse_window_days(window_raw);
-    let (jf_name, jf_url, jf_key, jf_enabled) = try_get_stored_jellyfin_config()?;
+    let ((jf_name, jf_url, jf_key, jf_enabled), emby_cfg, plex_cfg) =
+        tokio::task::spawn_blocking(|| {
+            anyhow::Ok((
+                try_get_stored_jellyfin_config()?,
+                try_get_stored_emby_config_fail_closed()?,
+                try_get_stored_plex_config_fail_closed()?,
+            ))
+        })
+        .await??;
 
     let masked_key = if is_admin {
         mask_api_key(&jf_key)
@@ -171,7 +174,6 @@ pub(super) async fn try_build_streaming_dashboard(
         error_message: String::new(),
     };
 
-    let emby_cfg = try_get_stored_emby_config_fail_closed()?;
     let emby_configured = !emby_cfg.api_key.is_empty();
     let emby_masked_key = if is_admin {
         crate::streaming_emby::mask_emby_api_key(&emby_cfg.api_key)
@@ -199,7 +201,6 @@ pub(super) async fn try_build_streaming_dashboard(
         error_message: String::new(),
     };
 
-    let plex_cfg = try_get_stored_plex_config_fail_closed()?;
     let plex_configured = !plex_cfg.api_key.is_empty();
     let plex_masked_key = if is_admin {
         mask_api_key(&plex_cfg.api_key)
@@ -324,7 +325,11 @@ pub(super) async fn try_build_streaming_dashboard(
     sort_scheduled_tasks(&mut scheduled_tasks);
 
     if !use_demo {
-        enrich_all_sessions_with_observed_metrics(&mut active_sessions);
+        active_sessions = tokio::task::spawn_blocking(move || {
+            enrich_all_sessions_with_observed_metrics(&mut active_sessions);
+            active_sessions
+        })
+        .await?;
     }
 
     if !is_admin {
@@ -346,14 +351,20 @@ pub(super) async fn try_build_streaming_dashboard(
     let live_summary = summarize_live_sessions(&active_sessions, use_demo);
     let total_bandwidth_mbps = live_summary.total_bandwidth_mbps;
 
-    let analytics = try_query_streaming_analytics(
-        window_days,
-        play_method_filter,
-        media_type_filter,
-        use_demo,
-        is_admin,
-        total_bandwidth_mbps,
-    )?;
+    let (play_method, media_type) = (play_method_filter.to_owned(), media_type_filter.to_owned());
+    let slot = HISTORY_QUERIES.acquire().await?;
+    let analytics = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        try_query_streaming_analytics(
+            window_days,
+            &play_method,
+            &media_type,
+            use_demo,
+            is_admin,
+            total_bandwidth_mbps,
+        )
+    })
+    .await??;
 
     Ok(StreamingDashboardResponse {
         servers,
@@ -366,7 +377,7 @@ pub(super) async fn try_build_streaming_dashboard(
 }
 
 pub(super) fn summarize_live_sessions(
-    active_sessions: &[af_services::ActiveStreamSession],
+    active_sessions: &[af_models::api_streaming::ActiveStreamSession],
     is_demo_mode: bool,
 ) -> StreamingLiveSummary {
     let active_streams = active_sessions.len() as i32;
@@ -418,8 +429,8 @@ pub(super) fn summarize_live_sessions(
         active_session_bytes,
         lan_streams,
         wan_streams,
-        hw_transcode_count,
-        sw_transcode_count,
+        hw_transcode_count: Some(hw_transcode_count),
+        sw_transcode_count: Some(sw_transcode_count),
         is_demo_mode,
     }
 }

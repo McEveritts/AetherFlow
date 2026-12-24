@@ -176,7 +176,6 @@ dependencies = [
  "libloading",
  "once_cell",
  "serde",
- "serde_json",
  "sysinfo",
  "tracing",
 ]

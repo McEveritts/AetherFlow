@@ -39,3 +39,27 @@ test('File Share lists a file without a modification time and counts unreadable 
   await expect(page.getByRole('row').filter({ hasText: 'undated' })).toBeVisible();
   await expect(notice(page)).toHaveText('1 entry could not be read and is not shown.');
 });
+
+test('A share link whose answer cannot be read still appears in the list', async ({ page }) => {
+  const share = {
+    id: 'share-1', path: 'docs/report.pdf', name: 'report.pdf', is_directory: false,
+    password_required: false, expires_at: null, allow_download: true, created_at: '2026-12-01T00:00:00Z',
+  };
+  let created = false;
+  await page.route(/\/api\/v1\/auth\/mcbrowser\/shares(?:\?.*)?$/, route => {
+    if (route.request().method() !== 'POST') {
+      return route.fulfill({ json: { shares: created ? [share] : [] } });
+    }
+    created = true;
+    return route.fulfill({ status: 201, json: { link: share } });
+  });
+  await page.goto('/?tab=fileshare');
+  await page.getByRole('tab', { name: 'Public share links' }).click();
+  await page.getByRole('button', { name: 'Create share', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Create public share' });
+  await dialog.getByLabel(/File or folder path/).fill('docs/report.pdf');
+  await dialog.getByRole('button', { name: 'Create share', exact: true }).click();
+  await expect(dialog.getByText('Invalid API response: missing field `share`')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('row').filter({ hasText: 'report' })).toBeVisible();
+});

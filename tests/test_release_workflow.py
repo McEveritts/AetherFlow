@@ -379,6 +379,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "AetherFlow/scripts/run_embedded_e2e.sh",
             "AetherFlow/scripts/smoke_v4_release_lifecycle.sh",
             "AetherFlow/scripts/verify_wasm_reproducibility.py",
+            "AetherFlow/scripts/check_wasm_size.py",
             "AetherFlow/scripts/validate-streaming.sh",
             "AetherFlow/scripts/build_wsl.ps1",
             "AetherFlow/scripts/setup_wsl_dev.sh",

@@ -1,8 +1,7 @@
 //! Private filesystem workspace. Mutations use the authenticated API, TUS
 //! transfers reconcile server offsets, and editor drafts retain their read ETag.
 use super::fileshare::{
-    encode, json_body, read_body, relative_path, Loaded, ShareCreateModal, ShareLinkDetails,
-    UnreadableRows,
+    encode, relative_path, Loaded, ShareCreateModal, ShareLinkDetails, UnreadableRows,
 };
 use crate::state::{
     app, use_api_typed_when, worker_pool, ApiResource, AppContext, PeerArea, TabId,
@@ -11,8 +10,9 @@ use crate::tabs::l10n::{tt, tt_with};
 use crate::tabs::l10n::{
     ActionMenu, ConfirmDialog, DataGrid, Drawer, EmptyState, Modal, SearchInput, TabPanel, TabsBar,
 };
+use crate::tabs::typed_feedback::is_decode_error;
 use af_web_core::{
-    api::{ApiClient, ApiError},
+    api::{json_body, ApiClient, ApiError},
     draft::FormDraft,
     models::{
         api_files::{

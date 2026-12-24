@@ -1,7 +1,6 @@
 use super::config::{
-    persist_verified_source_with_key, try_get_stored_emby_config_fail_closed,
+    load_provider_source, persist_verified_source_with_key, try_get_stored_emby_config_fail_closed,
     try_get_stored_jellyfin_config, try_get_stored_plex_config_fail_closed,
-    try_get_stored_provider_config,
 };
 use super::dashboard::{invalidate_provider_telemetry_cache, try_build_streaming_dashboard};
 use super::emby::{fetch_emby_artwork_response, finalize_emby_server_test};
@@ -9,7 +8,6 @@ use super::jellyfin::{
     fetch_jellyfin_artwork_response, send_jellyfin_session_command, test_jellyfin_connection,
     trigger_jellyfin_scheduled_task, validate_scheduled_task_id,
 };
-use super::models::{ScheduledTaskCommandReq, SessionCommandReq, TestStreamingServerReq};
 use super::monitor::{
     parse_observed_session_key, sanitize_session_key_part, verify_monitor_source,
 };
@@ -19,7 +17,12 @@ use super::plex::{
 use super::summary_sync::sync_jellyfin_watch_history;
 use crate::auth::{api_error, AuthUser};
 use crate::ws::extract_client_ip;
-use af_services::{StreamingDashboardResponse, StreamingServerStatus};
+use af_models::api_streaming::{
+    ScheduledTaskCommandRequest, ScheduledTaskCommandResponse, SessionCommandRequest,
+    SessionCommandResponse, StreamingDashboardResponse, StreamingLiveSummary,
+    StreamingServerStatus, StreamingSyncResponse, TestStreamingServerRequest,
+    TestStreamingServerResponse,
+};
 use axum::extract::{Extension, Path, Query, Request};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
@@ -71,12 +74,13 @@ pub async fn get_streaming_artwork(
     if !matches!(provider.as_str(), "jellyfin" | "emby" | "plex") {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let authorization = (|| -> anyhow::Result<bool> {
-        let conn = af_db::get_conn()?;
+    let (scope_provider, scope_item) = (provider.clone(), trimmed.to_string());
+    let authorization = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        let conn = af_db::get_read_conn()?;
         let Some(server_id): Option<String> = conn
             .query_row(
                 "SELECT server_id FROM streaming_servers WHERE provider=?1 AND enabled=1 AND COALESCE(server_id,'')!=''",
-                [&provider],
+                [&scope_provider],
                 |row| row.get(0),
             )
             .optional()?
@@ -99,10 +103,12 @@ pub async fn get_streaming_artwork(
             &format!(
                 "SELECT EXISTS(SELECT 1 FROM streaming_history h CROSS JOIN streaming_tracking_policies p WHERE p.id=1 AND h.provider=?1 AND h.server_id=?2 AND h.item_id=?3 AND ({included}) AND EXISTS(SELECT 1 FROM streaming_user_links identity WHERE identity.af_user_id=?4 AND identity.provider=h.provider AND identity.server_id=h.server_id AND identity.provider_user_id=h.user_id))"
             ),
-            params![provider, server_id, trimmed, user.user_id],
+            params![scope_provider, server_id, scope_item, user.user_id],
             |row| row.get(0),
         )?)
-    })();
+    })
+    .await
+    .unwrap_or_else(|error| Err(error.into()));
 
     let authorized = match authorization {
         Ok(allowed) => allowed,
@@ -123,9 +129,9 @@ pub async fn get_streaming_artwork(
         );
     }
 
-    let (_, selected_url, selected_key, selected_enabled) = match try_get_stored_provider_config(
-        &provider,
-    ) {
+    let (_, selected_url, selected_key, selected_enabled, _) = match load_provider_source(&provider)
+        .await
+    {
         Ok(cfg) => cfg,
         Err(error) => {
             tracing::error!(%error, provider = %provider, "failed to load streaming provider config for artwork");
@@ -172,7 +178,8 @@ pub async fn get_streaming_artwork(
 // 2. POST /streaming/servers/test
 // ──────────────────────────────────────────────────────────────────────────────
 
-pub async fn test_streaming_server(Json(req): Json<TestStreamingServerReq>) -> Response {
+pub async fn test_streaming_server(Json(req): Json<TestStreamingServerRequest>) -> Response {
+    let api_key = req.api_key.expose_secret();
     if req.provider.eq_ignore_ascii_case("emby") {
         let stored = match try_get_stored_emby_config_fail_closed() {
             Ok(cfg) => cfg,
@@ -197,22 +204,21 @@ pub async fn test_streaming_server(Json(req): Json<TestStreamingServerReq>) -> R
             }
         };
         let same_server = target_url == stored.url.trim_end_matches('/');
-        if req.api_key.trim().starts_with("****") && (!same_server || stored.api_key.is_empty()) {
+        if api_key.trim().starts_with("****") && (!same_server || stored.api_key.is_empty()) {
             return api_error(
                 StatusCode::BAD_REQUEST,
                 "STREAMING_KEY_REQUIRED",
                 "Provide a new API key when testing a different server URL; stored credentials cannot be transferred to another server",
             );
         }
-        let target_key = if req.api_key.trim().is_empty() || req.api_key.trim().starts_with("****")
-        {
+        let target_key = if api_key.trim().is_empty() || api_key.trim().starts_with("****") {
             if same_server {
                 stored.api_key.as_str()
             } else {
                 ""
             }
         } else {
-            req.api_key.trim()
+            api_key.trim()
         };
         return finalize_emby_server_test(&stored, &target_url, target_key, same_server).await;
     }
@@ -240,22 +246,21 @@ pub async fn test_streaming_server(Json(req): Json<TestStreamingServerReq>) -> R
             }
         };
         let same_server = target_url.eq_ignore_ascii_case(stored.url.trim_end_matches('/'));
-        if req.api_key.trim().starts_with("****") && (!same_server || stored.api_key.is_empty()) {
+        if api_key.trim().starts_with("****") && (!same_server || stored.api_key.is_empty()) {
             return api_error(
                 StatusCode::BAD_REQUEST,
                 "STREAMING_KEY_REQUIRED",
                 "Provide a new Plex token when testing a different server URL; stored credentials cannot be transferred to another server",
             );
         }
-        let target_key = if req.api_key.trim().is_empty() || req.api_key.trim().starts_with("****")
-        {
+        let target_key = if api_key.trim().is_empty() || api_key.trim().starts_with("****") {
             if same_server {
                 stored.api_key.as_str()
             } else {
                 ""
             }
         } else {
-            req.api_key.trim()
+            api_key.trim()
         };
         let expected_sid = if same_server && !stored.expected_server_id.is_empty() {
             Some(stored.expected_server_id.as_str())
@@ -283,11 +288,11 @@ pub async fn test_streaming_server(Json(req): Json<TestStreamingServerReq>) -> R
                 } else {
                     "Plex server is unconfigured".to_string()
                 };
-                Json(serde_json::json!({
-                    "ok": ok,
-                    "message": msg,
-                    "server": status,
-                }))
+                Json(TestStreamingServerResponse {
+                    ok,
+                    message: msg,
+                    server: status,
+                })
                 .into_response()
             }
             Err(err) => {
@@ -313,11 +318,11 @@ pub async fn test_streaming_server(Json(req): Json<TestStreamingServerReq>) -> R
                     error_message: err.to_string(),
                     ..Default::default()
                 };
-                Json(serde_json::json!({
-                    "ok": false,
-                    "message": err.to_string(),
-                    "server": fallback_status,
-                }))
+                Json(TestStreamingServerResponse {
+                    ok: false,
+                    message: err.to_string(),
+                    server: fallback_status,
+                })
                 .into_response()
             }
         };
@@ -351,7 +356,7 @@ pub async fn test_streaming_server(Json(req): Json<TestStreamingServerReq>) -> R
         Err(e) => return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", e.to_string()),
     };
 
-    let raw_key = req.api_key.trim();
+    let raw_key = api_key.trim();
     let target_key = if raw_key.is_empty() || raw_key.starts_with("****") {
         if clean_target_url.eq_ignore_ascii_case(stored_url.trim().trim_end_matches('/')) {
             stored_key
@@ -424,11 +429,11 @@ pub async fn test_streaming_server(Json(req): Json<TestStreamingServerReq>) -> R
             } else {
                 "Jellyfin server is unconfigured".to_string()
             };
-            Json(serde_json::json!({
-                "ok": ok,
-                "message": msg,
-                "server": status,
-            }))
+            Json(TestStreamingServerResponse {
+                ok,
+                message: msg,
+                server: status,
+            })
             .into_response()
         }
         Err(err) => {
@@ -454,11 +459,11 @@ pub async fn test_streaming_server(Json(req): Json<TestStreamingServerReq>) -> R
                 error_message: err.to_string(),
                 ..Default::default()
             };
-            Json(serde_json::json!({
-                "ok": false,
-                "message": err.to_string(),
-                "server": fallback_status,
-            }))
+            Json(TestStreamingServerResponse {
+                ok: false,
+                message: err.to_string(),
+                server: fallback_status,
+            })
             .into_response()
         }
     }
@@ -529,14 +534,14 @@ pub async fn sync_streaming_server_history(
         "Jellyfin watch history synchronized"
     };
 
-    Json(serde_json::json!({
-        "message": message,
-        "imported": outcome.imported,
-        "complete": outcome.complete,
-        "has_more": outcome.has_more,
-        "remaining_sources": outcome.remaining_sources,
-        "next_offset": outcome.next_offset,
-    }))
+    Json(StreamingSyncResponse {
+        message: message.to_string(),
+        imported: outcome.imported,
+        complete: outcome.complete,
+        has_more: outcome.has_more,
+        remaining_sources: outcome.remaining_sources,
+        next_offset: outcome.next_offset,
+    })
     .into_response()
 }
 
@@ -647,7 +652,7 @@ pub async fn control_streaming_session(
     Extension(user): Extension<AuthUser>,
     Path(session_id): Path<String>,
     headers: HeaderMap,
-    Json(req): Json<SessionCommandReq>,
+    Json(req): Json<SessionCommandRequest>,
 ) -> Response {
     let clean_session_id = session_id.trim().to_string();
     if clean_session_id.is_empty()
@@ -751,12 +756,12 @@ pub async fn control_streaming_session(
             ua,
         );
 
-        return Json(serde_json::json!({
-            "message": "Command sent to session",
-            "provider": crate::streaming_emby::EMBY_PROVIDER_ID,
-            "sessionId": clean_session_id,
-            "command": cmd,
-        }))
+        return Json(SessionCommandResponse {
+            message: "Command sent to session".to_string(),
+            provider: Some(crate::streaming_emby::EMBY_PROVIDER_ID.to_string()),
+            session_id: clean_session_id,
+            command: cmd,
+        })
         .into_response();
     }
 
@@ -803,11 +808,12 @@ pub async fn control_streaming_session(
         ua,
     );
 
-    Json(serde_json::json!({
-        "message": "Command sent to session",
-        "sessionId": clean_session_id,
-        "command": cmd,
-    }))
+    Json(SessionCommandResponse {
+        message: "Command sent to session".to_string(),
+        provider: None,
+        session_id: clean_session_id,
+        command: cmd,
+    })
     .into_response()
 }
 
@@ -819,7 +825,7 @@ pub async fn control_streaming_scheduled_task(
     Extension(auth_user): Extension<AuthUser>,
     headers: HeaderMap,
     Path(task_id): Path<String>,
-    Json(req): Json<ScheduledTaskCommandReq>,
+    Json(req): Json<ScheduledTaskCommandRequest>,
 ) -> Response {
     let clean_task_id = match validate_scheduled_task_id(&task_id) {
         Ok(id) => id.to_string(),
@@ -938,13 +944,13 @@ pub async fn control_streaming_scheduled_task(
         "Scheduled task started."
     };
 
-    Json(serde_json::json!({
-        "ok": true,
-        "message": message,
-        "provider": provider,
-        "taskId": clean_task_id,
-        "action": action,
-    }))
+    Json(ScheduledTaskCommandResponse {
+        ok: true,
+        message: message.to_string(),
+        provider,
+        task_id: clean_task_id,
+        action,
+    })
     .into_response()
 }
 
@@ -973,6 +979,11 @@ pub async fn get_streaming_dashboard_handler(
     };
     if user.role != "admin" {
         return Json(StreamingDashboardResponse {
+            live_summary: StreamingLiveSummary {
+                hw_transcode_count: Some(0),
+                sw_transcode_count: Some(0),
+                ..Default::default()
+            },
             updated_at: Utc::now().to_rfc3339(),
             ..Default::default()
         })

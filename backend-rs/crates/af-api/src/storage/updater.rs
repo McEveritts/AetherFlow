@@ -1,5 +1,8 @@
 use crate::auth::{api_error, AuthUser};
 use crate::ws::extract_client_ip;
+use af_models::api_updates::{
+    UpdateCheckResponse, UpdateResult, UpdateRunResponse, UpdateState, UpdateStatusResponse,
+};
 use axum::extract::{Query, Request};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
@@ -722,34 +725,45 @@ pub async fn check_update() -> Response {
     }
 
     if latest_version.is_empty() {
-        let mut resp_obj = serde_json::json!({
-            "updateAvailable": false,
-            "currentVersion": current_version,
-            "latestVersion": "Unknown (API Error or Rate Limited)",
-            "message": "Could not fetch latest updates.",
-        });
-        if let Some(err) = resolution_err {
-            resp_obj["message"] = serde_json::Value::String(err.to_string());
-            if let Some(retry_at) = err.retry_at {
-                resp_obj["error"] = serde_json::Value::String("github_rate_limited".to_string());
-                resp_obj["retryAt"] = serde_json::Value::String(
-                    retry_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                );
-            } else {
-                resp_obj["error"] = serde_json::Value::String("update_check_failed".to_string());
-            }
-        }
-        return Json(resp_obj).into_response();
+        return Json(failed_update_check(current_version, resolution_err)).into_response();
     }
 
-    Json(serde_json::json!({
-        "updateAvailable": update_available,
-        "currentVersion": current_version,
-        "latestVersion": latest_version,
-        "message": message,
-        "url": html_url,
-    }))
+    Json(UpdateCheckResponse {
+        update_available: Some(update_available),
+        current_version,
+        latest_version,
+        message,
+        url: Some(html_url),
+        error: None,
+        retry_at: None,
+    })
     .into_response()
+}
+
+/// The answer when the latest release could not be determined.
+pub(super) fn failed_update_check(
+    current_version: String,
+    reason: Option<GitHubUpdateError>,
+) -> UpdateCheckResponse {
+    let retry_at = reason.as_ref().and_then(|reason| reason.retry_at);
+    UpdateCheckResponse {
+        update_available: Some(false),
+        current_version,
+        latest_version: "Unknown (API Error or Rate Limited)".to_owned(),
+        message: reason.as_ref().map_or_else(
+            || "Could not fetch latest updates.".to_owned(),
+            GitHubUpdateError::to_string,
+        ),
+        url: None,
+        error: reason.map(|_| {
+            if retry_at.is_some() {
+                "github_rate_limited".to_owned()
+            } else {
+                "update_check_failed".to_owned()
+            }
+        }),
+        retry_at: retry_at.map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+    }
 }
 
 pub(crate) fn validate_runner_self_update_initiation_payload(
@@ -891,28 +905,37 @@ pub async fn run_update(req: Request) -> Response {
     if let Ok(receipt) = serde_json::from_str::<af_models::SelfUpdateJobStatus>(&runner_resp.output)
     {
         if receipt.completed {
-            return Json(serde_json::json!({
-                "message": if receipt.success { "System deployment completed successfully." } else { "System deployment failed; inspect its receipt and authenticated logs." },
-                "status": receipt.status,
-                "completed": receipt.completed,
-                "success": receipt.success,
-                "error": receipt.error,
-                "exit_code": receipt.exit_code,
-                "channel": channel,
-                "engine": engine_name,
-                "job_unit": job_unit,
-            })).into_response();
+            let message = if receipt.success {
+                "System deployment completed successfully."
+            } else {
+                "System deployment failed; inspect its receipt and authenticated logs."
+            };
+            return Json(UpdateRunResponse {
+                message: message.to_owned(),
+                status: receipt.status,
+                completed: true,
+                channel,
+                engine: engine_name,
+                job_unit,
+                result: Some(UpdateResult {
+                    success: receipt.success,
+                    error: receipt.error,
+                    exit_code: receipt.exit_code,
+                }),
+            })
+            .into_response();
         }
     }
 
-    Json(serde_json::json!({
-        "message": "Atomic deployment initiated. The system will cleanly transition once builds are complete.",
-        "status": "initiated",
-        "completed": false,
-        "channel": channel,
-        "engine": engine_name,
-        "job_unit": job_unit
-    }))
+    Json(UpdateRunResponse {
+        message: "Atomic deployment initiated. The system will cleanly transition once builds are complete.".to_owned(),
+        status: "initiated".to_owned(),
+        completed: false,
+        channel,
+        engine: engine_name,
+        job_unit,
+        result: None,
+    })
     .into_response()
 }
 
@@ -956,14 +979,14 @@ pub(crate) fn render_self_update_status_response(
                 );
             }
             let state = if idle {
-                "idle"
+                UpdateState::Idle
             } else if recovery {
-                "interrupted"
+                UpdateState::Interrupted
             } else {
                 match status.status.as_str() {
-                    "succeeded" => "complete",
-                    "failed" => "failed",
-                    _ => "running",
+                    "succeeded" => UpdateState::Complete,
+                    "failed" => UpdateState::Failed,
+                    _ => UpdateState::Running,
                 }
             };
             let error = if recovery {
@@ -973,18 +996,28 @@ pub(crate) fn render_self_update_status_response(
             } else {
                 ""
             };
-            Json(serde_json::json!({
-                "state": state,
-                "action": self_update_action_from_unit(&status.job_unit),
-                "operationId": if status.job_unit.is_empty() { None } else { Some(&status.job_unit) },
-                "job_unit": status.job_unit,
-                "active_job_unit": if !status.completed { &status.job_unit } else { "" },
-                "status": if idle { "idle" } else { &status.status },
-                "completed": status.completed,
-                "success": !idle && status.success,
-                "error": error,
-                "exit_code": if idle { None } else { status.exit_code },
-            })).into_response()
+            let unit = status.job_unit;
+            Json(UpdateStatusResponse {
+                state: Some(state),
+                action: self_update_action_from_unit(&unit),
+                operation_id: (!unit.is_empty()).then(|| unit.clone()),
+                active_job_unit: if status.completed {
+                    String::new()
+                } else {
+                    unit.clone()
+                },
+                job_unit: unit,
+                status: if idle {
+                    "idle".to_owned()
+                } else {
+                    status.status
+                },
+                completed: status.completed,
+                success: !idle && status.success,
+                error: error.to_owned(),
+                exit_code: status.exit_code.filter(|_| !idle),
+            })
+            .into_response()
         }
         Err(err) => {
             let msg = err.to_string();

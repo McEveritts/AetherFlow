@@ -7,19 +7,22 @@
 
 use crate::auth::{api_error, AuthUser, PeerPrincipal};
 use crate::ws::extract_client_ip;
+use af_models::api_network as api;
 use af_runner::{
     dispatch_outline_create_key, dispatch_outline_delete_key, dispatch_outline_list_keys,
     dispatch_outline_reveal_key, dispatch_outline_status, dispatch_outline_update_key,
     validate_outline_data_limit, validate_outline_key_id, validate_outline_key_name,
-    OutlineCreateKeyRequest, OutlineRunnerError, OutlineStatusResponse, OutlineUpdateKeyRequest,
-    INVALID_OUTLINE_REQUEST,
+    OutlineAccessKey, OutlineAccessUrlResponse, OutlineCreateKeyRequest, OutlineCreateKeyResponse,
+    OutlineKeyResponse, OutlineKeyResult, OutlineKeysResponse, OutlineMessageResponse,
+    OutlinePartialAccessKey, OutlineRunnerError, OutlineServerInfo, OutlineStatusResponse,
+    OutlineUpdateKeyRequest, INVALID_OUTLINE_REQUEST,
 };
 use axum::body::Bytes;
 use axum::extract::{Extension, Path};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use once_cell::sync::Lazy;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
@@ -31,7 +34,7 @@ struct OutlineStatusCache {
     entry: Option<(
         String,
         Instant,
-        Result<OutlineStatusResponse, OutlineRunnerError>,
+        Result<api::OutlineStatus, OutlineRunnerError>,
     )>,
 }
 
@@ -120,27 +123,129 @@ fn record_outline_audit(
     );
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateKeyBody {
-    #[serde(default)]
-    name: Option<String>,
+// The runner has its own types for its protocol. These functions name every
+// field of both sides, so that a field added to one of them does not compile
+// until someone decides whether the API should have it too.
+
+fn status_body(status: OutlineStatusResponse) -> api::OutlineStatus {
+    let OutlineStatusResponse {
+        installed,
+        service_state,
+        configured,
+        server,
+        key_count,
+        transfer_30d_bytes,
+        error,
+    } = status;
+    api::OutlineStatus {
+        installed,
+        service_state,
+        configured,
+        server: server.map(server_body),
+        key_count,
+        transfer_30d_bytes,
+        error,
+    }
 }
 
-fn deserialize_double_option<'de, D>(deserializer: D) -> Result<Option<Option<u64>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Option::<u64>::deserialize(deserializer).map(Some)
+fn server_body(server: OutlineServerInfo) -> api::OutlineServer {
+    let OutlineServerInfo {
+        name,
+        server_id,
+        version,
+        created_at,
+        hostname_for_access_keys,
+        port_for_new_access_keys,
+        metrics_enabled,
+        access_key_data_limit_bytes,
+    } = server;
+    api::OutlineServer {
+        name,
+        server_id,
+        version,
+        created_at,
+        hostname_for_access_keys,
+        port_for_new_access_keys,
+        metrics_enabled,
+        access_key_data_limit_bytes,
+    }
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UpdateKeyBody {
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    data_limit_bytes: Option<Option<u64>>,
+fn key_body(key: OutlineAccessKey) -> api::OutlineKey {
+    let OutlineAccessKey {
+        id,
+        name,
+        port,
+        method,
+        data_limit_bytes,
+        transfer_30d_bytes,
+    } = key;
+    api::OutlineKey {
+        id,
+        name,
+        port,
+        method,
+        data_limit_bytes,
+        transfer_30d_bytes,
+    }
+}
+
+fn keys_body(keys: OutlineKeysResponse) -> api::OutlineKeyList {
+    let OutlineKeysResponse { keys } = keys;
+    api::OutlineKeyList {
+        keys: keys.into_iter().map(key_body).collect(),
+    }
+}
+
+fn created_body(created: OutlineCreateKeyResponse) -> api::OutlineCreatedKey {
+    let OutlineCreateKeyResponse {
+        key,
+        access_url,
+        warning,
+    } = created;
+    api::OutlineCreatedKey {
+        key: key_body(key),
+        access_url: access_url.into(),
+        warning,
+    }
+}
+
+fn updated_body(updated: OutlineKeyResponse) -> api::OutlineUpdatedKey {
+    let OutlineKeyResponse {
+        key,
+        partial,
+        warning,
+    } = updated;
+    let key = match key {
+        OutlineKeyResult::Full(key) => key_body(key).into(),
+        OutlineKeyResult::Partial(OutlinePartialAccessKey {
+            id,
+            name,
+            data_limit_bytes,
+        }) => api::OutlineKeyFields {
+            id,
+            name,
+            data_limit_bytes,
+            ..Default::default()
+        },
+    };
+    api::OutlineUpdatedKey {
+        key,
+        partial,
+        warning,
+    }
+}
+
+fn message_body(message: OutlineMessageResponse) -> api::NetworkMessage {
+    let OutlineMessageResponse { message } = message;
+    api::NetworkMessage { message }
+}
+
+fn access_url_body(revealed: OutlineAccessUrlResponse) -> api::OutlineAccessUrl {
+    let OutlineAccessUrlResponse { access_url } = revealed;
+    api::OutlineAccessUrl {
+        access_url: access_url.into(),
+    }
 }
 
 pub(crate) async fn get_outline_status(
@@ -163,7 +268,7 @@ pub(crate) async fn get_outline_status(
         }
         cache.generation
     };
-    let result = dispatch_outline_status().await;
+    let result = dispatch_outline_status().await.map(status_body);
     {
         // Cache both clean responses and error responses briefly (3 s) so hung-Shadowbox
         // polls are not multiplied across open tabs. Mutations still invalidate immediately.
@@ -186,7 +291,7 @@ pub(crate) async fn list_outline_keys(
         return *response;
     }
     match dispatch_outline_list_keys().await {
-        Ok(keys) => json_no_store(StatusCode::OK, &keys),
+        Ok(keys) => json_no_store(StatusCode::OK, &keys_body(keys)),
         Err(error) => runner_error_response(error),
     }
 }
@@ -200,8 +305,8 @@ pub(crate) async fn create_outline_key(
     if let Err(response) = enforce_local_admin(&auth_user, &peer) {
         return *response;
     }
-    let payload: CreateKeyBody = if body.is_empty() {
-        CreateKeyBody::default()
+    let payload: api::OutlineCreateKey = if body.is_empty() {
+        api::OutlineCreateKey::default()
     } else {
         match serde_json::from_slice(&body) {
             Ok(parsed) => parsed,
@@ -239,7 +344,7 @@ pub(crate) async fn create_outline_key(
                 &created.key.id,
                 &detail,
             );
-            json_no_store(StatusCode::CREATED, &created)
+            json_no_store(StatusCode::CREATED, &created_body(created))
         }
         Err(error) => {
             record_outline_audit(
@@ -267,7 +372,7 @@ pub(crate) async fn update_outline_key(
     if let Err(error) = validate_outline_key_id(&id) {
         return runner_error_response(error);
     }
-    let payload: UpdateKeyBody = match serde_json::from_slice(&body) {
+    let payload: api::OutlineUpdateKey = match serde_json::from_slice(&body) {
         Ok(parsed) => parsed,
         Err(_) => {
             return error_no_store(
@@ -348,7 +453,7 @@ pub(crate) async fn update_outline_key(
                     &detail,
                 );
             }
-            json_no_store(StatusCode::OK, &updated)
+            json_no_store(StatusCode::OK, &updated_body(updated))
         }
         Err(err) => {
             let fail_detail = format!("failed:{}", err.error.code());
@@ -397,7 +502,7 @@ pub(crate) async fn delete_outline_key(
     match result {
         Ok(resp) => {
             record_outline_audit(&auth_user, &headers, "outline_access_key_revoke", &id, "");
-            json_no_store(StatusCode::OK, &resp)
+            json_no_store(StatusCode::OK, &message_body(resp))
         }
         Err(error) => {
             record_outline_audit(
@@ -427,7 +532,7 @@ pub(crate) async fn reveal_outline_key_access_url(
     match dispatch_outline_reveal_key(&id).await {
         Ok(resp) => {
             record_outline_audit(&auth_user, &headers, "outline_access_key_reveal", &id, "");
-            json_no_store(StatusCode::OK, &resp)
+            json_no_store(StatusCode::OK, &access_url_body(resp))
         }
         Err(error) => {
             record_outline_audit(
@@ -1108,5 +1213,93 @@ mod tests {
             leaked_secrets, 0,
             "audit details must never store access URLs"
         );
+    }
+
+    /// The API used to serialize the runner's types themselves.
+    #[test]
+    fn bodies_are_the_ones_the_old_code_sent() {
+        fn assert_same(body: impl Serialize, old: impl Serialize) {
+            assert_eq!(
+                serde_json::to_string(&body).unwrap(),
+                serde_json::to_string(&old).unwrap()
+            );
+        }
+        let key = OutlineAccessKey {
+            id: "1".into(),
+            name: "Phone".into(),
+            port: 443,
+            method: "chacha20-ietf-poly1305".into(),
+            data_limit_bytes: None,
+            transfer_30d_bytes: Some(7),
+        };
+        let running = OutlineStatusResponse {
+            installed: true,
+            service_state: "active".into(),
+            configured: true,
+            server: Some(OutlineServerInfo {
+                name: "Outline".into(),
+                server_id: "id".into(),
+                version: "1.12.3".into(),
+                created_at: "2026-12-01T12:00:00Z".into(),
+                hostname_for_access_keys: "vpn.example.com".into(),
+                port_for_new_access_keys: 443,
+                metrics_enabled: true,
+                access_key_data_limit_bytes: Some(5),
+            }),
+            key_count: Some(1),
+            transfer_30d_bytes: Some(7),
+            error: None,
+        };
+        let failed = OutlineStatusResponse {
+            server: None,
+            key_count: None,
+            transfer_30d_bytes: None,
+            error: Some("unreachable".into()),
+            ..running.clone()
+        };
+        for status in [running, failed] {
+            assert_same(status_body(status.clone()), status);
+        }
+        let keys = OutlineKeysResponse {
+            keys: vec![key.clone()],
+        };
+        assert_same(keys_body(keys.clone()), keys);
+        for warning in [None, Some("OUTLINE_RENAME_FAILED".to_string())] {
+            let created = OutlineCreateKeyResponse {
+                key: key.clone(),
+                access_url: "ss://synthetic".into(),
+                warning,
+            };
+            assert_same(created_body(created.clone()), created);
+        }
+        let partial = |name: Option<&str>, data_limit_bytes| OutlineKeyResponse {
+            key: OutlineKeyResult::Partial(OutlinePartialAccessKey {
+                id: "1".into(),
+                name: name.map(Into::into),
+                data_limit_bytes,
+            }),
+            partial: true,
+            warning: Some("OUTLINE_READBACK_FAILED".into()),
+        };
+        for updated in [
+            OutlineKeyResponse {
+                key: OutlineKeyResult::Full(key),
+                partial: false,
+                warning: None,
+            },
+            partial(Some("Tablet"), None),
+            partial(None, Some(None)),
+            partial(None, Some(Some(9))),
+        ] {
+            assert_same(updated_body(updated.clone()), updated);
+        }
+        let message = OutlineMessageResponse {
+            message: "Outline access key revoked".into(),
+        };
+        assert_same(message_body(message.clone()), message);
+        let revealed = OutlineAccessUrlResponse {
+            access_url: "ss://synthetic".into(),
+        };
+        assert_same(access_url_body(revealed.clone()), revealed);
     }
 }

@@ -2,6 +2,7 @@ import { expect, test as base, type Page } from '@playwright/test';
 import { clickAction } from './support/menus';
 import {
   buildAppNetworkUsageReport,
+  buildMarketplaceCatalog,
   installAetherFlowMocks,
   installAppNetworkUsageMock,
   installMarketplaceMock,
@@ -187,6 +188,19 @@ test.describe('Marketplace catalog contract', () => {
     await alert.getByRole('button', { name: 'Retry', exact: true }).click();
     await expect(card(page, 'GitLab')).toBeVisible();
     await expect(alert).toHaveCount(0);
+    await expect(page.getByRole('searchbox', { name: 'Search applications' })).toBeEnabled();
+    expect(market.writes).toEqual([]);
+  });
+
+  test('lists every other application when one catalog entry cannot be read', async ({ page, market }) => {
+    await page.route(`**${CATALOG_PATH}`, (route) => route.fulfill({
+      json: buildMarketplaceCatalog().map((app) => (app.id === 'netdata' ? { ...app, hits: 'many' } : app)),
+    }));
+    await openMarketplace(page);
+
+    await expect(page.getByRole('article')).toHaveCount(9);
+    await expect(card(page, 'Netdata')).toHaveCount(0);
+    await expect(page.getByTestId('catalog-rejected')).toContainText('netdata');
     await expect(page.getByRole('searchbox', { name: 'Search applications' })).toBeEnabled();
     expect(market.writes).toEqual([]);
   });

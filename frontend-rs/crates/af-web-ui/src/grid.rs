@@ -44,8 +44,7 @@ pub fn use_grid_rows(
     })
 }
 
-/// Worker-backed filtering for typed rows: `index_row` returns the text a row is searched
-/// by. Only that text goes to the worker, so `T` does not have to be serializable.
+/// Worker-backed filtering of any row type by the text that `index_row` returns.
 pub fn use_worker_rows_indexed<T: Clone + Send + Sync + 'static>(
     rows: Signal<Vec<T>>,
     query: Signal<String>,

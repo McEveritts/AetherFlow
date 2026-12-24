@@ -60,6 +60,7 @@ mod update_observability_tests;
 #[cfg(test)]
 mod updater_tests;
 
+pub use af_models::api_backups::BackupFile;
 pub use backup_uploads::upload_backup_chunk;
 use backup_uploads::MAX_BACKUP_UPLOAD_CHUNKS;
 #[allow(unused_imports)]
@@ -75,7 +76,7 @@ use backups::is_valid_backup_filename;
 pub use backups::{
     delete_backup, download_backup, get_active_db_path, get_backup_dir, get_backup_overview,
     get_backups_list, get_optimal_backup_window, perform_system_backup, prepare_backup_download,
-    prune_old_backups, run_backup, set_backup_schedule, BackupFile,
+    prune_old_backups, run_backup, set_backup_schedule,
 };
 #[allow(unused_imports)]
 pub(crate) use backups::{
@@ -104,7 +105,7 @@ use fileshare::{fileshare_directory, FileshareUpload};
 use quotas::query_user_quota_record_conn;
 pub use quotas::{
     get_own_quota, list_user_quotas, parse_human_size, query_user_quota_record, refresh_user_quota,
-    update_user_quota, UserQuotaRecord,
+    update_user_quota,
 };
 
 pub(crate) use updater::render_self_update_status_response;

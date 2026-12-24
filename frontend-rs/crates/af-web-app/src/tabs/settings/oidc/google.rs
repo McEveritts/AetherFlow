@@ -1,13 +1,14 @@
 //! Pure state parsing and validation helpers for Settings → Single sign-on → Google sign-in.
 use super::issuer_unavailable;
 use super::presets::redirect_problem;
-use serde_json::Value;
+use af_models::api_settings::{self, GoogleLoginSummary, OidcProvider};
 
 pub(super) const MAX_CLIENT_ID_BYTES: usize = 512;
 pub(super) const MAX_CLIENT_SECRET_BYTES: usize = 2048;
 pub(super) const MAX_REDIRECT_URI_BYTES: usize = 2048;
 pub(super) const MAX_ALLOWLIST_BYTES: usize = 8192;
 
+/// Where the configuration in use comes from, as this page tells them apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GoogleLoginSource {
     None,
@@ -41,51 +42,28 @@ impl GoogleLoginSnapshot {
         }
     }
 
-    pub(super) fn from_google_login(google: &Value) -> Self {
-        let configured = google["configured"].as_bool().unwrap_or(false);
-        let source = match google["source"].as_str() {
-            Some("database") => GoogleLoginSource::Database,
-            Some("env") => GoogleLoginSource::Env,
-            Some("none") => GoogleLoginSource::None,
-            _ => {
-                if configured {
-                    GoogleLoginSource::Env
-                } else {
-                    GoogleLoginSource::None
-                }
-            }
+    pub(super) fn from_google_login(google: GoogleLoginSummary) -> Self {
+        use api_settings::GoogleLoginSource as Reported;
+        let source = match google.source {
+            Some(Reported::Database) => GoogleLoginSource::Database,
+            Some(Reported::Env) => GoogleLoginSource::Env,
+            Some(Reported::None) => GoogleLoginSource::None,
+            // Servers that could not store a configuration named no source.
+            None | Some(Reported::Other(_)) if google.configured => GoogleLoginSource::Env,
+            None | Some(Reported::Other(_)) => GoogleLoginSource::None,
         };
-        let redirect_uri = google["redirectUri"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
-        let client_id = google["clientId"].as_str().unwrap_or_default().to_string();
-        let has_client_secret = google["hasClientSecret"].as_bool().unwrap_or(false);
-        let allowed_emails = google["allowedEmails"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
-        let allowed_domains = google["allowedDomains"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
-        let env_configured = google["envConfigured"]
-            .as_bool()
-            .unwrap_or(source == GoogleLoginSource::Env);
         Self {
-            configured,
+            configured: google.configured,
             source,
-            redirect_uri,
-            client_id,
-            has_client_secret,
-            allowed_emails,
-            allowed_domains,
-            env_configured,
+            redirect_uri: google.redirect_uri.unwrap_or_default(),
+            client_id: google.client_id,
+            has_client_secret: google.has_client_secret,
+            allowed_emails: google.allowed_emails,
+            allowed_domains: google.allowed_domains,
+            env_configured: google
+                .env_configured
+                .unwrap_or(source == GoogleLoginSource::Env),
         }
-    }
-
-    pub(super) fn from_provider(provider: &Value) -> Self {
-        Self::from_google_login(&provider["googleLogin"])
     }
 
     /// Form field defaults for the editable database-backed form.
@@ -104,11 +82,11 @@ impl GoogleLoginSnapshot {
     }
 }
 
-pub(super) fn suggested_google_redirect_uri(provider: &Value) -> Option<String> {
+pub(super) fn suggested_google_redirect_uri(provider: &OidcProvider) -> Option<String> {
     if issuer_unavailable(provider) {
         return None;
     }
-    let issuer = provider["issuer"].as_str()?.trim().trim_end_matches('/');
+    let issuer = provider.issuer.as_deref()?.trim().trim_end_matches('/');
     if issuer.is_empty() {
         return None;
     }

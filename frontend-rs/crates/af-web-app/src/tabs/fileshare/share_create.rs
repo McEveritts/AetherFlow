@@ -4,12 +4,12 @@ use super::share_links::{
     copy_url, share_origin_available, share_origin_available_untracked, share_origin_block_reason,
     share_url_for_context_untracked,
 };
-use super::typed::json_body;
-use super::{remember_url, CreatedShareUrls, SHARES, SHARE_GRANT_AREAS};
+use super::{announce_shares_changed, remember_url, CreatedShareUrls, SHARES, SHARE_GRANT_AREAS};
 use crate::state::{app, PeerArea};
 use crate::tabs::l10n::{fmt_time, tt, tt_with, Modal};
 use crate::tabs::mcbrowser::fx_icons::{FxIcon, FxIconName};
-use af_web_core::api::ApiClient;
+use crate::tabs::typed_feedback::is_decode_error;
+use af_web_core::api::{json_body, ApiClient};
 use af_web_core::models::api_shares::{CreateShareRequest, CreateShareResponse, ShareRecord};
 use af_web_ui::{Icon, IconName, QrCodeSvg};
 use leptos::prelude::*;
@@ -287,7 +287,14 @@ pub(crate) fn ShareCreateModal(
                         );
                     }
                 }
-                Err(failure) => error.set(failure.to_string()),
+                Err(failure) => {
+                    // The link exists even when the answer cannot be read. Seeing it in
+                    // the list keeps the user from creating a second one.
+                    if is_decode_error(&failure) {
+                        announce_shares_changed();
+                    }
+                    error.set(failure.to_string());
+                }
             }
         });
     };

@@ -546,6 +546,10 @@ impl Editor {
                     {
                         self.conflict.set(true);
                     }
+                    // The file is saved even when the answer cannot be read.
+                    if is_decode_error(&failure) {
+                        self.on_change.run(());
+                    }
                     self.failure.set(failure.to_string());
                 }
             }
