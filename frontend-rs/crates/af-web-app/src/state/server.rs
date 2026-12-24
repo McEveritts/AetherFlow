@@ -1,6 +1,7 @@
 //! Reactive peer server selection, capability/grant evaluation, and per-server state cache.
 use crate::tabs::cluster::peers::{AccessLevel, AccessMapView, PeerLinkView, PeersSnapshot};
 use crate::tabs::overview::Sample;
+use af_models::api_notifications::Notification;
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -368,6 +369,6 @@ pub(crate) struct ServerStateSnapshot {
     pub(crate) services: Value,
     pub(crate) live_samples: Vec<Sample>,
     pub(crate) pending: usize,
-    pub(crate) notifications: Vec<Value>,
+    pub(crate) notifications: Vec<Notification>,
     pub(crate) banners: Vec<String>,
 }

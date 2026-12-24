@@ -1,4 +1,5 @@
 use super::*;
+use af_web_core::api::invalid_response;
 
 #[test]
 fn channel_targets_come_only_from_readable_config_never_from_a_mask() {
@@ -106,19 +107,20 @@ fn rule_validation_needs_a_name_and_a_percentage() {
 
 #[test]
 fn a_test_with_an_unreadable_answer_is_neither_delivered_nor_failed() {
-    let error = |status| {
-        Err(ApiError {
-            status,
-            message: "why".into(),
-            code: None,
-        })
-    };
     let ack = |message: &str| Ok(NotificationAck::new(message));
     assert_eq!(test_outcome(ack("Sent")), ("delivered", "Sent".into()));
     assert_eq!(
         test_outcome(ack("")),
         ("delivered", "Test delivered".into())
     );
-    assert_eq!(test_outcome(error(200)), ("unknown", "why".into()));
-    assert_eq!(test_outcome(error(502)), ("failed", "why".into()));
+    assert_eq!(
+        test_outcome(Err(invalid_response("why"))),
+        ("unknown", "Invalid API response: why".into())
+    );
+    let failed = ApiError {
+        status: 502,
+        message: "why".into(),
+        code: None,
+    };
+    assert_eq!(test_outcome(Err(failed)), ("failed", "why".into()));
 }

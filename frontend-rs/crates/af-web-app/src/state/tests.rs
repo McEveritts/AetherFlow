@@ -2,6 +2,7 @@ use super::{
     clamp_tab_for_role, confirmed_session_identity, run_resource_read, same_authenticated_identity,
     AppContext, ResourceReads, TabId,
 };
+use af_models::api_notifications::Notification;
 use af_web_core::models::User;
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -110,6 +111,10 @@ fn all_service_http_writers_share_request_and_account_ordering() {
 
 fn session_user(value: Value) -> User {
     serde_json::from_value(value).expect("session body")
+}
+
+fn notification(value: Value) -> Notification {
+    serde_json::from_value(value).expect("a notification")
 }
 
 #[test]
@@ -616,9 +621,9 @@ fn same_user_role_demotion_and_promotion_reset_role_scoped_state_without_logout(
             "cpu_usage": 64.5,
             "memory_percent": 72.0
         }));
-        context
-            .notifications
-            .set(vec![json!({"id": 99, "title": "Peer beta alert"})]);
+        context.notifications.set(vec![notification(
+            json!({"id": 99, "title": "Peer beta alert"}),
+        )]);
         assert!(!context.metrics.get_untracked().is_null());
         assert!(!context.live_samples.get_untracked().is_empty());
         assert!(!context.notifications.get_untracked().is_empty());
@@ -668,9 +673,9 @@ fn same_user_role_demotion_and_promotion_reset_role_scoped_state_without_logout(
             "timestamp": 1_763_900_010_000_u64,
             "cpu_usage": 31.0
         }));
-        context
-            .notifications
-            .set(vec![json!({"id": 101, "title": "Admin notice"})]);
+        context.notifications.set(vec![notification(
+            json!({"id": 101, "title": "Admin notice"}),
+        )]);
         assert!(!context.live_samples.get_untracked().is_empty());
         context.pending.set(3);
         context.tab.set(TabId::Audit);
@@ -704,9 +709,9 @@ fn same_user_role_demotion_and_promotion_reset_role_scoped_state_without_logout(
             "timestamp": 1_763_900_020_000_u64,
             "cpu_usage": 12.0
         }));
-        context
-            .notifications
-            .set(vec![json!({"id": 102, "title": "User notice"})]);
+        context.notifications.set(vec![notification(
+            json!({"id": 102, "title": "User notice"}),
+        )]);
         assert!(!context.live_samples.get_untracked().is_empty());
         let promo_epoch_before = context.server_epoch.get_untracked();
         let promo_session_before = context.session_epoch.get_untracked();

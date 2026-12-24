@@ -13,12 +13,11 @@ use af_models::api_notifications::{
     NotificationRule, NotificationRulesList, NotificationsPage, UpdateNotificationRuleRequest,
 };
 use af_web_core::{
-    api::{ApiClient, ApiError},
+    api::{json_body, ApiClient, ApiError},
     draft::FormDraft,
 };
 use af_web_ui::{GridColumn, Icon, IconName};
 use leptos::prelude::*;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -358,10 +357,10 @@ pub fn NotificationsSettings() -> impl IntoView {
                 .map(|item| notification_row(context, item))
                 .collect::<Vec<_>>(),
             // Until this page's own request answers, show what the header has.
-            None => context.notifications.with(|rows| {
-                rows.iter()
-                    .filter_map(|row| Notification::deserialize(row).ok())
-                    .map(|item| notification_row(context, &item))
+            None => context.notifications.with(|items| {
+                items
+                    .iter()
+                    .map(|item| notification_row(context, item))
                     .collect()
             }),
         })
@@ -603,7 +602,7 @@ fn NotificationsAdminContent(events: ApiResource<Option<NotificationsPage>>) -> 
             context.toast(tt(context, "Channel name is required"), true);
             return;
         }
-        let payload = json!(CreateNotificationChannelRequest {
+        let payload = json_body(&CreateNotificationChannelRequest {
             name: text(&sent, "name").trim().into(),
             channel_type: if kind == "ntfy" {
                 "webhook".into()
@@ -689,14 +688,14 @@ fn NotificationsAdminContent(events: ApiResource<Option<NotificationsPage>>) -> 
                 Some(id) => ApiClient
                     .put_typed::<NotificationAck>(
                         &format!("/api/v1/admin/notifications/rules/{id}"),
-                        Some(&json!(form.update_request())),
+                        Some(&json_body(&form.update_request())),
                     )
                     .await
                     .map(|_| Some(id)),
                 None => ApiClient
                     .post_typed::<NotificationCreated>(
                         "/api/v1/admin/notifications/rules",
-                        Some(&json!(form.create_request())),
+                        Some(&json_body(&form.create_request())),
                     )
                     .await
                     .map(|created| created.id),
@@ -860,7 +859,7 @@ fn NotificationsAdminContent(events: ApiResource<Option<NotificationsPage>>) -> 
         {
             return;
         }
-        let payload = json!(rule_toggle_request(next_enabled));
+        let payload = json_body(&rule_toggle_request(next_enabled));
         let session_epoch = context.session_epoch.get_untracked();
         let server_epoch = context.server_epoch.get_untracked();
         let settings_grant = context.area_revocation_epoch_untracked(PeerArea::Settings);

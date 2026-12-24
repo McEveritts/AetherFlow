@@ -13,7 +13,7 @@ use af_models::ai_models::{
     PROVIDER_ANTHROPIC_LOCAL, PROVIDER_CLAUDE_CLI, PROVIDER_CODEX_CLI, PROVIDER_GEMINI,
     PROVIDER_GEMINI_ACP, PROVIDER_LM_STUDIO, PROVIDER_OLLAMA, PROVIDER_OPENAI,
 };
-use af_web_core::api::ApiError;
+use af_web_core::api::{json_body, ApiError};
 use af_web_ui::{Icon, IconName};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -262,7 +262,7 @@ impl Panel {
             let result = ApiClient
                 .post_typed::<TestAiConnectionResponse>(
                     "/api/v1/admin/settings/test-ai",
-                    Some(&json!(request)),
+                    Some(&json_body(&request)),
                 )
                 .await;
             if self.testing.try_get_untracked().is_none() || !fence.is_valid() {

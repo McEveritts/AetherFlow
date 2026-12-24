@@ -43,6 +43,7 @@ use session::{
 };
 pub use tabs::{clamp_tab_for_role, stroke_icon, TabId};
 
+use af_models::api_notifications::Notification;
 use af_web_core::{
     api::{json_body, storage_set, ApiClient, ApiError, INVALID_RESPONSE},
     models::User,
@@ -140,7 +141,7 @@ pub struct AppContext {
     pub(crate) live_samples: RwSignal<Vec<crate::tabs::overview::Sample>>,
     pub connection: RwSignal<ConnectionState>,
     pub pending: RwSignal<usize>,
-    pub notifications: RwSignal<Vec<Value>>,
+    pub notifications: RwSignal<Vec<Notification>>,
     pub transfers: RwSignal<Vec<TransferSummary>>,
     pub toasts: RwSignal<Vec<Toast>>,
     reported_mismatches: StoredValue<BTreeSet<String>>,

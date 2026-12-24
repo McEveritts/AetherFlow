@@ -192,7 +192,7 @@ async function mountPeerDefaults(page: Page, peerId: string, overrides?: {
       return;
     }
     if (pathname === `${prefix}/auth/notifications`) {
-      await json(route, []);
+      await json(route, { notifications: [], unread_count: 0 });
       return;
     }
     if (pathname === `${prefix}/admin/actions/pending`) {

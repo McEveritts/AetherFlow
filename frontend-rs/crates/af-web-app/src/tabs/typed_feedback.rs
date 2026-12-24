@@ -1,13 +1,13 @@
 //! Shows the state of typed API resources through the pages' existing feedback.
 use super::settings::ResourceFeedback;
 use crate::state::ApiResource;
-use af_web_core::api::ApiError;
+use af_web_core::api::{ApiError, INVALID_RESPONSE};
 use leptos::prelude::*;
 use serde_json::{json, Value};
 
 /// The server answered with success, but this build cannot read the body.
 pub(crate) fn is_decode_error(error: &ApiError) -> bool {
-    (200..300).contains(&error.status)
+    error.code.as_deref() == Some(INVALID_RESPONSE)
 }
 
 /// A typed resource in the form the settings feedback and polling helpers take.
@@ -52,18 +52,18 @@ pub(crate) fn DecodeFeedback<T: Send + Sync + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use af_web_core::api::invalid_response;
 
     #[test]
-    fn only_a_successful_answer_can_be_a_decode_error() {
-        let error = |status| ApiError {
-            status,
-            message: String::new(),
-            code: None,
-        };
-        assert!(is_decode_error(&error(200)));
-        assert!(is_decode_error(&error(201)));
-        for status in [0, 304, 400, 409, 503] {
-            assert!(!is_decode_error(&error(status)), "{status}");
+    fn a_failed_request_is_not_a_decode_error() {
+        assert!(is_decode_error(&invalid_response("why")));
+        for (status, code) in [(0, None), (409, Some("ALREADY_RESOLVED")), (503, None)] {
+            let error = ApiError {
+                status,
+                message: "Invalid API response: why".into(),
+                code: code.map(str::to_string),
+            };
+            assert!(!is_decode_error(&error), "{status}");
         }
     }
 }

@@ -1,8 +1,8 @@
 use crate::state::{
-    app, clamp_tab_for_role, current_path, navigate, query_param, stroke_icon, try_json_rows_ref,
-    ActivePeerHealth, AppContext, PeerArea, TabId,
+    app, clamp_tab_for_role, current_path, navigate, query_param, stroke_icon, ActivePeerHealth,
+    AppContext, PeerArea, TabId,
 };
-use af_models::api_notifications::PendingActionsPage;
+use af_models::api_notifications::{NotificationsPage, PendingActionsPage};
 use af_web_core::{
     api::{decode_json, invalid_response, ApiClient, ApiError},
     models::api_session::{LiveEvent, LiveEventKind},
@@ -148,7 +148,9 @@ async fn load_notifications(context: AppContext, revisions: ShellRefreshState) {
     let server_epoch = context.server_epoch.get_untracked();
     revisions.notifications.update(|n| *n = n.wrapping_add(1));
     let ticket = revisions.notifications.get_untracked();
-    let result = ApiClient.get("/api/v1/auth/notifications").await;
+    let result = ApiClient
+        .get_typed::<NotificationsPage>("/api/v1/auth/notifications")
+        .await;
     if context.session_epoch.try_get_untracked() != Some(epoch)
         || context.server_epoch.try_get_untracked() != Some(server_epoch)
         || context.user.try_get_untracked().flatten().is_none()
@@ -156,8 +158,8 @@ async fn load_notifications(context: AppContext, revisions: ShellRefreshState) {
     {
         return;
     }
-    match result.and_then(|body| try_json_rows_ref(&body).map(<[_]>::to_vec)) {
-        Ok(notifications) => context.notifications.set(notifications),
+    match result {
+        Ok(page) => context.notifications.set(page.notifications),
         Err(error) => context.report_mismatch(&error),
     }
 }
@@ -950,7 +952,7 @@ pub fn Header() -> impl IntoView {
     let unread = Memo::new(move |_| {
         context
             .notifications
-            .with(|notes| notes.iter().filter(|note| note["read"] != true).count())
+            .with(|notes| notes.iter().filter(|note| note.read != Some(true)).count())
     });
     let account_item = RwSignal::new(None::<usize>);
     let account_trigger = NodeRef::<leptos::html::Button>::new();
@@ -1567,7 +1569,7 @@ pub fn NotificationDrawer() -> impl IntoView {
                         match result {
                             Ok(_) => context.notifications.update(|notes| {
                                 for note in notes {
-                                    note["read"] = json!(true);
+                                    note.read = Some(true);
                                 }
                             }),
                             Err(error) => context.toast(context.t(&error.message), true),
@@ -1587,13 +1589,13 @@ pub fn NotificationDrawer() -> impl IntoView {
             >
                 <ul class="divide-y divide-white/10">
                     {move || context.notifications.get().into_iter().map(|note| {
-                        let id = note["id"].as_i64().unwrap_or_default();
+                        let id = note.id;
                         view! {
                             <li class="py-4">
                                 <p class="font-medium">
-                                    {note["title"].as_str().map(str::to_string).unwrap_or_else(|| context.t("Shell.notification"))}
+                                    {if note.title.is_empty() { context.t("Shell.notification") } else { note.title }}
                                 </p>
-                                <p class="text-sm text-slate-400 mt-2">{note["message"].as_str().unwrap_or_default().to_string()}</p>
+                                <p class="text-sm text-slate-400 mt-2">{note.message}</p>
                                 <button
                                     class="text-xs text-indigo-300 mt-2 disabled:opacity-50"
                                     disabled=move || !can_write_settings()
@@ -1613,8 +1615,8 @@ pub fn NotificationDrawer() -> impl IntoView {
                                             }
                                             match result {
                                                 Ok(_) => context.notifications.update(|notes| {
-                                                    for note in notes.iter_mut().filter(|note| note["id"] == id) {
-                                                        note["read"] = json!(true);
+                                                    for note in notes.iter_mut().filter(|note| note.id == id) {
+                                                        note.read = Some(true);
                                                     }
                                                 }),
                                                 Err(error) => context.toast(context.t(&error.message), true),

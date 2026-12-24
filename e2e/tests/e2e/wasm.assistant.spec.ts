@@ -46,7 +46,7 @@ test('a channel without an on/off state is unknown, and an unreadable rule list 
     },
   }));
   await page.route('**/api/v1/admin/notifications/rules', route => route.fulfill({ json: { items: [] } }));
-  await page.route('**/api/v1/admin/notifications/channels/1/test', route => route.fulfill({ status: 200, body: '' }));
+  await page.route('**/api/v1/admin/notifications/channels/1/test', route => route.fulfill({ status: 200, contentType: 'text/html', body: '<p>Proxy page</p>' }));
 
   await page.goto('/?tab=notifications');
   const channels = page.locator('.af-channel-row');

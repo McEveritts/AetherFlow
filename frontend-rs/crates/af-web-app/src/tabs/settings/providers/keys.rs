@@ -136,8 +136,9 @@ pub(super) fn is_loopback_endpoint(raw: &str) -> bool {
 }
 
 /// Whether the environment supplies a cloud key. `source` is the provider status
-/// endpoint's answer; without one this build knows, the settings capability list is used, where a
-/// loopback Anthropic endpoint counts as configured without any key.
+/// endpoint's answer; without one this build knows, the settings capability list
+/// is used, where a loopback Anthropic endpoint counts as configured without any
+/// key.
 pub(super) fn environment_supplied(
     provider: &str,
     source: AiProviderSource,
