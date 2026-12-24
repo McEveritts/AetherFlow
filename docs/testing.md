@@ -96,6 +96,11 @@ bash scripts/build_wasm_frontend.sh --stage
 
 CI supply-chain gates also run `cargo audit` and `cargo deny check` across all three Rust workspaces: `backend-rs/`, `frontend-rs/`, and `plugins/sdk-template-rust/backend/`.
 
+Two checks keep the frontend from slipping back:
+
+- **Untyped JSON** (`crates/af-web-core/tests/json_ratchet.rs`, part of `cargo test`): fails when `frontend-rs` gains raw JSON field access or decoding that hides a mismatch. API bodies belong in `af-models`, where the backend and the frontend share one type.
+- **WASM size** (`scripts/check_wasm_size.py`): the release workflow fails when the app module grows more than 5% past the size recorded in that script. The failure message says how to raise the limit. Merge request builds are compiled and compressed differently, so they only print their size.
+
 Native Rust tests exercise shared algorithms and state policies; they do not verify browser DOM rendering. Run Playwright against the built WASM assets staged in `web/dist/`.
 
 ---
