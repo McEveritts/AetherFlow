@@ -4057,5 +4057,11 @@
     "complete": "Fuldført · {done} / {total} ({progress}%)",
     "scanRunningAnnouncement": "Metadatascanning kører"
   },
+  "Session": {
+    "unreachable": "Kan ikke få forbindelse til serveren",
+    "unreachableDetail": "AetherFlow bliver ved med at prøve at oprette forbindelse. Siden fortsætter, når serveren svarer.",
+    "unreadable": "Serverens svar kan ikke læses",
+    "unreadableDetail": "AetherFlow bliver ved med at prøve. Hvis denne besked ikke forsvinder, så genindlæs siden, eller tjek serveren."
+  },
   "Network.oneDevice": "1 enhed"
 }

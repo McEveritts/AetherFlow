@@ -1,0 +1,155 @@
+import { expect as defaultExpect, test, type Page, type Route } from '@playwright/test';
+import { installAetherFlowMocks } from './support/mockAetherFlow';
+
+// Every test starts the app from scratch, which takes seconds on a busy runner.
+const expect = defaultExpect.configure({ timeout: 15_000 });
+
+const alice = { id: 1, username: 'alice', role: 'admin', email: 'alice@example.com' };
+const bob = { id: 2, username: 'bob', role: 'admin', email: 'bob@example.com' };
+
+type Answer = (route: Route) => Promise<void>;
+const answer = (value: unknown, status = 200): Answer => (route) => route.fulfill({ status, json: value });
+const badGateway: Answer = (route) => route.fulfill({
+  status: 502, contentType: 'text/html', body: '<html><h1>502 Bad Gateway</h1></html>',
+});
+
+const badge = (page: Page) => page.locator('.af-user-badge');
+const unreachable = (page: Page) => page.getByRole('alert').filter({ hasText: "Can't reach the server" });
+const unreadable = (page: Page) => page.getByRole('alert').filter({ hasText: "Can't read the server's answer" });
+
+/** A signed-in dashboard whose session endpoint answers whatever `set` chose last. */
+async function sessionServer(page: Page, first: Answer) {
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+  let current = first;
+  const checks: number[] = [];
+  await page.route('**/api/v1/auth/session', (route) => {
+    checks.push(Date.now());
+    return current(route);
+  });
+  return { checks, set: (next: Answer) => { current = next; } };
+}
+
+/** Every document the page loads. An address changed in place is not one. */
+function trackDocuments(page: Page) {
+  const documents: string[] = [];
+  page.on('request', (request) => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) {
+      documents.push(new URL(request.url()).pathname);
+    }
+  });
+  return documents;
+}
+
+test.describe('session check without an answer', () => {
+  const maintenance: Answer = (route) => route.fulfill({ contentType: 'text/html', body: '<h1>Back soon</h1>' });
+  const outages: Record<string, [Answer, typeof unreachable]> = {
+    'a gateway error page': [badGateway, unreachable],
+    'an API error': [answer({ code: 'SESSION_UNAVAILABLE', message: 'Unable to validate session' }, 503), unreachable],
+    'no network': [(route) => route.abort('connectionrefused'), unreachable],
+    'a page sent as a success': [maintenance, unreadable],
+    'a success that names no account': [answer({ status: 'maintenance' }), unreadable],
+  };
+  for (const [name, [outage, notice]] of Object.entries(outages)) {
+    test(`${name} keeps the page and retries until the server is back`, async ({ page }) => {
+      const documents = trackDocuments(page);
+      const server = await sessionServer(page, outage);
+      await page.goto('/?tab=services');
+      await expect(notice(page)).toBeVisible();
+      // The first retries come about one and two seconds later.
+      await expect.poll(() => server.checks.length).toBeGreaterThanOrEqual(3);
+      const [first, second, third] = server.checks;
+      expect(third - second).toBeGreaterThan(second - first);
+      await expect(page).toHaveURL('/?tab=services');
+
+      server.set(answer(alice));
+      await expect(badge(page)).toHaveText('alice');
+      await expect(notice(page)).toHaveCount(0);
+      await expect(page).toHaveURL('/?tab=services');
+      expect(documents).toEqual(['/']);
+    });
+  }
+
+  test('Retry asks the server at once', async ({ page }) => {
+    // Without long timers only the button can repeat the check.
+    await page.addInitScript(() => {
+      const set = window.setTimeout.bind(window);
+      window.setTimeout = ((run: () => void, delay = 0) => (delay < 500 ? set(run, delay) : 0)) as typeof setTimeout;
+    });
+    const server = await sessionServer(page, badGateway);
+    await page.goto('/');
+    await expect(unreachable(page)).toBeVisible();
+    expect(server.checks).toHaveLength(1);
+    const retry = page.getByRole('button', { name: 'Retry', exact: true });
+    await expect(retry).toBeEnabled();
+    await retry.click();
+    await expect.poll(() => server.checks.length).toBe(2);
+    await expect(retry).toBeEnabled();
+    server.set(answer(alice));
+    await retry.click();
+    await expect(badge(page)).toHaveText('alice');
+  });
+
+  test('a refresh without an answer does not end an expired session', async ({ page }) => {
+    const documents = trackDocuments(page);
+    const server = await sessionServer(page, answer({ code: 'UNAUTHORIZED', message: 'Unauthorized' }, 401));
+    let up = false;
+    await page.route('**/api/v1/auth/refresh', (route) => {
+      if (!up) return badGateway(route);
+      server.set(answer(alice));
+      return answer({ status: 'success' })(route);
+    });
+    await page.goto('/');
+    await expect(unreachable(page)).toBeVisible();
+    expect(await page.evaluate(() => localStorage.getItem('af_logout_sync'))).toBeNull();
+    up = true;
+    await expect(badge(page)).toHaveText('alice');
+    expect(documents).toEqual(['/']);
+  });
+
+  for (const next of ['another account', 'no confirmed identity'] as const) {
+    test(`an outage during an account change never resumes the old account: ${next}`, async ({ page }) => {
+      const server = await sessionServer(page, answer(alice));
+      await page.goto('/');
+      await expect(badge(page)).toHaveText('alice');
+
+      server.set(badGateway);
+      // Another tab has signed in: the shared cookie may belong to anyone now.
+      // Recording starts in the same task, so the old page's requests do not count.
+      await page.evaluate(() => {
+        const target = window as Window & { fixtureRequests?: string[] };
+        const requests: string[] = target.fixtureRequests = [];
+        const send = window.fetch;
+        window.fetch = (input, init) => {
+          requests.push(new URL(input instanceof Request ? input.url : String(input), location.href).pathname);
+          return send.call(window, input, init);
+        };
+        dispatchEvent(new StorageEvent('storage', { key: 'af_login_sync' }));
+      });
+      await expect(unreachable(page)).toBeVisible();
+      await expect(page.locator('.af-shell')).toHaveCount(0);
+      const outageChecks = server.checks.length;
+      await expect.poll(() => server.checks.length).toBeGreaterThan(outageChecks);
+      const requests = await page.evaluate(
+        () => (window as Window & { fixtureRequests?: string[] }).fixtureRequests!,
+      );
+      expect(new Set(requests)).toEqual(new Set(['/api/v1/auth/session']));
+
+      if (next === 'another account') {
+        server.set(answer(bob));
+        await expect(badge(page)).toHaveText('bob');
+      } else {
+        server.set(answer({}));
+        await expect(page).toHaveURL(/\/login\?returnTo=/);
+      }
+    });
+  }
+
+  test('the consent page explains why it cannot continue', async ({ page }) => {
+    const server = await sessionServer(page, badGateway);
+    await page.goto('/oauth/consent?client_id=app&response_type=code&redirect_uri=https%3A%2F%2Fapp.example%2Fcb');
+    await expect(unreachable(page)).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Deny' })).toBeDisabled();
+    server.set(answer(alice));
+    await expect(page.getByRole('button', { name: 'Deny' })).toBeEnabled();
+  });
+});

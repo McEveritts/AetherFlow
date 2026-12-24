@@ -4,6 +4,7 @@ pub mod routes;
 pub mod shell;
 pub mod state;
 pub mod tabs;
+pub mod unreachable;
 
 use leptos::prelude::*;
 use state::AppContext;

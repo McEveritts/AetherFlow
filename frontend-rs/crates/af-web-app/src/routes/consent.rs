@@ -1,6 +1,7 @@
 use crate::{
     shell::PublicRouteToolbar,
     state::{app, current_path, navigate, query_param},
+    unreachable::ServerUnreachable,
 };
 use af_web_core::{
     api::{json_body, ApiClient},
@@ -202,7 +203,14 @@ fn ConsentDetails(
             <p role="alert" class="af-notice af-notice-danger">{move || context.t(&error.get())}</p>
         </Show>
         <Show when=move || context.auth_loading.get()>
-            <p role="status" class="text-sm text-slate-400">{move || context.t("Common.loading")}</p>
+            <Show
+                when=move || context.server_unreachable()
+                fallback=move || view! {
+                    <p role="status" class="text-sm text-slate-400">{move || context.t("Common.loading")}</p>
+                }
+            >
+                <ServerUnreachable/>
+            </Show>
         </Show>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <button

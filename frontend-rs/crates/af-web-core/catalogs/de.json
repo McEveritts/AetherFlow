@@ -4057,5 +4057,11 @@
     "complete": "Abgeschlossen · {done} / {total} ({progress} %)",
     "scanRunningAnnouncement": "Metadaten-Scan läuft"
   },
+  "Session": {
+    "unreachable": "Server nicht erreichbar",
+    "unreachableDetail": "AetherFlow versucht weiter, eine Verbindung herzustellen. Diese Seite wird fortgesetzt, sobald der Server antwortet.",
+    "unreadable": "Die Antwort des Servers ist nicht lesbar",
+    "unreadableDetail": "AetherFlow versucht es weiter. Bleibt diese Meldung bestehen, laden Sie die Seite neu oder prüfen Sie den Server."
+  },
   "Network.oneDevice": "1 Gerät"
 }

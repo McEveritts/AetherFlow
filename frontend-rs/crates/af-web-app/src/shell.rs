@@ -3,6 +3,7 @@ use crate::state::{
     ActivePeerHealth, AppContext, PeerArea, TabId,
 };
 use crate::tabs::contracts::{try_decode, PendingCount};
+use crate::unreachable::ServerUnreachable;
 use af_web_core::{
     api::{decode_json, invalid_response, ApiClient, ApiError},
     models::api_session::{LiveEvent, LiveEventKind},
@@ -72,7 +73,14 @@ pub fn AuthGuard(children: ChildrenFn) -> impl IntoView {
     view! {
         <Show
             when=move || !context.auth_loading.get() && context.user.with(Option::is_some)
-            fallback=|| view! { <div class="p-8"><OverviewSkeleton/></div> }
+            fallback=move || view! {
+                <Show
+                    when=move || context.server_unreachable()
+                    fallback=|| view! { <div class="p-8"><OverviewSkeleton/></div> }
+                >
+                    <main class="min-h-screen grid place-items-center"><ServerUnreachable/></main>
+                </Show>
+            }
         >
             {children()}
         </Show>
@@ -1320,6 +1328,7 @@ pub fn GlobalBanners() -> impl IntoView {
     let context = app();
     view! {
         <div class="min-w-0 max-w-full">
+            <Show when=move || context.server_unreachable()><ServerUnreachable/></Show>
             <Show when=move || matches!(context.connection.get(), ConnectionState::Reconnecting | ConnectionState::Fallback)>
                 <div role="status" class="af-notice af-notice-warn mx-4 md:mx-8 my-4">{move || context.t("Shell.reconnecting")}</div>
             </Show>

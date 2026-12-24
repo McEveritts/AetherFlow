@@ -486,6 +486,21 @@ pub fn should_refresh_on_401(input: &str) -> bool {
         .any(|p| path.starts_with(p))
 }
 
+/// Whether a refresh answer renewed the session (`true`) or refused to (`false`).
+/// A gateway error, a rate limit or a lost connection says nothing about the
+/// session, so it is an error and the caller must not sign anyone out.
+fn refresh_outcome(answer: Result<u16, ApiError>) -> Result<bool, ApiError> {
+    match answer? {
+        200..=299 => Ok(true),
+        status @ (408 | 429 | 500..) => Err(ApiError {
+            status,
+            message: "Session refresh failed".into(),
+            code: None,
+        }),
+        _ => Ok(false),
+    }
+}
+
 /// A plugin's upstream credentials are independent of the dashboard session.
 /// The same-origin proxy supplies this marker only after host authentication;
 /// a middleware 401 has no marker and must still recover or expire the session.
@@ -1146,7 +1161,7 @@ mod browser {
                         request.ensure_active(origin_epoch)?;
                         REFRESH.with(|slot| slot.replace(None));
                         request.finish();
-                        Ok(response.is_ok_and(|response| response.ok()))
+                        refresh_outcome(response.map(|response| response.status()))
                     }
                     .boxed_local()
                     .shared()
@@ -1873,6 +1888,24 @@ mod tests {
         assert!(!retries.take_csrf_retry(403, "PUT", path, None, &rejection));
         assert!(!retries.take_refresh(200, path));
         assert!(!retries.take_csrf_retry(200, "PUT", path, None, &rejection));
+    }
+    #[test]
+    fn a_refresh_that_gets_no_answer_is_not_a_refusal() {
+        for status in [200, 204] {
+            assert_eq!(refresh_outcome(Ok(status)), Ok(true), "{status}");
+        }
+        for status in [400, 401, 403, 404] {
+            assert_eq!(refresh_outcome(Ok(status)), Ok(false), "{status}");
+        }
+        for status in [408, 429, 500, 502, 503, 504] {
+            assert_eq!(refresh_outcome(Ok(status)).unwrap_err().status, status);
+        }
+        let offline = ApiError {
+            status: 0,
+            message: "Network request failed".into(),
+            code: None,
+        };
+        assert_eq!(refresh_outcome(Err(offline.clone())), Err(offline));
     }
     #[test]
     fn csrf_recovery_can_precede_a_single_session_refresh() {

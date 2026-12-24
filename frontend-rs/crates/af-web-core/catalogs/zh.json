@@ -4057,5 +4057,11 @@
     "complete": "已完成 · {done} / {total} ({progress}%)",
     "scanRunningAnnouncement": "元数据扫描正在运行"
   },
+  "Session": {
+    "unreachable": "无法连接到服务器",
+    "unreachableDetail": "AetherFlow 会继续尝试连接。服务器响应后，此页面将继续。",
+    "unreadable": "无法读取服务器的响应",
+    "unreadableDetail": "AetherFlow 会继续尝试。如果此消息一直显示，请重新加载页面或检查服务器。"
+  },
   "Network.oneDevice": "1 台设备"
 }
