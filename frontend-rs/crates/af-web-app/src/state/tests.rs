@@ -1,11 +1,15 @@
 use super::{
-    clamp_tab_for_role, confirmed_session_identity, run_resource_read, same_authenticated_identity,
-    AppContext, ResourceReads, TabId,
+    clamp_tab_for_role, confirmed_session_identity,
+    resources::{typed_loader, LoadRequest, Loader},
+    run_resource_read, same_authenticated_identity, ApiResource, AppContext, ResourceReads, TabId,
 };
 use af_models::api_notifications::Notification;
-use af_web_core::models::{
-    api_services::{ServiceInventory, ServiceStatusItem},
-    SystemMetrics, User,
+use af_web_core::{
+    api::{ApiError, INVALID_RESPONSE},
+    models::{
+        api_services::{ServiceInventory, ServiceStatusItem},
+        SystemMetrics, User,
+    },
 };
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -755,5 +759,182 @@ fn same_user_role_demotion_and_promotion_reset_role_scoped_state_without_logout(
         assert!(context.notifications.get_untracked().is_empty());
         assert!(context.server_epoch.get_untracked() > promo_epoch_before);
         assert!(context.session_epoch.get_untracked() > promo_session_before);
+    });
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+struct Item {
+    id: u64,
+}
+
+/// A page that loads an [`Item`], with the network left to the test.
+struct Page {
+    context: AppContext,
+    enabled: RwSignal<bool>,
+    path: RwSignal<String>,
+    resource: ApiResource<Option<Item>>,
+    loader: Loader,
+}
+
+impl Page {
+    fn new() -> Self {
+        let context = AppContext::new();
+        let enabled = RwSignal::new(true);
+        let path = RwSignal::new("/a".to_string());
+        let (resource, loader) = typed_loader(context, enabled.into(), path.into());
+        Self {
+            context,
+            enabled,
+            path,
+            resource,
+            loader,
+        }
+    }
+    fn begin(&self) -> LoadRequest {
+        self.loader.begin().expect("a request").1
+    }
+    fn load(&self, id: u64) {
+        self.loader.finish(self.begin(), Ok(json!({"id": id})));
+    }
+    fn switch_server(&self, server: Option<&str>) {
+        self.context.active_server_id.set(server.map(Into::into));
+        self.context.server_epoch.update(|epoch| *epoch += 1);
+    }
+    fn shown(&self) -> Option<u64> {
+        self.resource.data.get_untracked().map(|item| item.id)
+    }
+    fn error_code(&self) -> Option<String> {
+        self.resource.error.get_untracked()?.code
+    }
+}
+
+fn failure(code: &str) -> ApiError {
+    ApiError {
+        status: 500,
+        message: "failed".into(),
+        code: Some(code.into()),
+    }
+}
+
+#[test]
+fn only_local_answers_are_shown_again_after_a_server_switch() {
+    Owner::new().with(|| {
+        let page = Page::new();
+        page.load(1);
+        page.switch_server(Some("peer"));
+        let request = page.begin();
+        assert_eq!(page.shown(), None, "local data on a peer's page");
+        page.loader.finish(request, Ok(json!({"id": 2})));
+        assert_eq!(page.shown(), Some(2));
+
+        page.switch_server(None);
+        page.begin();
+        assert_eq!(page.shown(), Some(1), "the local answer while it reloads");
+        assert!(page.resource.loading.get_untracked());
+
+        page.switch_server(Some("peer"));
+        page.begin();
+        assert_eq!(page.shown(), None, "a peer's earlier answer");
+
+        page.path.set("/b".into());
+        page.switch_server(None);
+        let request = page.begin();
+        assert_eq!(page.shown(), None, "another path's answer");
+        page.loader.finish(request, Ok(json!({"id": 3})));
+
+        page.path.set("/a".into());
+        page.switch_server(None);
+        page.begin();
+        assert_eq!(page.shown(), Some(1), "each path keeps its own answer");
+    });
+}
+
+#[test]
+fn a_new_session_never_shows_the_previous_accounts_answers() {
+    Owner::new().with(|| {
+        let page = Page::new();
+        page.load(1);
+        page.loader.finish(page.begin(), Err(failure("DOWN")));
+        page.context.session_epoch.update(|epoch| *epoch += 1);
+        page.switch_server(None);
+        page.begin();
+        assert_eq!(page.shown(), None);
+        assert_eq!(page.error_code(), None);
+
+        page.switch_server(None);
+        page.begin();
+        assert_eq!(page.shown(), None, "the cache outlived the session");
+    });
+}
+
+#[test]
+fn a_page_that_is_turned_off_forgets_its_answer() {
+    Owner::new().with(|| {
+        let page = Page::new();
+        page.load(1);
+        page.enabled.set(false);
+        assert!(page.loader.begin().is_none());
+        assert_eq!(page.shown(), None);
+        assert!(!page.resource.loading.get_untracked());
+
+        page.enabled.set(true);
+        page.switch_server(None);
+        page.begin();
+        assert_eq!(page.shown(), None);
+    });
+}
+
+#[test]
+fn answers_to_outdated_requests_are_dropped() {
+    type Change = fn(&Page);
+    let changes: [(&str, Change); 5] = [
+        ("newer request", |page| drop(page.begin())),
+        ("refresh", |page| page.resource.refresh()),
+        ("new session", |page| {
+            page.context.session_epoch.update(|epoch| *epoch += 1)
+        }),
+        ("server switch", |page| page.switch_server(Some("peer"))),
+        ("turned off", |page| page.enabled.set(false)),
+    ];
+    for (name, change) in changes {
+        Owner::new().with(|| {
+            let page = Page::new();
+            page.load(1);
+            for answer in [Ok(json!({"id": 2})), Err(failure("DOWN"))] {
+                let request = page.begin();
+                assert!(page.loader.is_current(&request), "{name}");
+                change(&page);
+                assert!(!page.loader.is_current(&request), "{name}");
+                let shown = page.shown();
+                page.loader.finish(request, answer);
+                assert_eq!(page.shown(), shown, "{name}");
+                assert_eq!(page.error_code(), None, "{name}");
+                assert!(page.resource.loading.get_untracked(), "{name}");
+                page.enabled.set(true);
+            }
+        });
+    }
+}
+
+#[test]
+fn failed_loads_keep_the_last_good_answer() {
+    Owner::new().with(|| {
+        let page = Page::new();
+        page.load(1);
+        let cases = [
+            (Ok(json!({"name": "no id"})), Some(INVALID_RESPONSE)),
+            (Err(failure("ABORTED")), Some(INVALID_RESPONSE)),
+            (Err(failure("DOWN")), Some("DOWN")),
+            (Err(failure("SERVER_CHANGED")), Some("DOWN")),
+        ];
+        for (answer, code) in cases {
+            page.loader.finish(page.begin(), answer);
+            assert_eq!(page.shown(), Some(1));
+            assert_eq!(page.error_code().as_deref(), code);
+            assert!(!page.resource.loading.get_untracked());
+        }
+        page.load(2);
+        assert_eq!(page.shown(), Some(2));
+        assert_eq!(page.error_code(), None);
     });
 }
