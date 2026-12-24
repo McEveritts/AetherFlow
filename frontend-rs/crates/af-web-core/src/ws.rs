@@ -3,14 +3,9 @@ use crate::models::api_services::{
     LiveFrame, LogStreamEntry, ServiceInventory, TelemetryUpdate, LOG_ENTRY_EVENT,
     METRICS_UPDATE_EVENT,
 };
-use crate::models::SystemMetrics;
+use crate::models::{api_session::WsTicket, SystemMetrics};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-#[derive(Deserialize)]
-struct WsTicketResponse {
-    ticket: String,
-}
 
 pub const HEARTBEAT_INTERVAL_MS: u64 = 30_000;
 pub const PONG_TIMEOUT_MS: u64 = 10_000;
@@ -441,11 +436,8 @@ mod browser {
         spawn_local(async move {
             let ticket_path = telemetry_ticket_path();
             let socket_path = telemetry_socket_path();
-            let result = Abortable::new(
-                ApiClient.get_typed::<WsTicketResponse>(&ticket_path),
-                registration,
-            )
-            .await;
+            let result =
+                Abortable::new(ApiClient.get_typed::<WsTicket>(&ticket_path), registration).await;
             expire_connect_attempt(&inner, generation);
             if stop_if_stale(&inner) || inner.generation.get() != generation {
                 return;
@@ -690,11 +682,9 @@ mod browser {
             let socket_path = logs_socket_path();
             let task_inner = Rc::clone(&inner);
             spawn_local(async move {
-                let result = Abortable::new(
-                    ApiClient.get_typed::<WsTicketResponse>(&ticket_path),
-                    registration,
-                )
-                .await;
+                let result =
+                    Abortable::new(ApiClient.get_typed::<WsTicket>(&ticket_path), registration)
+                        .await;
                 if log_stop_if_stale(&task_inner) || task_inner.generation.get() != generation {
                     return;
                 }

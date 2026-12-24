@@ -1,6 +1,7 @@
 //! Shared storage accounting. Host scans and publications serialize with mutations;
 //! durable reservations precede publishing a shared file.
 use super::*;
+use af_models::api_quotas::{QuotaOperationResponse, UserQuota};
 
 pub(super) static MUTATIONS: Lazy<Arc<tokio::sync::Mutex<()>>> =
     Lazy::new(|| Arc::new(tokio::sync::Mutex::new(())));
@@ -667,10 +668,7 @@ pub(crate) async fn recover_quota_rollbacks() {
     }
 }
 
-async fn run_quota_operation(
-    user_id: i64,
-    requested: Option<i64>,
-) -> anyhow::Result<UserQuotaRecord> {
+async fn run_quota_operation(user_id: i64, requested: Option<i64>) -> anyhow::Result<UserQuota> {
     let _shared = MUTATIONS.clone().lock_owned().await;
     let _user = crate::mcbrowser::user_mutation_stripe(user_id)
         .lock_owned()
@@ -707,7 +705,7 @@ async fn run_quota_operation(
         .await??;
     }
 
-    let result: anyhow::Result<UserQuotaRecord> = async {
+    let result: anyhow::Result<UserQuota> = async {
         if let Some(bytes) = effective {
             af_runner::dispatch_set_quota(&username, &format!("{bytes}B")).await?;
         }
@@ -760,14 +758,39 @@ pub(super) async fn quota_operation(user_id: i64, requested: Option<i64>) -> Res
         );
     };
     // The owned task continues to hold serialization if the HTTP client leaves.
-    match tokio::spawn(async move {let _permit=permit;run_quota_operation(user_id,requested).await}).await {
-        Ok(Ok(record))=>Json(serde_json::json!({"message":if requested.is_some(){"Filesystem quota applied and usage scanned"}else{"Storage usage scanned"},"quota":record})).into_response(),
-        Ok(Err(error))=> {
-            let status=if matches!(error.downcast_ref::<rusqlite::Error>(),Some(rusqlite::Error::QueryReturnedNoRows)){StatusCode::NOT_FOUND}else{StatusCode::BAD_GATEWAY};
+    match tokio::spawn(async move {
+        let _permit = permit;
+        run_quota_operation(user_id, requested).await
+    })
+    .await
+    {
+        Ok(Ok(quota)) => Json(QuotaOperationResponse {
+            message: if requested.is_some() {
+                "Filesystem quota applied and usage scanned"
+            } else {
+                "Storage usage scanned"
+            }
+            .into(),
+            quota,
+        })
+        .into_response(),
+        Ok(Err(error)) => {
+            let status = if matches!(
+                error.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::QueryReturnedNoRows)
+            ) {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
             tracing::warn!(%error, user_id, "Quota operation did not complete");
-            api_error(status,"QUOTA_OPERATION_FAILED",error.to_string())
+            api_error(status, "QUOTA_OPERATION_FAILED", error.to_string())
         }
-        Err(_)=>api_error(StatusCode::INTERNAL_SERVER_ERROR,"INTERNAL_ERROR","Quota worker failed"),
+        Err(_) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            "Quota worker failed",
+        ),
     }
 }
 

@@ -2,6 +2,7 @@
 use super::*;
 use crate::state::ApiResource;
 pub use crate::state::{use_api_typed, use_api_typed_when};
+pub use af_web_core::models::api_topology::SystemTopology as TopologyEnvelope;
 use leptos::prelude::*;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -43,34 +44,6 @@ impl PendingCount {
     pub fn reported_total(&self) -> Option<u64> {
         self.total.or(self.count)
     }
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct TopologyEnvelope {
-    #[serde(deserialize_with = "nullable")]
-    pub nodes: Vec<TopologyRecord>,
-    #[serde(alias = "links", deserialize_with = "nullable")]
-    pub edges: Vec<TopologyEdge>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct TopologyRecord {
-    pub id: String,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct TopologyEdge {
-    #[serde(alias = "from")]
-    pub source: String,
-    #[serde(alias = "to")]
-    pub target: String,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
 }
 
 /// Existing grids and feedback widgets share JSON presentation state. They only

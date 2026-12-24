@@ -2,9 +2,12 @@ use crate::{
     shell::PublicRouteToolbar,
     state::{app, current_path, navigate, query_param},
 };
-use af_web_core::{api::ApiClient, navigation::safe_oidc_redirect};
+use af_web_core::{
+    api::{json_body, ApiClient},
+    models::api_session::{ConsentRedirect, ConsentRequest},
+    navigation::safe_oidc_redirect,
+};
 use leptos::prelude::*;
-use serde_json::{json, Value};
 use wasm_bindgen_futures::spawn_local;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,17 +25,12 @@ fn consent_decision(authenticated: bool, approved: bool) -> ConsentDecision {
     }
 }
 
-fn invalid_request_reason(request: &Value) -> Option<&'static str> {
-    if request["client_id"]
-        .as_str()
-        .unwrap_or_default()
-        .trim()
-        .is_empty()
-    {
+fn invalid_request_reason(request: &ConsentRequest) -> Option<&'static str> {
+    if request.client_id.trim().is_empty() {
         Some("Consent.missingClient")
-    } else if request["response_type"] != "code" {
+    } else if request.response_type != "code" {
         Some("Consent.codeFlow")
-    } else if !safe_oidc_redirect(request["redirect_uri"].as_str().unwrap_or_default()) {
+    } else if !safe_oidc_redirect(&request.redirect_uri) {
         Some("Consent.invalidCallback")
     } else {
         None
@@ -42,25 +40,18 @@ fn invalid_request_reason(request: &Value) -> Option<&'static str> {
 #[component]
 pub fn ConsentPage() -> impl IntoView {
     let context = app();
-    let mut request = json!({});
-    for key in [
-        "client_id",
-        "redirect_uri",
-        "response_type",
-        "scope",
-        "state",
-        "nonce",
-        "code_challenge",
-        "code_challenge_method",
-    ] {
-        request[key] = Value::String(query_param(key).unwrap_or_else(|| {
-            if key == "scope" {
-                "openid profile email".into()
-            } else {
-                String::new()
-            }
-        }));
-    }
+    let param = |key: &str| query_param(key).unwrap_or_default();
+    let request = ConsentRequest {
+        client_id: param("client_id"),
+        redirect_uri: param("redirect_uri"),
+        response_type: param("response_type"),
+        scope: query_param("scope").unwrap_or_else(|| "openid profile email".into()),
+        state: param("state"),
+        nonce: param("nonce"),
+        code_challenge: param("code_challenge"),
+        code_challenge_method: param("code_challenge_method"),
+        approved: false,
+    };
     let problem = RwSignal::new(invalid_request_reason(&request));
     let request = StoredValue::new(request);
     view! {
@@ -91,16 +82,14 @@ pub fn ConsentPage() -> impl IntoView {
 
 #[component]
 fn ConsentDetails(
-    request: StoredValue<Value>,
+    request: StoredValue<ConsentRequest>,
     problem: RwSignal<Option<&'static str>>,
 ) -> impl IntoView {
     let context = app();
     let busy = RwSignal::new(false);
     let error = RwSignal::new(String::new());
     let scopes = request.with_value(|r| {
-        r["scope"]
-            .as_str()
-            .unwrap_or_default()
+        r.scope
             .split_whitespace()
             .map(str::to_string)
             .collect::<Vec<_>>()
@@ -134,18 +123,17 @@ fn ConsentDetails(
         }
         busy.set(true);
         error.set(String::new());
-        let mut body = request.get_value();
-        body["approved"] = json!(approved);
+        let body = json_body(&ConsentRequest {
+            approved,
+            ..request.get_value()
+        });
         spawn_local(async move {
             match ApiClient
-                .request("/api/v1/auth/oidc/consent", "POST", Some(&body))
+                .post_typed::<ConsentRedirect>("/api/v1/auth/oidc/consent", Some(&body))
                 .await
             {
                 Ok(data) => {
-                    if let Some(target) = data["redirect_uri"]
-                        .as_str()
-                        .or_else(|| data["redirect_url"].as_str())
-                    {
+                    if let Some(target) = data.target() {
                         if safe_oidc_redirect(target) {
                             navigate(target);
                         } else {
@@ -176,7 +164,7 @@ fn ConsentDetails(
             <h1 class="text-2xl font-semibold">{move || context.t("Routes.consentHeading")}</h1>
             <p class="mt-3 text-slate-400">
                 <strong class="text-indigo-200">
-                    {request.with_value(|request| request["client_id"].as_str().unwrap_or_default().to_string())}
+                    {request.with_value(|request| request.client_id.clone())}
                 </strong>
                 {move || context.t("Consent.requestingAccess")}
             </p>
@@ -207,7 +195,7 @@ fn ConsentDetails(
             <input
                 id="oauth-redirect-uri" type="text"
                 class="af-input w-full p-3 mt-2 text-sm" readonly=true
-                value=request.with_value(|request| request["redirect_uri"].as_str().unwrap_or_default().to_string())
+                value=request.with_value(|request| request.redirect_uri.clone())
             />
         </af_web_ui::Section>
         <Show when=move || !error.get().is_empty()>
@@ -237,21 +225,25 @@ fn ConsentDetails(
 
 #[cfg(test)]
 mod tests {
-    use super::{consent_decision, invalid_request_reason, ConsentDecision};
-    use serde_json::json;
+    use super::{consent_decision, invalid_request_reason, ConsentDecision, ConsentRequest};
 
     #[test]
     fn consent_details_require_a_client_code_flow_and_safe_callback() {
-        let mut request = json!({"client_id": "app", "response_type": "code", "redirect_uri": "https://app.example/callback"});
+        let mut request = ConsentRequest {
+            client_id: "app".into(),
+            response_type: "code".into(),
+            redirect_uri: "https://app.example/callback".into(),
+            ..ConsentRequest::default()
+        };
         assert_eq!(invalid_request_reason(&request), None);
-        request["redirect_uri"] = json!("http://app.example/callback");
+        request.redirect_uri = "http://app.example/callback".into();
         assert_eq!(
             invalid_request_reason(&request),
             Some("Consent.invalidCallback")
         );
-        request["response_type"] = json!("token");
+        request.response_type = "token".into();
         assert_eq!(invalid_request_reason(&request), Some("Consent.codeFlow"));
-        request["client_id"] = json!(" ");
+        request.client_id = " ".into();
         assert_eq!(
             invalid_request_reason(&request),
             Some("Consent.missingClient")

@@ -4,6 +4,8 @@ use super::tokens::{
     SESSION_COOKIE_MAX_AGE,
 };
 use crate::ws::{build_set_cookie, extract_client_ip};
+pub use af_models::api_session::CredentialsRequest;
+use af_models::api_session::{LoginResponse, SetupStatus};
 use af_models::User;
 use axum::extract::Request;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -11,20 +13,9 @@ use axum::response::{IntoResponse, Json, Response};
 use chrono::Utc;
 use rand::RngCore;
 use rusqlite::{params, OptionalExtension};
-use serde::Deserialize;
 use std::env;
 use std::time::Duration;
 use uuid::Uuid;
-
-#[derive(Deserialize)]
-pub struct CredentialsRequest {
-    #[serde(default)]
-    pub username: String,
-    #[serde(default)]
-    pub password: String,
-    #[serde(default, alias = "setupToken")]
-    pub setup_token: Option<String>,
-}
 
 fn count_human_users(conn: &rusqlite::Connection) -> rusqlite::Result<i64> {
     if column_exists(conn, "users", "account_type")? {
@@ -57,10 +48,10 @@ fn check_setup_needed_blocking() -> Response {
             "Failed to query setup state",
         );
     };
-    Json(serde_json::json!({
-        "setupRequired": count == 0,
-        "googleLoginAvailable": count > 0 && crate::oidc::google_login_available(),
-    }))
+    Json(SetupStatus {
+        setup_required: count == 0,
+        google_login_available: count > 0 && crate::oidc::google_login_available(),
+    })
     .into_response()
 }
 
@@ -413,11 +404,7 @@ pub(super) fn setup_admin_blocking(
         secure_cookie_enabled(),
         true,
     );
-    let mut resp = Json(serde_json::json!({
-        "message": "Admin account created",
-        "username": trimmed_username,
-    }))
-    .into_response();
+    let mut resp = Json(LoginResponse::admin_created(trimmed_username)).into_response();
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, hv);
     }
@@ -648,11 +635,7 @@ pub(super) fn local_login_blocking(headers: HeaderMap, req: CredentialsRequest) 
                 "Failed to create MFA challenge",
             );
         }
-        return Json(serde_json::json!({
-            "requires_mfa": true,
-            "mfa_token": mfa_token,
-        }))
-        .into_response();
+        return Json(LoginResponse::mfa_challenge(mfa_token)).into_response();
     }
 
     let client_ip = extract_client_ip(&headers);
@@ -716,11 +699,7 @@ pub(super) fn local_login_blocking(headers: HeaderMap, req: CredentialsRequest) 
         secure_cookie_enabled(),
         true,
     );
-    let mut resp = Json(serde_json::json!({
-        "message": "Login successful",
-        "user": user,
-    }))
-    .into_response();
+    let mut resp = Json(LoginResponse::signed_in(user)).into_response();
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, hv);
     }

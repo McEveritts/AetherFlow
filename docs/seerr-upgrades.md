@@ -17,10 +17,4 @@ To manually roll back after verifying an issue, inspect `/var/backups/aetherflow
 
 Next, copy `app` (`sudo cp -a /var/backups/aetherflow-jellyseerr.<ts>/app /opt/jellyseerr`), extract `data.tar.gz` into `/var/lib/jellyseerr` (`sudo tar -xzpf /var/backups/aetherflow-jellyseerr.<ts>/data.tar.gz -C /var/lib/jellyseerr`, matching `state/`), copy `/var/backups/aetherflow-jellyseerr.<ts>/jellyseerr.service` to `/etc/systemd/system/jellyseerr.service`, and then run `sudo systemctl daemon-reload && sudo systemctl start jellyseerr`. Restore code and data together because the newer release may have migrated SQLite.
 
-Run the installer regression tests on Linux with:
-
-```bash
-AETHERFLOW_SKIP_ENV_FILES=1 python3 -m unittest discover -s tests -p 'test_jellyseerr_installer.py' -v
-```
-
-These tests execute the installer against temporary directories with mocked host commands, covering successful migration, pre-cutover failures, checksum rejection, rollback after startup/version failures, and failed first installations. See also [AetherMarketplace](./marketplace.md) and [Testing AetherFlow](./testing.md).
+No automated test runs this installer. Its regression tests, which covered migration, checksum rejection, and rollback, were deleted on December 8, 2026. `python3 tests/check_shell_hygiene.py` checks only that the script parses. Before you ship a change to `installpackage-jellyseerr`, test an upgrade and a failed upgrade on a disposable host. See also [AetherMarketplace](./marketplace.md) and [Testing AetherFlow](./testing.md).

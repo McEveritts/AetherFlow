@@ -8,6 +8,7 @@ use crate::peers::{
     is_live_link_state, PeerListenerRuntime, PeerRuntime, PeerWsPermit, RevocationEvent,
 };
 use af_db::peers::{self as db_peers, AccessMap};
+use af_models::api_session::WsTicket;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Query};
 use axum::http::{HeaderMap, StatusCode};
@@ -287,11 +288,11 @@ pub async fn handle_issue_ws_ticket(
                 "Active peer grant is required to issue a WebSocket ticket",
             );
         };
-        return Json(serde_json::json!({ "ticket": ticket })).into_response();
+        return Json(WsTicket { ticket }).into_response();
     }
 
     let ticket = issue_ws_ticket_for_session(auth_user.user_id, &auth_user.jti, &ip);
-    Json(serde_json::json!({ "ticket": ticket })).into_response()
+    Json(WsTicket { ticket }).into_response()
 }
 
 pub(super) fn is_loopback_ip(ip: &str) -> bool {

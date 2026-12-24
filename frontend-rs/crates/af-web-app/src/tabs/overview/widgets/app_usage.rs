@@ -2,7 +2,7 @@
 use crate::state::{app, use_api_typed_when, PeerArea};
 use crate::tabs::l10n::{tt, tt_with};
 use crate::tabs::overview::telemetry::*;
-use af_web_core::models::{AppNetworkReport, AppNetworkTraffic, MeasurementStatus};
+use af_web_core::models::api_network::{AppTraffic, AppTrafficReport, AppTrafficStatus};
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 
@@ -22,12 +22,12 @@ impl AppUsage {
 }
 
 /// Apps with measured traffic, busiest first.
-fn rank_apps(report: &AppNetworkReport) -> Vec<AppUsage> {
+fn rank_apps(report: &AppTrafficReport) -> Vec<AppUsage> {
     let mut apps: Vec<AppUsage> = report
         .apps
         .iter()
         .map(
-            |AppNetworkTraffic {
+            |AppTraffic {
                  id,
                  name,
                  rx_bytes,
@@ -46,22 +46,22 @@ fn rank_apps(report: &AppNetworkReport) -> Vec<AppUsage> {
 }
 
 /// Explains an empty list.
-fn empty_reason(status: MeasurementStatus) -> &'static str {
+fn empty_reason(status: &AppTrafficStatus) -> &'static str {
     match status {
-        MeasurementStatus::Unsupported => "This host does not support per-app traffic measurement.",
-        MeasurementStatus::Disabled => "Per-app traffic measurement is turned off on this server.",
-        MeasurementStatus::Unavailable | MeasurementStatus::Unknown => {
+        AppTrafficStatus::Unsupported => "This host does not support per-app traffic measurement.",
+        AppTrafficStatus::Disabled => "Per-app traffic measurement is turned off on this server.",
+        AppTrafficStatus::Unavailable | AppTrafficStatus::Other(_) => {
             "Per-app traffic is unavailable right now."
         }
-        MeasurementStatus::Starting | MeasurementStatus::Active => {
+        AppTrafficStatus::Starting | AppTrafficStatus::Active => {
             "No app traffic measured yet. The first results appear within a few minutes."
         }
     }
 }
 
 /// Explains why listed totals no longer grow.
-fn stopped_reason(status: MeasurementStatus) -> Option<&'static str> {
-    (status == MeasurementStatus::Disabled).then(|| empty_reason(status))
+fn stopped_reason(status: &AppTrafficStatus) -> Option<&'static str> {
+    (*status == AppTrafficStatus::Disabled).then(|| empty_reason(status))
 }
 
 /// Width of a bar segment in percent of the busiest app.
@@ -77,7 +77,7 @@ fn share(bytes: f64, busiest: f64) -> f64 {
 pub(super) fn AppNetworkUsage(days: RwSignal<u32>) -> impl IntoView {
     let context = app();
     let can_read = Signal::derive(move || context.can_read_area(PeerArea::Services));
-    let usage = use_api_typed_when::<AppNetworkReport>(
+    let usage = use_api_typed_when::<AppTrafficReport>(
         can_read,
         Signal::derive(move || {
             context.history_revision.track();
@@ -85,7 +85,7 @@ pub(super) fn AppNetworkUsage(days: RwSignal<u32>) -> impl IntoView {
         }),
     );
     let apps = Memo::new(move |_| usage.data.with(rank_apps));
-    let status = Memo::new(move |_| usage.data.with(|report| report.status));
+    let status = Memo::new(move |_| usage.data.with(|report| report.status.clone()));
     let expanded = RwSignal::new(false);
     let busiest = move || apps.with(|apps| apps.first().map_or(0.0, AppUsage::total));
     let visible = move || {
@@ -123,11 +123,11 @@ pub(super) fn AppNetworkUsage(days: RwSignal<u32>) -> impl IntoView {
                         <p role="note" class="af-ov-empty-note">
                             {move || {
                                 if usage.error.get().is_some() {
-                                    tt(context, empty_reason(MeasurementStatus::Unavailable))
+                                    tt(context, empty_reason(&AppTrafficStatus::Unavailable))
                                 } else if usage.loading.get() {
                                     tt(context, "Loading selected history window…")
                                 } else {
-                                    tt(context, empty_reason(status.get()))
+                                    status.with(|status| tt(context, empty_reason(status)))
                                 }
                             }}
                         </p>
@@ -198,7 +198,7 @@ pub(super) fn AppNetworkUsage(days: RwSignal<u32>) -> impl IntoView {
                                 context,
                                 "Includes traffic between apps on this server, so the sum can exceed the totals above. VPN tunnels and network file sharing are not listed.",
                             );
-                            match stopped_reason(status.get()) {
+                            match status.with(stopped_reason) {
                                 Some(reason) => format!("{} {note}", tt(context, reason)),
                                 None => note,
                             }
@@ -216,14 +216,14 @@ mod tests {
 
     #[test]
     fn apps_are_ranked_by_total_and_idle_ones_are_dropped() {
-        let app = |id: &str, name: &str, rx_bytes, tx_bytes| AppNetworkTraffic {
+        let app = |id: &str, name: &str, rx_bytes, tx_bytes| AppTraffic {
             id: id.into(),
             name: name.into(),
             rx_bytes,
             tx_bytes,
             ..Default::default()
         };
-        let apps = rank_apps(&AppNetworkReport {
+        let apps = rank_apps(&AppTrafficReport {
             apps: vec![
                 app("jellyfin", "Jellyfin", 10, 500),
                 app("qbittorrent", "qBittorrent", 900, 100),
@@ -238,9 +238,9 @@ mod tests {
 
     #[test]
     fn stored_totals_say_when_measurement_is_turned_off() {
-        assert!(stopped_reason(MeasurementStatus::Disabled).is_some());
-        assert_eq!(stopped_reason(MeasurementStatus::Active), None);
-        assert_eq!(stopped_reason(MeasurementStatus::Starting), None);
+        assert!(stopped_reason(&AppTrafficStatus::Disabled).is_some());
+        assert_eq!(stopped_reason(&AppTrafficStatus::Active), None);
+        assert_eq!(stopped_reason(&AppTrafficStatus::Starting), None);
     }
 
     #[test]

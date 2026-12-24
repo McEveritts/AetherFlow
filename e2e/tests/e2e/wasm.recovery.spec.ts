@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
 import { installAetherFlowMocks } from './support/mockAetherFlow';
 
 const sessionPath = '/api/v1/auth/session';
@@ -19,11 +19,14 @@ async function installConnectedMocks(page: Page, userRole: 'admin' | 'user' = 'a
   await page.route('**/api/**', route => route.fulfill({ status: 404, json: { message: 'Unmocked recovery API' } }));
   await installAetherFlowMocks(page, { authenticated: true, setupRequired: false, enableWS: true, userRole });
   await page.route('**/api/v1/auth/ws/ticket', route => route.fulfill({ json: { ticket: 'recovery-fixture' } }));
+  let live: WebSocketRoute | undefined;
   await page.routeWebSocket(/\/api\/v1\/auth\/ws(?:\?|$)/, socket => {
+    live = socket;
     socket.onMessage(message => {
       if (message === '{"type":"PING"}') socket.send('{"type":"PONG"}');
     });
   });
+  return { push: (event: object) => live?.send(JSON.stringify(event)) };
 }
 
 const plugin = { id: 'telemetry-inspector', name: 'Telemetry Inspector', version: '1.0.0', enabled: true, healthy: true };
@@ -215,3 +218,21 @@ for (const marked of [true, false]) {
     }
   });
 }
+
+test('a pushed notification shows up without waiting for the next refresh', async ({ page }) => {
+  const live = await installConnectedMocks(page);
+  const pushed = { id: 7, title: 'Backup finished', message: 'Nightly backup', level: 'info', read: false, created_at: '2026-12-24T03:00:00Z' };
+  let stored: object[] = [];
+  await page.route('**/api/v1/auth/notifications', route => route.fulfill({ json: stored }));
+  await page.goto('/');
+  await expect(connected(page)).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Notifications', exact: true })).toBeVisible();
+
+  stored = [pushed];
+  live.push({ type: 'NOTIFICATION', data: pushed });
+  // The regular refresh runs every 30 seconds, so a short wait proves the push did it.
+  const bell = page.getByRole('button', { name: 'Notifications (1 unread)', exact: true });
+  await expect(bell).toBeVisible({ timeout: 5_000 });
+  await bell.click();
+  await expect(page.getByRole('dialog', { name: 'Notifications' }).getByText('Backup finished', { exact: true })).toBeVisible();
+});

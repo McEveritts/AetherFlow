@@ -96,24 +96,7 @@ fn metrics_and_hardware_read_other_releases() {
 }
 
 #[test]
-fn unknown_measurement_states_do_not_fail_the_report() {
-    for (state, name) in [
-        (MeasurementStatus::Starting, "starting"),
-        (MeasurementStatus::Active, "active"),
-        (MeasurementStatus::Unsupported, "unsupported"),
-        (MeasurementStatus::Unavailable, "unavailable"),
-        (MeasurementStatus::Disabled, "disabled"),
-    ] {
-        assert_eq!(to_value(state).unwrap(), name);
-        assert_eq!(from_value::<MeasurementStatus>(json!(name)).unwrap(), state);
-    }
-    let report: AppNetworkReport =
-        from_value(json!({"days": 7, "status": "paused", "apps": []})).unwrap();
-    assert_eq!(report.status, MeasurementStatus::Unknown);
-}
-
-#[test]
-fn history_traffic_and_predictions_keep_their_wire_format() {
+fn history_and_predictions_keep_their_wire_format() {
     assert_eq!(
         to_value(MetricsHistoryRow {
             id: 7,
@@ -137,29 +120,6 @@ fn history_traffic_and_predictions_keep_their_wire_format() {
             "cpu_avg": 12.5, "cpu_usage": 12.5, "mem_used_gb": 4.0, "mem_total_gb": 16.0,
             "disk_read_bps": 1.0, "disk_write_bps": 2.0, "net_rx_bytes": 3, "net_tx_bytes": 4,
             "load_avg_1": 0.5, "load_1m": 0.5, "active_conns": 9,
-        })
-    );
-    assert_eq!(
-        to_value(AppNetworkReport {
-            days: 30,
-            status: MeasurementStatus::Active,
-            measured_since: None,
-            apps: vec![AppNetworkTraffic {
-                id: "sonarr".into(),
-                name: "Sonarr".into(),
-                rx_bytes: 1,
-                tx_bytes: 2,
-                rx_bytes_sec: Some(3.5),
-                tx_bytes_sec: None,
-            }],
-        })
-        .unwrap(),
-        json!({
-            "days": 30, "status": "active", "measured_since": null,
-            "apps": [{
-                "id": "sonarr", "name": "Sonarr", "rx_bytes": 1, "tx_bytes": 2,
-                "rx_bytes_sec": 3.5, "tx_bytes_sec": null,
-            }],
         })
     );
     assert_eq!(

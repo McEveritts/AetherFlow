@@ -1,11 +1,14 @@
 # AetherFlow v4.0.3 — Static Contract Verification Report
 
+> [!NOTE]
+> **This is a historical report, not the current test status.** The 387-check static suite was deleted in December 2026, and `tests/run_e2e.py` no longer accepts `--mode contract`. Nothing re-runs the checks listed as passed below. For the current suites, see [Testing AetherFlow](../docs/testing.md) and [Test Infrastructure](./TEST_INFRA.md).
+
 **Test Mode**: `CONTRACT` (static source & interface inspection via `tests/run_e2e.py --mode contract`)  
 **Contract Baseline**: `v4.0.3` static contract harness (`2026-11-23` snapshot + ongoing contract verification)  
 **Contract Suite Size**: **387 Static Contract Checks** (0 placeholder `assert_true(True)` stubs)  
-**Scope Notice**: This report covers the offline static contract harness only—not live full-stack runtime execution, browser E2E, or privileged KVM guest certification. Every check across Tiers 1–4 enforces real AST, symbol, syntax, or live HTTP assertions (verified by `T1_F37_04`; see [TEST_INFRA.md](./TEST_INFRA.md) and [Testing AetherFlow](../docs/testing.md)); live verification and pending VM certification are tracked separately below.
+**Scope Notice**: This report covers the offline static contract harness only—not live full-stack runtime execution, browser E2E, or privileged KVM guest certification. Every check across Tiers 1–4 enforces real AST, symbol, syntax, or live HTTP assertions (verified by `T1_F37_04`); live verification and pending VM certification are tracked separately below.
 
-## 1. Test Execution Commands
+## 1. Test Execution Commands (as of v4.0.3)
 
 ```bash
 # Run the 387-check static contract inspection harness across all 4 tiers
@@ -73,7 +76,7 @@ AETHERFLOW_SKIP_ENV_FILES=1 python3 tests/run_parallel_tests.py
 ## 4. Runtime, Browser & Host Verification Suites
 
 - **Backend, CLI & Plugin SDK (`backend-rs/`, `plugins/sdk-template-rust/backend/`)**: Verified via `cargo test --workspace --locked`, `cargo clippy -- -D warnings`, `cargo audit`/`cargo deny`, and `tests/test_zero_go_cutover.py`.
-- **WASM Frontend & Browser E2E (`frontend-rs/`, `e2e/`)**: Configured via `cargo test --manifest-path frontend-rs/Cargo.toml --workspace --locked`, `scripts/build_wasm_frontend.sh --stage`, and **41** Playwright specs (`32` deterministic + `1` visual + `8` `*.live.spec.ts` specs; `scripts/run_embedded_e2e.sh --playwright` defaults `E2E_PLAYWRIGHT_SPECS` to `[.]live[.]spec[.]ts$` and runs all 8 `*.live.spec.ts` specs unless overridden with `tests/e2e` or explicit spec paths).
+- **WASM Frontend & Browser E2E (`frontend-rs/`, `e2e/`)**: Configured via `cargo test --manifest-path frontend-rs/Cargo.toml --workspace --locked`, `scripts/build_wasm_frontend.sh --stage`, and the Playwright specs in [Playwright E2E Suite](../e2e/tests/e2e/README.md) (`scripts/run_embedded_e2e.sh --playwright`).
 - **Streaming History Gate**: Automated unit/script checks run via `bash scripts/validate-streaming.sh --scoped` and `--integrated` (note live Plex/Jellyfin/Emby streaming integration runs remain pending in [docs/streaming-validation.md](../docs/streaming-validation.md)).
 - **Packaging, Shell Hygiene & Release Lifecycle (`setup/`, `packages/`, `deploy/`)**: Verified via `tests/run_parallel_tests.py`, `tests/check_shell_hygiene.py`, and `bash scripts/smoke_v4_release_lifecycle.sh`.
 - **Privileged, Lifecycle, Native-Package & 4-OS KVM Drills**: Historical November 3, 2026 Debian 13 guest runs passed for lifecycle (`29/29` native rollback + `12/12` shell fallback) and pre-coordination bounded 3-package native-package (`47/47`) drills, plus clean-OS boot checks across all 4 KVM images.

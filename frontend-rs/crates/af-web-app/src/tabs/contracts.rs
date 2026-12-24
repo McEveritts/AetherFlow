@@ -1,15 +1,38 @@
 //! Typed compatibility boundary for partial snapshots and versioned domain APIs.
 //! Unknown fields survive round trips; presentation grids alone use JSON rows.
+use af_web_core::api::{decode_json, invalid_response, ApiError};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+mod helper_tests;
 mod read;
 pub use read::*;
 
+/// Reads `value` as `T`, or says which field did not match. Show the error: it means the
+/// server and this page disagree about the shape of the data.
+pub fn try_decode<T: DeserializeOwned>(value: &Value) -> Result<T, ApiError> {
+    decode_json(value.clone())
+}
+/// Reads every row of a list payload. One bad row fails the whole list, since a list that
+/// is silently shorter looks correct.
+pub fn try_rows<T: DeserializeOwned>(value: &Value) -> Result<Vec<T>, ApiError> {
+    let rows = crate::state::try_json_rows_ref(value)?;
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| {
+            serde_json::from_value(row.clone()).map_err(|error| {
+                invalid_response(format!("row {} of {}: {error}", index + 1, rows.len()))
+            })
+        })
+        .collect()
+}
+/// Hides a mismatch: every field reads as its default. Use [`try_decode`] in new code.
 pub fn decode<T: DeserializeOwned + Default>(value: &Value) -> T {
     serde_json::from_value(value.clone()).unwrap_or_default()
 }
+/// Hides a mismatch: rows that do not parse are dropped. Use [`try_rows`] in new code.
 pub fn rows<T: DeserializeOwned>(value: &Value) -> Vec<T> {
     crate::state::json_rows(value)
         .into_iter()
@@ -228,25 +251,6 @@ pub struct AuditLog {
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
-pub struct UserQuota {
-    #[serde(alias = "userId")]
-    pub user_id: i64,
-    pub username: String,
-    #[serde(alias = "quotaBytes", deserialize_with = "integer_opt")]
-    pub quota_bytes: Option<i64>,
-    #[serde(alias = "usedBytes", deserialize_with = "integer_opt")]
-    pub used_bytes: Option<i64>,
-    pub soft_limit_bytes: Option<f64>,
-    pub configured: bool,
-    pub status: String,
-    pub source: String,
-    pub grace_status: Option<String>,
-    pub updated_at: String,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
 pub struct ActionApprovalRequest {
     pub id: i64,
     pub action: String,
@@ -322,211 +326,6 @@ pub struct SharePolicyRecord {
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
-fn lenient_network_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    Ok(match Value::deserialize(deserializer)? {
-        Value::String(s) => s,
-        Value::Number(n) => n.to_string(),
-        _ => String::new(),
-    })
-}
-fn lenient_address_list<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<AddressList, D::Error> {
-    Ok(match Value::deserialize(deserializer)? {
-        Value::Array(items) => AddressList::List(
-            items
-                .into_iter()
-                .filter_map(|item| match item {
-                    Value::String(s) => {
-                        let trimmed = s.trim();
-                        (!trimmed.is_empty()).then(|| trimmed.to_string())
-                    }
-                    Value::Number(n) => Some(n.to_string()),
-                    _ => None,
-                })
-                .collect(),
-        ),
-        Value::String(s) => AddressList::Text(s),
-        _ => AddressList::default(),
-    })
-}
-fn optional_string_list<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Vec<String>>, D::Error> {
-    Ok(match Value::deserialize(deserializer)? {
-        Value::Array(items) => Some(
-            items
-                .into_iter()
-                .filter_map(|item| match item {
-                    Value::String(s) => {
-                        let trimmed = s.trim();
-                        (!trimmed.is_empty()).then(|| trimmed.to_string())
-                    }
-                    Value::Number(n) => Some(n.to_string()),
-                    _ => None,
-                })
-                .collect(),
-        ),
-        Value::String(s) => Some(
-            s.split(',')
-                .map(str::trim)
-                .filter(|part| !part.is_empty())
-                .map(str::to_string)
-                .collect(),
-        ),
-        _ => None,
-    })
-}
-fn lenient_i32<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
-    Ok(integer_opt(deserializer)?
-        .and_then(|value| i32::try_from(value).ok())
-        .unwrap_or_default())
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct NetworkStatus {
-    #[serde(deserialize_with = "optional_boolean")]
-    pub runner_available: Option<bool>,
-    #[serde(deserialize_with = "optional_boolean")]
-    pub wireguard_available: Option<bool>,
-    #[serde(deserialize_with = "optional_boolean")]
-    pub tailscale_available: Option<bool>,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub platform: String,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub checked_at: String,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct WireGuardStatus {
-    #[serde(deserialize_with = "lenient_boolean")]
-    pub installed: bool,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub state: String,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub interface: String,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub service_state: String,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub listen_port: String,
-    #[serde(alias = "address", deserialize_with = "lenient_address_list")]
-    pub addresses: AddressList,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub public_key: String,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub next_ip: String,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub error: String,
-    #[serde(deserialize_with = "lenient_boolean")]
-    pub config_available: bool,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct TailscaleStatus {
-    #[serde(deserialize_with = "lenient_boolean")]
-    pub installed: bool,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub state: String,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub backend_state: String,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub service_state: String,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub tailnet_name: String,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub version: String,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub magic_dns_suffix: String,
-    #[serde(deserialize_with = "lenient_boolean")]
-    pub magic_dns: bool,
-    #[serde(deserialize_with = "lenient_boolean")]
-    pub accept_routes: bool,
-    #[serde(deserialize_with = "lenient_boolean")]
-    pub advertise_exit_node: bool,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub exit_node: String,
-    #[serde(deserialize_with = "lenient_boolean")]
-    pub exit_node_allow_lan_access: bool,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub error: String,
-    #[serde(deserialize_with = "string_list")]
-    pub advertised_routes: Vec<String>,
-    #[serde(default, deserialize_with = "optional_string_list")]
-    pub approved_routes: Option<Vec<String>>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum AddressList {
-    List(Vec<String>),
-    Text(String),
-}
-impl Default for AddressList {
-    fn default() -> Self {
-        Self::List(Vec::new())
-    }
-}
-impl AddressList {
-    pub fn items(&self) -> Vec<String> {
-        match self {
-            Self::List(items) => items
-                .iter()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect(),
-            Self::Text(s) if s.trim() != "[]" => s
-                .split(',')
-                .map(str::trim)
-                .filter(|item| !item.is_empty())
-                .map(str::to_string)
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-
-    pub fn joined(&self) -> String {
-        self.items().join(", ")
-    }
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct IngressConfig {
-    #[serde(alias = "app_name", deserialize_with = "lenient_network_text")]
-    pub app_name: String,
-    #[serde(alias = "public_domain", deserialize_with = "lenient_network_text")]
-    pub public_domain: String,
-    #[serde(
-        alias = "external_access_enabled",
-        deserialize_with = "lenient_boolean"
-    )]
-    pub external_access_enabled: bool,
-    #[serde(alias = "tls_enabled", deserialize_with = "lenient_boolean")]
-    pub tls_enabled: bool,
-    #[serde(alias = "listen_port", deserialize_with = "lenient_i32")]
-    pub listen_port: i32,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-impl IngressConfig {
-    pub fn config(&self) -> af_web_core::models::AppIngressConfig {
-        af_web_core::models::AppIngressConfig {
-            app_name: self.app_name.clone(),
-            public_domain: self.public_domain.clone(),
-            external_access_enabled: self.external_access_enabled,
-            tls_enabled: self.tls_enabled,
-            listen_port: self.listen_port,
-            ..Default::default()
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct McBrowserPolicy {

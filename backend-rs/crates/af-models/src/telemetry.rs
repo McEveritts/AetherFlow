@@ -260,49 +260,6 @@ pub struct CapacitySample {
     pub net_tx_bps: Option<f64>,
 }
 
-/// `GET /api/v1/auth/system/network/apps`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-#[serde(default)]
-pub struct AppNetworkReport {
-    pub days: i64,
-    pub status: MeasurementStatus,
-    /// Start of the first measured hour, or null when nothing was measured.
-    pub measured_since: Option<String>,
-    pub apps: Vec<AppNetworkTraffic>,
-}
-
-/// Whether per-app traffic is being measured.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum MeasurementStatus {
-    /// No sample has returned counters yet.
-    #[default]
-    Starting,
-    Active,
-    /// Accounting is on, but systemd reports no data. The kernel or container
-    /// does not allow the BPF programs it needs.
-    Unsupported,
-    /// systemd could not be read, or accounting could not be turned on.
-    Unavailable,
-    /// Turned off with `AF_APP_NETWORK_ACCOUNTING=false`.
-    Disabled,
-    /// A state that only another release knows. This release never sends it.
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-#[serde(default)]
-pub struct AppNetworkTraffic {
-    pub id: String,
-    pub name: String,
-    pub rx_bytes: i64,
-    pub tx_bytes: i64,
-    /// Current rate, or null when the last sample did not include the app.
-    pub rx_bytes_sec: Option<f64>,
-    pub tx_bytes_sec: Option<f64>,
-}
-
 /// `GET /api/v1/admin/ai/predictions` and `POST .../analyze`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
@@ -330,6 +287,7 @@ pub struct ResourcePredictions {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
 pub struct User {
     pub id: i64,
     pub username: String,
