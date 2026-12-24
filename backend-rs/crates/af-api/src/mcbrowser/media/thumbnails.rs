@@ -2,6 +2,7 @@ use super::super::policy::Permission;
 use super::super::*;
 use super::{is_image_content_type, media_headers, media_type};
 pub use af_models::api_files::ImageResolution;
+use af_models::crash::Mutex as StdMutex;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
@@ -11,7 +12,6 @@ use image::{
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::os::unix::fs::MetadataExt;
-use std::sync::Mutex as StdMutex;
 
 pub const MAX_THUMBNAIL_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_IMAGE_WIDTH: u32 = 10_000;

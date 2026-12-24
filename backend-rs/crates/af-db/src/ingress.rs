@@ -1,8 +1,8 @@
+use af_models::crash::RwLock;
 use af_models::AppIngressConfig;
 use chrono::{DateTime, Utc};
 use once_cell::sync::Lazy;
 use rusqlite::{params, Connection};
-use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use crate::pool::{get_conn, get_read_conn};

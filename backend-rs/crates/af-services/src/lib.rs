@@ -1,7 +1,10 @@
 pub mod lifecycle_cache;
 pub mod mutators;
 mod service_observations;
+mod supervise;
 pub mod workers;
+
+pub use supervise::spawn_supervised;
 
 #[cfg(all(test, unix))]
 mod http_lifecycle_regressions;
@@ -12,6 +15,7 @@ mod native_metadata_regressions;
 #[cfg(all(test, unix))]
 mod readiness_regressions;
 
+use af_models::crash::{Mutex, RwLock};
 use af_models::{Package, PackageAutomation};
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use once_cell::sync::Lazy;
@@ -20,7 +24,6 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 

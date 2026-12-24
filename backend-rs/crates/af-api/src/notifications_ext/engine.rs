@@ -1,5 +1,5 @@
+use super::alerts;
 use super::models::StoredChannel;
-use super::rules::percentage_threshold;
 use super::webhook::{
     delivery_retry_backoff_secs, prepare_channel_request, sanitize_diagnostic_error,
     send_prepared_channel_request, ChannelDispatchError, PreparedChannelRequest,
@@ -11,7 +11,6 @@ use futures::stream::{self, StreamExt};
 use rusqlite::{params, OptionalExtension};
 use std::time::Duration;
 
-pub(super) const RULE_COOLDOWN_SECS: i64 = 15 * 60;
 pub(super) const MAX_DELIVERY_ATTEMPTS: i32 = 3;
 pub(super) const DELIVERY_CLAIM_LEASE_SECS: i64 = 60;
 pub(super) const MAX_DELIVERIES_PER_TICK: usize = 16;
@@ -23,9 +22,9 @@ pub(super) const AMBIGUOUS_DELIVERED_NOTE: &str =
 pub(super) const AMBIGUOUS_UNCERTAIN_NOTE: &str = "Delivery claim expired before receipt committed; upstream outcome uncertain (may have been delivered)";
 
 #[derive(Debug, Clone)]
-struct RuleWithCooldown {
+struct RuleWithState {
     rule: NotificationRule,
-    last_triggered_at: Option<i64>,
+    state: alerts::AlertState,
 }
 
 #[derive(Debug, Clone)]
@@ -51,47 +50,17 @@ pub(super) enum DeliveryReceiptCommit {
     StaleClaim,
 }
 
-pub(super) fn is_rule_on_cooldown(
-    last_triggered_at: Option<i64>,
-    now_epoch: i64,
-    cooldown_secs: i64,
-) -> bool {
-    last_triggered_at.is_some_and(|last| {
-        last > now_epoch.saturating_sub(cooldown_secs)
-            && last <= now_epoch.saturating_add(cooldown_secs)
-    })
-}
-
-pub(super) fn commit_rule_trigger_in_conn(
-    conn: &rusqlite::Connection,
-    rule: &NotificationRule,
+/// Stores a notification for everyone and queues it for every enabled channel.
+pub(super) fn queue_notification(
+    tx: &rusqlite::Transaction<'_>,
+    level: &str,
+    title: &str,
     message: &str,
     now_epoch: i64,
-    cooldown_secs: i64,
-) -> anyhow::Result<Option<CommittedRuleTrigger>> {
-    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
-    let min_eligible = now_epoch.saturating_sub(cooldown_secs);
-    let max_clock_skew = now_epoch.saturating_add(cooldown_secs);
-    let claimed_rule = tx.execute(
-        "UPDATE notification_rules
-         SET last_triggered_at = ?1
-         WHERE id = ?2
-           AND COALESCE(enabled, 1) != 0
-           AND (
-               last_triggered_at IS NULL
-               OR last_triggered_at <= ?3
-               OR last_triggered_at > ?4
-           )",
-        params![now_epoch, rule.id, min_eligible, max_clock_skew],
-    )?;
-    if claimed_rule == 0 {
-        tx.commit()?;
-        return Ok(None);
-    }
-
+) -> anyhow::Result<CommittedRuleTrigger> {
     tx.execute(
         "INSERT INTO notifications (user_id, level, title, message) VALUES (NULL, ?1, ?2, ?3)",
-        params![rule.level, rule.name, message],
+        params![level, title, message],
     )?;
     let notif_id = tx.last_insert_rowid();
     anyhow::ensure!(notif_id > 0, "failed to allocate local notification id");
@@ -135,20 +104,18 @@ pub(super) fn commit_rule_trigger_in_conn(
         params![notif_id, now_epoch],
     )?;
 
-    tx.commit()?;
-
-    Ok(Some(CommittedRuleTrigger {
+    Ok(CommittedRuleTrigger {
         notification: Notification {
             id: notif_id,
             user_id: None,
-            level: rule.level.clone(),
-            title: rule.name.clone(),
+            level: level.to_string(),
+            title: title.to_string(),
             message: message.to_string(),
             read: Some(false),
             created_at,
         },
         queued_deliveries,
-    }))
+    })
 }
 
 pub(super) fn claim_due_deliveries_in_conn(
@@ -541,17 +508,17 @@ async fn drain_due_deliveries_once() {
         .await;
 }
 
-async fn evaluate_active_rules_once() {
-    let now_epoch = Utc::now().timestamp();
-    let rules = match tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<RuleWithCooldown>> {
+pub(super) async fn evaluate_active_rules_once() {
+    let rules = match tokio::task::spawn_blocking(|| -> anyhow::Result<Vec<RuleWithState>> {
         let conn = af_db::get_read_conn()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT id, name, condition_type, condition_value, COALESCE(level, 'warning'), \
-                    COALESCE(enabled, 1) != 0, COALESCE(CAST(created_at AS TEXT), ''), last_triggered_at \
+                    COALESCE(enabled, 1) != 0, COALESCE(CAST(created_at AS TEXT), ''), {} \
              FROM notification_rules WHERE COALESCE(enabled, 1) != 0",
-        )?;
+            alerts::STATE_COLUMNS
+        ))?;
         let rows = stmt.query_map([], |r| {
-            Ok(RuleWithCooldown {
+            Ok(RuleWithState {
                 rule: NotificationRule {
                     id: r.get(0)?,
                     name: r.get(1)?,
@@ -561,17 +528,10 @@ async fn evaluate_active_rules_once() {
                     enabled: Some(r.get(5)?),
                     created_at: r.get(6)?,
                 },
-                last_triggered_at: r.get(7)?,
+                state: alerts::AlertState::from_row(r, 7)?,
             })
         })?;
-        let mut rules_vec = Vec::new();
-        for row in rows {
-            let rule = row?;
-            if !is_rule_on_cooldown(rule.last_triggered_at, now_epoch, RULE_COOLDOWN_SECS) {
-                rules_vec.push(rule);
-            }
-        }
-        Ok(rules_vec)
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     })
     .await
     {
@@ -590,7 +550,8 @@ async fn evaluate_active_rules_once() {
         return;
     }
 
-    // Numbers nobody has confirmed for a minute cannot show a new problem.
+    // Numbers nobody has confirmed for a minute cannot show a new problem, or that
+    // one is over.
     let sampled = tokio::task::spawn_blocking(|| {
         af_hardware::get_system_metrics_within(Duration::from_secs(60))
     })
@@ -612,110 +573,47 @@ async fn evaluate_active_rules_once() {
         None
     };
 
-    for entry in rules {
-        let rule = entry.rule;
-        let mut triggered = false;
-        let mut message = String::new();
-
-        match rule.condition_type.as_str() {
-            "disk_usage" => {
-                let Ok(threshold) = percentage_threshold(&rule.condition_value) else {
-                    continue;
-                };
-                let Some(metrics) = &metrics else { continue };
-                for disk in &metrics.disks {
-                    if disk.used_pct >= threshold {
-                        triggered = true;
-                        message = format!(
-                            "Disk {} is at {:.1}% usage",
-                            disk.mount_point, disk.used_pct
-                        );
-                        break;
-                    }
-                }
-            }
-            "cpu_usage" => {
-                let Ok(threshold) = percentage_threshold(&rule.condition_value) else {
-                    continue;
-                };
-                let Some(metrics) = &metrics else { continue };
-                if metrics.cpu_usage >= threshold {
-                    triggered = true;
-                    message = format!("CPU usage is at {:.1}%", metrics.cpu_usage);
-                }
-            }
-            "memory_usage" => {
-                let Ok(threshold) = percentage_threshold(&rule.condition_value) else {
-                    continue;
-                };
-                let Some(metrics) = &metrics else { continue };
-                if let Some(pct) = metrics.memory.used_pct() {
-                    if pct >= threshold {
-                        triggered = true;
-                        message = format!("Memory usage is at {:.1}%", pct);
-                    }
-                }
-            }
-            "service_down" => {
-                let target_svc = rule.condition_value.trim();
-                if !target_svc.is_empty()
-                    && service_down_confirmed(active_services.as_ref(), target_svc)
-                {
-                    triggered = true;
-                    message = format!("Service {} is down", target_svc);
-                }
-            }
-            _ => {}
+    let reminder_secs = alerts::reminder_secs();
+    for RuleWithState { rule, state } in rules {
+        let reading = alerts::read_condition(&rule, metrics.as_ref(), active_services.as_ref());
+        let now_epoch = Utc::now().timestamp();
+        if alerts::is_settled(&rule, &state, reading.as_ref(), reminder_secs, now_epoch) {
+            continue;
         }
+        let rule_id = rule.id;
+        let commit_res = tokio::task::spawn_blocking(move || {
+            let conn = af_db::get_conn()?;
+            alerts::apply_reading(&conn, &rule, reading.as_ref(), reminder_secs, now_epoch)
+        })
+        .await;
 
-        if triggered {
-            let trigger_epoch = Utc::now().timestamp();
-            let rule_for_commit = rule.clone();
-            let msg_for_commit = message.clone();
-            let commit_res = tokio::task::spawn_blocking(move || {
-                let conn = af_db::get_conn()?;
-                commit_rule_trigger_in_conn(
-                    &conn,
-                    &rule_for_commit,
-                    &msg_for_commit,
-                    trigger_epoch,
-                    RULE_COOLDOWN_SECS,
-                )
-            })
-            .await;
-
-            match commit_res {
-                Ok(Ok(Some(committed))) => {
-                    tracing::debug!(
-                        rule_id = rule.id,
-                        notification_id = committed.notification.id,
-                        queued_deliveries = committed.queued_deliveries,
-                        "Committed triggered notification rule and delivery intents"
-                    );
-                    broadcast_triggered_notification(&committed.notification);
-                }
-                Ok(Ok(None)) => {}
-                Ok(Err(error)) => {
-                    tracing::warn!(
-                        rule_id = rule.id,
-                        %error,
-                        "Failed to admit triggered notification rule; rolled back without cooldown"
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        rule_id = rule.id,
-                        %error,
-                        "Notification admission task failed"
-                    );
-                }
+        match commit_res {
+            Ok(Ok(Some(committed))) => {
+                tracing::debug!(
+                    rule_id,
+                    notification_id = committed.notification.id,
+                    queued_deliveries = committed.queued_deliveries,
+                    "Committed rule notification and delivery intents"
+                );
+                broadcast_triggered_notification(&committed.notification);
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    rule_id,
+                    %error,
+                    "Failed to store the state of a notification rule; the next check retries"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(rule_id, %error, "Notification rule task failed");
             }
         }
     }
 }
 
 pub fn start_notification_engine() {
-    tokio::spawn(async move {
+    af_services::spawn_supervised("notification engine", || async move {
         // Resume committed unsent channel deliveries immediately on startup without
         // prematurely firing rules before system telemetry settles.
         drain_due_deliveries_once().await;

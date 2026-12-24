@@ -1180,7 +1180,8 @@ pub(super) fn force_remove_backup_tree(path: &Path) {
 
 impl Drop for PackageRuntimeSnapshot {
     fn drop(&mut self) {
-        if self.preserve_on_drop {
+        // After a crash nobody knows how far the change got, so the way back must stay.
+        if self.preserve_on_drop || std::thread::panicking() {
             tracing::warn!(
                 package = %self.package_id,
                 backup_root = %self.backup_root.display(),

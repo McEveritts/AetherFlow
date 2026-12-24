@@ -102,4 +102,6 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-panic = "abort"
+# The API server recovers from a crash in one request or worker. The privileged runner and the
+# other binaries still end at the first one: see crates/af-models/src/crash.rs.
+panic = "unwind"

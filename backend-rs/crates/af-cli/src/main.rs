@@ -4,6 +4,7 @@ use af_cli::{execute_invocation, parse_cli_args, UnixSocketRunnerClient};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    af_models::crash::abort_on_panic();
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let json_flag_present = raw_args.iter().any(|a| a == "--json");
 
