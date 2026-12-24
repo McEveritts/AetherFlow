@@ -1,4 +1,5 @@
 mod activity;
+mod polling;
 mod preferences;
 mod resources;
 pub mod server;
@@ -15,6 +16,7 @@ pub use server::{
 use server::{peer_area_read_mask, peer_snapshot_allows_area_read, ServerStateSnapshot};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use polling::{poll_while_visible, poll_while_visible_or};
 pub(crate) use preferences::fallback_locale;
 pub(crate) use preferences::hydrate_preferences_with;
 pub(crate) use preferences::media_query;
@@ -65,6 +67,14 @@ pub struct Toast {
     pub message: String,
     pub params: Vec<(String, String)>,
     pub error: bool,
+}
+/// Why live data could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveError {
+    pub reason: String,
+    /// A services list was lost. Only the next readable list clears this. Otherwise the
+    /// next measurement does.
+    pub services: bool,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct ServicesRequest {
@@ -142,8 +152,7 @@ pub struct AppContext {
     pub metrics: RwSignal<Option<SystemMetrics>>,
     /// The last known services, or `None` before the first list.
     pub services: RwSignal<Option<ServiceInventory>>,
-    /// Why the last live update could not be read. The next readable one clears it.
-    pub live_error: RwSignal<Option<String>>,
+    pub live_error: RwSignal<Option<LiveError>>,
     services_order: RwSignal<RequestOrder>,
     pub(crate) live_samples: RwSignal<Vec<crate::tabs::overview::Sample>>,
     pub connection: RwSignal<ConnectionState>,
@@ -927,24 +936,37 @@ impl AppContext {
         }
         self.services_order
             .update(|order| order.accepted = request.generation);
+        self.clear_live_error(true);
         self.services.set(Some(services));
         true
     }
     pub(crate) fn publish_metrics(self, metrics: SystemMetrics) {
         self.live_samples
             .update(|samples| crate::tabs::overview::Sample::record_live(samples, &metrics));
-        if self.live_error.with_untracked(Option::is_some) {
+        self.clear_live_error(false);
+        self.metrics.set(Some(metrics));
+    }
+    fn clear_live_error(self, services: bool) {
+        let resolved = |error: &Option<LiveError>| {
+            error
+                .as_ref()
+                .is_some_and(|error| error.services == services)
+        };
+        if self.live_error.with_untracked(resolved) {
             self.live_error.set(None);
         }
-        self.metrics.set(Some(metrics));
     }
     /// Reports live data of the wrong shape. The last good values stay on screen.
     ///
     /// The reason quotes the current reading, so it differs with almost every update.
     /// The first one stays, or a screen reader would announce the notice every second.
-    pub(crate) fn publish_unreadable(self, reason: String) {
-        if self.live_error.with_untracked(Option::is_none) {
-            self.live_error.set(Some(reason));
+    pub(crate) fn publish_unreadable(self, reason: String, services: bool) {
+        match self.live_error.get_untracked() {
+            None => self.live_error.set(Some(LiveError { reason, services })),
+            Some(first) if services && !first.services => {
+                self.live_error.set(Some(LiveError { services, ..first }));
+            }
+            Some(_) => {}
         }
     }
 
@@ -958,6 +980,7 @@ impl AppContext {
             order.issued += 1;
             order.accepted = order.issued;
         });
+        self.clear_live_error(true);
         self.services.set(Some(services));
     }
     fn sync_legacy_system_storage(self) {

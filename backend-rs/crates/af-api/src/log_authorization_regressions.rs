@@ -94,25 +94,7 @@ while True:
     }
 
     async fn connect(&self) -> (tokio::net::TcpStream, String) {
-        let mut stream = tokio::net::TcpStream::connect(self.address).await.unwrap();
-        let websocket_key = base64::engine::general_purpose::STANDARD.encode([0_u8; 16]);
-        stream
-            .write_all(
-                format!("GET /logs HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {websocket_key}\r\n\r\n", self.address).as_bytes(),
-            )
-            .await
-            .unwrap();
-        let mut header = Vec::new();
-        while !header.ends_with(b"\r\n\r\n") {
-            assert!(header.len() < 8192);
-            header.push(
-                tokio::time::timeout(Duration::from_secs(3), stream.read_u8())
-                    .await
-                    .unwrap()
-                    .unwrap(),
-            );
-        }
-        (stream, String::from_utf8(header).unwrap())
+        connect(self.address, "/logs").await
     }
 
     fn send_line(&self, line: &str) {
@@ -140,7 +122,32 @@ impl Drop for Fixture {
     }
 }
 
-async fn frame(stream: &mut tokio::net::TcpStream) -> (u8, String) {
+pub(super) async fn connect(
+    address: std::net::SocketAddr,
+    path: &str,
+) -> (tokio::net::TcpStream, String) {
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let websocket_key = base64::engine::general_purpose::STANDARD.encode([0_u8; 16]);
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {websocket_key}\r\n\r\n", address).as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut header = Vec::new();
+    while !header.ends_with(b"\r\n\r\n") {
+        assert!(header.len() < 8192);
+        header.push(
+            tokio::time::timeout(Duration::from_secs(3), stream.read_u8())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    (stream, String::from_utf8(header).unwrap())
+}
+
+pub(super) async fn frame(stream: &mut tokio::net::TcpStream) -> (u8, String) {
     tokio::time::timeout(Duration::from_secs(3), async {
         let first = stream.read_u8().await.unwrap();
         let second = stream.read_u8().await.unwrap();

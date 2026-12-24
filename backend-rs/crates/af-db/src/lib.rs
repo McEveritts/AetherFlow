@@ -29,8 +29,8 @@ use std::time::Duration;
 
 use crate::auth::TOKEN_BLACKLIST;
 use crate::pool::{
-    apply_pragmas, build_read_pool, migrate, ConnectionManager, DB_PATH_RESOLVED, DB_POOL,
-    DB_READ_POOL,
+    apply_pragmas, build_read_pool, migrate, ConnectionManager, VersionProbe, DB_PATH_RESOLVED,
+    DB_POOL, DB_READ_POOL, VERSION_PROBE,
 };
 use crate::schema::{
     ensure_column, ensure_hot_query_indexes, ensure_pending_actions_schema_invariants,
@@ -96,9 +96,9 @@ pub use pending_actions::{
     MAX_PENDING_ACTIONS,
 };
 pub use pool::{
-    db_health_check, db_readiness_check, get_conn, get_db_path, get_read_conn,
-    has_unexpired_active_session, prune_expired_active_sessions, prune_expired_data,
-    resolve_db_path, try_resolve_db_path, DbConn, PRUNE_METRICS_HISTORY_SQL,
+    active_session_end, data_version, db_health_check, db_readiness_check, get_conn, get_db_path,
+    get_read_conn, has_unexpired_active_session, prune_expired_active_sessions, prune_expired_data,
+    resolve_db_path, try_resolve_db_path, DataVersion, DbConn, PRUNE_METRICS_HISTORY_SQL,
     PRUNE_NOTIFICATION_DELIVERY_LOG_SQL,
 };
 pub use retained_ingress::{
@@ -1026,14 +1026,18 @@ pub fn init_db() -> anyhow::Result<()> {
     }
 
     drop(conn);
-    let read_pool = if db_path == ":memory:" || db_path.contains("mode=memory") {
-        None
+    let (read_pool, version_probe) = if db_path == ":memory:" || db_path.contains("mode=memory") {
+        (None, None)
     } else {
-        Some(build_read_pool(&db_path)?)
+        (
+            Some(build_read_pool(&db_path)?),
+            Some(VersionProbe::new(db_path.clone())),
+        )
     };
     *DB_PATH_RESOLVED.write().unwrap_or_else(|e| e.into_inner()) = db_path.clone();
     *DB_POOL.write().unwrap_or_else(|e| e.into_inner()) = Some(pool);
     *DB_READ_POOL.write().unwrap_or_else(|e| e.into_inner()) = read_pool;
+    *VERSION_PROBE.lock().unwrap_or_else(|e| e.into_inner()) = version_probe;
     if let Ok(mut map) = TOKEN_BLACKLIST.lock() {
         map.clear();
     }

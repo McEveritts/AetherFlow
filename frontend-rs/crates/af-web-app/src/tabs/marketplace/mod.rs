@@ -1,4 +1,6 @@
-use crate::state::{app, use_api_typed_when, ApiResource, AppContext, PeerArea};
+use crate::state::{
+    app, poll_while_visible_or, use_api_typed_when, ApiResource, AppContext, PeerArea,
+};
 use crate::tabs::l10n::{fmt_label, tt, tt_with};
 use crate::tabs::l10n::{ActionMenu, Badge, Drawer, Modal, SearchInput, TabPanel, TabsBar};
 use af_web_core::{
@@ -195,16 +197,29 @@ pub fn MarketplaceTab() -> impl IntoView {
                 return;
             }
             ops.poll();
-            if ops
-                .jobs
-                .with_untracked(|jobs| jobs.values().any(|j| j.active && j.accepted))
+        },
+    )));
+    on_cleanup(move || interval.set_value(None));
+    // `ops.poll` follows a job to its end by itself. Only a job without an ID, from an
+    // older server, needs the catalog for that.
+    let any_job = move |matches: fn(&PackageJob) -> bool| {
+        ops.jobs.with_untracked(|jobs| {
+            jobs.values()
+                .any(|job| job.active && job.accepted && matches(job))
+        })
+    };
+    poll_while_visible_or(
+        2000,
+        move || any_job(|job| job.job_id.is_empty()),
+        move || {
+            if context.can_read_area_untracked(PeerArea::Marketplace)
+                && any_job(|_| true)
                 && !catalog.loading.get_untracked()
             {
                 catalog.refresh();
             }
         },
-    )));
-    on_cleanup(move || interval.set_value(None));
+    );
     let confirm_captured = crate::tabs::l10n::guard_modal_server_switch(confirm);
     Effect::new(move |_| {
         context.session_epoch.track();

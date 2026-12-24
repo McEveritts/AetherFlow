@@ -2,6 +2,7 @@
 use self::types::*;
 use crate::state::{app, use_api_typed_when, PeerArea};
 use crate::tabs::l10n::{fmt_time_smart, tt, tt_with, TabPanel, TabsBar};
+use crate::tabs::settings::poll_resource_when;
 use af_web_ui::{Icon, IconName, SkeletonBox};
 use gloo_events::EventListener;
 use leptos::prelude::*;
@@ -70,22 +71,10 @@ pub fn StreamingTab() -> impl IntoView {
     });
     let dashboard =
         use_api_typed_when::<Option<Dashboard>>(can_read_services, dashboard_url.into());
-    let poll = StoredValue::new_local(Some(gloo_timers::callback::Interval::new(
-        5000,
-        move || {
-            let visible = web_sys::window()
-                .and_then(|w| w.document())
-                .is_none_or(|d| !d.hidden());
-            if visible
-                && context.can_read_area_untracked(PeerArea::Services)
-                && active.with_untracked(|tab| tab == "live")
-                && !dashboard.loading.get_untracked()
-            {
-                dashboard.refresh();
-            }
-        },
-    )));
-    on_cleanup(move || poll.set_value(None));
+    poll_resource_when(dashboard, 5000, move || {
+        context.can_read_area_untracked(PeerArea::Services)
+            && active.with_untracked(|tab| tab == "live")
+    });
     let detail = RwSignal::new(DrawerSubject::default());
     let detail_open = RwSignal::new(false);
     let config = RwSignal::new(ProviderStatus::default());

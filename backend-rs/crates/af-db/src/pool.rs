@@ -1,3 +1,4 @@
+use af_models::crash::Mutex;
 use chrono::Utc;
 use once_cell::sync::Lazy;
 use r2d2::Pool;
@@ -6,7 +7,8 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::sync::{Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -131,6 +133,81 @@ pub fn get_read_conn() -> anyhow::Result<DbConn> {
             .map_err(|e| anyhow::anyhow!("Failed to acquire SQLite connection: {}", e)),
         None => get_conn(),
     }
+}
+
+/// Stands for everything committed to the database so far. Two equal values mean that
+/// nothing was committed in between, by this process or by another one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataVersion {
+    /// SQLite only compares versions that the same connection has read.
+    connection: u64,
+    version: i64,
+}
+
+/// Reads nothing but [`data_version`], and never writes: SQLite does not count a
+/// connection's own commits.
+pub(crate) struct VersionProbe {
+    db_path: String,
+    /// The connection and the number that sets it apart from every other one.
+    connection: Option<(u64, Connection)>,
+}
+
+pub(crate) static VERSION_PROBE: Mutex<Option<VersionProbe>> = Mutex::new(None);
+
+impl VersionProbe {
+    pub(crate) fn new(db_path: String) -> Self {
+        Self {
+            db_path,
+            connection: None,
+        }
+    }
+
+    fn connect(&self) -> rusqlite::Result<(u64, Connection)> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let conn = Connection::open_with_flags(
+            &self.db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_millis(750))?;
+        Ok((NEXT_ID.fetch_add(1, Ordering::Relaxed), conn))
+    }
+
+    fn read(&mut self) -> rusqlite::Result<DataVersion> {
+        self.read_with(|conn| {
+            conn.prepare_cached("PRAGMA data_version")?
+                .query_row([], |row| row.get(0))
+        })
+    }
+
+    /// An error or a crash in `query` drops the connection. The next one has a new number,
+    /// so nothing that was read before can match it.
+    fn read_with(
+        &mut self,
+        query: impl FnOnce(&Connection) -> rusqlite::Result<i64>,
+    ) -> rusqlite::Result<DataVersion> {
+        let (id, conn) = match self.connection.take() {
+            Some(connection) => connection,
+            None => self.connect()?,
+        };
+        let version = query(&conn)?;
+        self.connection = Some((id, conn));
+        Ok(DataVersion {
+            connection: id,
+            version,
+        })
+    }
+}
+
+/// Costs microseconds, unlike reading again what may have changed. Fails for an
+/// in-memory database, whose commits other connections cannot see.
+pub fn data_version() -> anyhow::Result<DataVersion> {
+    let mut probe = VERSION_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+    let probe = probe
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("No database file to watch"))?;
+    Ok(probe.read()?)
 }
 
 /// Hot queries use `prepare_cached`. The rusqlite default of 16 statements is
@@ -310,6 +387,21 @@ pub fn has_unexpired_active_session(
         params![jti, user_id, now],
         |row| row.get(0),
     )
+}
+
+/// When the session ends by itself, in Unix seconds. `None` when it is not active.
+pub fn active_session_end(
+    conn: &Connection,
+    jti: &str,
+    user_id: i64,
+) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT unixepoch(expires_at, 'auto') FROM active_sessions WHERE jti = ?1 AND user_id = ?2",
+        params![jti, user_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map(Option::flatten)
 }
 
 pub fn prune_expired_active_sessions(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
@@ -617,6 +709,69 @@ mod tests {
         assert_eq!(count(&conn, "metrics_history"), 2);
         assert_eq!(count(&conn, "login_history"), 1);
         assert_eq!(count(&conn, "notification_delivery_log"), 1);
+    }
+
+    #[test]
+    fn the_data_version_changes_with_every_commit_and_every_connection() {
+        let path = temp_db_path("data-version");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE example (id INTEGER)")
+            .unwrap();
+        let mut probe = VersionProbe::new(path.to_str().unwrap().into());
+        let start = probe.read().unwrap();
+        assert_eq!(probe.read().unwrap(), start);
+
+        writer
+            .execute_batch("BEGIN IMMEDIATE; INSERT INTO example VALUES (1);")
+            .unwrap();
+        assert_eq!(probe.read().unwrap(), start);
+        writer.execute_batch("COMMIT").unwrap();
+        let committed = probe.read().unwrap();
+        assert_ne!(committed, start);
+        assert_eq!(probe.read().unwrap(), committed);
+
+        // A replaced connection counts anew, so it must not match by chance.
+        let mut replaced = VersionProbe::new(path.to_str().unwrap().into());
+        assert_ne!(replaced.read().unwrap(), committed);
+        drop((writer, probe, replaced));
+        remove_db(&path);
+    }
+
+    #[test]
+    fn nothing_read_before_a_failure_matches_the_data_version_after_it() {
+        let path = temp_db_path("data-version-crash");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE example (id INTEGER)")
+            .unwrap();
+        let probe = Mutex::new(VersionProbe::new(path.to_str().unwrap().into()));
+        let read = || probe.lock().unwrap().read().unwrap();
+
+        let before = read();
+        let crash = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    probe
+                        .lock()
+                        .unwrap()
+                        .read_with(|_| panic!("injected crash"))
+                })
+                .join()
+        });
+        assert!(crash.is_err());
+        let after_crash = read();
+        assert_ne!(after_crash, before);
+        assert_eq!(read(), after_crash);
+
+        assert!(probe
+            .lock()
+            .unwrap()
+            .read_with(|_| Err(rusqlite::Error::InvalidQuery))
+            .is_err());
+        assert_ne!(read(), after_crash);
+        drop(probe);
+        remove_db(&path);
     }
 
     #[test]

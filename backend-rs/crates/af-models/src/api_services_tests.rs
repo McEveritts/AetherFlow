@@ -41,7 +41,7 @@ fn a_logged_service_does_not_contain_its_api_key() {
     };
     let update = TelemetryUpdate {
         system: SystemMetrics::default(),
-        services: Some(ServiceInventory::from([(text("Sonarr"), service)])),
+        services: ServicesUpdate::List(ServiceInventory::from([(text("Sonarr"), service)])),
     };
     let logged = format!("{update:?}");
     assert!(logged.contains("sonarr"));
@@ -134,10 +134,6 @@ fn log_stream_frames_keep_their_wire_format() {
 
 #[test]
 fn telemetry_frames_need_metrics_but_not_services() {
-    let update: LiveFrame<TelemetryUpdate> =
-        from_value(json!({"type": "METRICS_UPDATE", "data": {"system": {}, "services": null}}))
-            .unwrap();
-    assert_eq!(update.data.services, None);
     // A server that calls the metrics something else must not read as an idle host.
     assert!(from_value::<TelemetryUpdate>(json!({"metrics": {}, "services": {}})).is_err());
 
@@ -145,20 +141,30 @@ fn telemetry_frames_need_metrics_but_not_services() {
         cpu_usage: 12.5,
         ..Default::default()
     };
-    let inventory = ServiceInventory::new();
-    assert_eq!(
-        to_value(LiveFrame::new(
+    let system = to_value(&metrics).unwrap();
+    for (services, data) in [
+        (ServicesUpdate::Unchanged, json!({"system": system})),
+        (
+            ServicesUpdate::NotAllowed,
+            json!({"system": system, "services": null}),
+        ),
+        (
+            ServicesUpdate::List(ServiceInventory::new()),
+            json!({"system": system, "services": {}}),
+        ),
+    ] {
+        let frame = json!({"type": "METRICS_UPDATE", "data": data});
+        let sent = LiveFrame::new(
             METRICS_UPDATE_EVENT,
             TelemetryUpdate {
                 system: &metrics,
-                services: Some(&inventory),
+                services: services.clone(),
             },
-        ))
-        .unwrap(),
-        json!({"type": "METRICS_UPDATE", "data": {
-            "system": to_value(&metrics).unwrap(), "services": {},
-        }})
-    );
+        );
+        assert_eq!(to_value(sent).unwrap(), frame);
+        let read: LiveFrame<TelemetryUpdate> = from_value(frame).unwrap();
+        assert_eq!(read.data.services, services);
+    }
 }
 
 #[test]

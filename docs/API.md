@@ -280,4 +280,12 @@ AetherFlow pushes initial hardware state, live service status, log streams, and 
 - **Telemetry WebSocket**: `wss://<host>/api/v1/auth/ws?ticket=<ticket>` — mounted behind `auth_middleware`, requiring an active `aetherflow_session` cookie or `Authorization: Bearer` header and a valid single-use 30-second `?ticket=<ticket>` from `GET /api/v1/auth/ws/ticket`. When present, `Origin` must match the host or `ALLOWED_CORS_ORIGIN` (`403 FORBIDDEN` otherwise); in `v4.0.3`, `handle_websocket` hardcodes `cookie_authenticated = false`, so upgrades omitting `Origin` (including cookie requests without `Origin`, unlike `/api/v1/auth/ws/logs`) succeed.
 - **Log Stream WebSocket (Admin Only)**: `wss://<host>/api/v1/auth/ws/logs` — accepts an optional `?ticket=<ticket>` (requested by the WASM dashboard via `/api/v1/auth/ws/ticket` and validated when non-empty) and requires an administrator `aetherflow_session` cookie or `Authorization: Bearer` header (`403 FORBIDDEN` for non-admins); cookie sessions require a matching/`ALLOWED_CORS_ORIGIN` `Origin`, while non-browser `Bearer` clients may omit `Origin`.
 
-Upon connection, the server immediately sends an initial `METRICS_UPDATE` snapshot containing cached CPU, memory, storage, GPU, network, and service states so dashboard charts and status badges populate without waiting for the next polling interval.
+Upon connection, the server immediately sends an initial `METRICS_UPDATE` snapshot containing cached CPU, memory, storage, GPU, network, and service states so dashboard charts and status badges populate without waiting for the next polling interval. More `METRICS_UPDATE` frames follow about once a second. Each one has `data.system`; `data.services` is only there when it is new to this client:
+
+| `data.services` | Meaning |
+| :--- | :--- |
+| An object | The complete services list. It replaces the one before. It is sent once after connecting, and again when a service or the client's access changes. A change in `uptime` alone is sent at most once a minute. |
+| Missing | Nothing new. Keep the last list. Before the first list it means that the services have not been read yet. |
+| `null` | This connection has no access to services (a peer grant without `services: read`). Servers up to `v4.1.0` send the list in every frame, and `null` also while the services have not been read yet. |
+
+The server checks the account, session, and peer grant again before the next frame whenever anything was written to its database, when the session expires, and at least every 5 seconds. A revoked session is closed without another frame.

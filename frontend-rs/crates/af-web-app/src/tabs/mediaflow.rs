@@ -2,6 +2,7 @@
 use crate::state::{app, use_api_typed_when, PeerArea, TabId};
 use crate::tabs::l10n::{tt, tt_with};
 use crate::tabs::l10n::{ActionMenu, Badge, ConfirmDialog, EmptyState, Section};
+use crate::tabs::settings::poll_resource_when;
 use crate::tabs::GrantInvalidationBoundary;
 use af_models::api_mediaflow::{
     MediaflowDecisionResponse, MediaflowProgressEvent, MediaflowQueueItem, MediaflowScanRequest,
@@ -189,17 +190,9 @@ pub fn MediaflowTab() -> impl IntoView {
             sync_results.set(std::collections::BTreeMap::new());
         }
     });
-    let refresh = StoredValue::new_local(Some(gloo_timers::callback::Interval::new(
-        10_000,
-        move || {
-            if context.can_read_area_untracked(PeerArea::Services)
-                && !resource.loading.get_untracked()
-            {
-                resource.refresh();
-            }
-        },
-    )));
-    on_cleanup(move || refresh.set_value(None));
+    poll_resource_when(resource, 10_000, move || {
+        context.can_read_area_untracked(PeerArea::Services)
+    });
     view! {
         <section class="af-page af-mediaflow">
             <header class="af-page-intro">
@@ -705,17 +698,9 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
             }
         })
     });
-    let refresh = StoredValue::new_local(Some(gloo_timers::callback::Interval::new(
-        10_000,
-        move || {
-            if context.can_read_area_untracked(PeerArea::Transcoding)
-                && !queue.loading.get_untracked()
-            {
-                queue.refresh();
-            }
-        },
-    )));
-    on_cleanup(move || refresh.set_value(None));
+    poll_resource_when(queue, 10_000, move || {
+        context.can_read_area_untracked(PeerArea::Transcoding)
+    });
     let rows = Memo::new(move |_| {
         let mut rows = queue.data.get().unwrap_or_default();
         // Preserve newest-first order within each state, with decisions before history.

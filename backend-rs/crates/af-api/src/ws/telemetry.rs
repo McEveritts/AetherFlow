@@ -1,24 +1,92 @@
-use af_models::api_services::{LiveFrame, ServiceInventory, TelemetryUpdate, METRICS_UPDATE_EVENT};
+use super::tickets::WsAuthorizationSnapshot;
+use af_models::api_services::{
+    LiveFrame, ServiceInventory, ServicesUpdate, TelemetryUpdate, METRICS_UPDATE_EVENT,
+};
+use af_models::crash::Mutex;
 use af_models::SystemMetrics;
 use once_cell::sync::Lazy;
 use serde::Serialize;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot, watch, Notify};
 use tokio::time::MissedTickBehavior;
 
 const METRICS_INTERVAL: Duration = Duration::from_secs(1);
 const SERVICES_INTERVAL: Duration = Duration::from_secs(15);
+/// `uptime` grows all the time. A list in which nothing else is new waits this long.
+const UPTIME_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub(super) struct ServiceCache {
+    /// Replaced only by a list worth sending, so the same `Arc` means nothing is new.
     pub(super) value: Option<Arc<ServiceInventory>>,
+    pub(super) replaced_at: Option<Instant>,
     pub(super) in_flight: bool,
     pub(super) last_finished: Option<Instant>,
 }
 
+impl ServiceCache {
+    pub(super) fn store(&mut self, services: ServiceInventory, now: Instant) {
+        let uptime_due = self
+            .replaced_at
+            .is_none_or(|replaced| now.duration_since(replaced) >= UPTIME_INTERVAL);
+        let nothing_new = self.value.as_deref().is_some_and(|known| {
+            *known == services || (!uptime_due && equal_except_uptime(known, &services))
+        });
+        if !nothing_new {
+            self.value = Some(Arc::new(services));
+            self.replaced_at = Some(now);
+        }
+    }
+}
+
+fn equal_except_uptime(known: &ServiceInventory, services: &ServiceInventory) -> bool {
+    known.len() == services.len()
+        && known
+            .iter()
+            .zip(services)
+            .all(|((known_name, known), (name, service))| {
+                let mut known = known.clone();
+                known.uptime.clone_from(&service.uptime);
+                known_name == name && known == *service
+            })
+}
+
+/// How much of the services list a client may see.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ServicesView {
+    Nothing,
+    Public,
+    Full,
+}
+
+impl From<&WsAuthorizationSnapshot> for ServicesView {
+    fn from(authorization: &WsAuthorizationSnapshot) -> Self {
+        match &authorization.peer_access {
+            Some(access) if !access.services.allows_read() => Self::Nothing,
+            Some(access) if !access.marketplace.allows_read() => Self::Public,
+            None if !authorization.diagnostics_allowed => Self::Public,
+            _ => Self::Full,
+        }
+    }
+}
+
+/// What one client was last told about the services. It is updated when a frame is
+/// made for that client and not when one is broadcast, so a client that falls behind
+/// or gains access still gets the list.
+#[derive(Default)]
+pub(super) struct SentServices(Option<(ServicesView, Option<Arc<ServiceInventory>>)>);
+
+/// What every connected client is told.
+#[derive(Clone, Debug)]
+pub(super) enum Broadcast {
+    /// Each client gets its own frame for this. See [`Telemetry::metrics_frame`].
+    Metrics(Arc<SystemMetrics>),
+    Event(String),
+}
+
 pub(super) struct Telemetry {
-    pub(super) broadcast: broadcast::Sender<String>,
+    pub(super) broadcast: broadcast::Sender<Broadcast>,
     pub(super) metrics: watch::Sender<Option<Arc<SystemMetrics>>>,
     pub(super) services: Mutex<ServiceCache>,
     pub(super) service_refresh: Notify,
@@ -36,29 +104,48 @@ impl Telemetry {
         }
     }
 
-    /// The frame for `metrics` and the last known services, before redaction.
-    pub(super) fn metrics_message(&self, metrics: &SystemMetrics) -> Option<String> {
-        let services = self
+    /// The next frame for one client, before redaction. It has the services only when
+    /// this client does not know them yet.
+    pub(super) fn metrics_frame(
+        &self,
+        metrics: &SystemMetrics,
+        view: ServicesView,
+        sent: &mut SentServices,
+    ) -> Option<String> {
+        let known = self
             .services
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .value
             .clone();
-        serde_json::to_string(&LiveFrame::new(
+        let next = (view, known.filter(|_| view != ServicesView::Nothing));
+        let unchanged = sent.0.as_ref().is_some_and(|(sent_view, sent_list)| {
+            *sent_view == view
+                && sent_list.as_ref().map(Arc::as_ptr) == next.1.as_ref().map(Arc::as_ptr)
+        });
+        let services = match &next {
+            _ if unchanged => ServicesUpdate::Unchanged,
+            (ServicesView::Nothing, _) => ServicesUpdate::NotAllowed,
+            (_, None) => ServicesUpdate::Unchanged,
+            (_, Some(services)) => ServicesUpdate::List(services.as_ref()),
+        };
+        let frame = serde_json::to_string(&LiveFrame::new(
             METRICS_UPDATE_EVENT,
             TelemetryUpdate {
                 system: metrics,
-                services: services.as_deref(),
+                services,
             },
         ))
         .inspect_err(|error| tracing::warn!(%error, "WebSocket metrics frame failed to encode"))
-        .ok()
+        .ok()?;
+        sent.0 = Some(next);
+        Some(frame)
     }
 
     pub(super) fn broadcast_message(&self, payload: &impl Serialize) {
         match serde_json::to_string(payload) {
             Ok(text) => {
-                let _ = self.broadcast.send(text);
+                let _ = self.broadcast.send(Broadcast::Event(text));
             }
             Err(error) => tracing::warn!(%error, "WebSocket frame failed to encode"),
         }
@@ -78,11 +165,7 @@ impl Telemetry {
             Ok(Some(metrics)) => {
                 let metrics = Arc::new(metrics);
                 self.metrics.send_replace(Some(Arc::clone(&metrics)));
-                if self.broadcast.receiver_count() > 0 {
-                    if let Some(text) = self.metrics_message(&metrics) {
-                        let _ = self.broadcast.send(text);
-                    }
-                }
+                let _ = self.broadcast.send(Broadcast::Metrics(metrics));
             }
             Err(error) => tracing::warn!(%error, "WebSocket metrics collection failed"),
         }
@@ -139,7 +222,7 @@ impl Telemetry {
                     services.in_flight = false;
                     services.last_finished = Some(Instant::now());
                     if let Ok(Ok(value)) = result {
-                        services.value = Some(Arc::new(value));
+                        services.store(value, Instant::now());
                     }
                 }
                 if failed {
@@ -184,25 +267,12 @@ impl Telemetry {
         }
     }
 
-    pub(super) fn cached_snapshot(&self) -> Option<String> {
-        let cached = self.metrics.borrow().clone()?;
-        self.metrics_message(&cached)
+    pub(super) fn cached_metrics(&self) -> Option<Arc<SystemMetrics>> {
+        self.metrics.borrow().clone()
     }
 
     pub(super) fn subscribe_metrics(&self) -> watch::Receiver<Option<Arc<SystemMetrics>>> {
         self.metrics.subscribe()
-    }
-
-    #[cfg(test)]
-    pub(super) async fn initial_snapshot(&self) -> String {
-        let mut metrics = self.metrics.subscribe();
-        loop {
-            let cached = metrics.borrow_and_update().clone();
-            if let Some(cached) = cached {
-                return self.metrics_message(&cached).expect("metrics encode");
-            }
-            metrics.changed().await.expect("metrics sender is alive");
-        }
     }
 }
 
@@ -437,6 +507,19 @@ pub(super) fn websocket_message_for_peer_session(
             access.services.allows_read() && access.marketplace.allows_read(),
         ),
     }
+}
+
+/// Every list that a dashboard gets over HTTP has to come through here.
+///
+/// A dashboard shows that list until a live one replaces it. Without this, a service
+/// that was read while it restarted would stay that way: it runs again before the next
+/// regular reading, which then finds nothing new to send.
+pub(crate) fn remember_services(services: &ServiceInventory) {
+    TELEMETRY
+        .services
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .store(services.clone(), Instant::now());
 }
 
 pub fn start_metrics_broadcast_loop() {
