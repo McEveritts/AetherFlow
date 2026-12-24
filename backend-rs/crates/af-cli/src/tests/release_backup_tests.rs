@@ -1,4 +1,4 @@
-use super::{create_sample_sqlite_db, MockRunnerTransport, TempTestDir};
+use super::{create_sample_sqlite_db, MockRunnerTransport, TempTestDir, ENV_TEST_LOCK};
 use crate::*;
 use af_models::SelfUpdateJobStatus;
 use std::fs;
@@ -6,6 +6,7 @@ use std::path::Path;
 
 #[test]
 fn backup_commands_create_verify_list_and_run_non_destructive_restore_preflight_via_af_host() {
+    let _env_guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempTestDir::new("backup-e2e");
     let host_root = tmp.path().join("host");
     let live_db = host_root.join("var/lib/aetherflow/aetherflow.sqlite");
@@ -137,6 +138,7 @@ fn backup_commands_create_verify_list_and_run_non_destructive_restore_preflight_
 
 #[test]
 fn release_local_deploy_and_rollback_write_status_receipts_and_honor_root_conf() {
+    let _env_guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempTestDir::new("release-status-receipt");
     let root_str = tmp.path().to_string_lossy().to_string();
     let transport = MockRunnerTransport::default();
@@ -232,6 +234,7 @@ fn release_local_deploy_and_rollback_write_status_receipts_and_honor_root_conf()
 
 #[test]
 fn runner_dispatched_release_and_update_commands_reject_local_root_and_config_overrides() {
+    let _env_guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let sandbox = TempTestDir::new("runner-release-override-reject");
     let root_str = sandbox.path().to_string_lossy().to_string();
     let conf_path = sandbox.path().join("custom.conf");
@@ -289,6 +292,7 @@ fn runner_dispatched_release_and_update_commands_reject_local_root_and_config_ov
 
 #[test]
 fn isolated_root_backup_cli_rejects_out_of_root_backup_dir_and_contains_staging_sqlite_override() {
+    let _env_guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let sandbox = TempTestDir::new("backup-cli-containment");
     let root_dir = sandbox.path().join("iso-root");
     let outside_dir = sandbox.path().join("outside-backups");
@@ -382,6 +386,7 @@ fn isolated_root_backup_cli_rejects_out_of_root_backup_dir_and_contains_staging_
 
 #[test]
 fn backup_restore_dry_run_validates_traversal_and_missing_artifact_or_manifest() {
+    let _env_guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let sandbox = TempTestDir::new("backup-restore-dry-run");
     let root_dir = sandbox.path().join("host");
     let db_path = root_dir.join("var/lib/aetherflow/aetherflow.sqlite");

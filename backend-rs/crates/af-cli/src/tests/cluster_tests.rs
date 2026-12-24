@@ -613,6 +613,7 @@ fn live_mock_transport() -> MockClusterTransport {
 
 #[test]
 fn cluster_diagnose_full_report_json_and_human_and_secret_redaction() {
+    let _env_guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempTestDir::new("cluster-diagnose-full");
     let db_path = tmp.path().join("aetherflow.sqlite");
     create_cluster_test_db(&db_path);

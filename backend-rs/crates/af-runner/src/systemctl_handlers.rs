@@ -1229,7 +1229,19 @@ mod managed_unit_tests {
     /// variables that other tests read.
     fn isolated(name: &str, ignored: bool) -> bool {
         const CHILD: &str = "AF_MANAGED_UNITS_TEST_CHILD";
+        const KEYS: [&str; 4] = [
+            "AETHERFLOW_PACKAGES_CONFIG",
+            "AETHERFLOW_PACKAGE_AUTOMATION_CONFIG",
+            "AETHERFLOW_FS_ROOT",
+            "AETHERFLOW_INSTALL_ROOT",
+        ];
         if env::var(CHILD).as_deref() == Ok(name) {
+            // Clear host-isolation defaults pinned in `.init_array` so the
+            // dedicated single-test child can exercise `AETHERFLOW_FS_ROOT`
+            // config search-order precedence deterministically.
+            for key in KEYS {
+                env::remove_var(key);
+            }
             return true;
         }
         let mut command = std::process::Command::new(env::current_exe().unwrap());
@@ -1237,12 +1249,7 @@ mod managed_unit_tests {
         if ignored {
             command.arg("--ignored");
         }
-        for key in [
-            "AETHERFLOW_PACKAGES_CONFIG",
-            "AETHERFLOW_PACKAGE_AUTOMATION_CONFIG",
-            "AETHERFLOW_FS_ROOT",
-            "AETHERFLOW_INSTALL_ROOT",
-        ] {
+        for key in KEYS {
             command.env_remove(key);
         }
         assert!(command.env(CHILD, name).status().unwrap().success());

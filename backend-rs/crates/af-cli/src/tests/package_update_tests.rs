@@ -5,6 +5,7 @@ use std::fs;
 
 #[test]
 fn package_update_target_version_parsing_probing_and_admit_fallback() {
+    let _env_guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let tmp = TempTestDir::new("pkg-update-target");
     let root = tmp.path().join("rootfs");
     fs::create_dir_all(root.join("var/lib/aetherflow")).unwrap();
