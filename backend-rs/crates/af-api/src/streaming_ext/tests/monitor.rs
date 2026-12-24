@@ -4,7 +4,7 @@ use crate::streaming_ext::monitor::record_live_sessions_snapshot_for_source;
 use crate::streaming_ext::{
     close_disabled_provider, format_observed_session_key, record_live_sessions_snapshot,
 };
-use af_services::ActiveStreamSession;
+use af_models::api_streaming::ActiveStreamSession;
 use rusqlite::params;
 
 #[test]

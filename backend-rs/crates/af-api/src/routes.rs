@@ -172,12 +172,9 @@ use settings::{
     get_settings_for_role, mask_secret, redact_settings_for_role, should_auto_update_active_domain,
     should_auto_update_retained_domain, BASE_DOMAIN_SYNC_STAGE_HOOK,
 };
-#[cfg(test)]
 #[allow(unused_imports)]
-use streaming::DemoReq;
+pub(crate) use streaming::update_streaming_server;
 use streaming::{get_streaming_dashboard, handle_streaming_demo};
-#[allow(unused_imports)]
-pub(crate) use streaming::{update_streaming_server, UpdateStreamingServerReq};
 
 #[cfg(test)]
 #[allow(unused_imports)]

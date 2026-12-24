@@ -3,11 +3,14 @@ use crate::streaming_ext::{
     clear_streaming_demo_data, get_streaming_dashboard_handler, seed_streaming_demo_data,
 };
 use crate::ws::extract_client_ip;
+use af_models::api_streaming::{
+    StreamingDemoRequest, StreamingDemoResponse, UpdateStreamingServerRequest,
+    UpdateStreamingServerResponse,
+};
 use axum::extract::{Extension, Path, Query, Request};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use rusqlite::params;
-use serde::Deserialize;
 use std::collections::HashMap;
 
 pub(super) async fn get_streaming_dashboard(
@@ -17,27 +20,11 @@ pub(super) async fn get_streaming_dashboard(
     get_streaming_dashboard_handler(Query(q), req).await
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct UpdateStreamingServerReq {
-    #[serde(default)]
-    pub name: String,
-    pub url: String,
-    #[serde(default, alias = "api_key")]
-    pub api_key: String,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-}
-
-pub(super) fn default_true() -> bool {
-    true
-}
-
 pub(crate) async fn update_streaming_server(
     Path(provider): Path<String>,
     Extension(auth_user): Extension<AuthUser>,
     headers: HeaderMap,
-    Json(req): Json<UpdateStreamingServerReq>,
+    Json(req): Json<UpdateStreamingServerRequest>,
 ) -> Response {
     type StreamingServerSaveFn = fn(&str, &str, &str, bool) -> Result<String, Response>;
     let norm_provider = provider.trim().to_ascii_lowercase();
@@ -60,8 +47,9 @@ pub(crate) async fn update_streaming_server(
             )
         }
     };
+    let api_key = req.api_key.expose_secret();
     let clean_url = if let Some(save) = save {
-        match save(&req.name, &req.url, &req.api_key, req.enabled) {
+        match save(&req.name, &req.url, api_key, req.enabled) {
             Ok(url) => url,
             Err(response) => return response,
         }
@@ -71,12 +59,12 @@ pub(crate) async fn update_streaming_server(
             Err(e) => return api_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR", e.to_string()),
         };
 
-        let trimmed_key = req.api_key.trim();
+        let trimmed_key = api_key.trim();
         let is_masked = trimmed_key.starts_with("****");
-        let enc_key = if req.api_key.is_empty() || is_masked {
+        let enc_key = if api_key.is_empty() || is_masked {
             String::new()
         } else {
-            match af_db::encrypt_key(&req.api_key) {
+            match af_db::encrypt_key(api_key) {
                 Ok(key) => key,
                 Err(_) => {
                     return api_error(
@@ -159,23 +147,17 @@ pub(crate) async fn update_streaming_server(
         .servers
         .into_iter()
         .find(|s| s.provider.eq_ignore_ascii_case(&norm_provider));
-    Json(serde_json::json!({
-        "message": format!("{} server configuration saved", provider_label),
-        "server": server,
-    }))
+    Json(UpdateStreamingServerResponse {
+        message: format!("{provider_label} server configuration saved"),
+        server,
+    })
     .into_response()
-}
-
-#[derive(Deserialize)]
-pub(super) struct DemoReq {
-    #[serde(default)]
-    pub(super) action: String,
 }
 
 pub(super) async fn handle_streaming_demo(
     Extension(auth_user): Extension<AuthUser>,
     headers: HeaderMap,
-    Json(req): Json<DemoReq>,
+    Json(req): Json<StreamingDemoRequest>,
 ) -> Response {
     if let Err(response) = crate::auth::require_admin(&auth_user) {
         return *response;
@@ -204,10 +186,12 @@ pub(super) async fn handle_streaming_demo(
             &ip,
             ua,
         );
-        Json(serde_json::json!({
-            "message": "Demo telemetry cleared",
-            "demoMode": false,
-        }))
+        Json(StreamingDemoResponse {
+            message: "Demo telemetry cleared".to_string(),
+            demo_mode: false,
+            history_seeded: None,
+            predictions_seeded: None,
+        })
         .into_response()
     } else {
         let history_seeded = match seed_streaming_demo_data() {
@@ -230,12 +214,12 @@ pub(super) async fn handle_streaming_demo(
             &ip,
             ua,
         );
-        Json(serde_json::json!({
-            "message": "Demo streaming telemetry loaded",
-            "demoMode": true,
-            "historySeeded": history_seeded,
-            "predictionsSeeded": 0,
-        }))
+        Json(StreamingDemoResponse {
+            message: "Demo streaming telemetry loaded".to_string(),
+            demo_mode: true,
+            history_seeded: Some(history_seeded),
+            predictions_seeded: Some(0),
+        })
         .into_response()
     }
 }

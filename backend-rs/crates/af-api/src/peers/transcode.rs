@@ -34,6 +34,7 @@ use super::listener::{
     extract_or_generate_request_id, AuthenticatedPeerLink,
 };
 use super::pairing::{is_valid_credential_id, sha256_prefixed};
+use super::views::render_node_view;
 use super::{
     is_active_link_state, is_revoked_or_revoking_state, public_link_state, PeerRuntime,
     RevocationEvent, TunnelClientBindingKey, TunnelHttpError, HEADER_GRANT_TOKEN,
@@ -44,6 +45,11 @@ use crate::ws::{extract_client_ip_for_peer, PeerIp};
 use af_db::peers::{
     self as db_peers, PeerLink, PeerMount, TranscodeDispatchPolicy, TranscodeDispatchSettings,
     TranscodeJob, TranscodeWorker,
+};
+use af_models::api_cluster::{
+    LocalTranscodeInfoView, ParityTestResultView, TranscodeAppView, TranscodeConfigResponse,
+    TranscodeJobView, TranscodeWorkerView, UpdateTranscodeConfigRequest,
+    UpdateTranscodeWorkerRequest,
 };
 use af_models::constant_time_eq;
 use af_models::transcode_apps::{
@@ -58,9 +64,7 @@ use af_runner::{
     DEFAULT_PEER_MOUNTS_ROOT, DEFAULT_TRANSCODE_SHIM_PATH,
 };
 use af_transcode::argv;
-use af_transcode::capabilities::{
-    probe_capabilities, CapabilitiesConfig, RenderNodeInfo, TranscodeCapabilities,
-};
+use af_transcode::capabilities::{probe_capabilities, CapabilitiesConfig, TranscodeCapabilities};
 use af_transcode::config::{
     configured_dispatcher_socket_path, configured_worker_socket_path, validate_absolute_clean_path,
     validate_socket_mode, DEFAULT_FRAME_WRITE_TIMEOUT, DEFAULT_WORKER_SOCKET_MODE,
@@ -7620,207 +7624,8 @@ async fn execute_parity_test_inner(
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Admin HTTP Wire Types: GET / PUT /api/v1/admin/peers/transcode
+// Admin HTTP: GET / PUT /api/v1/admin/peers/transcode (types in `af_models::api_cluster`)
 // ─────────────────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LocalTranscodeInfoView {
-    pub server_name: String,
-    pub ffmpeg_version: Option<String>,
-    pub package_name: Option<String>,
-    pub package_version: Option<String>,
-    pub encoders: Vec<String>,
-    #[serde(default)]
-    pub hw_decoders: Vec<String>,
-    #[serde(default)]
-    pub hw_encoders_verified: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adapt_backend_mode: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cpu_usage_pct: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gpu_usage_pct: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vulkan_compute: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vulkan_device: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vulkan_video: Option<bool>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub vulkan_video_decode_codecs: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub vulkan_video_encode_codecs: Vec<String>,
-    pub render_nodes: Vec<RenderNodeInfo>,
-    pub primary_render_node: Option<String>,
-    pub transcoding_temp_path: String,
-    pub tmp_dir: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct TranscodeWorkerView {
-    pub link_id: String,
-    pub peer_name: String,
-    pub link_state: String,
-    pub compatibility: &'static str,
-    pub supports_transcode: bool,
-    pub has_transcode_write_grant: bool,
-    pub has_updates_write_grant: bool,
-    pub enabled: bool,
-    pub eligible: bool,
-    pub ineligible_reason: Option<String>,
-    pub weight: i64,
-    pub max_jobs: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub worker_max_jobs: Option<usize>,
-    pub effective_max_jobs: usize,
-    pub active_jobs: usize,
-    pub unhealthy_until: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub worker_socket_ready: Option<bool>,
-    pub ffmpeg_version: Option<String>,
-    pub package_version: Option<String>,
-    pub ffmpeg_mismatch: bool,
-    pub ffmpeg_mismatch_message: Option<String>,
-    pub align_target: Option<&'static str>,
-    pub encoders: Vec<String>,
-    pub hw_decoders: Vec<String>,
-    pub hw_encoders_verified: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub adapt_backend_mode: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cpu_usage_pct: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gpu_usage_pct: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rtt_ms: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vulkan_compute: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vulkan_device: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vulkan_video: Option<bool>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub vulkan_video_decode_codecs: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub vulkan_video_encode_codecs: Vec<String>,
-    pub render_node: Option<String>,
-    pub parity_ok: bool,
-    pub parity_error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TranscodeJobView {
-    pub id: String,
-    pub link_id: Option<String>,
-    pub peer_name: Option<String>,
-    pub started_at: String,
-    pub ended_at: Option<String>,
-    pub exit_code: Option<i32>,
-    pub request_id: Option<String>,
-    pub ran_locally: bool,
-    pub source_app: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TranscodeAppView {
-    pub app: TranscodeAppId,
-    pub display_name: String,
-    pub installed: bool,
-    pub enabled: bool,
-    pub shim_active: bool,
-    pub transcode_dir: String,
-    pub restart_required: bool,
-    pub env_access_issue: Option<String>,
-    pub shim_access_issue: Option<String>,
-    pub running_ffmpeg: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ParityTestResultView {
-    pub link_id: String,
-    pub ok: bool,
-    pub elapsed_ms: u64,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct TranscodeConfigResponse {
-    pub enabled: bool,
-    pub apps: Vec<TranscodeAppView>,
-    pub worker_service_enabled: bool,
-    pub worker_service_active: bool,
-    pub dispatcher_active: bool,
-    pub dispatcher_socket: String,
-    pub shim_installed: bool,
-    pub shim_path: String,
-    pub jellyfin_dropin_enabled: bool,
-    pub jellyfin_reported_ffmpeg: Option<String>,
-    /// ffmpeg path the running Jellyfin process was started with.
-    pub jellyfin_running_ffmpeg: Option<String>,
-    /// Why the `jellyfin` user cannot execute the shim, when it cannot.
-    pub shim_access_issue: Option<String>,
-    /// Transcode environment file path configured for the shim/worker, when transcoding is configured.
-    pub transcode_env_path: Option<String>,
-    /// Legacy top-level mirror of why `transcode.env` cannot be read (populated from the Jellyfin
-    /// app entry or worker-only env readability check).
-    pub transcode_env_access_issue: Option<String>,
-    /// `true` when the managed drop-in is up to date on disk but Jellyfin still runs another ffmpeg
-    /// and only needs a restart to activate the shim.
-    pub jellyfin_restart_required: bool,
-    pub api_restart_scheduled: bool,
-    pub dispatch_policy: String,
-    /// Cap on concurrent local hardware (GPU) jobs on the controller.
-    pub local_max_jobs: i64,
-    /// Cap on concurrent local software (CPU) jobs on the controller, including Live TV.
-    pub local_max_cpu_jobs: i64,
-    /// Total live local jobs (GPU + CPU).
-    pub local_active_jobs: usize,
-    pub local_active_gpu_jobs: usize,
-    pub local_active_cpu_jobs: usize,
-    pub local: LocalTranscodeInfoView,
-    pub workers: Vec<TranscodeWorkerView>,
-    pub recent_jobs: Vec<TranscodeJobView>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parity_result: Option<ParityTestResultView>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UpdateTranscodeWorkerReq {
-    link_id: String,
-    enabled: bool,
-    weight: i64,
-    max_jobs: i64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UpdateTranscodeAppReq {
-    enabled: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UpdateTranscodeConfigReq {
-    #[serde(default)]
-    enabled: Option<bool>,
-    #[serde(default)]
-    jellyfin_dropin_enabled: Option<bool>,
-    #[serde(default)]
-    apps: Option<HashMap<TranscodeAppId, UpdateTranscodeAppReq>>,
-    #[serde(default)]
-    worker_service_enabled: Option<bool>,
-    #[serde(default)]
-    dispatch_policy: Option<String>,
-    #[serde(default)]
-    local_max_jobs: Option<i64>,
-    #[serde(default)]
-    local_max_cpu_jobs: Option<i64>,
-    #[serde(default)]
-    workers: Option<Vec<UpdateTranscodeWorkerReq>>,
-    #[serde(default)]
-    run_parity_test_link_id: Option<String>,
-}
 
 fn map_transcode_runner_error(err: PeerTranscodeError, server: &str, step: &str) -> PeerError {
     match err {
@@ -8088,7 +7893,7 @@ fn build_app_views(
                     .as_deref()
                     .is_some_and(|running| running.trim() == shim_trimmed);
             TranscodeAppView {
-                app: app_id,
+                app: app_id.as_str().to_string(),
                 display_name: app_id.descriptor().display_name.to_string(),
                 installed: paths.installed,
                 enabled: paths.dropin_enabled,
@@ -8341,7 +8146,7 @@ async fn build_transcode_config_response_with_inspection(
             link_id: link.id.clone(),
             peer_name: link.name.clone(),
             link_state: pub_state.to_string(),
-            compatibility: compat.status.as_str(),
+            compatibility: compat.status.as_str().to_string(),
             supports_transcode,
             has_transcode_write_grant,
             has_updates_write_grant,
@@ -8359,7 +8164,7 @@ async fn build_transcode_config_response_with_inspection(
             package_version,
             ffmpeg_mismatch: alignment.mismatch,
             ffmpeg_mismatch_message: alignment.message,
-            align_target: alignment.align_target,
+            align_target: alignment.align_target.map(str::to_string),
             encoders,
             hw_decoders,
             hw_encoders_verified,
@@ -8479,7 +8284,13 @@ async fn build_transcode_config_response_with_inspection(
             .unwrap_or_default(),
         render_nodes: local_caps
             .as_ref()
-            .map(|c| c.render_nodes.clone())
+            .map(|c| {
+                c.render_nodes
+                    .iter()
+                    .cloned()
+                    .map(render_node_view)
+                    .collect()
+            })
             .unwrap_or_default(),
         primary_render_node: local_caps
             .as_ref()
@@ -8510,8 +8321,8 @@ async fn build_transcode_config_response_with_inspection(
         local_max_jobs: local_job_caps.gpu as i64,
         local_max_cpu_jobs: local_job_caps.cpu as i64,
         local_active_jobs: local_active.total(),
-        local_active_gpu_jobs: local_active.gpu,
-        local_active_cpu_jobs: local_active.cpu,
+        local_active_gpu_jobs: Some(local_active.gpu),
+        local_active_cpu_jobs: Some(local_active.cpu),
         local: local_info,
         workers: worker_views,
         recent_jobs,
@@ -9140,8 +8951,21 @@ async fn put_transcode_settings_inner(
         ));
     }
 
-    let req: UpdateTranscodeConfigReq =
+    let req: UpdateTranscodeConfigRequest =
         parse_required_json_bytes(headers, raw_body, &server, step)?;
+
+    let mut requested_apps: BTreeMap<TranscodeAppId, bool> = BTreeMap::new();
+    for (raw_app, cfg) in req.apps.iter().flatten() {
+        let app = TranscodeAppId::parse(raw_app).ok_or_else(|| {
+            PeerError::invalid_request(
+                &server,
+                step,
+                "Request body must be valid JSON matching the expected schema",
+                "Verify the JSON payload format and retry",
+            )
+        })?;
+        requested_apps.insert(app, cfg.enabled);
+    }
 
     // Pre-validate dispatch policy, local_max_jobs, worker updates, and parity link target
     // before mutating anything.
@@ -9187,7 +9011,7 @@ async fn put_transcode_settings_inner(
         }
     }
 
-    let mut validated_workers: Vec<(PeerLink, &UpdateTranscodeWorkerReq)> = Vec::new();
+    let mut validated_workers: Vec<(PeerLink, &UpdateTranscodeWorkerRequest)> = Vec::new();
     if let Some(ref updates) = req.workers {
         let mut seen = HashSet::with_capacity(updates.len());
         for upd in updates {
@@ -9233,13 +9057,7 @@ async fn put_transcode_settings_inner(
         None
     };
 
-    // Merge legacy `enabled` / `jellyfin_dropin_enabled` with optional `apps` map.
-    let mut requested_apps: BTreeMap<TranscodeAppId, bool> = BTreeMap::new();
-    if let Some(ref apps_map) = req.apps {
-        for (&app, cfg) in apps_map {
-            requested_apps.insert(app, cfg.enabled);
-        }
-    }
+    // Merge legacy `enabled` / `jellyfin_dropin_enabled` with the optional `apps` map.
     let legacy_jf_toggle = match (req.enabled, req.jellyfin_dropin_enabled) {
         (Some(a), Some(b)) if a != b => {
             return Err(PeerError::invalid_request(

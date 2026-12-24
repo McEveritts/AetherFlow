@@ -1,7 +1,14 @@
 use crate::auth::{api_error, AuthUser};
 use crate::streaming_history::{
     bounds, inclusion_predicate, normalized_play_method_sql, query_filters, resolve_query_scope,
-    scope_filters, HistoryError, HistoryQuery,
+    scope_filters, HistoryError,
+};
+use af_models::api_streaming::history::HistoryQuery;
+use af_models::api_streaming::patterns::{
+    ActivityReport, ActivityTimeseriesBucket, ClientDrilldownItem, ConcurrencyBucket,
+    ConcurrencyBucketStatus, ConcurrencyReport, DrilldownReport, GenreDrilldownItem,
+    GenreDrilldownResponse, HourlyActivity, ItemDrilldownItem, LabelMetrics, LibraryDrilldownItem,
+    LibraryDrilldownResponse, PatternsSummaryReport, UserDrilldownItem, WeekdayActivity,
 };
 use axum::extract::{Extension, Query};
 use axum::http::{header, StatusCode};
@@ -9,210 +16,9 @@ use axum::response::{IntoResponse, Json, Response};
 use chrono::{DateTime, Datelike, Offset, Timelike, Utc};
 use chrono_tz::Tz;
 use rusqlite::{params_from_iter, types::Value, Connection};
-use serde::{Deserialize, Serialize};
 
 pub const RETENTION_DAYS: i32 = 90;
 pub const MAX_TIMESERIES_BUCKETS: usize = 365;
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct HourlyActivity {
-    pub hour: u8,
-    pub play_count: i64,
-    pub watch_time_secs: i64,
-    pub estimated_bytes: i64,
-    pub percentage_of_plays: f64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct WeekdayActivity {
-    pub weekday: u8,
-    pub weekday_name: String,
-    pub play_count: i64,
-    pub watch_time_secs: i64,
-    pub estimated_bytes: i64,
-    pub percentage_of_plays: f64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct ActivityTimeseriesBucket {
-    pub bucket_start: String,
-    pub bucket_end: String,
-    pub play_count: i64,
-    pub watch_time_secs: i64,
-    pub estimated_bytes: i64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct ActivityReport {
-    pub timezone: String,
-    pub window: String,
-    pub from: Option<String>,
-    pub until: Option<String>,
-    pub total_confirmed_plays: i64,
-    pub total_watch_time_secs: i64,
-    pub total_estimated_bytes: i64,
-    pub undated_records: i64,
-    pub hourly_breakdown: Vec<HourlyActivity>,
-    pub weekday_breakdown: Vec<WeekdayActivity>,
-    pub timeseries: Vec<ActivityTimeseriesBucket>,
-    pub dst_transitions_observed: Vec<String>,
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ConcurrencyBucketStatus {
-    Available,
-    NoActivity,
-    Gap,
-    RetentionExpired,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct ConcurrencyBucket {
-    pub bucket_start: String,
-    pub bucket_end: String,
-    pub peak_concurrency: Option<i64>,
-    pub avg_concurrency: Option<f64>,
-    pub peak_bitrate_bps: Option<i64>,
-    pub sample_count: i64,
-    pub status: ConcurrencyBucketStatus,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct ConcurrencyReport {
-    pub window: String,
-    pub from: Option<String>,
-    pub until: Option<String>,
-    pub timezone: String,
-    pub retention_days: i32,
-    pub retention_cutoff: String,
-    pub retention_limited: bool,
-    pub peak_concurrency: Option<i64>,
-    pub peak_concurrency_at: Option<String>,
-    pub avg_concurrency: Option<f64>,
-    pub peak_bitrate_bps: Option<i64>,
-    pub total_samples_analyzed: i64,
-    pub buckets: Vec<ConcurrencyBucket>,
-    pub limitations: Vec<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct PatternsSummaryReport {
-    pub activity: ActivityReport,
-    pub concurrency: ConcurrencyReport,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct UserDrilldownItem {
-    pub provider: String,
-    pub server_id: String,
-    pub user_id: String,
-    pub user_name: String,
-    pub play_count: i64,
-    pub watch_time_secs: i64,
-    pub estimated_bytes: i64,
-    pub distinct_items: i64,
-    pub last_played_at: Option<String>,
-    pub direct_play_count: i64,
-    pub direct_stream_count: i64,
-    pub transcode_count: i64,
-    pub unknown_method_count: i64,
-    pub percentage_of_plays: f64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct ClientDrilldownItem {
-    pub client_name: String,
-    pub device_name: String,
-    pub play_count: i64,
-    pub watch_time_secs: i64,
-    pub estimated_bytes: i64,
-    pub distinct_users: i64,
-    pub direct_play_count: i64,
-    pub direct_stream_count: i64,
-    pub transcode_count: i64,
-    pub unknown_method_count: i64,
-    pub percentage_of_plays: f64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct ItemDrilldownItem {
-    pub provider: String,
-    pub server_id: String,
-    pub item_id: String,
-    pub item_name: String,
-    pub item_type: Option<String>,
-    pub series_name: Option<String>,
-    pub play_count: i64,
-    pub watch_time_secs: i64,
-    pub estimated_bytes: i64,
-    pub distinct_viewers: i64,
-    pub last_played_at: Option<String>,
-    pub percentage_of_plays: f64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryDrilldownItem {
-    pub provider: String,
-    pub server_id: String,
-    pub library_id: String,
-    pub library_name: String,
-    pub play_count: i64,
-    pub watch_time_secs: i64,
-    pub estimated_bytes: i64,
-    pub distinct_viewers: i64,
-    pub distinct_items: i64,
-    pub percentage_of_plays: f64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct GenreDrilldownItem {
-    pub genre: String,
-    pub play_count: i64,
-    pub watch_time_secs: i64,
-    pub estimated_bytes: i64,
-    pub distinct_viewers: i64,
-    pub distinct_items: i64,
-    pub percentage_of_plays: f64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct LabelMetrics {
-    pub cohort_distinct_plays: i64,
-    pub sum_of_label_plays: i64,
-    pub is_overlapping: bool,
-    pub unlabeled_plays: i64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct DrilldownReport {
-    pub cohort_distinct_plays: i64,
-    pub cohort_total_watch_time_secs: i64,
-    pub cohort_total_estimated_bytes: i64,
-    pub cohort_distinct_users: i64,
-    pub cohort_distinct_items: i64,
-    pub users: Vec<UserDrilldownItem>,
-    pub clients: Vec<ClientDrilldownItem>,
-    pub items: Vec<ItemDrilldownItem>,
-    pub libraries: Vec<LibraryDrilldownItem>,
-    pub library_metrics: LabelMetrics,
-    pub genres: Vec<GenreDrilldownItem>,
-    pub genre_metrics: LabelMetrics,
-}
 
 fn detect_dst_transitions(start_unix: i64, end_unix: i64, tz: &Tz) -> Vec<String> {
     let mut notes = Vec::new();
@@ -1282,10 +1088,7 @@ pub async fn drilldown_libraries_handler(
 
     match result {
         Ok(Ok((libraries, metrics))) => {
-            let body = serde_json::json!({
-                "libraries": libraries,
-                "metrics": metrics
-            });
+            let body = LibraryDrilldownResponse { libraries, metrics };
             ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
         }
         Ok(Err(error)) => error.into_response(),
@@ -1314,10 +1117,7 @@ pub async fn drilldown_genres_handler(
 
     match result {
         Ok(Ok((genres, metrics))) => {
-            let body = serde_json::json!({
-                "genres": genres,
-                "metrics": metrics
-            });
+            let body = GenreDrilldownResponse { genres, metrics };
             ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
         }
         Ok(Err(error)) => error.into_response(),

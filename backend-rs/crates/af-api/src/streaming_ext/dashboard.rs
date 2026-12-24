@@ -15,7 +15,7 @@ use super::jellyfin::{
 use super::models::{mask_api_key, sort_scheduled_tasks};
 use super::monitor::enrich_all_sessions_with_observed_metrics;
 use super::plex::{fetch_plex_live_sessions_raw, test_plex_connection};
-use af_services::{
+use af_models::api_streaming::{
     ActiveStreamSession, StreamingDashboardResponse, StreamingLibraryCounts, StreamingLiveSummary,
     StreamingScheduledTask, StreamingServerStatus,
 };
@@ -366,7 +366,7 @@ pub(super) async fn try_build_streaming_dashboard(
 }
 
 pub(super) fn summarize_live_sessions(
-    active_sessions: &[af_services::ActiveStreamSession],
+    active_sessions: &[af_models::api_streaming::ActiveStreamSession],
     is_demo_mode: bool,
 ) -> StreamingLiveSummary {
     let active_streams = active_sessions.len() as i32;
@@ -418,8 +418,8 @@ pub(super) fn summarize_live_sessions(
         active_session_bytes,
         lan_streams,
         wan_streams,
-        hw_transcode_count,
-        sw_transcode_count,
+        hw_transcode_count: Some(hw_transcode_count),
+        sw_transcode_count: Some(sw_transcode_count),
         is_demo_mode,
     }
 }

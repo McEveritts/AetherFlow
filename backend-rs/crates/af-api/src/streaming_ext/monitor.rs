@@ -6,7 +6,7 @@ use super::jellyfin::fetch_jellyfin_live_sessions_for_server;
 use super::models::{JellyfinSystemInfo, JELLYFIN_CLIENT};
 use super::plex::{fetch_plex_live_sessions_raw, test_plex_connection};
 use super::summary_sync::sync_jellyfin_watch_history;
-use af_services::ActiveStreamSession;
+use af_models::api_streaming::ActiveStreamSession;
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
 use std::collections::{HashMap, HashSet};

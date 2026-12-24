@@ -61,7 +61,7 @@ async fn route_handlers_report_sqlite_failures_instead_of_returning_empty_ok() {
         handle_streaming_demo(
             Extension(admin.clone()),
             HeaderMap::new(),
-            Json(DemoReq {
+            Json(af_models::api_streaming::StreamingDemoRequest {
                 action: "clear".into(),
             }),
         )
@@ -119,7 +119,7 @@ async fn route_handlers_report_sqlite_failures_instead_of_returning_empty_ok() {
         handle_streaming_demo(
             Extension(admin.clone()),
             HeaderMap::new(),
-            Json(DemoReq {
+            Json(af_models::api_streaming::StreamingDemoRequest {
                 action: "clear".into(),
             }),
         )

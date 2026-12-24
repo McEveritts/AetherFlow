@@ -225,6 +225,9 @@ async fn test_nonadmin_dashboard_withholds_unscoped_legacy_cohorts() {
     assert_eq!(json["analytics"]["totalWatchTimeSecs"], 0);
     assert!(json["activeSessions"].as_array().unwrap().is_empty());
     assert!(json["analytics"]["topUsers"].as_array().unwrap().is_empty());
+    // The hardware split stays a reported zero; leaving it out means "server too old to say".
+    assert_eq!(json["liveSummary"]["hwTranscodeCount"], 0);
+    assert_eq!(json["liveSummary"]["swTranscodeCount"], 0);
     let _ = std::fs::remove_dir_all(db_path.parent().unwrap());
 }
 

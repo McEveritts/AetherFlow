@@ -8,7 +8,7 @@ use super::models::{
     JELLYFIN_TICKS_PER_SECOND, MAX_ARTWORK_PAYLOAD_SIZE, MAX_UPSTREAM_PAYLOAD_SIZE,
 };
 use super::monitor::{enrich_sessions_with_observed_metrics, verify_monitor_source};
-use af_services::{
+use af_models::api_streaming::{
     ActiveStreamSession, StreamingLibraryCounts, StreamingScheduledTask, StreamingServerStatus,
 };
 use axum::http::{header, StatusCode};
