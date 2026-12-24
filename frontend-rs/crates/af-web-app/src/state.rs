@@ -11,7 +11,7 @@ pub use server::{
     server_accent, ActivePeerHealth, PeerArea, ServerAccent,
 };
 use server::{peer_area_read_mask, peer_snapshot_allows_area_read, ServerStateSnapshot};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) use preferences::fallback_locale;
 pub(crate) use preferences::hydrate_preferences_with;
@@ -30,21 +30,22 @@ use preferences::{
 #[allow(unused_imports)]
 pub(crate) use resources::ResourceReadJob;
 pub use resources::{
-    json_rows, json_rows_ref, use_api, use_api_typed, use_api_typed_when, use_api_when,
-    use_typed_api, ApiResource, TypedApiResource,
+    json_rows, json_rows_ref, try_json_rows_ref, use_api, use_api_typed, use_api_typed_when,
+    use_api_when, use_typed_api, ApiResource, TypedApiResource,
 };
 pub(crate) use resources::{owned_resource_reads, run_resource_read, ResourceReads};
 #[cfg(target_arch = "wasm32")]
 use session::is_spa_fallback_path;
 pub use session::{app, current_path, install_session, navigate, query_param, worker_pool};
 use session::{
-    confirmed_session_identity, deserialize_metrics, deserialize_user, purge_ai_sessions,
-    same_authenticated_identity, suspend_shell_interaction,
+    confirmed_session_identity, deserialize_metrics, purge_ai_sessions,
+    same_authenticated_identity, stored_user, suspend_shell_interaction,
 };
 pub use tabs::{clamp_tab_for_role, stroke_icon, TabId};
 
 use af_web_core::{
-    api::{storage_set, ApiClient, ApiError},
+    api::{json_body, storage_set, ApiClient, ApiError, INVALID_RESPONSE},
+    models::User,
     ws::ConnectionState,
 };
 use leptos::prelude::*;
@@ -82,12 +83,6 @@ pub(crate) struct SettingsRequest {
 struct RequestOrder {
     issued: u64,
     accepted: u64,
-}
-
-fn user_role_changed(prev: Option<&Value>, next: &Value) -> bool {
-    let prev_role = prev.and_then(deserialize_user).map(|user| user.role);
-    let next_role = deserialize_user(next).map(|user| user.role);
-    prev_role.is_some() && prev_role != next_role
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,6 +143,7 @@ pub struct AppContext {
     pub notifications: RwSignal<Vec<Value>>,
     pub transfers: RwSignal<Vec<TransferSummary>>,
     pub toasts: RwSignal<Vec<Toast>>,
+    reported_mismatches: StoredValue<BTreeSet<String>>,
     pub banners: RwSignal<Vec<String>>,
     pub command_open: RwSignal<bool>,
     pub notifications_open: RwSignal<bool>,
@@ -223,6 +219,7 @@ impl AppContext {
             notifications: RwSignal::new(vec![]),
             transfers: RwSignal::new(vec![]),
             toasts: RwSignal::new(vec![]),
+            reported_mismatches: StoredValue::new(BTreeSet::new()),
             banners: RwSignal::new(vec![]),
             command_open: RwSignal::new(false),
             notifications_open: RwSignal::new(false),
@@ -243,7 +240,7 @@ impl AppContext {
     pub fn is_admin_untracked(self) -> bool {
         self.user.with_untracked(|user| {
             user.as_ref()
-                .and_then(deserialize_user)
+                .and_then(stored_user)
                 .is_some_and(|u| u.role == "admin")
         })
     }
@@ -397,13 +394,15 @@ impl AppContext {
         }
         let epoch = self.session_epoch.get_untracked();
         spawn_local(async move {
-            if let Ok(snapshot) = ApiClient
+            let result = ApiClient
                 .get_typed::<PeersSnapshot>("/api/v1/admin/peers")
-                .await
-            {
-                if self.session_epoch.try_get_untracked() == Some(epoch) {
-                    self.apply_peers_snapshot(snapshot);
-                }
+                .await;
+            if self.session_epoch.try_get_untracked() != Some(epoch) {
+                return;
+            }
+            match result {
+                Ok(snapshot) => self.apply_peers_snapshot(snapshot),
+                Err(error) => self.report_mismatch(&error),
             }
         });
     }
@@ -651,7 +650,7 @@ impl AppContext {
     pub fn select_server(self, target: Option<String>) -> bool {
         let is_admin = self.user.with_untracked(|user| {
             user.as_ref()
-                .and_then(deserialize_user)
+                .and_then(stored_user)
                 .is_some_and(|u| u.role == "admin")
         });
         let normalized = if is_admin {
@@ -834,9 +833,8 @@ impl AppContext {
         #[cfg(not(target_arch = "wasm32"))]
         let _ = locale;
     }
-    pub fn typed_user(self) -> Option<af_web_core::models::User> {
-        self.user
-            .with(|user| user.as_ref().and_then(deserialize_user))
+    pub fn typed_user(self) -> Option<User> {
+        self.user.with(|user| user.as_ref().and_then(stored_user))
     }
     /// Tracks the existing JSON signal while exposing the shared domain model.
     pub fn typed_metrics(self) -> af_web_core::models::SystemMetrics {
@@ -1236,6 +1234,19 @@ impl AppContext {
         #[cfg(not(target_arch = "wasm32"))]
         let _ = tab;
     }
+    /// Shows a reply that could not be read, once. For background requests that repeat and
+    /// have no place of their own for a lasting error. Failed requests stay quiet here: the
+    /// connection status already covers them.
+    pub fn report_mismatch(self, error: &ApiError) {
+        if error.code.as_deref() == Some(INVALID_RESPONSE)
+            && self
+                .reported_mismatches
+                .try_update_value(|seen| seen.insert(error.message.clone()))
+                == Some(true)
+        {
+            self.toast(error.message.clone(), true);
+        }
+    }
     pub fn toast(self, message: impl Into<String>, error: bool) {
         self.toast_with(message, &[], error);
     }
@@ -1279,11 +1290,20 @@ impl AppContext {
             self.t_with(&toast.message, &borrowed)
         }
     }
-    pub(crate) fn apply_authenticated_user(self, next_user: Value, revalidating: bool) -> bool {
-        let prev_user = self.user.get_untracked();
-        let same_identity = same_authenticated_identity(prev_user.as_ref(), Some(&next_user));
-        let role_changed = same_identity && user_role_changed(prev_user.as_ref(), &next_user);
-        let is_admin = deserialize_user(&next_user).is_some_and(|user| user.role == "admin");
+    pub(crate) fn apply_authenticated_user(self, next_user: User, revalidating: bool) -> bool {
+        let prev_user = self
+            .user
+            .with_untracked(|user| user.as_ref().and_then(stored_user));
+        // The signal stays JSON for the tabs that still read it directly. Going through
+        // the shared type first means they only ever see that type's field names.
+        let next_value = json_body(&next_user);
+        let next_role = stored_user(&next_value).map(|user| user.role);
+        let same_identity = prev_user
+            .as_ref()
+            .is_some_and(|prev| same_authenticated_identity(prev, &next_user));
+        let role_changed =
+            same_identity && prev_user.as_ref().map(|user| &user.role) != next_role.as_ref();
+        let is_admin = next_role.as_deref() == Some("admin");
         let mut bump_session_epoch = false;
 
         if !revalidating && !same_identity {
@@ -1326,7 +1346,7 @@ impl AppContext {
         }
         #[cfg(target_arch = "wasm32")]
         self.authenticated_at.set(js_sys::Date::now());
-        self.user.set(Some(next_user));
+        self.user.set(Some(next_value));
         self.sync_active_area_signals();
         if bump_session_epoch {
             self.session_epoch.update(|epoch| *epoch += 1);
@@ -1345,7 +1365,7 @@ impl AppContext {
             let result = if consent {
                 ApiClient.probe_session().await
             } else {
-                ApiClient.get("/api/v1/auth/session").await
+                ApiClient.get_typed("/api/v1/auth/session").await
             };
             if self.auth_generation.try_get_untracked() != Some(generation)
                 || self.session_epoch.try_get_untracked() != Some(epoch)

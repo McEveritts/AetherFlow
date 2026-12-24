@@ -2,8 +2,9 @@ use super::{
     clamp_tab_for_role, confirmed_session_identity, run_resource_read, same_authenticated_identity,
     AppContext, ResourceReads, TabId,
 };
+use af_web_core::models::User;
 use leptos::prelude::*;
-use serde_json::json;
+use serde_json::{json, Value};
 
 #[test]
 fn resource_reads_drop_superseded_work_before_starting_a_replacement() {
@@ -107,31 +108,70 @@ fn all_service_http_writers_share_request_and_account_ordering() {
     });
 }
 
+fn session_user(value: Value) -> User {
+    serde_json::from_value(value).expect("session body")
+}
+
 #[test]
-fn revalidation_requires_a_real_identity_and_keeps_legacy_session_aliases() {
+fn revalidation_requires_a_real_identity() {
     for session in [
         json!({"id": 7, "role": "admin"}),
-        json!({"user_id": 8}),
-        json!({"userName": "alice", "role": "user"}),
+        json!({"username": "alice", "role": "user"}),
     ] {
-        assert!(confirmed_session_identity(&session), "{session}");
+        assert!(
+            confirmed_session_identity(&session_user(session.clone())),
+            "{session}"
+        );
     }
     for session in [
-        json!(null),
         json!({}),
         json!({"role": "admin"}),
         json!({"username": "  "}),
     ] {
-        assert!(!confirmed_session_identity(&session), "{session}");
+        assert!(
+            !confirmed_session_identity(&session_user(session.clone())),
+            "{session}"
+        );
     }
+    // An empty reply is not an account, and must not decode into a blank one.
+    assert!(serde_json::from_value::<User>(Value::Null).is_err());
 }
 
 #[test]
 fn authenticated_identity_detects_account_switches_despite_matching_usernames() {
-    let prev = json!({"id": 7, "username": "operator"});
-    let switched = json!({"id": 8, "username": "operator"});
-    assert!(!same_authenticated_identity(Some(&prev), Some(&switched)));
-    assert!(!same_authenticated_identity(Some(&switched), Some(&prev)));
+    let prev = session_user(json!({"id": 7, "username": "operator"}));
+    let switched = session_user(json!({"id": 8, "username": "operator"}));
+    assert!(same_authenticated_identity(&prev, &prev));
+    assert!(!same_authenticated_identity(&prev, &switched));
+    assert!(!same_authenticated_identity(&switched, &prev));
+    // Without ids the name decides, and a blank name never matches.
+    let named = session_user(json!({"username": "operator"}));
+    let blank = session_user(json!({}));
+    assert!(same_authenticated_identity(&named, &named));
+    assert!(!same_authenticated_identity(&blank, &blank));
+    assert!(!same_authenticated_identity(&prev, &named));
+}
+
+#[test]
+fn the_shell_reads_the_account_through_the_shared_user_type() {
+    Owner::new().with(|| {
+        let context = AppContext::new();
+        context.apply_authenticated_user(session_user(json!({"id": 7})), false);
+        let user = context.typed_user().expect("signed in");
+        assert_eq!(
+            (user.username.as_str(), user.role.as_str()),
+            ("Operator", "user")
+        );
+        // Tabs that still read the signal as JSON see the names of the shared type.
+        assert_eq!(
+            context.user.get_untracked().unwrap(),
+            serde_json::to_value(User {
+                id: 7,
+                ..User::default()
+            })
+            .unwrap()
+        );
+    });
 }
 
 #[test]
@@ -399,11 +439,12 @@ fn remote_settings_and_services_clear_on_revisit_and_live_grant_revocation_and_f
     Owner::new().with(|| {
         let context = AppContext::new();
         context.apply_authenticated_user(
-            json!({
+            serde_json::from_value(json!({
                 "id": 1,
                 "username": "admin",
                 "role": "admin"
-            }),
+            }))
+            .unwrap(),
             false,
         );
         context.apply_peers_snapshot(make_snapshot("write", "read"));
@@ -552,11 +593,12 @@ fn same_user_role_demotion_and_promotion_reset_role_scoped_state_without_logout(
     Owner::new().with(|| {
         let context = AppContext::new();
         context.apply_authenticated_user(
-            json!({
+            serde_json::from_value(json!({
                 "id": 7,
                 "username": "operator",
                 "role": "admin"
-            }),
+            }))
+            .unwrap(),
             false,
         );
         context.apply_peers_snapshot(snapshot.clone());
@@ -585,11 +627,12 @@ fn same_user_role_demotion_and_promotion_reset_role_scoped_state_without_logout(
 
         // Demote same user (admin -> user) while on remote peer: resets to local & clears all former-server projections, keeps session.
         context.apply_authenticated_user(
-            json!({
+            serde_json::from_value(json!({
                 "id": 7,
                 "username": "operator",
                 "role": "user"
-            }),
+            }))
+            .unwrap(),
             false,
         );
         assert!(context.user.get_untracked().is_some());
@@ -608,11 +651,12 @@ fn same_user_role_demotion_and_promotion_reset_role_scoped_state_without_logout(
 
         // Same user demotion while ALREADY on local server still resets role-scoped state and projections!
         context.apply_authenticated_user(
-            json!({
+            serde_json::from_value(json!({
                 "id": 7,
                 "username": "operator",
                 "role": "admin"
-            }),
+            }))
+            .unwrap(),
             false,
         );
         assert!(context.is_admin_untracked());
@@ -634,11 +678,12 @@ fn same_user_role_demotion_and_promotion_reset_role_scoped_state_without_logout(
         let local_session_before = context.session_epoch.get_untracked();
 
         context.apply_authenticated_user(
-            json!({
+            serde_json::from_value(json!({
                 "id": 7,
                 "username": "operator",
                 "role": "user"
-            }),
+            }))
+            .unwrap(),
             false,
         );
         assert!(context.user.get_untracked().is_some());
@@ -666,11 +711,12 @@ fn same_user_role_demotion_and_promotion_reset_role_scoped_state_without_logout(
         let promo_epoch_before = context.server_epoch.get_untracked();
         let promo_session_before = context.session_epoch.get_untracked();
         context.apply_authenticated_user(
-            json!({
+            serde_json::from_value(json!({
                 "id": 7,
                 "username": "operator",
                 "role": "admin"
-            }),
+            }))
+            .unwrap(),
             false,
         );
         assert!(context.user.get_untracked().is_some());

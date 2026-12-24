@@ -1,16 +1,41 @@
 //! Typed compatibility boundary for partial snapshots and versioned domain APIs.
 //! Unknown fields survive round trips; presentation grids alone use JSON rows.
-use af_web_core::models::{DiskPartition, HardwareReport, SystemMetrics};
+use af_web_core::{
+    api::{decode_json, invalid_response, ApiError},
+    models::{DiskPartition, HardwareReport, SystemMetrics},
+};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+mod helper_tests;
 mod read;
 pub use read::*;
 
+/// Reads `value` as `T`, or says which field did not match. Show the error: it means the
+/// server and this page disagree about the shape of the data.
+pub fn try_decode<T: DeserializeOwned>(value: &Value) -> Result<T, ApiError> {
+    decode_json(value.clone())
+}
+/// Reads every row of a list payload. One bad row fails the whole list, since a list that
+/// is silently shorter looks correct.
+pub fn try_rows<T: DeserializeOwned>(value: &Value) -> Result<Vec<T>, ApiError> {
+    let rows = crate::state::try_json_rows_ref(value)?;
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| {
+            serde_json::from_value(row.clone()).map_err(|error| {
+                invalid_response(format!("row {} of {}: {error}", index + 1, rows.len()))
+            })
+        })
+        .collect()
+}
+/// Hides a mismatch: every field reads as its default. Use [`try_decode`] in new code.
 pub fn decode<T: DeserializeOwned + Default>(value: &Value) -> T {
     serde_json::from_value(value.clone()).unwrap_or_default()
 }
+/// Hides a mismatch: rows that do not parse are dropped. Use [`try_rows`] in new code.
 pub fn rows<T: DeserializeOwned>(value: &Value) -> Vec<T> {
     crate::state::json_rows(value)
         .into_iter()
