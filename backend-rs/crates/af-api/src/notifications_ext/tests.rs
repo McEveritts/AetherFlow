@@ -1,10 +1,11 @@
+use super::alerts::{apply_reading, Reading};
 use super::channels::{
     parse_custom_webhook_header, validate_notification_channel_config, WEBHOOK_HEADER_FIELDS,
 };
 use super::engine::{
-    claim_due_deliveries_in_conn, commit_rule_trigger_in_conn, complete_claimed_delivery_in_conn,
-    load_delivery_context_in_conn, ClaimedDelivery, DeliveryReceiptCommit, MAX_DELIVERIES_PER_TICK,
-    MAX_DELIVERY_ATTEMPTS, RULE_COOLDOWN_SECS,
+    claim_due_deliveries_in_conn, complete_claimed_delivery_in_conn, evaluate_active_rules_once,
+    load_delivery_context_in_conn, ClaimedDelivery, CommittedRuleTrigger, DeliveryReceiptCommit,
+    MAX_DELIVERIES_PER_TICK, MAX_DELIVERY_ATTEMPTS,
 };
 use super::recovery::replace_verified_recovery_codes;
 use super::webhook::{
@@ -110,6 +111,116 @@ async fn notification_rule_create_and_partial_update_validate_the_resulting_rule
     assert!(std::str::from_utf8(&dup_body)
         .unwrap()
         .contains("DUPLICATE_RULE_NAME"));
+}
+
+#[tokio::test]
+async fn the_engine_reports_a_problem_once_and_then_that_it_is_over() {
+    use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
+    if run_plugin_test_in_subprocess() {
+        return;
+    }
+    ensure_shared_test_db();
+    let sql = |sql: &str| af_db::get_conn().unwrap().execute_batch(sql).unwrap();
+    let titles = || -> Vec<String> {
+        let conn = af_db::get_conn().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT title FROM notifications ORDER BY id")
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    // Memory usage is always at least 0% and never 100%.
+    sql("DELETE FROM notifications; DELETE FROM notification_rules;
+         INSERT INTO notification_rules (name, condition_type, condition_value)
+         VALUES ('Memory', 'memory_usage', '0')");
+    // On a busy machine the first checks may have no metrics yet.
+    for _ in 0..60 {
+        evaluate_active_rules_once().await;
+        if !titles().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    evaluate_active_rules_once().await;
+    assert_eq!(titles(), ["Memory"]);
+
+    // Straight to the database, because an edit through the API starts over.
+    sql("UPDATE notification_rules SET condition_value = '100'");
+    evaluate_active_rules_once().await;
+    assert_eq!(titles(), ["Memory"]);
+    // Fine since 1970.
+    sql(r#"UPDATE notification_rules SET alert_reported = '{"memory": 0}'"#);
+    for _ in 0..3 {
+        evaluate_active_rules_once().await;
+    }
+    assert_eq!(titles(), ["Memory", "Resolved: Memory"]);
+}
+
+#[tokio::test]
+async fn an_edited_disabled_or_deleted_rule_forgets_its_problem() {
+    use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
+    if run_plugin_test_in_subprocess() {
+        return;
+    }
+    ensure_shared_test_db();
+    let conn = af_db::get_conn().unwrap();
+    conn.execute(
+        "INSERT INTO notification_rules (name, condition_type, condition_value) VALUES ('Disk', 'disk_usage', '90')",
+        [],
+    )
+    .unwrap();
+    let mut rule = NotificationRule {
+        id: conn.last_insert_rowid(),
+        name: "Disk".into(),
+        condition_type: "disk_usage".into(),
+        condition_value: "90".into(),
+        level: "warning".into(),
+        enabled: Some(true),
+        created_at: String::new(),
+    };
+    drop(conn);
+    let alerts = |rule: &NotificationRule, now| {
+        report_problem(&af_db::get_conn().unwrap(), rule, "Disk / is full", now).is_some()
+    };
+    let update = |req| update_notification_rule(Path(rule.id), Json(req));
+    assert!(alerts(&rule, 1000));
+
+    // The dashboard sends every field on save, changed or not.
+    let renamed = update(UpdateNotificationRuleRequest {
+        name: Some("Disk space".into()),
+        condition_type: Some("disk_usage".into()),
+        condition_value: Some(" 90 ".into()),
+        level: Some("critical".into()),
+        enabled: Some(true),
+    });
+    assert_eq!(renamed.await.status(), StatusCode::OK);
+    assert!(!alerts(&rule, 1030), "still the same problem");
+
+    let disabled = update(UpdateNotificationRuleRequest {
+        enabled: Some(false),
+        ..Default::default()
+    });
+    assert_eq!(disabled.await.status(), StatusCode::OK);
+    assert!(!alerts(&rule, 1060), "a disabled rule stays quiet");
+    let enabled = update(UpdateNotificationRuleRequest {
+        enabled: Some(true),
+        ..Default::default()
+    });
+    assert_eq!(enabled.await.status(), StatusCode::OK);
+    assert!(alerts(&rule, 1090), "an enabled rule starts over");
+
+    let new_limit = update(UpdateNotificationRuleRequest {
+        condition_value: Some("95".into()),
+        ..Default::default()
+    });
+    assert_eq!(new_limit.await.status(), StatusCode::OK);
+    assert!(!alerts(&rule, 1120), "measured against the old limit");
+    rule.condition_value = "95".into();
+    assert!(alerts(&rule, 1150), "a new limit starts over");
+
+    let deleted = delete_notification_rule(Path(rule.id)).await;
+    assert_eq!(deleted.status(), StatusCode::OK);
+    assert!(!alerts(&rule, 100_000));
 }
 
 #[test]
@@ -336,10 +447,24 @@ fn init_notification_test_schema(conn: &rusqlite::Connection) {
     af_db::ensure_notification_schema_invariants(conn).unwrap();
 }
 
-fn durable_notification_test_db() -> rusqlite::Connection {
+pub(super) fn durable_notification_test_db() -> rusqlite::Connection {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     init_notification_test_schema(&conn);
     conn
+}
+
+/// One engine check that finds a problem, with daily reminders.
+fn report_problem(
+    conn: &rusqlite::Connection,
+    rule: &NotificationRule,
+    message: &str,
+    now_epoch: i64,
+) -> Option<CommittedRuleTrigger> {
+    let reading = Reading {
+        over: vec![("target".into(), message.into())],
+        ..Default::default()
+    };
+    apply_reading(conn, rule, Some(&reading), Some(24 * 60 * 60), now_epoch).unwrap()
 }
 
 fn drain_with_fake_sender<F>(
@@ -368,7 +493,7 @@ where
 }
 
 #[test]
-fn restart_recovery_resumes_unsent_deliveries_enforces_durable_cooldown_and_sanitizes_diagnostics()
+fn restart_recovery_resumes_unsent_deliveries_does_not_repeat_the_alert_and_sanitizes_diagnostics()
 {
     let conn = durable_notification_test_db();
     let (enc_hook, _) = af_db::encrypt_notification_channel_config_value(
@@ -393,7 +518,7 @@ fn restart_recovery_resumes_unsent_deliveries_enforces_durable_cooldown_and_sani
 
     conn.execute(
         "INSERT INTO notification_rules (id, name, condition_type, condition_value, level, enabled)
-         VALUES (1, 'CPU High', 'cpu_usage', '90', 'warning', 1)",
+         VALUES (1, 'Memory High', 'memory_usage', '90', 'warning', 1)",
         [],
     )
     .unwrap();
@@ -407,36 +532,21 @@ fn restart_recovery_resumes_unsent_deliveries_enforces_durable_cooldown_and_sani
 
     let rule = NotificationRule {
         id: 1,
-        name: "CPU High".into(),
-        condition_type: "cpu_usage".into(),
+        name: "Memory High".into(),
+        condition_type: "memory_usage".into(),
         condition_value: "90".into(),
         level: "warning".into(),
         enabled: Some(true),
         created_at: String::new(),
     };
 
-    // First trigger commits cooldown + local alert + 2 pending delivery intents, then process "restarts" before sending.
-    let committed = commit_rule_trigger_in_conn(
-        &conn,
-        &rule,
-        "CPU usage is at 94.0%",
-        10_000,
-        RULE_COOLDOWN_SECS,
-    )
-    .unwrap()
-    .expect("initial trigger must commit");
+    // First trigger commits rule state + local alert + 2 pending delivery intents, then process "restarts" before sending.
+    let committed = report_problem(&conn, &rule, "Memory usage is at 94.0%", 10_000)
+        .expect("initial trigger must commit");
     assert_eq!(committed.queued_deliveries, 2);
 
-    // After restart, re-evaluating within cooldown (T+30s) must NOT repeat the alert.
-    assert!(commit_rule_trigger_in_conn(
-        &conn,
-        &rule,
-        "CPU usage is at 95.0%",
-        10_030,
-        RULE_COOLDOWN_SECS,
-    )
-    .unwrap()
-    .is_none());
+    // After restart, the same problem (T+30s) must NOT repeat the alert.
+    assert!(report_problem(&conn, &rule, "Memory usage is at 95.0%", 10_030).is_none());
     let notif_count: i64 = conn
         .query_row("SELECT COUNT(*) FROM notifications", [], |r| r.get(0))
         .unwrap();
@@ -517,16 +627,9 @@ fn restart_recovery_resumes_unsent_deliveries_enforces_durable_cooldown_and_sani
     assert_eq!(last_after.status, "delivered");
     assert_eq!(last_after.attempts, Some(2));
 
-    // Once the 15-minute cooldown expires (T + 900s), the rule can fire again.
-    let second_trigger = commit_rule_trigger_in_conn(
-        &conn,
-        &rule,
-        "CPU usage is at 96.0%",
-        10_000 + RULE_COOLDOWN_SECS,
-        RULE_COOLDOWN_SECS,
-    )
-    .unwrap();
-    assert!(second_trigger.is_some());
+    // The alert used to repeat after 15 minutes. Now only the daily reminder does.
+    assert!(report_problem(&conn, &rule, "Memory usage is at 96.0%", 10_900).is_none());
+    assert!(report_problem(&conn, &rule, "Memory usage is at 96.0%", 10_000 + 86_400).is_some());
 
     // Sanitizer explicitly strips Telegram/Gotify URLs containing secrets.
     let sanitized = sanitize_diagnostic_error(
@@ -575,22 +678,8 @@ fn competing_claims_respect_lease_fencing_and_handle_ambiguous_interval() {
     };
 
     // Competing evaluators on two separate SQLite connections: only one admits the trigger.
-    let first = commit_rule_trigger_in_conn(
-        &conn_a,
-        &rule,
-        "Service netdata is down",
-        20_000,
-        RULE_COOLDOWN_SECS,
-    )
-    .unwrap();
-    let second = commit_rule_trigger_in_conn(
-        &conn_b,
-        &rule,
-        "Service netdata is down",
-        20_000,
-        RULE_COOLDOWN_SECS,
-    )
-    .unwrap();
+    let first = report_problem(&conn_a, &rule, "Service netdata is down", 20_000);
+    let second = report_problem(&conn_b, &rule, "Service netdata is down", 20_000);
     assert!(first.is_some());
     assert!(second.is_none());
 
