@@ -1,4 +1,5 @@
 use crate::auth::{api_error, AuthUser};
+use af_models::api_users::AuditLogPage;
 use axum::extract::{Extension, Path, Query};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
@@ -231,12 +232,12 @@ pub(super) async fn get_notification_channels() -> Response {
 pub(super) async fn get_audit_log(Query(q): Query<PageQuery>) -> Response {
     crate::auth::blocking_response(move || {
         match af_db::list_audit_entries(q.limit, q.offset, &q.action, &q.username) {
-            Ok((entries, total)) => Json(serde_json::json!({
-                "entries": entries,
-                "total": total,
-                "limit": q.limit,
-                "offset": q.offset,
-            }))
+            Ok((entries, total)) => Json(AuditLogPage {
+                entries,
+                total,
+                limit: q.limit,
+                offset: q.offset,
+            })
             .into_response(),
             Err(error) => {
                 tracing::warn!(%error, "Failed to load audit log");

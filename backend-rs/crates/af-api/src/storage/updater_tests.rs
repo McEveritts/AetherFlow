@@ -1,8 +1,49 @@
 use super::updater::{
-    compute_rate_limit_retry_at, validate_runner_self_update_initiation_payload, GitHubUpdateCache,
+    compute_rate_limit_retry_at, failed_update_check,
+    validate_runner_self_update_initiation_payload, GitHubUpdateCache, GitHubUpdateError,
 };
 use axum::http::{HeaderMap, HeaderValue};
-use chrono::{Duration, Utc};
+use chrono::{Duration, TimeZone, Utc};
+use serde_json::json;
+
+#[test]
+fn a_failed_update_check_keeps_its_wire_format() {
+    let answer = |status, retry_at, custom_message: Option<&str>| {
+        let reason = GitHubUpdateError {
+            status,
+            retry_at,
+            custom_message: custom_message.map(str::to_owned),
+        };
+        serde_json::to_value(failed_update_check("v4.0.0".into(), Some(reason))).unwrap()
+    };
+    let unknown = "Unknown (API Error or Rate Limited)";
+    assert_eq!(
+        answer(
+            403,
+            Some(Utc.timestamp_opt(1_800_000_000, 0).unwrap()),
+            None
+        ),
+        json!({
+            "updateAvailable": false, "currentVersion": "v4.0.0", "latestVersion": unknown,
+            "message": "GitHub API rate limit reached; retry after 2027-01-15T08:00:00Z",
+            "error": "github_rate_limited", "retryAt": "2027-01-15T08:00:00Z",
+        })
+    );
+    assert_eq!(
+        answer(502, None, None),
+        json!({
+            "updateAvailable": false, "currentVersion": "v4.0.0", "latestVersion": unknown,
+            "message": "GitHub update API returned HTTP 502", "error": "update_check_failed",
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(failed_update_check("v4.0.0".into(), None)).unwrap(),
+        json!({
+            "updateAvailable": false, "currentVersion": "v4.0.0", "latestVersion": unknown,
+            "message": "Could not fetch latest updates.",
+        })
+    );
+}
 
 #[test]
 fn update_launch_ack_accepts_only_consistent_terminal_receipts() {

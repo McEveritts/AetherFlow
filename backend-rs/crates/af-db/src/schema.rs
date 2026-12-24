@@ -493,6 +493,7 @@ mod tests {
                     ip_address: r.get(7)?,
                     user_agent: r.get(8)?,
                     created_at: r.get(9)?,
+                    ..AuditEntry::default()
                 })
             };
 

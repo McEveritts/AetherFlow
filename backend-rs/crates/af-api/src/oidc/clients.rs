@@ -1,6 +1,10 @@
 use super::authorize::is_safe_redirect_uri;
 use crate::auth::{api_error, blocking_response, AuthUser};
 use crate::ws::extract_client_ip_for_peer;
+use af_models::api_settings::{
+    OidcClient, OidcClientCreate, OidcClientCredentials, OidcClientList, OidcClientUpdate,
+};
+use af_models::api_users::MessageResponse;
 use axum::extract::{Path, Request};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
@@ -34,21 +38,19 @@ fn client_auth_method(is_public: bool) -> &'static str {
     }
 }
 
-fn client_json(
-    id: &str,
-    name: &str,
-    redirect_uris: &[String],
-    created_at: &str,
-    secret_hash: &str,
-) -> serde_json::Value {
-    let is_public = secret_hash.trim().is_empty();
-    serde_json::json!({
-        "id": id,
-        "name": name,
-        "redirect_uris": redirect_uris,
-        "created_at": created_at,
-        "public": is_public,
-        "token_endpoint_auth_method": client_auth_method(is_public),
+/// The columns [`client_from_row`] reads.
+const CLIENT_COLUMNS: &str =
+    "id, name, redirect_uris, COALESCE(created_at, ''), COALESCE(client_secret_hash, '')";
+
+fn client_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OidcClient> {
+    let public = row.get::<_, String>(4)?.trim().is_empty();
+    Ok(OidcClient {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        redirect_uris: serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or_default(),
+        created_at: row.get(3)?,
+        public,
+        token_endpoint_auth_method: client_auth_method(public).to_owned(),
     })
 }
 
@@ -134,10 +136,9 @@ fn get_oidc_clients_blocking() -> Response {
             "Failed to query clients",
         );
     };
-    let mut stmt = match conn.prepare(
-        "SELECT id, name, redirect_uris, COALESCE(created_at, ''), COALESCE(client_secret_hash, '') \
-         FROM oidc_clients ORDER BY created_at DESC",
-    ) {
+    let mut stmt = match conn.prepare(&format!(
+        "SELECT {CLIENT_COLUMNS} FROM oidc_clients ORDER BY created_at DESC"
+    )) {
         Ok(stmt) => stmt,
         Err(_) => {
             return api_error(
@@ -147,17 +148,7 @@ fn get_oidc_clients_blocking() -> Response {
             );
         }
     };
-    let rows = match stmt.query_map([], |r| {
-        let uris_raw: String = r.get(2)?;
-        let uris: Vec<String> = serde_json::from_str(&uris_raw).unwrap_or_default();
-        Ok(client_json(
-            &r.get::<_, String>(0)?,
-            &r.get::<_, String>(1)?,
-            &uris,
-            &r.get::<_, String>(3)?,
-            &r.get::<_, String>(4)?,
-        ))
-    }) {
+    let rows = match stmt.query_map([], client_from_row) {
         Ok(rows) => rows,
         Err(_) => {
             return api_error(
@@ -180,7 +171,7 @@ fn get_oidc_clients_blocking() -> Response {
             }
         }
     }
-    Json(serde_json::json!({ "clients": clients })).into_response()
+    Json(OidcClientList { clients }).into_response()
 }
 
 pub async fn create_oidc_client(req: Request) -> Response {
@@ -199,6 +190,8 @@ pub async fn create_oidc_client(req: Request) -> Response {
     let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", "Invalid JSON");
     };
+    // Anything but an object has none of the required fields.
+    let body = serde_json::from_value(body).unwrap_or_default();
 
     blocking_response(move || create_oidc_client_blocking(actor, ip, ua, body)).await
 }
@@ -207,17 +200,10 @@ fn create_oidc_client_blocking(
     actor: Option<AuthUser>,
     ip: String,
     ua: String,
-    body: serde_json::Value,
+    body: OidcClientCreate,
 ) -> Response {
-    let name = body
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    let redirect_uris: Vec<String> = body
-        .get("redirect_uris")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
+    let name = body.name.trim();
+    let redirect_uris = body.redirect_uris;
 
     if name.is_empty() || redirect_uris.is_empty() {
         return api_error(
@@ -230,13 +216,9 @@ fn create_oidc_client_blocking(
         return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", message);
     }
 
-    let is_public = body
-        .get("public")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
+    let is_public = body.public
         || body
-            .get("token_endpoint_auth_method")
-            .and_then(|v| v.as_str())
+            .token_endpoint_auth_method
             .is_some_and(|m| m.trim().eq_ignore_ascii_case("none"));
 
     let mut id_bytes = [0u8; 16];
@@ -286,13 +268,13 @@ fn create_oidc_client_blocking(
 
     (
         StatusCode::CREATED,
-        Json(serde_json::json!({
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "name": name,
-            "redirect_uris": redirect_uris,
-            "message": "Save the client_secret now — it cannot be retrieved later",
-        })),
+        Json(OidcClientCredentials {
+            client_id,
+            client_secret: client_secret.into(),
+            name: Some(name.to_owned()),
+            redirect_uris: Some(redirect_uris),
+            message: Some("Save the client_secret now — it cannot be retrieved later".to_owned()),
+        }),
     )
         .into_response()
 }
@@ -387,7 +369,7 @@ fn delete_oidc_client_blocking(client_id: String, req: Request) -> Response {
         );
     }
 
-    Json(serde_json::json!({ "message": "Client deleted and tokens revoked" })).into_response()
+    Json(MessageResponse::new("Client deleted and tokens revoked")).into_response()
 }
 
 pub async fn update_oidc_client(Path(client_id): Path<String>, req: Request) -> Response {
@@ -402,34 +384,26 @@ pub async fn update_oidc_client(Path(client_id): Path<String>, req: Request) -> 
     blocking_response(move || update_oidc_client_blocking(client_id, audit, body)).await
 }
 
-/// Parses the optional `name` and `redirect_uris` fields of an update; `null` means unchanged.
+/// Checks the optional `name` and `redirect_uris` fields of an update; `null` means unchanged.
 fn parse_client_update(
-    body: &serde_json::Value,
-) -> Result<(Option<String>, Option<Vec<String>>), &'static str> {
-    let name = match body.get("name") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(value) => {
-            let name = value.as_str().map(str::trim).unwrap_or("");
-            if name.is_empty() {
-                return Err("name must be a non-empty string");
-            }
-            Some(name.to_string())
+    body: serde_json::Value,
+) -> Result<(Option<String>, Option<Vec<String>>), String> {
+    let OidcClientUpdate {
+        name,
+        redirect_uris,
+    } = serde_json::from_value(body).map_err(|error| error.to_string())?;
+    let name = name.map(|name| name.trim().to_string());
+    if name.as_deref() == Some("") {
+        return Err("name must be a non-empty string".into());
+    }
+    if let Some(uris) = &redirect_uris {
+        if uris.is_empty() {
+            return Err("at least one redirect_uri is required".into());
         }
-    };
-    let redirect_uris = match body.get("redirect_uris") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(value) => {
-            let uris: Vec<String> = serde_json::from_value(value.clone())
-                .map_err(|_| "redirect_uris must be a list of strings")?;
-            if uris.is_empty() {
-                return Err("at least one redirect_uri is required");
-            }
-            validate_redirect_uris(&uris)?;
-            Some(uris)
-        }
-    };
+        validate_redirect_uris(uris)?;
+    }
     if name.is_none() && redirect_uris.is_none() {
-        return Err("name or redirect_uris is required");
+        return Err("name or redirect_uris is required".into());
     }
     Ok((name, redirect_uris))
 }
@@ -439,7 +413,7 @@ fn update_oidc_client_blocking(
     audit: ClientAudit,
     body: serde_json::Value,
 ) -> Response {
-    let (name, redirect_uris) = match parse_client_update(&body) {
+    let (name, redirect_uris) = match parse_client_update(body) {
         Ok(update) => update,
         Err(message) => return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", message),
     };
@@ -467,19 +441,9 @@ fn update_oidc_client_blocking(
         Err(_) => return client_db_error("Failed to update client"),
     }
     let updated = tx.query_row(
-        "SELECT name, redirect_uris, COALESCE(created_at, ''), COALESCE(client_secret_hash, '') FROM oidc_clients WHERE id = ?1",
+        &format!("SELECT {CLIENT_COLUMNS} FROM oidc_clients WHERE id = ?1"),
         params![client_id],
-        |r| {
-            let uris: Vec<String> =
-                serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default();
-            Ok(client_json(
-                &client_id,
-                &r.get::<_, String>(0)?,
-                &uris,
-                &r.get::<_, String>(2)?,
-                &r.get::<_, String>(3)?,
-            ))
-        },
+        client_from_row,
     );
     let Ok(updated) = updated else {
         return client_db_error("Failed to update client");
@@ -549,10 +513,11 @@ fn rotate_oidc_client_secret_blocking(client_id: String, audit: ClientAudit) -> 
 
     (
         [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({
-            "client_id": client_id,
-            "client_secret": client_secret,
-        })),
+        Json(OidcClientCredentials {
+            client_id,
+            client_secret: client_secret.into(),
+            ..OidcClientCredentials::default()
+        }),
     )
         .into_response()
 }

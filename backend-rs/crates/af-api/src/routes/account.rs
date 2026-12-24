@@ -1,21 +1,18 @@
 use crate::auth::{api_error, AuthUser};
 use crate::ws::extract_client_ip;
-use af_models::User;
+use af_models::api_users::{
+    ChangePasswordRequest, DeleteUserResponse, MessageResponse, ProfileChangeResponse,
+    UpdateAvatarRequest, UpdateProfileRequest, UpdateRoleRequest, UserRecord,
+};
 use axum::extract::{Extension, Path};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use chrono::Utc;
 use rusqlite::params;
-use serde::Deserialize;
-
-#[derive(Deserialize)]
-pub(super) struct UpdateProfileReq {
-    email: String,
-}
 
 pub(super) async fn update_profile(
     Extension(auth_user): Extension<AuthUser>,
-    Json(req): Json<UpdateProfileReq>,
+    Json(req): Json<UpdateProfileRequest>,
 ) -> Response {
     let trimmed = req.email.trim().to_string();
     let Some((local, domain)) = trimmed.split_once('@') else {
@@ -91,21 +88,15 @@ pub(super) async fn update_profile(
                 "Failed to update profile",
             );
         }
-        Json(serde_json::json!({ "message": "Profile updated successfully" })).into_response()
+        Json(MessageResponse::new("Profile updated successfully")).into_response()
     })
     .await
-}
-
-#[derive(Deserialize)]
-pub(super) struct ChangePasswordReq {
-    pub(super) current_password: String,
-    pub(super) new_password: String,
 }
 
 pub(super) async fn update_password(
     Extension(auth_user): Extension<AuthUser>,
     headers: HeaderMap,
-    Json(req): Json<ChangePasswordReq>,
+    Json(req): Json<ChangePasswordRequest>,
 ) -> Response {
     if req.current_password.len() > 72 || req.new_password.len() > 72 {
         return crate::auth::password_too_long();
@@ -116,7 +107,7 @@ pub(super) async fn update_password(
 pub(super) fn update_password_blocking(
     auth_user: AuthUser,
     headers: HeaderMap,
-    req: ChangePasswordReq,
+    req: ChangePasswordRequest,
 ) -> Response {
     if req.new_password.len() < 8 {
         return api_error(
@@ -162,14 +153,14 @@ pub(super) fn update_password_blocking(
     };
     drop(conn);
 
-    if !crate::auth::verify_password(&req.current_password, &existing_hash) {
+    if !crate::auth::verify_password(req.current_password.expose_secret(), &existing_hash) {
         return api_error(
             StatusCode::FORBIDDEN,
             "INVALID_CURRENT_PASSWORD",
             "Current password is incorrect",
         );
     }
-    let Ok(new_hash) = bcrypt::hash(&req.new_password, bcrypt::DEFAULT_COST) else {
+    let Ok(new_hash) = bcrypt::hash(req.new_password.expose_secret(), bcrypt::DEFAULT_COST) else {
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "INTERNAL_ERROR",
@@ -252,21 +243,12 @@ pub(super) fn update_password_blocking(
         ua,
     );
 
-    let mut resp = Json(serde_json::json!({
-        "status": "success",
-        "message": "Password updated successfully",
-    }))
+    let mut resp = Json(ProfileChangeResponse::success(
+        "Password updated successfully",
+    ))
     .into_response();
     crate::auth::set_session_cookie(&mut resp, &new_token);
     resp
-}
-
-#[derive(Deserialize)]
-pub(super) struct AvatarReq {
-    #[serde(default)]
-    avatar: String,
-    #[serde(default)]
-    avatar_url: String,
 }
 
 pub(super) fn validate_avatar_uri(raw: &str) -> Result<String, &'static str> {
@@ -330,7 +312,7 @@ pub(super) fn validate_avatar_uri(raw: &str) -> Result<String, &'static str> {
 
 pub(super) async fn update_avatar(
     Extension(auth_user): Extension<AuthUser>,
-    Json(req): Json<AvatarReq>,
+    Json(req): Json<UpdateAvatarRequest>,
 ) -> Response {
     let val = if !req.avatar.trim().is_empty() {
         req.avatar
@@ -370,11 +352,10 @@ pub(super) async fn update_avatar(
             "Failed to update avatar",
         );
     }
-    Json(serde_json::json!({
-        "status": "success",
-        "message": "Avatar updated successfully",
-        "avatar_url": validated,
-    }))
+    Json(ProfileChangeResponse {
+        avatar_url: Some(validated),
+        ..ProfileChangeResponse::success("Avatar updated successfully")
+    })
     .into_response()
 }
 
@@ -397,10 +378,9 @@ pub(super) async fn delete_avatar(Extension(auth_user): Extension<AuthUser>) -> 
             );
         }
     }
-    Json(serde_json::json!({
-        "status": "success",
-        "message": "Avatar removed successfully",
-    }))
+    Json(ProfileChangeResponse::success(
+        "Avatar removed successfully",
+    ))
     .into_response()
 }
 
@@ -421,43 +401,37 @@ pub(super) async fn get_users(Extension(user): Extension<AuthUser>) -> Response 
     }
 }
 
-pub(super) fn read_users() -> anyhow::Result<Vec<User>> {
+pub(super) fn read_users() -> anyhow::Result<Vec<UserRecord>> {
     let conn = af_db::get_read_conn()?;
     let sql = if crate::auth::column_exists(&conn, "users", "account_type")? {
         "SELECT id, username, COALESCE(email, ''), COALESCE(avatar_url, ''), COALESCE(role, 'user'), \
-         COALESCE(google_id, ''), COALESCE(totp_enabled, 0) FROM users \
+         COALESCE(google_id, '') != '', COALESCE(totp_enabled, 0), CAST(created_at AS TEXT) FROM users \
          WHERE COALESCE(account_type, 'human') = 'human'"
     } else {
         "SELECT id, username, COALESCE(email, ''), COALESCE(avatar_url, ''), COALESCE(role, 'user'), \
-         COALESCE(google_id, ''), COALESCE(totp_enabled, 0) FROM users"
+         COALESCE(google_id, '') != '', COALESCE(totp_enabled, 0), CAST(created_at AS TEXT) FROM users"
     };
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([], |row| {
-        let google_id: String = row.get(5)?;
-        Ok(User {
+        Ok(UserRecord {
             id: row.get(0)?,
             username: row.get(1)?,
             email: row.get(2)?,
             avatar_url: row.get(3)?,
             role: row.get(4)?,
-            is_oauth: !google_id.is_empty(),
-            google_id,
+            is_oauth: row.get(5)?,
             totp_enabled: row.get(6)?,
+            created_at: row.get(7)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-}
-
-#[derive(Deserialize)]
-pub(super) struct RoleReq {
-    role: String,
 }
 
 pub(super) async fn update_user_role(
     Path(id): Path<i64>,
     Extension(auth_user): Extension<AuthUser>,
     headers: HeaderMap,
-    Json(req): Json<RoleReq>,
+    Json(req): Json<UpdateRoleRequest>,
 ) -> Response {
     if let Err(response) = crate::auth::require_admin(&auth_user) {
         return *response;
@@ -490,7 +464,7 @@ pub(super) async fn update_user_role(
         &ip,
         ua,
     );
-    Json(serde_json::json!({ "message": "Role updated successfully" })).into_response()
+    Json(MessageResponse::new("Role updated successfully")).into_response()
 }
 
 pub(super) async fn delete_user(
@@ -531,11 +505,11 @@ pub(super) async fn delete_user(
     };
     (
         status,
-        Json(serde_json::json!({
-            "message": message,
-            "cleanup_pending": pending_cleanup_count != 0,
-            "pending_cleanup_count": pending_cleanup_count,
-        })),
+        Json(DeleteUserResponse {
+            message: message.to_owned(),
+            cleanup_pending: pending_cleanup_count != 0,
+            pending_cleanup_count,
+        }),
     )
         .into_response()
 }

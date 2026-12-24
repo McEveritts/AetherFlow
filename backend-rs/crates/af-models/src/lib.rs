@@ -1,4 +1,8 @@
 pub mod ai_models;
+pub mod api_backups;
+pub mod api_settings;
+pub mod api_updates;
+pub mod api_users;
 pub mod app_metadata;
 mod constant_time;
 pub use constant_time::constant_time_eq;

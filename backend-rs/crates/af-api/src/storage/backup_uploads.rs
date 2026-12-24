@@ -6,6 +6,7 @@ use super::backups::{
 };
 use super::updater::get_local_version;
 use crate::auth::{api_error, AuthUser};
+use af_models::api_backups::BackupUploadResponse;
 use axum::extract::{Path, Query, Request};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
@@ -44,7 +45,7 @@ pub(super) struct BackupUploadSessionMeta {
 }
 
 pub(super) type BackupUploadError = (StatusCode, &'static str, String);
-pub(super) type BackupUploadResult = Result<serde_json::Value, BackupUploadError>;
+pub(super) type BackupUploadResult = Result<BackupUploadResponse, BackupUploadError>;
 
 fn sanitize_session_token_component(raw: &str) -> String {
     let filtered: String = raw
@@ -69,7 +70,7 @@ pub(crate) fn process_backup_chunk_upload_in_dir(
     upload_id_param: Option<&str>,
     auth_session: Option<(i64, &str)>,
     bytes: &[u8],
-) -> Result<serde_json::Value, (StatusCode, &'static str, String)> {
+) -> BackupUploadResult {
     process_backup_chunk_upload(
         backup_dir,
         filename,
@@ -340,15 +341,15 @@ pub(super) fn process_backup_chunk_upload(
     }
 
     if !complete {
-        return Ok(serde_json::json!({
-            "message": "Chunk received",
-            "filename": filename,
-            "upload_id": session_meta.upload_id,
-            "received": received,
-            "total": total_chunks,
-            "progress": (received as f64 / total_chunks as f64) * 100.0,
-            "complete": false,
-        }));
+        return Ok(BackupUploadResponse {
+            message: "Chunk received".to_owned(),
+            filename: filename.to_owned(),
+            upload_id: session_meta.upload_id,
+            received,
+            total: total_chunks,
+            progress: (received as f64 / total_chunks as f64) * 100.0,
+            ..BackupUploadResponse::default()
+        });
     }
 
     let temp_final = upload_dir.join(format!("{filename}.uploading"));
@@ -436,18 +437,18 @@ fn assemble_backup_upload(
             }
         })?;
 
-    Ok(serde_json::json!({
-        "message": "Chunked upload completed",
-        "filename": filename,
-        "upload_id": session.upload_id,
-        "size": size,
-        "checksum": checksum,
-        "received": session.total_chunks,
-        "total": session.total_chunks,
-        "progress": 100.0,
-        "complete": true,
-        "timestamp": Utc::now().to_rfc3339(),
-    }))
+    Ok(BackupUploadResponse {
+        message: "Chunked upload completed".to_owned(),
+        filename: filename.to_owned(),
+        upload_id: session.upload_id.clone(),
+        size: Some(size),
+        checksum: Some(checksum),
+        received: session.total_chunks,
+        total: session.total_chunks,
+        progress: 100.0,
+        complete: true,
+        timestamp: Some(Utc::now().to_rfc3339()),
+    })
 }
 
 pub async fn upload_backup_chunk(
