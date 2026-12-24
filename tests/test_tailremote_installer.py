@@ -566,6 +566,21 @@ class TailRemoteInstallerTests(unittest.TestCase):
         deb_run = next(c for c in host.calls("apt-get") if any(a.endswith(".deb") for a in c))
         self.assertIn("--reinstall", deb_run)
 
+    def test_update_as_root_never_follows_a_link_from_the_desktop_home(self):
+        host = self.installed()
+        target = host.path("etc/somewhere")
+        target.mkdir(mode=0o755)
+        home = host.path("var/lib/tailremote")
+        for folder in (".config", ".local"):
+            shutil.rmtree(home / folder, ignore_errors=True)
+            (home / folder).symlink_to(target)
+        self.ok(host.run("update"))
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o755)
+        self.assertEqual(list(target.iterdir()), [])
+        # Ownership options are dropped by the fake, so check that root never names a path in the home.
+        self.assertEqual([c for name in ("install", "chown") for c in host.calls(name)
+                          if any(word.startswith(f"{home}/") for word in c)], [])
+
     def test_changing_ports_moves_the_tailnet_handler(self):
         host = self.installed()
         old_port = host.port
@@ -654,12 +669,16 @@ exit 3
 """)
         for binary in ("usr/bin/sway", "usr/bin/tailremote"):
             host.path(binary).chmod(0o755)
+        home = host.path("var/lib/tailremote")
         env = {"PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": str(runtime),
+               "XDG_CONFIG_HOME": str(home / ".config"), "XDG_STATE_HOME": str(home / ".local/state"),
                "AF_TAILREMOTE_PORT": "7442", "AF_TAILREMOTE_HTTPS_PORT": "7443"}
         started = time.monotonic()
         result = subprocess.run([str(host.path("usr/local/bin/af-tailremote-session"))], env=env,
                                 capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertTrue((home / ".config/sway/config.d").is_dir())
+        self.assertTrue((home / ".local/state").is_dir())
         self.assertLess(time.monotonic() - started, 15)
         lines = log.read_text().splitlines()
         self.assertEqual(lines[0], f"sway -c {host.root}/etc/tailremote/sway.conf backend=headless renderer=pixman")

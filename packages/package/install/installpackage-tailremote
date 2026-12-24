@@ -353,9 +353,9 @@ if [[ -L "$DATA_DIR" || -L "$CONFIG_DIR" ]]; then
     print_error "Refusing symlinked TailRemote directories."
     exit 1
 fi
+# Root creates only the home itself. Anyone in the desktop can replace a folder inside it with a link,
+# and install -d would then hand the link's target to that account. The session creates the rest.
 install -d -m 0750 -o "$APP_USER" -g "$APP_USER" "$DATA_DIR"
-install -d -m 0700 -o "$APP_USER" -g "$APP_USER" "${DATA_DIR}/.config" "${DATA_DIR}/.config/sway" "${DATA_DIR}/.config/sway/config.d" \
-    "${DATA_DIR}/.local" "${DATA_DIR}/.local/state"
 install -d -m 0755 "$CONFIG_DIR"
 
 write_config_file "$ENV_FILE" 0644 <<EOF
@@ -411,9 +411,10 @@ write_config_file "$SESSION_BIN" 0755 <<'EOF'
 #!/bin/bash
 # Managed by AetherFlow: headless Sway session plus the TailRemote host for af-tailremote.service.
 set -euo pipefail
-: "${XDG_RUNTIME_DIR:?}" "${AF_TAILREMOTE_PORT:?}" "${AF_TAILREMOTE_HTTPS_PORT:?}"
+: "${XDG_RUNTIME_DIR:?}" "${XDG_CONFIG_HOME:?}" "${XDG_STATE_HOME:?}" "${AF_TAILREMOTE_PORT:?}" "${AF_TAILREMOTE_HTTPS_PORT:?}"
 export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER="${WLR_RENDERER:-pixman}"
 export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway
+mkdir -p -- "$XDG_CONFIG_HOME/sway/config.d" "$XDG_STATE_HOME" || echo "could not create the settings folders" >&2
 shopt -s nullglob
 rm -f -- "$XDG_RUNTIME_DIR"/wayland-* "$XDG_RUNTIME_DIR"/sway-ipc.*.sock
 sway_pid="" host_pid=""
