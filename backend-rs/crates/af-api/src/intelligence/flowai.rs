@@ -134,7 +134,7 @@ pub(super) async fn run_chat_session(
         format!(
             "{}\n\nLive system telemetry from this AetherFlow server is attached below:\n\n{}",
             ps.system_prompt,
-            get_system_metrics_context()
+            get_system_metrics_context().await
         )
     } else {
         ps.system_prompt.clone()
@@ -590,7 +590,7 @@ pub(super) fn load_recent_audit_log_context() -> Option<String> {
     load_recent_audit_log_context_with_connection(&conn)
 }
 
-pub(super) fn build_support_prompt_with_services(
+pub(super) async fn build_support_prompt_with_services(
     base_prompt: &str,
     context_mode: &str,
     body: &serde_json::Value,
@@ -601,7 +601,7 @@ pub(super) fn build_support_prompt_with_services(
     let include_logs = matches!(context_mode, "logs" | "full");
 
     if include_metrics {
-        sections.push(get_system_metrics_context());
+        sections.push(get_system_metrics_context().await);
         if let Some(services_ctx) = installed_services_context {
             if !services_ctx.trim().is_empty() {
                 sections.push(services_ctx.to_string());
@@ -654,6 +654,7 @@ pub(super) async fn build_support_prompt(
         body,
         installed_services_context.as_deref(),
     )
+    .await
 }
 
 pub async fn ai_support(req: Request) -> Response {
