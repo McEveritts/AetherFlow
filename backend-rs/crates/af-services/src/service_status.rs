@@ -189,6 +189,7 @@ pub(crate) fn resolve_canonical_service_id_with_catalog(
         "af-stash" => "stash".to_string(),
         "af-mylar3" => "mylar3".to_string(),
         "af-trilium" => "trilium".to_string(),
+        "af-tailremote" => "tailremote".to_string(),
         "gitlab-runsvdir" => "gitlab".to_string(),
         "deluged" | "deluge-web" => "deluge".to_string(),
         "paperless" | "paperless-webserver" | "paperless-worker" | "paperless-scheduler" => {
@@ -273,7 +274,7 @@ pub fn service_bind_scope_for_id(clean: &str) -> &'static str {
         | "dagu" | "olivetin" | "glance" | "tuwunel" | "pufferpanel" => "loopback",
         "kiwix" | "mediamtx" | "owncast" | "goaccess" | "bookstack" | "radicale" | "nodered"
         | "sshwifty" => "loopback",
-        "upsnap" | "stash" | "mylar3" | "trilium" | "gitlab" => "loopback",
+        "upsnap" | "stash" | "mylar3" | "trilium" | "gitlab" | "tailremote" => "loopback",
         _ => "network",
     }
 }
@@ -676,6 +677,7 @@ fn resolve_service_units_with_lookup<'a>(
         "stash" | "af-stash" => vec!["af-stash".to_string()],
         "mylar3" | "af-mylar3" => vec!["af-mylar3".to_string()],
         "trilium" | "af-trilium" => vec!["af-trilium".to_string()],
+        "tailremote" | "af-tailremote" => vec!["af-tailremote".to_string()],
         "gitlab" | "gitlab-runsvdir" => vec!["gitlab-runsvdir".to_string()],
         "mysql" | "mariadb" => vec!["mariadb".to_string()],
         "nfs" | "nfs-server" | "nfs-kernel-server" => vec!["nfs-kernel-server".to_string()],

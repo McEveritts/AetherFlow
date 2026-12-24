@@ -326,7 +326,8 @@ fn matches_pattern(relative: &Path, pattern: &str) -> bool {
 }
 
 // The desktop user's home: browser profiles, caches and downloads can be many GB. Keep only the
-// VNC server settings and the receipts, which are all an installer writes there.
+// VNC server settings and the receipts, which are all an installer writes there. TailRemote's
+// home keeps its settings under .config, which is left live like the rest of the desktop.
 fn vnc_home_excludes(relative: &Path, name: &str) -> bool {
     match relative.parent().and_then(Path::to_str) {
         Some("") => {
@@ -391,7 +392,8 @@ impl RuntimeFilter {
             ("changedetection", Some("var/lib/changedetection")) => Self::Changedetection,
             ("novnc", Some("var/lib/novnc"))
             | ("kasmvnc", Some("var/lib/kasmvnc"))
-            | ("mcvnc", Some("var/lib/mcvnc")) => Self::VncHome,
+            | ("mcvnc", Some("var/lib/mcvnc"))
+            | ("tailremote", Some("var/lib/tailremote")) => Self::VncHome,
             ("syncthing", Some("var/lib/syncthing")) => Self::Syncthing,
             _ => BULK_PAYLOADS
                 .iter()
@@ -1470,7 +1472,7 @@ mod tests {
             &["config.xml", "key.pem", "index-v2/main.db"],
             &["Sync", "Photos"],
         );
-        for package in ["novnc", "kasmvnc", "mcvnc"] {
+        for package in ["novnc", "kasmvnc", "mcvnc", "tailremote"] {
             assert_payloads_stay_live(
                 package,
                 &format!("var/lib/{package}"),

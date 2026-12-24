@@ -1,0 +1,100 @@
+#!/bin/bash
+#
+# [AetherFlow Remove Script - TailRemote]
+#
+set -euo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SELF_DIR}/../../common.sh" ]]; then
+    # shellcheck source=/dev/null
+    source "${SELF_DIR}/../../common.sh"
+elif [[ -f /opt/AetherFlow/current/packages/common.sh ]]; then
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/current/packages/common.sh
+else
+    # shellcheck source=/dev/null
+    source /opt/AetherFlow/packages/common.sh
+fi
+
+PACKAGE_NAME="tailremote"
+APP_USER="tailremote"
+DATA_DIR="/var/lib/tailremote"
+CONFIG_DIR="/etc/tailremote"
+ENV_FILE="${CONFIG_DIR}/tailremote.env"
+SESSION_BIN="/usr/local/bin/af-tailremote-session"
+export LOGFILE="/var/log/aetherflow/remove-${PACKAGE_NAME}.log"
+if declare -F af_prepare_logfile_path >/dev/null 2>&1; then
+    af_prepare_logfile_path "$LOGFILE"
+elif [[ -L "${LOGFILE%/*}" || -L "$LOGFILE" || ( -e "$LOGFILE" && ! -f "$LOGFILE" ) ]]; then
+    echo "ERROR: Unsafe logfile path: $LOGFILE" >&2
+    exit 1
+else
+    mkdir -p -m 0750 "${LOGFILE%/*}"
+fi
+if ! declare -F af_logged >/dev/null 2>&1; then
+    af_logged() { local target="${LOGFILE:-/dev/null}"; if [[ "$target" == "/dev/null" ]]; then "$@" >/dev/null 2>&1; else "$@" >>"$target" 2>&1; fi; }
+fi
+
+require_root
+log_info "Removing ${PACKAGE_NAME}..."
+
+APP_PORT="7442"
+HTTPS_PORT="7443"
+if [[ -f "$ENV_FILE" && ! -L "$ENV_FILE" ]]; then
+    APP_PORT="$(sed -nE 's/^AF_TAILREMOTE_PORT=([0-9]{1,5})$/\1/p' "$ENV_FILE" | tail -n 1)"
+    HTTPS_PORT="$(sed -nE 's/^AF_TAILREMOTE_HTTPS_PORT=([0-9]{1,5})$/\1/p' "$ENV_FILE" | tail -n 1)"
+    APP_PORT="${APP_PORT:-7442}"
+    HTTPS_PORT="${HTTPS_PORT:-7443}"
+fi
+
+report_progress 15 "Unpublishing TailRemote from the tailnet..."
+# Only drop the handler when it still points at this install; never touch another service's port.
+if command -v tailscale >/dev/null 2>&1; then
+    SERVE_JSON="$(tailscale serve status --json 2>/dev/null || true)"
+    if python3 -I -c '
+import json, sys
+port, target = sys.argv[1], "http://127.0.0.1:" + sys.argv[2]
+try:
+    config = json.loads(sys.stdin.read() or "{}")
+except ValueError:
+    sys.exit(1)
+web = config.get("Web") if isinstance(config, dict) else None
+for key, site in (web or {}).items():
+    if key.rsplit(":", 1)[-1] != port or not isinstance(site, dict):
+        continue
+    handlers = (site.get("Handlers") or {}).items()
+    if handlers and all(isinstance(h, dict) and h.get("Proxy") == target for _, h in handlers):
+        sys.exit(0)
+sys.exit(1)
+' "$HTTPS_PORT" "$APP_PORT" <<< "$SERVE_JSON"; then
+        af_logged timeout 60 tailscale serve --https="$HTTPS_PORT" off < /dev/null \
+            || print_warn "Could not remove the tailscale serve handler on port ${HTTPS_PORT}; run: tailscale serve --https=${HTTPS_PORT} off"
+    fi
+fi
+
+report_progress 35 "Stopping the TailRemote desktop..."
+purge_systemd_unit "af-tailremote"
+rm -f -- "$SESSION_BIN"
+af_logged systemctl daemon-reload
+
+report_progress 60 "Removing the TailRemote package..."
+APT_REMOVE_ACTION=remove
+if [[ "${DELETE_DATA:-false}" == true ]]; then APT_REMOVE_ACTION=purge; fi
+# A purge also clears the configuration files an earlier plain removal left behind.
+PKG_STATUS="$(apt_package_raw_status tailremote)"
+if [[ "$PKG_STATUS" != not-installed && ( "$APT_REMOVE_ACTION" == purge || "$PKG_STATUS" != config-files ) ]]; then
+    DEBIAN_FRONTEND=noninteractive af_logged apt-get "$APT_REMOVE_ACTION" -y -qq tailremote
+fi
+
+if [[ "${DELETE_DATA:-false}" == true ]]; then
+    report_progress 80 "Purging TailRemote settings and the desktop home..."
+    safe_rm_rf "$DATA_DIR" "$CONFIG_DIR"
+    purge_system_user "$APP_USER"
+else
+    log_info "Keeping ${DATA_DIR} and ${CONFIG_DIR}; set DELETE_DATA=true to remove them."
+fi
+
+rm -f -- "${CONFIG_DIR}/.af-version"
+remove_lock "${PACKAGE_NAME}"
+report_progress 100 "TailRemote removed."
+log_info "${PACKAGE_NAME} removed successfully"

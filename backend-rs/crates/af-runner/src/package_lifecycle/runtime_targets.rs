@@ -358,6 +358,7 @@ pub(super) fn candidate_runtime_targets(
             "scrutiny-collector.timer".into(),
         ]),
         "silo" => all_units.push("af-silo.service".into()),
+        "tailremote" => all_units.push("af-tailremote.service".into()),
         "tailscale" => all_units.push("tailscaled.service".into()),
         "transmission" => all_units.push("transmission-daemon.service".into()),
         "uptimekuma" => all_units.push("uptime-kuma.service".into()),
@@ -492,6 +493,7 @@ pub(super) fn candidate_runtime_targets(
         "nzbget" => file_candidates.push("/etc/nzbget.conf".into()),
         "paperless-ngx" => file_candidates.push("/etc/paperless.conf".into()),
         "pihole" => file_candidates.push("/usr/bin/pihole-FTL".into()),
+        "tailremote" => file_candidates.push("/usr/local/bin/af-tailremote-session".into()),
         "plex" => file_candidates.extend([
             "/etc/default/plexmediaserver".into(),
             "/usr/bin/plexmediaserver".into(),

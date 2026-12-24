@@ -351,6 +351,7 @@ pub fn format_service_name(slug: &str) -> String {
         "silo" | "af-silo" => "Silo Server".into(),
         "gitea-pages" | "af-gitea-pages" => "Gitea Pages".into(),
         "gitlab" | "gitlab-runsvdir" => "GitLab".into(),
+        "tailremote" | "af-tailremote" => "TailRemote".into(),
         "mchub" | "af-mchub" => "McHub".into(),
         _ => slug
             .split(['-', '_'])
