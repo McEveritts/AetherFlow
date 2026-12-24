@@ -1,10 +1,11 @@
 use super::*;
+use crate::tabs::typed_feedback::is_decode_error;
 use af_models::{
+    api_session::MessageResponse,
     api_settings::{
         GoogleLoginResponse, OidcClient, OidcClientCreate, OidcClientCredentials, OidcClientList,
         OidcClientUpdate, OidcProvider, UpdateGoogleOAuthRequest,
     },
-    api_users::MessageResponse,
     SecretString,
 };
 use af_web_ui::{ActionMenu, Icon, IconName};
@@ -1229,10 +1230,16 @@ pub(super) fn OidcSettings() -> impl IntoView {
                     add_open.set(true);
                     clients.refresh();
                 }
-                Err(error) => context.toast(
-                    client_error(context, error.code.as_deref(), &error.message),
-                    true,
-                ),
+                Err(error) => {
+                    // The app is registered even when its answer cannot be read.
+                    if is_decode_error(&error) {
+                        clients.refresh();
+                    }
+                    context.toast(
+                        client_error(context, error.code.as_deref(), &error.message),
+                        true,
+                    );
+                }
             }
             busy_guard.release();
         });

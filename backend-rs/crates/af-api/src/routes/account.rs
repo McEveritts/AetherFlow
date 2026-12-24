@@ -1,8 +1,9 @@
 use crate::auth::{api_error, AuthUser};
 use crate::ws::extract_client_ip;
+use af_models::api_session::MessageResponse;
 use af_models::api_users::{
-    ChangePasswordRequest, DeleteUserResponse, MessageResponse, ProfileChangeResponse,
-    UpdateAvatarRequest, UpdateProfileRequest, UpdateRoleRequest, UserRecord,
+    ChangePasswordRequest, DeleteUserResponse, ProfileChangeResponse, UpdateAvatarRequest,
+    UpdateProfileRequest, UpdateRoleRequest, UserRecord,
 };
 use axum::extract::{Extension, Path};
 use axum::http::{header, HeaderMap, StatusCode};

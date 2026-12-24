@@ -44,10 +44,6 @@ pub fn text(value: &Value, key: &str) -> String {
         value => value.to_string(),
     }
 }
-/// The JSON body of a typed request.
-pub fn json_body(request: &impl serde::Serialize) -> Value {
-    serde_json::to_value(request).expect("request types serialize to JSON")
-}
 pub fn draft_value(draft: JsonDraft) -> Value {
     draft.with(|draft| draft.value().unwrap_or(Value::Null))
 }
@@ -58,7 +54,7 @@ pub fn edit(draft: JsonDraft, key: &str, value: Value) {
         }
     });
 }
-pub fn poll_resource<T: 'static>(resource: ApiResource<T>, milliseconds: u32) {
+pub fn poll_resource(resource: ApiResource, milliseconds: u32) {
     poll_resource_when(resource, milliseconds, || true);
 }
 pub fn poll_resource_when<T: 'static>(

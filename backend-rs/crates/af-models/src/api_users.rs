@@ -8,21 +8,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// An answer that only confirms the change.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct MessageResponse {
-    pub message: String,
-}
-
-impl MessageResponse {
-    pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-        }
-    }
-}
-
 /// An account in `GET /admin/users`, which answers with a plain list of them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -140,7 +125,6 @@ mod tests {
 
     #[test]
     fn account_bodies_keep_their_wire_format() {
-        assert_wire_format::<MessageResponse>(json!({"message": "Role updated successfully"}));
         assert_wire_format::<Vec<UserRecord>>(json!([{
             "id": 4, "username": "sam", "email": "sam@example.test", "avatar_url": "/a.png",
             "role": "admin", "is_oauth": true, "totp_enabled": true,

@@ -1,8 +1,11 @@
 use super::*;
 use crate::tabs::l10n::{fmt_or_dash, fmt_time};
-use af_models::api_updates::{
-    UpdateCheckResponse, UpdateRunResponse, UpdateState, UpdateStatusResponse,
+use af_models::{
+    api_network::NetworkStatus,
+    api_session::{HealthState, ReadinessReport, ServiceReadiness},
+    api_updates::{UpdateCheckResponse, UpdateRunResponse, UpdateState, UpdateStatusResponse},
 };
+use af_web_core::api::decode_json;
 use af_web_ui::{Icon, IconName};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,6 +176,13 @@ fn missing_update_receipt(job: &str, status: u16, code: Option<&str>) -> bool {
     !job.is_empty() && status == 404 && code == Some("UPDATE_STATUS_ERROR")
 }
 
+/// Whether the server certainly did not start the update. A lost connection, a
+/// server error and an accepted launch whose answer cannot be read all leave
+/// that open, and the update must not be offered a second time.
+fn launch_was_refused(error: &ApiError) -> bool {
+    (300..500).contains(&error.status)
+}
+
 pub(super) fn update_readiness_endpoint(is_remote: bool) -> &'static str {
     if is_remote {
         "/api/v1/auth/ready"
@@ -211,24 +221,24 @@ fn operation_of(status: &Option<UpdateStatusResponse>) -> String {
 }
 
 pub(super) async fn api_is_ready_for_server(is_remote: bool) -> bool {
+    let path = update_readiness_endpoint(is_remote);
+    // An answer that cannot be read is expected here: a proxy may stand in while
+    // the server restarts. It counts as not ready.
+    let request = Box::pin(async move {
+        let (status, database) = if is_remote {
+            let report: ServiceReadiness = ApiClient.get_typed(path).await?;
+            (report.status, report.database)
+        } else {
+            let report: ReadinessReport =
+                decode_json(ApiClient.public_request(path, "GET", None).await?)?;
+            (report.status, report.database)
+        };
+        Ok::<_, ApiError>(status == HealthState::Ready && database == HealthState::Ok)
+    });
     let deadline = Box::pin(gloo_timers::future::TimeoutFuture::new(8000));
-    if is_remote {
-        let request = Box::pin(ApiClient.get(update_readiness_endpoint(true)));
-        match select(request, deadline).await {
-            Either::Left((result, _)) => {
-                result.is_ok_and(|value| value["status"] == "ready" && value["database"] == "ok")
-            }
-            Either::Right(_) => false,
-        }
-    } else {
-        let request =
-            Box::pin(ApiClient.public_request(update_readiness_endpoint(false), "GET", None));
-        match select(request, deadline).await {
-            Either::Left((result, _)) => {
-                result.is_ok_and(|value| value["status"] == "ready" && value["database"] == "ok")
-            }
-            Either::Right(_) => false,
-        }
+    match select(request, deadline).await {
+        Either::Left((ready, _)) => ready.unwrap_or(false),
+        Either::Right(_) => false,
     }
 }
 #[component]
@@ -260,7 +270,7 @@ pub(super) fn SystemUpdates(
     } else {
         String::new()
     });
-    let runner_probe_data = RwSignal::new(Value::Null);
+    let runner_available = RwSignal::new(None::<bool>);
     let runner_probe_generation = RwSignal::new(0u64);
     Effect::new(move |_| {
         let auth = context.session_epoch.get();
@@ -273,11 +283,11 @@ pub(super) fn SystemUpdates(
         runner_probe_generation.update(|ticket| *ticket += 1);
         let ticket = runner_probe_generation.get_untracked();
         let Some(path) = path else {
-            runner_probe_data.set(Value::Null);
+            runner_available.set(None);
             return;
         };
         spawn_local(async move {
-            let result = ApiClient.get(path).await;
+            let result = ApiClient.get_typed::<NetworkStatus>(path).await;
             if runner_probe_generation.try_get_untracked() != Some(ticket)
                 || context.session_epoch.try_get_untracked() != Some(auth)
                 || context.server_epoch.try_get_untracked() != Some(server_epoch)
@@ -289,16 +299,13 @@ pub(super) fn SystemUpdates(
                 return;
             }
             match result {
-                Ok(data) => runner_probe_data.set(data),
-                Err(_) => runner_probe_data.set(Value::Null),
+                Ok(network) => runner_available.set(network.runner_available),
+                Err(error) => {
+                    context.report_mismatch(&error);
+                    runner_available.set(None);
+                }
             }
         });
-    });
-    let runner_available = Signal::derive(move || {
-        crate::tabs::contracts::decode::<af_models::api_network::NetworkStatus>(
-            &runner_probe_data.get(),
-        )
-        .runner_available
     });
     let status = ApiResource {
         data: RwSignal::new(None::<UpdateStatusResponse>),
@@ -662,9 +669,7 @@ pub(super) fn SystemUpdates(
                     }
                 }
                 Err(error) => {
-                    // An accepted launch whose answer does not decode may still be
-                    // running, so only a refusal clears it.
-                    if (300..500).contains(&error.status) {
+                    if launch_was_refused(&error) {
                         launching.set(false);
                         uncertain.set(false);
                     }
@@ -1204,6 +1209,7 @@ pub(super) fn SystemUpdates(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use af_web_core::api::invalid_response;
 
     fn status(body: Value) -> UpdateStatusResponse {
         update_status(serde_json::from_value(body).unwrap())
@@ -1247,6 +1253,26 @@ mod tests {
         let paused = Some(status(json!({"state": "paused", "status": "running"})));
         assert_eq!(reported_state(state_of(&paused)), "paused");
         assert!(!update_installing(state_of(&paused), false, false, false));
+    }
+
+    #[test]
+    fn a_launch_with_an_unreadable_answer_stays_uncertain() {
+        let failed = |status| ApiError {
+            status,
+            message: "why".into(),
+            code: None,
+        };
+        // An accepted launch answered with an HTML page, and one with other JSON.
+        let page = serde_json::from_str::<Value>("<html>").unwrap_err();
+        assert!(!launch_was_refused(&invalid_response(page)));
+        let list = decode_json::<UpdateRunResponse>(json!("started")).unwrap_err();
+        assert!(!launch_was_refused(&list));
+        for status in [0, 200, 202, 500, 502, 504] {
+            assert!(!launch_was_refused(&failed(status)), "{status}");
+        }
+        for status in [401, 403, 409, 422] {
+            assert!(launch_was_refused(&failed(status)), "{status}");
+        }
     }
 
     #[test]

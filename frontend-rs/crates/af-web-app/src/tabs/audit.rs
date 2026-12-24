@@ -1,4 +1,4 @@
-use super::settings::{download_text, json_body, poll_resource_when, text};
+use super::settings::{download_text, poll_resource_when, text};
 use crate::state::{
     app, owned_resource_reads, run_resource_read, use_api_typed_when, ActivePeerHealth, AppContext,
     PeerArea, ResourceReads,
@@ -6,8 +6,8 @@ use crate::state::{
 use crate::tabs::l10n::{fmt_label, fmt_or_dash, fmt_time, format_count, tt, tt_with};
 use crate::tabs::l10n::{DataGrid, Drawer, EmptyState};
 use crate::tabs::services::{LogTarget, ServiceLogsModal};
-use af_models::api_users::AuditLogPage;
-use af_web_core::api::ApiClient;
+use af_models::{api_notifications::PendingAction, api_users::AuditLogPage};
+use af_web_core::api::{json_body, ApiClient};
 use af_web_core::worker::{execute_worker_request, WorkerRequest, WorkerResponse};
 use af_web_ui::{use_worker_rows, GridColumn, Icon, IconName, SkeletonBox};
 use leptos::prelude::*;
@@ -813,7 +813,7 @@ fn AuditAdminContent(
     });
     let selected = RwSignal::new(Value::Null);
     let drawer = RwSignal::new(false);
-    let detail_action = RwSignal::new(None::<Value>);
+    let detail_action = RwSignal::new(None::<PendingAction>);
     let detail_loading = RwSignal::new(false);
     let detail_error = RwSignal::new(None::<String>);
     let detail_ticket = RwSignal::new(0u64);
@@ -950,9 +950,8 @@ fn AuditAdminContent(
             return;
         };
         spawn_local(async move {
-            let Some(result) =
-                run_resource_read(job, ApiClient.get(&format!("/api/v1/admin/actions/{id}"))).await
-            else {
+            let path = format!("/api/v1/admin/actions/{id}");
+            let Some(result) = run_resource_read(job, ApiClient.get_typed(&path)).await else {
                 return;
             };
             if detail_ticket.try_get_untracked() != Some(ticket)
@@ -966,14 +965,7 @@ fn AuditAdminContent(
             }
             detail_loading.set(false);
             match result {
-                Ok(value) => {
-                    let action = if value["action"].is_object() {
-                        value["action"].clone()
-                    } else {
-                        value
-                    };
-                    detail_action.set(Some(action));
-                }
+                Ok(action) => detail_action.set(Some(action)),
                 Err(error)
                     if matches!(
                         error.code.as_deref(),
@@ -2104,10 +2096,10 @@ fn AuditAdminContent(
                             <h4>{move || tt(context, "Linked approval action")}</h4>
                             <pre class="af-v2-code af-v2-scroll af-au-code-linked overflow-auto wrap-anywhere">
                                 {move || {
-                                    serde_json::to_string_pretty(
-                                        &detail_action.get().unwrap_or(Value::Null),
-                                    )
-                                    .unwrap_or_default()
+                                    detail_action.with(|action| {
+                                        serde_json::to_string_pretty(&json_body(action))
+                                            .unwrap_or_default()
+                                    })
                                 }}
                             </pre>
                         </Show>

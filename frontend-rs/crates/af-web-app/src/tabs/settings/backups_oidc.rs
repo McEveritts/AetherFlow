@@ -1,4 +1,5 @@
 use super::*;
+use crate::tabs::typed_feedback::is_decode_error;
 use af_models::api_backups::{
     BackupDeleteResponse, BackupFile, BackupOverview, BackupRunResponse, BackupSchedule,
     BackupScheduleMode, BackupUploadResponse, RestoreStep, SetBackupScheduleRequest,
@@ -423,6 +424,10 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                             == settings_grant
                         && context.can_write_area_untracked(PeerArea::Settings)
                     {
+                        // The archive exists even when its answer cannot be read.
+                        if is_decode_error(&error) {
+                            refresh_inventory();
+                        }
                         context.toast(tt(context, &error.message), true);
                     }
                 }

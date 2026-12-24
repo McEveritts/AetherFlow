@@ -1,10 +1,10 @@
 use super::authorize::is_safe_redirect_uri;
 use crate::auth::{api_error, blocking_response, AuthUser};
 use crate::ws::extract_client_ip_for_peer;
+use af_models::api_session::MessageResponse;
 use af_models::api_settings::{
     OidcClient, OidcClientCreate, OidcClientCredentials, OidcClientList, OidcClientUpdate,
 };
-use af_models::api_users::MessageResponse;
 use axum::extract::{Path, Request};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
