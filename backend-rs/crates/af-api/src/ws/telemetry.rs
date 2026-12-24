@@ -1,4 +1,7 @@
+use af_models::api_services::{LiveFrame, ServiceInventory, TelemetryUpdate, METRICS_UPDATE_EVENT};
+use af_models::SystemMetrics;
 use once_cell::sync::Lazy;
+use serde::Serialize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot, watch, Notify};
@@ -9,14 +12,14 @@ const SERVICES_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub(super) struct ServiceCache {
-    pub(super) value: Option<serde_json::Value>,
+    pub(super) value: Option<Arc<ServiceInventory>>,
     pub(super) in_flight: bool,
     pub(super) last_finished: Option<Instant>,
 }
 
 pub(super) struct Telemetry {
     pub(super) broadcast: broadcast::Sender<String>,
-    pub(super) metrics: watch::Sender<Option<serde_json::Value>>,
+    pub(super) metrics: watch::Sender<Option<Arc<SystemMetrics>>>,
     pub(super) services: Mutex<ServiceCache>,
     pub(super) service_refresh: Notify,
 }
@@ -33,26 +36,31 @@ impl Telemetry {
         }
     }
 
-    pub(super) fn metrics_message(&self, metrics: serde_json::Value) -> serde_json::Value {
+    /// The frame for `metrics` and the last known services, before redaction.
+    pub(super) fn metrics_message(&self, metrics: &SystemMetrics) -> Option<String> {
         let services = self
             .services
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .value
-            .clone()
-            .unwrap_or(serde_json::Value::Null);
-        serde_json::json!({
-            "type": "METRICS_UPDATE",
-            "data": {
-                "system": metrics,
-                "services": services,
-            }
-        })
+            .clone();
+        serde_json::to_string(&LiveFrame::new(
+            METRICS_UPDATE_EVENT,
+            TelemetryUpdate {
+                system: metrics,
+                services: services.as_deref(),
+            },
+        ))
+        .inspect_err(|error| tracing::warn!(%error, "WebSocket metrics frame failed to encode"))
+        .ok()
     }
 
-    pub(super) fn broadcast_message(&self, payload: &serde_json::Value) {
-        if let Ok(text) = serde_json::to_string(payload) {
-            let _ = self.broadcast.send(text);
+    pub(super) fn broadcast_message(&self, payload: &impl Serialize) {
+        match serde_json::to_string(payload) {
+            Ok(text) => {
+                let _ = self.broadcast.send(text);
+            }
+            Err(error) => tracing::warn!(%error, "WebSocket frame failed to encode"),
         }
     }
 
@@ -60,15 +68,20 @@ impl Telemetry {
         self.broadcast.receiver_count() > 0 || self.metrics.borrow().is_none()
     }
 
+    /// Without a reading there is no frame. Viewers keep the values they have.
     pub(super) async fn collect_metrics<F>(&self, collector: F)
     where
-        F: FnOnce() -> serde_json::Value + Send + 'static,
+        F: FnOnce() -> Option<SystemMetrics> + Send + 'static,
     {
         match tokio::task::spawn_blocking(collector).await {
-            Ok(metrics) => {
-                self.metrics.send_replace(Some(metrics.clone()));
+            Ok(None) => {}
+            Ok(Some(metrics)) => {
+                let metrics = Arc::new(metrics);
+                self.metrics.send_replace(Some(Arc::clone(&metrics)));
                 if self.broadcast.receiver_count() > 0 {
-                    self.broadcast_message(&self.metrics_message(metrics));
+                    if let Some(text) = self.metrics_message(&metrics) {
+                        let _ = self.broadcast.send(text);
+                    }
                 }
             }
             Err(error) => tracing::warn!(%error, "WebSocket metrics collection failed"),
@@ -77,7 +90,7 @@ impl Telemetry {
 
     pub(super) async fn metrics_loop<F>(self: Arc<Self>, collector: F)
     where
-        F: Fn() -> serde_json::Value + Clone + Send + 'static,
+        F: Fn() -> Option<SystemMetrics> + Clone + Send + 'static,
     {
         let mut tick = tokio::time::interval(METRICS_INTERVAL);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -94,7 +107,7 @@ impl Telemetry {
         collector: F,
     ) -> Option<oneshot::Receiver<()>>
     where
-        F: FnOnce() -> anyhow::Result<serde_json::Value> + Send + 'static,
+        F: FnOnce() -> anyhow::Result<ServiceInventory> + Send + 'static,
     {
         {
             let mut services = self
@@ -126,7 +139,7 @@ impl Telemetry {
                     services.in_flight = false;
                     services.last_finished = Some(Instant::now());
                     if let Ok(Ok(value)) = result {
-                        services.value = Some(value);
+                        services.value = Some(Arc::new(value));
                     }
                 }
                 if failed {
@@ -152,7 +165,7 @@ impl Telemetry {
 
     pub(super) async fn services_loop<F>(self: Arc<Self>, collector: F)
     where
-        F: Fn() -> anyhow::Result<serde_json::Value> + Clone + Send + 'static,
+        F: Fn() -> anyhow::Result<ServiceInventory> + Clone + Send + 'static,
     {
         let mut tick = tokio::time::interval(SERVICES_INTERVAL);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -171,35 +184,31 @@ impl Telemetry {
         }
     }
 
-    pub(super) fn cached_snapshot(&self) -> Option<serde_json::Value> {
-        self.metrics
-            .borrow()
-            .clone()
-            .map(|cached| self.metrics_message(cached))
+    pub(super) fn cached_snapshot(&self) -> Option<String> {
+        let cached = self.metrics.borrow().clone()?;
+        self.metrics_message(&cached)
     }
 
-    pub(super) fn subscribe_metrics(&self) -> watch::Receiver<Option<serde_json::Value>> {
+    pub(super) fn subscribe_metrics(&self) -> watch::Receiver<Option<Arc<SystemMetrics>>> {
         self.metrics.subscribe()
     }
 
     #[cfg(test)]
-    pub(super) async fn initial_snapshot(&self) -> serde_json::Value {
+    pub(super) async fn initial_snapshot(&self) -> String {
         let mut metrics = self.metrics.subscribe();
         loop {
             let cached = metrics.borrow_and_update().clone();
             if let Some(cached) = cached {
-                return self.metrics_message(cached);
+                return self.metrics_message(&cached).expect("metrics encode");
             }
-            if metrics.changed().await.is_err() {
-                return self.metrics_message(serde_json::Value::Null);
-            }
+            metrics.changed().await.expect("metrics sender is alive");
         }
     }
 }
 
 pub(super) static TELEMETRY: Lazy<Arc<Telemetry>> = Lazy::new(|| Arc::new(Telemetry::new()));
 
-pub fn broadcast_ws_message(payload: &serde_json::Value) {
+pub fn broadcast_ws_message(payload: &impl Serialize) {
     TELEMETRY.broadcast_message(payload);
 }
 
@@ -432,12 +441,10 @@ pub(super) fn websocket_message_for_peer_session(
 
 pub fn start_metrics_broadcast_loop() {
     let telemetry = Arc::clone(&TELEMETRY);
-    tokio::spawn(telemetry.metrics_loop(|| {
-        serde_json::to_value(af_hardware::get_system_metrics_core()).unwrap_or_default()
-    }));
+    tokio::spawn(telemetry.metrics_loop(af_hardware::get_system_metrics_core));
 
     let telemetry = Arc::clone(&TELEMETRY);
     tokio::spawn(
-        telemetry.services_loop(|| Ok(serde_json::to_value(af_services::get_active_services()?)?)),
+        telemetry.services_loop(|| Ok(af_services::get_active_services()?.into_iter().collect())),
     );
 }

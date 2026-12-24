@@ -3,9 +3,13 @@ use super::{
     resources::{typed_loader, LoadRequest, Loader},
     run_resource_read, same_authenticated_identity, ApiResource, AppContext, ResourceReads, TabId,
 };
+use af_models::api_notifications::Notification;
 use af_web_core::{
     api::{ApiError, INVALID_RESPONSE},
-    models::User,
+    models::{
+        api_services::{ServiceInventory, ServiceStatusItem},
+        SystemMetrics, User,
+    },
 };
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -75,23 +79,57 @@ fn resource_reads_drop_superseded_work_before_starting_a_replacement() {
     assert_eq!(events.borrow().last(), Some(&('c', "drop")));
 }
 
+fn service(name: &str, status: &str) -> ServiceInventory {
+    let item = ServiceStatusItem {
+        status: status.into(),
+        ..Default::default()
+    };
+    ServiceInventory::from([(name.to_string(), item)])
+}
+
+fn metrics(cpu_usage: f64) -> SystemMetrics {
+    SystemMetrics {
+        cpu_usage,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn an_unreadable_update_is_shown_until_the_next_good_one_and_keeps_the_values() {
+    Owner::new().with(|| {
+        let context = AppContext::new();
+        context.publish_metrics(metrics(12.0));
+        // The same mismatch, quoting a new reading each time.
+        for reading in ["12.5", "12.6"] {
+            context.publish_unreadable(format!("invalid type: string {reading:?}"));
+            assert_eq!(
+                context.live_error.get_untracked().as_deref(),
+                Some("invalid type: string \"12.5\"")
+            );
+        }
+        assert_eq!(context.metrics.get_untracked(), Some(metrics(12.0)));
+        context.publish_metrics(metrics(13.0));
+        assert_eq!(context.live_error.get_untracked(), None);
+    });
+}
+
 #[test]
 fn live_services_reject_older_http_and_allow_a_later_explicit_refresh() {
     Owner::new().with(|| {
         let context = AppContext::new();
         context.user.set(Some(json!({"id": 1})));
         let request = context.begin_services_request();
-        context.publish_live_services(json!({"probe": {"status": "failed"}}));
-        assert!(!context.finish_services_request(request, json!({"probe": {"status": "running"}})));
+        context.publish_live_services(service("probe", "failed"));
+        assert!(!context.finish_services_request(request, service("probe", "running")));
         assert_eq!(
-            context.services.get_untracked()["probe"]["status"],
-            "failed"
+            context.services.get_untracked(),
+            Some(service("probe", "failed"))
         );
         let refresh = context.begin_services_request();
-        assert!(context.finish_services_request(refresh, json!({"probe": {"status": "stopped"}})));
+        assert!(context.finish_services_request(refresh, service("probe", "stopped")));
         assert_eq!(
-            context.services.get_untracked()["probe"]["status"],
-            "stopped"
+            context.services.get_untracked(),
+            Some(service("probe", "stopped"))
         );
     });
 }
@@ -103,17 +141,24 @@ fn all_service_http_writers_share_request_and_account_ordering() {
         context.user.set(Some(json!({"id": 1})));
         let shell = context.begin_services_request();
         let inventory = context.begin_services_request();
-        assert!(context.finish_services_request(inventory, json!({"new": {"status": "running"}})));
-        assert!(!context.finish_services_request(shell, json!({"old": {"status": "stopped"}})));
+        assert!(context.finish_services_request(inventory, service("new", "running")));
+        assert!(!context.finish_services_request(shell, service("old", "stopped")));
         let old_account = context.begin_services_request();
         context.session_epoch.update(|epoch| *epoch += 1);
-        assert!(!context.finish_services_request(old_account, json!({"old_account": {}})));
-        assert!(context.services.get_untracked().get("new").is_some());
+        assert!(!context.finish_services_request(old_account, service("old_account", "")));
+        assert_eq!(
+            context.services.get_untracked(),
+            Some(service("new", "running"))
+        );
     });
 }
 
 fn session_user(value: Value) -> User {
     serde_json::from_value(value).expect("session body")
+}
+
+fn notification(value: Value) -> Notification {
+    serde_json::from_value(value).expect("a notification")
 }
 
 #[test]
@@ -337,9 +382,7 @@ fn server_switching_partitions_cache_fences_services_and_resets_on_logout() {
             .user
             .set(Some(json!({"id": 1, "username": "admin", "role": "admin"})));
         context.apply_peers_snapshot(snapshot.clone());
-        context
-            .services
-            .set(json!({"local_svc": {"status": "running"}}));
+        context.services.set(Some(service("local_svc", "running")));
         context.settings.set(json!({"baseDomain": "local.example"}));
 
         let local_req = context.begin_services_request();
@@ -356,8 +399,8 @@ fn server_switching_partitions_cache_fences_services_and_resets_on_logout() {
             "/api/v1/peers/peer-b/auth/services"
         );
         // Stale request from local server cannot overwrite peer-b services.
-        assert!(!context.finish_services_request(local_req, json!({"stale": {}})));
-        assert_eq!(context.services.get_untracked(), serde_json::Value::Null);
+        assert!(!context.finish_services_request(local_req, service("stale", "")));
+        assert_eq!(context.services.get_untracked(), None);
 
         // Area and P5 cross-area permission checks on peer-b.
         assert_eq!(context.peer_access(PeerArea::Services), AccessLevel::Read);
@@ -383,16 +426,13 @@ fn server_switching_partitions_cache_fences_services_and_resets_on_logout() {
 
         // Populate peer-b state, then switch back to local -> local cache restored cleanly.
         let peer_req = context.begin_services_request();
-        assert!(
-            context.finish_services_request(peer_req, json!({"remote_svc": {"status": "running"}}))
-        );
+        assert!(context.finish_services_request(peer_req, service("remote_svc", "running")));
         context.exit_to_local_server();
         assert!(!context.is_remote());
         assert_eq!(
-            context.services.get_untracked()["local_svc"]["status"],
-            "running"
+            context.services.get_untracked(),
+            Some(service("local_svc", "running"))
         );
-        assert!(context.services.get_untracked().get("remote_svc").is_none());
 
         // Switching to peer-limited exposes missing capability hint and resets cleanly on logout.
         assert!(context.select_server(Some("peer-limited".into())));
@@ -457,13 +497,13 @@ fn remote_settings_and_services_clear_on_revisit_and_live_grant_revocation_and_f
             .set(json!({"baseDomain": "local.example.com"}));
         context
             .services
-            .set(json!({"local_svc": {"status": "running"}}));
+            .set(Some(service("local_svc", "running")));
         context.pending.set(2);
 
         // First visit to peer-b populates remote settings/services/pending.
         assert!(context.select_server(Some("peer-b".into())));
         assert_eq!(context.settings.get_untracked(), Value::Null);
-        assert_eq!(context.services.get_untracked(), Value::Null);
+        assert_eq!(context.services.get_untracked(), None);
         assert_eq!(context.pending.get_untracked(), 0);
 
         let older_get = context.begin_settings_request();
@@ -482,7 +522,7 @@ fn remote_settings_and_services_clear_on_revisit_and_live_grant_revocation_and_f
 
         let svc_req = context.begin_services_request();
         assert!(
-            context.finish_services_request(svc_req, json!({"remote_svc": {"status": "running"}}))
+            context.finish_services_request(svc_req, service("remote_svc", "running"))
         );
         context.pending.set(4);
 
@@ -493,15 +533,15 @@ fn remote_settings_and_services_clear_on_revisit_and_live_grant_revocation_and_f
             "local.example.com"
         );
         assert_eq!(
-            context.services.get_untracked()["local_svc"]["status"],
-            "running"
+            context.services.get_untracked(),
+            Some(service("local_svc", "running"))
         );
         assert_eq!(context.pending.get_untracked(), 2);
 
         // Revisit peer-b -> remote settings/services/pending MUST start clean, never reusing stale cache!
         assert!(context.select_server(Some("peer-b".into())));
         assert_eq!(context.settings.get_untracked(), Value::Null);
-        assert_eq!(context.services.get_untracked(), Value::Null);
+        assert_eq!(context.services.get_untracked(), None);
         assert_eq!(context.pending.get_untracked(), 0);
 
         // Populate fresh authorized remote settings/services.
@@ -511,7 +551,7 @@ fn remote_settings_and_services_clear_on_revisit_and_live_grant_revocation_and_f
         let fresh_services = context.begin_services_request();
         assert!(context.finish_services_request(
             fresh_services,
-            json!({"remote_svc_2": {"status": "running"}})
+            service("remote_svc_2", "running")
         ));
         context.pending.set(3);
 
@@ -561,11 +601,11 @@ fn remote_settings_and_services_clear_on_revisit_and_live_grant_revocation_and_f
             context.area_revocation_epoch_untracked(PeerArea::Services),
             svc_rev_before + 1
         );
-        assert_eq!(context.services.get_untracked(), Value::Null);
+        assert_eq!(context.services.get_untracked(), None);
         assert_eq!(context.pending.get_untracked(), 0);
-        assert!(!context.finish_services_request(inflight_svc, json!({"late": {}})));
-        context.publish_live_services(json!({"ws_late": {}}));
-        assert_eq!(context.services.get_untracked(), Value::Null);
+        assert!(!context.finish_services_request(inflight_svc, service("late", "")));
+        context.publish_live_services(service("ws_late", ""));
+        assert_eq!(context.services.get_untracked(), None);
     });
 }
 
@@ -609,21 +649,15 @@ fn same_user_role_demotion_and_promotion_reset_role_scoped_state_without_logout(
         context
             .settings
             .set(json!({"baseDomain": "local.example.com"}));
-        context
-            .services
-            .set(json!({"local": {"status": "running"}}));
+        context.services.set(Some(service("local", "running")));
         context.pending.set(5);
         context.tab.set(TabId::Cluster);
         assert!(context.select_server(Some("peer-b".into())));
-        context.publish_metrics(json!({
-            "timestamp": 1_763_900_000_000_u64,
-            "cpu_usage": 64.5,
-            "memory_percent": 72.0
-        }));
-        context
-            .notifications
-            .set(vec![json!({"id": 99, "title": "Peer beta alert"})]);
-        assert!(!context.metrics.get_untracked().is_null());
+        context.publish_metrics(metrics(64.5));
+        context.notifications.set(vec![notification(
+            json!({"id": 99, "title": "Peer beta alert"}),
+        )]);
+        assert_eq!(context.metrics.get_untracked(), Some(metrics(64.5)));
         assert!(!context.live_samples.get_untracked().is_empty());
         assert!(!context.notifications.get_untracked().is_empty());
         let epoch_before = context.server_epoch.get_untracked();
@@ -644,10 +678,10 @@ fn same_user_role_demotion_and_promotion_reset_role_scoped_state_without_logout(
         assert!(!context.is_remote_untracked());
         assert!(context.peers_snapshot.get_untracked().is_none());
         assert_eq!(context.settings.get_untracked(), Value::Null);
-        assert_eq!(context.metrics.get_untracked(), Value::Null);
+        assert_eq!(context.metrics.get_untracked(), None);
         assert!(context.live_samples.get_untracked().is_empty());
         assert!(context.notifications.get_untracked().is_empty());
-        assert_eq!(context.services.get_untracked(), Value::Null);
+        assert_eq!(context.services.get_untracked(), None);
         assert_eq!(context.pending.get_untracked(), 0);
         assert_eq!(context.tab.get_untracked(), TabId::Overview);
         assert!(context.server_epoch.get_untracked() > epoch_before);
@@ -668,13 +702,10 @@ fn same_user_role_demotion_and_promotion_reset_role_scoped_state_without_logout(
         context
             .settings
             .set(json!({"baseDomain": "admin-only.example.com"}));
-        context.publish_metrics(json!({
-            "timestamp": 1_763_900_010_000_u64,
-            "cpu_usage": 31.0
-        }));
-        context
-            .notifications
-            .set(vec![json!({"id": 101, "title": "Admin notice"})]);
+        context.publish_metrics(metrics(31.0));
+        context.notifications.set(vec![notification(
+            json!({"id": 101, "title": "Admin notice"}),
+        )]);
         assert!(!context.live_samples.get_untracked().is_empty());
         context.pending.set(3);
         context.tab.set(TabId::Audit);
@@ -694,7 +725,7 @@ fn same_user_role_demotion_and_promotion_reset_role_scoped_state_without_logout(
         assert!(!context.is_admin_untracked());
         assert!(context.peers_snapshot.get_untracked().is_none());
         assert_eq!(context.settings.get_untracked(), Value::Null);
-        assert_eq!(context.metrics.get_untracked(), Value::Null);
+        assert_eq!(context.metrics.get_untracked(), None);
         assert!(context.live_samples.get_untracked().is_empty());
         assert!(context.notifications.get_untracked().is_empty());
         assert_eq!(context.pending.get_untracked(), 0);
@@ -704,13 +735,10 @@ fn same_user_role_demotion_and_promotion_reset_role_scoped_state_without_logout(
 
         // Promotion (user -> admin) also bumps epochs and resets role-scoped cache cleanly without logout.
         context.settings.set(json!({"theme": "user-cached"}));
-        context.publish_metrics(json!({
-            "timestamp": 1_763_900_020_000_u64,
-            "cpu_usage": 12.0
-        }));
-        context
-            .notifications
-            .set(vec![json!({"id": 102, "title": "User notice"})]);
+        context.publish_metrics(metrics(12.0));
+        context.notifications.set(vec![notification(
+            json!({"id": 102, "title": "User notice"}),
+        )]);
         assert!(!context.live_samples.get_untracked().is_empty());
         let promo_epoch_before = context.server_epoch.get_untracked();
         let promo_session_before = context.session_epoch.get_untracked();
@@ -726,7 +754,7 @@ fn same_user_role_demotion_and_promotion_reset_role_scoped_state_without_logout(
         assert!(context.user.get_untracked().is_some());
         assert!(context.is_admin_untracked());
         assert_eq!(context.settings.get_untracked(), Value::Null);
-        assert_eq!(context.metrics.get_untracked(), Value::Null);
+        assert_eq!(context.metrics.get_untracked(), None);
         assert!(context.live_samples.get_untracked().is_empty());
         assert!(context.notifications.get_untracked().is_empty());
         assert!(context.server_epoch.get_untracked() > promo_epoch_before);

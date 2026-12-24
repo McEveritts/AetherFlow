@@ -1,9 +1,14 @@
 //! The CLI providers and the model catalog through the HTTP handlers.
 
 use super::audit_tests::init_ai_test_settings;
+use super::catalog::StatusQuery;
 use super::flowai::run_chat_session;
-use super::{call_configured_ai, get_ai_catalog, resolve_provider_settings};
+use super::{
+    call_configured_ai, get_ai_catalog, get_ai_providers_status, resolve_provider_settings,
+};
 use crate::auth::AuthUser;
+use af_models::ai_models::AiProvidersStatus;
+use axum::extract::Query;
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::{Extension, Json};
@@ -249,4 +254,69 @@ async fn chat_and_server_calls_route_to_the_selected_cli_provider() {
     let (status, _, text) = body(chat("admin", "", "").await).await;
     assert_eq!(status, StatusCode::FAILED_DEPENDENCY, "{text}");
     assert!(text.contains("AI_CLI_NOT_INSTALLED"));
+}
+
+#[tokio::test]
+async fn provider_status_keeps_its_wire_format() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
+    clear_ai_environment();
+    let home = install_fake_claude();
+    init_ai_test_settings();
+    update("UPDATE settings SET claude_cli_enabled = 1 WHERE id = 1");
+
+    let response =
+        get_ai_providers_status(Extension(user("admin")), Query(StatusQuery::default())).await;
+    let (status, value, text) = body(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(!text.contains("person@example.com"));
+    let typed: AiProvidersStatus = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&typed).unwrap(), value);
+    assert_eq!(value["runAs"]["home"], home.to_string_lossy().as_ref());
+    assert_eq!(value["providers"].as_array().unwrap().len(), 9);
+
+    let claude = provider(&value, "claude-cli").unwrap();
+    assert_eq!(
+        claude,
+        &json!({
+            "id": "claude-cli",
+            "kind": "cli",
+            "enabled": true,
+            "installed": true,
+            "binary": claude["binary"],
+            "version": "2.1.332",
+            "auth": { "state": "logged_in", "method": "subscription", "account": null },
+            "loginCommand": claude["loginCommand"],
+            "models": claude["models"],
+            "error": claude["error"],
+            "sandbox": claude["sandbox"],
+            "checkedAt": claude["checkedAt"],
+        })
+    );
+    assert!(claude["binary"].is_string() && claude["loginCommand"].is_string());
+    let codex = provider(&value, "codex-cli").unwrap();
+    assert_eq!(codex["installed"], false);
+    assert!(codex["binary"].is_null() && codex["version"].is_null());
+    assert!(codex["error"].is_string());
+    assert_eq!(
+        provider(&value, "anthropic-local").unwrap(),
+        &json!({
+            "id": "anthropic-local",
+            "kind": "local",
+            "configured": false,
+            "source": "none",
+            "reachable": false,
+        })
+    );
+    let openai = provider(&value, "openai").unwrap();
+    assert_eq!(
+        openai,
+        &json!({
+            "id": "openai",
+            "kind": "cloud",
+            "configured": openai["configured"],
+            "source": openai["source"],
+        })
+    );
 }

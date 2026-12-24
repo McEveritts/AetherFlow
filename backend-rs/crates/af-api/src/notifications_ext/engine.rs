@@ -5,6 +5,7 @@ use super::webhook::{
     send_prepared_channel_request, ChannelDispatchError, PreparedChannelRequest,
 };
 use crate::ws::broadcast_ws_message;
+use af_models::api_notifications::{Notification, NotificationEvent, NotificationRule};
 use chrono::Utc;
 use futures::stream::{self, StreamExt};
 use rusqlite::{params, OptionalExtension};
@@ -23,13 +24,13 @@ pub(super) const AMBIGUOUS_UNCERTAIN_NOTE: &str = "Delivery claim expired before
 
 #[derive(Debug, Clone)]
 struct RuleWithCooldown {
-    rule: af_services::NotificationRule,
+    rule: NotificationRule,
     last_triggered_at: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct CommittedRuleTrigger {
-    pub(super) notification: af_services::Notification,
+    pub(super) notification: Notification,
     pub(super) queued_deliveries: usize,
 }
 
@@ -63,7 +64,7 @@ pub(super) fn is_rule_on_cooldown(
 
 pub(super) fn commit_rule_trigger_in_conn(
     conn: &rusqlite::Connection,
-    rule: &af_services::NotificationRule,
+    rule: &NotificationRule,
     message: &str,
     now_epoch: i64,
     cooldown_secs: i64,
@@ -137,13 +138,13 @@ pub(super) fn commit_rule_trigger_in_conn(
     tx.commit()?;
 
     Ok(Some(CommittedRuleTrigger {
-        notification: af_services::Notification {
+        notification: Notification {
             id: notif_id,
             user_id: None,
             level: rule.level.clone(),
             title: rule.name.clone(),
             message: message.to_string(),
-            read: false,
+            read: Some(false),
             created_at,
         },
         queued_deliveries,
@@ -389,13 +390,12 @@ pub(super) fn complete_claimed_delivery_in_conn(
     Ok(DeliveryReceiptCommit::Committed(next_status))
 }
 
-fn broadcast_triggered_notification(notification: &af_services::Notification) {
-    let val = serde_json::to_value(notification).unwrap_or_default();
-    let ws_msg = serde_json::json!({
-        "type": "NOTIFICATION",
-        "data": val,
-    });
-    broadcast_ws_message(&ws_msg);
+fn broadcast_triggered_notification(notification: &Notification) {
+    let event = NotificationEvent::new(notification.clone());
+    match serde_json::to_value(&event) {
+        Ok(message) => broadcast_ws_message(&message),
+        Err(error) => tracing::warn!(%error, "Failed to encode a notification event"),
+    }
 }
 
 async fn drain_due_deliveries_once() {
@@ -552,13 +552,13 @@ async fn evaluate_active_rules_once() {
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(RuleWithCooldown {
-                rule: af_services::NotificationRule {
+                rule: NotificationRule {
                     id: r.get(0)?,
                     name: r.get(1)?,
                     condition_type: r.get(2)?,
                     condition_value: r.get(3)?,
                     level: r.get(4)?,
-                    enabled: r.get(5)?,
+                    enabled: Some(r.get(5)?),
                     created_at: r.get(6)?,
                 },
                 last_triggered_at: r.get(7)?,
@@ -649,14 +649,10 @@ async fn evaluate_active_rules_once() {
                     continue;
                 };
                 let Some(metrics) = &metrics else { continue };
-                if let Some(&total) = metrics.memory.get("total") {
-                    if total > 0.0 {
-                        let used = metrics.memory.get("used").copied().unwrap_or(0.0);
-                        let pct = (used / total) * 100.0;
-                        if pct >= threshold {
-                            triggered = true;
-                            message = format!("Memory usage is at {:.1}%", pct);
-                        }
+                if let Some(pct) = metrics.memory.used_pct() {
+                    if pct >= threshold {
+                        triggered = true;
+                        message = format!("Memory usage is at {:.1}%", pct);
                     }
                 }
             }

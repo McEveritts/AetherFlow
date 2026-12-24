@@ -4,7 +4,7 @@
 use super::{configured_selection, provider_selectable, text, valid_model, PROVIDERS};
 use crate::state::AppContext;
 use crate::tabs::l10n::tt;
-use af_models::ai_models::{self as ai, ProviderKind};
+use af_models::ai_models::{self as ai, AiCatalog, ProviderKind};
 use leptos::prelude::request_animation_frame;
 use serde_json::Value;
 use wasm_bindgen::JsCast;
@@ -45,7 +45,6 @@ pub(crate) struct ModelEntry {
 pub(crate) struct ProviderEntry {
     pub id: &'static str,
     pub kind: ProviderKind,
-    pub configured: bool,
     pub selectable: bool,
     pub models: Vec<ModelEntry>,
 }
@@ -110,24 +109,28 @@ pub(crate) fn configured_local_model(settings: &Value, provider: &str) -> Option
 }
 
 impl Catalog {
-    /// `None` when the payload isn't a catalog (absent or older servers).
-    pub(crate) fn parse(value: &Value) -> Option<Self> {
-        let providers = value["providers"]
-            .as_array()?
+    /// The server's catalog, without providers this build cannot name.
+    pub(crate) fn from_api(catalog: &AiCatalog) -> Self {
+        let providers = catalog
+            .providers
             .iter()
             .filter_map(|item| {
-                let info = ai::provider_info(item["id"].as_str()?)?;
-                let mut models = item["models"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
+                let info = ai::provider_info(&item.id)?;
+                let mut models = item
+                    .models
+                    .iter()
                     .filter_map(|model| {
-                        let id = model["id"].as_str()?.trim();
+                        let id = model.id.trim();
+                        let label = if model.label.trim().is_empty() {
+                            id
+                        } else {
+                            &model.label
+                        };
                         (!id.is_empty()).then(|| ModelEntry {
                             id: id.to_string(),
-                            label: model["label"].as_str().unwrap_or(id).to_string(),
-                            default: model["default"].as_bool().unwrap_or(false),
-                            discovered: model["discovered"].as_bool().unwrap_or(false),
+                            label: label.to_string(),
+                            default: model.default,
+                            discovered: model.discovered,
                         })
                     })
                     .collect::<Vec<_>>();
@@ -138,17 +141,16 @@ impl Catalog {
                 Some(ProviderEntry {
                     id: info.id,
                     kind: info.kind,
-                    configured: item["configured"].as_bool().unwrap_or(false),
-                    selectable: item["selectable"].as_bool().unwrap_or(false),
+                    selectable: item.selectable,
                     models,
                 })
             })
             .collect();
-        Some(Self {
-            default_provider: text(value, "defaultProvider"),
-            default_model: text(value, "defaultModel"),
+        Self {
+            default_provider: catalog.default_provider.clone(),
+            default_model: catalog.default_model.clone(),
             providers,
-        })
+        }
     }
 
     /// What can be known from `/api/v1/auth/settings` alone.
@@ -176,7 +178,6 @@ impl Catalog {
                 Some(ProviderEntry {
                     id: info.id,
                     kind: info.kind,
-                    configured: selectable,
                     selectable,
                     models,
                 })

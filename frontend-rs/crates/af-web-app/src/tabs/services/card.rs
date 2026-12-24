@@ -6,7 +6,13 @@ use super::restart::CoreRestartTracker;
 use super::service_credentials::ServiceCredentials;
 use crate::state::{app, PeerArea, TabId};
 use crate::tabs::l10n::{tt, tt_with, ActionMenu, Badge, ConfirmDialog, Modal};
-use af_web_core::api::ApiClient;
+use af_web_core::{
+    api::ApiClient,
+    models::{
+        api_services::{ServiceControlReceipt, ServiceControlRequest},
+        PackageLifecycleReceipt, PackageTargetRequest, PackageUpdateCheck,
+    },
+};
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -43,6 +49,10 @@ fn should_probe_failed_logo(
     img_failed && has_src && next_epoch != prev_epoch
 }
 
+fn external_access_id(row: &ServiceRow) -> Option<String> {
+    LaunchTarget::from(&row.service).external_access_id()
+}
+
 fn component_dot_tone(status: &str) -> &'static str {
     match status.trim().to_ascii_lowercase().as_str() {
         "running" | "active" | "installed" | "healthy" => "",
@@ -71,13 +81,15 @@ fn format_component_meta(status: &str, role: &str, translate: impl Fn(&str) -> S
 }
 
 #[component]
-pub(in crate::tabs) fn ReleaseVersion(info: Signal<Value>) -> impl IntoView {
+pub(in crate::tabs) fn ReleaseVersion(
+    #[prop(into)] latest_version: Signal<String>,
+    #[prop(into)] update_url: Signal<String>,
+) -> impl IntoView {
     let context = app();
     move || {
-        info.with(|row| {
-            let version = field(row, &["latest_version"]);
-            let version = version.trim_start_matches(['v', 'V']);
-            let url = safe_release_url(row);
+        latest_version.with(|version| {
+            let version = version.trim().trim_start_matches(['v', 'V']);
+            let url = update_url.with(|url| safe_release_url(url));
             let label = match (url.is_some(), version.is_empty()) {
                 (true, true) => tt(context, "View release notes"),
                 (false, true) => tt(context, "Update available"),
@@ -112,10 +124,10 @@ pub(in crate::tabs) fn ReleaseVersion(info: Signal<Value>) -> impl IntoView {
 #[component]
 pub(super) fn ServiceCard(
     id: String,
-    rows: Signal<Vec<Value>>,
+    rows: Signal<Vec<ServiceRow>>,
     refresh: Callback<()>,
     inventory_loaded_epoch: Signal<u64>,
-    selected: RwSignal<Option<Value>>,
+    log_target: RwSignal<Option<LogTarget>>,
     logs_open: RwSignal<bool>,
     restarts: CoreRestartTracker,
     checking_units: RwSignal<std::collections::BTreeSet<String>>,
@@ -125,14 +137,10 @@ pub(super) fn ServiceCard(
     let context = app();
     let id = StoredValue::new(id);
     let is_restarting = Signal::derive(move || restarts.is_restarting(&id.get_value()));
-    let info: Signal<Value> = Memo::new(move |_| {
+    let info: Signal<ServiceRow> = Memo::new(move |_| {
         rows.with(|rows| {
-            id.with_value(|id| {
-                rows.iter()
-                    .find(|v| field(v, &["slug", "id", "name"]) == *id)
-                    .cloned()
-            })
-            .unwrap_or_default()
+            id.with_value(|id| rows.iter().find(|row| row.key == *id).cloned())
+                .unwrap_or_default()
         })
     })
     .into();
@@ -150,7 +158,7 @@ pub(super) fn ServiceCard(
     let last_loaded_epoch = std::cell::Cell::new(inventory_loaded_epoch.get_untracked());
     on_cleanup(move || logo_probe.set_value(None));
     let icon_src = Memo::new(move |_| info.with(safe_service_icon));
-    let service_name = Memo::new(move |_| info.with(|v| field(v, &["name", "slug", "id"])));
+    let service_name = Memo::new(move |_| info.with(|row| row.name.clone()));
     let subtitle = Memo::new(move |_| {
         info.with(|value| {
             service_subtitle(value)
@@ -171,31 +179,12 @@ pub(super) fn ServiceCard(
         if !context.is_admin() {
             return Vec::new();
         }
-        info.with(|v| {
-            [
-                (
-                    "API key",
-                    v.get("api_key").or_else(|| v["credentials"].get("api_key")),
-                ),
-                (
-                    "Username",
-                    v.get("username")
-                        .or_else(|| v["credentials"].get("username")),
-                ),
-                (
-                    "Password",
-                    v.get("password")
-                        .or_else(|| v["credentials"].get("password")),
-                ),
-            ]
-            .into_iter()
-            .filter_map(|(label, value)| {
-                value
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| (label.to_string(), s.to_string()))
-            })
-            .collect::<Vec<_>>()
+        info.with(|row| {
+            let api_key = &row.service.api_key;
+            (!api_key.is_empty())
+                .then(|| ("API key".to_string(), api_key.clone()))
+                .into_iter()
+                .collect::<Vec<_>>()
         })
     });
     let confirm_open = RwSignal::new(false);
@@ -277,7 +266,7 @@ pub(super) fn ServiceCard(
             || is_restarting.get()
             || info.with(|row| {
                 package_operation(row).is_some()
-                    || updating_units.with(|units| units.contains(&field(row, &["id"])))
+                    || updating_units.with(|units| units.contains(&row.service.id))
             })
     });
     let action = move |action: &'static str| {
@@ -301,26 +290,29 @@ pub(super) fn ServiceCard(
             action_ticket,
             ticket,
         );
-        let target = field(&row, &["id", "process", "slug"]);
-        let label = field(&row, &["name", "slug", "id"]);
-        let process = field(&row, &["id", "process", "slug"]);
-        let manager = field(&row, &["managed_by"]);
-        let manager = if manager.is_empty() {
-            "systemd".into()
+        let target = row.service.id;
+        let label = row.name;
+        let managed_by = if row.service.managed_by.trim().is_empty() {
+            "systemd".to_string()
         } else {
-            manager
+            row.service.managed_by
         };
+        let request = json!(ServiceControlRequest {
+            action: action.to_string(),
+            managed_by,
+            process: target.clone(),
+        });
         busy.set(action.into());
         let mut busy_guard =
             crate::tabs::busy::ValueBusyGuard::for_generation(busy, action_ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .post(
+                .post_typed::<ServiceControlReceipt>(
                     &format!(
                         "/api/v1/admin/services/{}/control",
                         js_sys::encode_uri_component(&target)
                     ),
-                    Some(&json!({"action":action,"managed_by":manager,"process":process})),
+                    Some(&request),
                 )
                 .await;
             if busy.is_disposed() || !fence.is_valid() {
@@ -329,7 +321,7 @@ pub(super) fn ServiceCard(
             busy_guard.release();
             match result {
                 Ok(receipt) => {
-                    if receipt["status"] == "accepted" {
+                    if receipt.status == "accepted" {
                         restarts.track_accepted(
                             context,
                             id.get_value(),
@@ -363,30 +355,28 @@ pub(super) fn ServiceCard(
     let launch = Signal::derive(move || {
         let is_remote = context.is_remote();
         let can_read_settings = !is_remote || context.can_read_area(PeerArea::Settings);
-        info.with(|v| {
+        info.with(|row| {
+            let target = LaunchTarget::from(&row.service);
             if can_read_settings {
                 context
                     .settings
-                    .with(|settings| launch_url_for_server(v, settings, is_remote))
+                    .with(|settings| target.url(settings, is_remote))
             } else {
-                launch_url_for_server(v, &Value::Null, is_remote)
+                target.url(&Value::Null, is_remote)
             }
         })
     });
     let status_label = Signal::derive(move || {
         if is_restarting.get() {
             tt(context, "Restarting…")
-        } else if info.with(|row| updating_units.with(|units| units.contains(&field(row, &["id"]))))
-        {
+        } else if info.with(|row| updating_units.with(|units| units.contains(&row.service.id))) {
             tt(context, "Updating…")
         } else if busy.get().is_empty() {
-            info.with(|value| {
-                let status = package_operation(value)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| field(value, &["status"]));
+            info.with(|row| {
+                let status = package_operation(row).unwrap_or(&row.service.status);
                 tt(
                     context,
-                    match status.as_str() {
+                    match status {
                         "running" => "Services.statusRunning",
                         "stopped" => "Services.statusStopped",
                         "failed" | "install_failed" => "Services.statusFailed",
@@ -395,7 +385,7 @@ pub(super) fn ServiceCard(
                         "updating" => "Updating",
                         "uninstalling" | "removing" => "Uninstalling",
                         "queued" => "Queued",
-                        _ => &status,
+                        _ => status,
                     },
                 )
             })
@@ -404,7 +394,7 @@ pub(super) fn ServiceCard(
         }
     });
     let trigger_check_update = move |_| {
-        let pkg_id = info.with_untracked(|v| field(v, &["id"]));
+        let pkg_id = info.with_untracked(|row| row.service.id.clone());
         if !context.is_admin_untracked()
             || !context.can_write_area_untracked(PeerArea::Marketplace)
             || pkg_id.is_empty()
@@ -434,7 +424,7 @@ pub(super) fn ServiceCard(
         );
         spawn_local(async move {
             let result = ApiClient
-                .post(
+                .post_typed::<PackageUpdateCheck>(
                     &format!(
                         "/api/v1/admin/packages/{}/check-update",
                         js_sys::encode_uri_component(&pkg_id)
@@ -447,11 +437,15 @@ pub(super) fn ServiceCard(
             }
             busy_guard.release();
             match result {
-                Ok(data) => {
-                    if !field(&data, &["error", "last_error"]).is_empty() {
-                        context.toast(tt(context, &field(&data, &["error", "last_error"])), true);
-                    } else if data["update_available"] == true {
-                        let latest = field(&data, &["latest_version"]);
+                Ok(check) => {
+                    let error = first_text(&[
+                        check.error.as_deref().unwrap_or_default(),
+                        check.last_error.as_deref().unwrap_or_default(),
+                    ]);
+                    if !error.is_empty() {
+                        context.toast(tt(context, error), true);
+                    } else if check.update_available {
+                        let latest = check.latest_version.unwrap_or_default();
                         context.toast(
                             tt_with(
                                 context,
@@ -481,7 +475,7 @@ pub(super) fn ServiceCard(
         });
     };
     let trigger_update = move |_| {
-        let pkg_id = info.with_untracked(|v| field(v, &["id"]));
+        let pkg_id = info.with_untracked(|row| row.service.id.clone());
         if !context.is_admin_untracked()
             || !context.can_write_area_untracked(PeerArea::Marketplace)
             || pkg_id.is_empty()
@@ -500,7 +494,7 @@ pub(super) fn ServiceCard(
             marketplace_write_epoch,
             write_epoch,
         );
-        let target_version = info.with_untracked(|v| field(v, &["latest_version"]));
+        let target_version = info.with_untracked(|row| row.service.latest_version.clone());
         updating_units.update(|set| {
             set.insert(pkg_id.clone());
         });
@@ -511,18 +505,19 @@ pub(super) fn ServiceCard(
             write_epoch,
         );
         spawn_local(async move {
-            let body = if target_version.is_empty() {
-                Value::Null
-            } else {
-                json!({ "expected_target_version": target_version })
-            };
+            let body = (!target_version.is_empty()).then(|| {
+                json!(PackageTargetRequest {
+                    expected_target_version: Some(target_version),
+                    ..Default::default()
+                })
+            });
             let result = ApiClient
-                .post(
+                .post_typed::<PackageLifecycleReceipt>(
                     &format!(
                         "/api/v1/admin/packages/{}/update",
                         js_sys::encode_uri_component(&pkg_id)
                     ),
-                    (!body.is_null()).then_some(&body),
+                    body.as_ref(),
                 )
                 .await;
             if updating_units.is_disposed() || !fence.is_valid() {
@@ -556,7 +551,7 @@ pub(super) fn ServiceCard(
     });
     let open_logs = move |_| {
         if context.is_admin() && context.can_read_area(PeerArea::Services) {
-            selected.set(Some(info.get_untracked()));
+            log_target.set(Some(info.with_untracked(LogTarget::service)));
             logs_open.set(true);
         }
     };
@@ -601,7 +596,9 @@ pub(super) fn ServiceCard(
                     href=move || launch.get() target="_blank" rel="noopener noreferrer"
                     on:click=move |event| {
                         if let Some(destination) = launch.get_untracked() {
-                            info.with_untracked(|row| launch_app(context, event, row, &destination));
+                            info.with_untracked(|row| {
+                                launch_app(context, event, (&row.service).into(), &destination)
+                            });
                         }
                     }>
                     <Icon name=icon />
@@ -623,7 +620,7 @@ pub(super) fn ServiceCard(
                     title=move || context.area_block_reason(PeerArea::Marketplace, true).unwrap_or_default()
                     on:click=trigger_update>
                     <Icon name=icon />
-                    <span>{move || info.with(|row| tt_with(context, "Update {name}", &[("name", &field(row, &["name", "slug", "id"]))]))}</span>
+                    <span>{move || info.with(|row| tt_with(context, "Update {name}", &[("name", &row.name)]))}</span>
                 </button>
             }.into_any(),
             _ => view! {
@@ -633,7 +630,7 @@ pub(super) fn ServiceCard(
                     title=move || context.area_block_reason(PeerArea::Services, true).unwrap_or_else(|| {
                         tt(context, if info.with(shared_vhost) {
                             "Shared gateway: use the Apache service controls"
-                        } else if info.with(|v| v["managed_by"] == "embedded") {
+                        } else if info.with(|row| row.service.managed_by == "embedded") {
                             "Runs inside the API process"
                         } else { "Control service" })
                     })
@@ -695,7 +692,7 @@ pub(super) fn ServiceCard(
                         <p class="af-svc-card-sub">{move || subtitle.get()}</p>
                     </div>
                     <span class="af-svc-status">
-                        <Show when=move || info.with(|value| value["managed_by"] == "embedded")>
+                        <Show when=move || info.with(|row| row.service.managed_by == "embedded")>
                             <span class="af-tag af-tag-accent af-svc-tag-static">
                                 {move || tt(context, "Services.badgeIntegrated")}
                             </span>
@@ -724,18 +721,25 @@ pub(super) fn ServiceCard(
                     <dd class="af-svc-version-dd">
                         <span class="af-svc-version-value">
                             {move || {
-                                info.with(|v| {
-                                    let version = field(v, &["installed_version", "version"]);
-                                    if version.is_empty() {
-                                        tt(context, "Unreported")
-                                    } else {
-                                        tt(context, &version)
-                                    }
+                                info.with(|row| {
+                                    let version = first_text(&[
+                                        &row.service.installed_version,
+                                        &row.service.version,
+                                        "Unreported",
+                                    ]);
+                                    tt(context, version)
                                 })
                             }}
                         </span>
                         <Show when=move || info.with(has_available_update)>
-                            <ReleaseVersion info />
+                            <ReleaseVersion
+                                latest_version=Signal::derive(move || {
+                                    info.with(|row| row.service.latest_version.clone())
+                                })
+                                update_url=Signal::derive(move || {
+                                    info.with(|row| row.service.update_url.clone())
+                                })
+                            />
                         </Show>
                     </dd>
                 </div>
@@ -744,45 +748,37 @@ pub(super) fn ServiceCard(
                     <dd>{move || info.with(|info| uptime_text(&crate::tabs::l10n::locale(context), info))}</dd>
                 </div>
                 {move || {
-                    info.with(|v| {
-                        let reassigned = reassigned_default_port(v);
-                        resource_metrics(v)
-                            .into_iter()
-                            .map(|(label, value)| {
-                                let default_badge = if label == "Port" {
-                                    reassigned.map(|(_, def)| format!("def :{def}"))
-                                } else {
-                                    None
-                                };
-                                let is_port = label == "Port";
-                                view! {
-                                    <div>
-                                        <dt>{move || tt(context, label)}</dt>
-                                        <dd class:af-svc-port-dd=is_port>
-                                            <span class="af-svc-fact-value">{move || tt(context, &value)}</span>
-                                            {default_badge.map(|badge| view! {
-                                                <span
-                                                    class="af-svc-def-port"
-                                                    title=move || tt(context, "Dynamically reassigned from default port")
-                                                >
-                                                    {badge}
-                                                </span>
-                                            })}
-                                        </dd>
-                                    </div>
-                                }
-                            })
-                            .collect_view()
+                    info.with(|row| {
+                        LaunchTarget::from(&row.service).web_port().map(|port| {
+                            let default_badge =
+                                reassigned_default_port(row).map(|default| format!("def :{default}"));
+                            view! {
+                                <div>
+                                    <dt>{move || tt(context, "Port")}</dt>
+                                    <dd class="af-svc-port-dd">
+                                        <span class="af-svc-fact-value">{port}</span>
+                                        {default_badge.map(|badge| view! {
+                                            <span
+                                                class="af-svc-def-port"
+                                                title=move || tt(context, "Dynamically reassigned from default port")
+                                            >
+                                                {badge}
+                                            </span>
+                                        })}
+                                    </dd>
+                                </div>
+                            }
+                        })
                     })
                 }}
             </dl>
-            <Show when=move || info.with(|v| !core_service(v) && !field(v, &["update_error"]).is_empty())>
+            <Show when=move || info.with(|row| !core_service(row) && !row.service.update_error.trim().is_empty())>
                 <p role="note" class="af-svc-note-warn">
-                    {move || info.with(|v| {
+                    {move || info.with(|row| {
                         tt_with(
                             context,
                             "Update check failed: {error}",
-                            &[("error", &field(v, &["update_error"]))],
+                            &[("error", &row.service.update_error)],
                         )
                     })}
                 </p>
@@ -796,37 +792,28 @@ pub(super) fn ServiceCard(
                         </strong>
                     </p>
                     <p class="af-svc-failed-detail">
-                        {move || info.with(|v| {
-                            let msg = field(&v["last_job"], &["sanitized_summary", "message"]);
-                            if msg.is_empty() {
-                                tt(context, "Inspect installation failure logs before starting or restarting.")
-                            } else {
-                                msg
+                        {move || info.with(|row| {
+                            match row.service.last_job.as_ref().map_or("", job_detail) {
+                                "" => tt(context, "Inspect installation failure logs before starting or restarting."),
+                                detail => detail.to_string(),
                             }
                         })}
                     </p>
                 </div>
             </Show>
-            <Show when=move || info.with(|v| {
-                !is_failed_install(v)
-                    && !field(&v["last_job"], &["status"]).is_empty()
-                    && field(&v["last_job"], &["status"]) != "completed"
-            })>
+            <Show when=move || info.with(|row| !is_failed_install(row) && unfinished_job(row).is_some())>
                 <p role="status" class="af-svc-note-bad">
-                    {move || info.with(|v| {
-                        let last = &v["last_job"];
-                        let act = field(last, &["action"]);
-                        let st = field(last, &["status"]);
-                        let msg = field(last, &["sanitized_summary", "message"]);
-                        if msg.is_empty() {
-                            tt_with(context, "Last {action}: {status}", &[("action", &tt(context, &act)), ("status", &tt(context, &st))])
-                        } else {
-                            tt_with(context, "Last {action}: {status} — {message}", &[("action", &tt(context, &act)), ("status", &tt(context, &st)), ("message", &msg)])
+                    {move || info.with(|row| unfinished_job(row).map(|job| {
+                        let action = tt(context, &job.action);
+                        let status = tt(context, &job.status);
+                        match job_detail(job) {
+                            "" => tt_with(context, "Last {action}: {status}", &[("action", &action), ("status", &status)]),
+                            detail => tt_with(context, "Last {action}: {status} — {message}", &[("action", &action), ("status", &status), ("message", detail)]),
                         }
-                    })}
+                    }))}
                 </p>
             </Show>
-            <Show when=move || info.with(|v| v["components"].as_array().is_some_and(|c| c.len() > 1))>
+            <Show when=move || info.with(|row| row.service.components.len() > 1)>
                 <div class="af-svc-comps-block">
                     <span id=comps_label_id.clone() class="af-svc-comps-label">
                         {move || tt(context, "Service components")}
@@ -836,20 +823,16 @@ pub(super) fn ServiceCard(
                         class="af-v2-rows af-svc-comps"
                     >
                         {move || {
-                            info.with(|v| {
-                                v["components"]
-                                    .as_array()
-                                    .cloned()
-                                    .unwrap_or_default()
-                                    .into_iter()
+                            info.with(|row| {
+                                row.service
+                                    .components
+                                    .iter()
                                     .map(|component| {
-                                        let comp_unit = field(&component, &["unit"]);
-                                        let comp_status = field(&component, &["status"]);
-                                        let comp_role = field(&component, &["role"]);
-                                        let tone = component_dot_tone(&comp_status);
+                                        let comp_unit = component.unit.clone();
+                                        let tone = component_dot_tone(&component.status);
                                         let meta = format_component_meta(
-                                            &comp_status,
-                                            &comp_role,
+                                            &component.status,
+                                            &component.role,
                                             |key| tt(context, key),
                                         );
                                         view! {
@@ -874,32 +857,9 @@ pub(super) fn ServiceCard(
                 <div class="af-actions af-svc-card-foot">
                     {move || lead.get().map(|key| row_action(key, true))}
                     <span class="af-svc-foot-spacer" aria-hidden="true"></span>
-                    <Show when=move || context.is_admin() && info.with(|v| v["enabled"].is_boolean())>
-                        <p
-                            class="af-svc-boot"
-                            title=move || tt(
-                                context,
-                                "The service API supports start, stop, and restart. Boot policy is managed on the host.",
-                            )
-                        >
-                            <Icon name=IconName::Power />
-                            <span>
-                                {move || {
-                                    info.with(|v| tt(
-                                        context,
-                                        if v["enabled"] == true {
-                                            "Enabled at boot"
-                                        } else {
-                                            "Disabled at boot"
-                                        },
-                                    ))
-                                }}
-                            </span>
-                        </p>
-                    </Show>
                     <Show when=move || context.is_admin()>
                         <ActionMenu label=Signal::derive(move || {
-                            let name = info.with(|v| field(v, &["name", "slug", "id"]));
+                            let name = info.with(|row| row.name.clone());
                             tt_with(context, "More actions for {name}", &[("name", &name)])
                         })>
                             {["open", "logs", "update", "start", "restart"].into_iter().map(|key| {
@@ -933,7 +893,7 @@ pub(super) fn ServiceCard(
                                     <span>{move || tt(context, "Outline Manager access")}</span>
                                 </button>
                             </Show>
-                            <Show when=move || info.with(external_access_target).is_some()>
+                            <Show when=move || info.with(external_access_id).is_some()>
                                 <button
                                     type="button"
                                     class="af-btn"
@@ -942,7 +902,7 @@ pub(super) fn ServiceCard(
                                         context
                                             .area_block_reason(PeerArea::Network, false)
                                             .unwrap_or_else(|| {
-                                                let name = info.with(|v| field(v, &["name", "slug", "id"]));
+                                                let name = info.with(|row| row.name.clone());
                                                 tt_with(context, "Configure external access for {name}", &[("name", &name)])
                                             })
                                     }
@@ -950,7 +910,7 @@ pub(super) fn ServiceCard(
                                         if !context.can_read_area(PeerArea::Network) {
                                             return;
                                         }
-                                        if let Some(target) = info.with_untracked(external_access_target) {
+                                        if let Some(target) = info.with_untracked(external_access_id) {
                                             context.navigate_to_subtab(TabId::Network, target);
                                         }
                                     }
@@ -959,13 +919,13 @@ pub(super) fn ServiceCard(
                                     <span>{move || tt(context, "External access")}</span>
                                 </button>
                             </Show>
-                            <Show when=move || info.with(|v| !core_service(v) && !field(v, &["id"]).is_empty())>
+                            <Show when=move || info.with(|row| !core_service(row) && !row.service.id.is_empty())>
                                 <button
                                     type="button"
                                     class="af-btn"
                                     disabled=move || {
                                         operation_pending.get() || !context.can_write_area(PeerArea::Marketplace)
-                                            || checking_units.with(|set| set.contains(&info.with(|v| field(v, &["id"]))))
+                                            || info.with(|row| checking_units.with(|set| set.contains(&row.service.id)))
                                     }
                                     title=move || {
                                         context
@@ -977,8 +937,7 @@ pub(super) fn ServiceCard(
                                     <Icon name=IconName::CircleArrowUp />
                                     <span>
                                         {move || {
-                                            let pid = info.with(|v| field(v, &["id"]));
-                                            if checking_units.with(|set| set.contains(&pid)) {
+                                            if info.with(|row| checking_units.with(|set| set.contains(&row.service.id))) {
                                                 tt(context, "Checking…")
                                             } else {
                                                 tt(context, "Check update")
@@ -1002,7 +961,7 @@ pub(super) fn ServiceCard(
                         open=stop_confirm_open
                         danger=true
                         title=Signal::derive(move || {
-                            let name = info.with(|v| field(v, &["name", "slug", "id"]));
+                            let name = info.with(|row| row.name.clone());
                             tt_with(context, "Stop {name}?", &[("name", &name)])
                         })
                         message=Signal::derive(move || {
@@ -1012,7 +971,7 @@ pub(super) fn ServiceCard(
                             )
                         })
                         confirm_label=Signal::derive(move || {
-                            let name = info.with(|row| field(row, &["name", "slug", "id"]));
+                            let name = info.with(|row| row.name.clone());
                             tt_with(context, "Stop {name}", &[("name", &name)])
                         })
                         on_confirm=on_confirm_stop
@@ -1022,7 +981,7 @@ pub(super) fn ServiceCard(
                     <ConfirmDialog
                         open=confirm_open
                         title=Signal::derive(move || {
-                            let name = info.with(|v| field(v, &["name", "slug", "id"]));
+                            let name = info.with(|row| row.name.clone());
                             match confirm_action.get() {
                                 Some("start") => tt_with(
                                     context,
@@ -1043,7 +1002,7 @@ pub(super) fn ServiceCard(
                             )
                         })
                         confirm_label=Signal::derive(move || {
-                            let name = info.with(|row| field(row, &["name", "slug", "id"]));
+                            let name = info.with(|row| row.name.clone());
                             let key = match confirm_action.get() {
                                 Some("start") => "Start {name}",
                                 _ => "Restart {name}",
@@ -1055,7 +1014,7 @@ pub(super) fn ServiceCard(
                 </Show>
                 <Show when=move || credentials_open.get() && context.can_read_area(PeerArea::Services)>
                     <Modal open=credentials_open title=Signal::derive(move || info.with(|row| {
-                        tt_with(context, "Credentials for {name}", &[("name", &field(row, &["name", "slug", "id"]))])
+                        tt_with(context, "Credentials for {name}", &[("name", &row.name)])
                     }))>
                         <ServiceCredentials credentials />
                     </Modal>

@@ -1,17 +1,21 @@
 use super::*;
-use af_web_core::api::active_server;
+use af_web_core::{
+    api::active_server,
+    models::api_services::{
+        PluginControlReceipt, PluginControlRequest, PluginRuntimeView, PluginScopeRule,
+    },
+};
 
 fn plugin_sandbox_is_local() -> bool {
     active_server().is_none()
 }
 
-/// The plugin rows of a plugins payload: its `plugins` array, or the generic
-/// row wrappers. Borrowed, so the tab counts can read the length without a clone.
-pub(super) fn plugin_rows_ref(data: &Value) -> &[Value] {
-    data["plugins"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_else(|| json_rows_ref(data))
+fn plugin_name(plugin: &PluginRuntimeView) -> &str {
+    if plugin.name.trim().is_empty() {
+        &plugin.id
+    } else {
+        &plugin.name
+    }
 }
 
 pub(super) fn message_value(value: JsValue) -> Result<Value, String> {
@@ -34,9 +38,9 @@ pub(super) fn post_plugin(frame: &web_sys::Window, value: Value) {
     }
 }
 #[component]
-pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
+pub(super) fn InstalledPlugins(resource: ApiResource<Option<PluginCatalog>>) -> impl IntoView {
     let context = app();
-    let mounted = RwSignal::new(None::<Value>);
+    let mounted = RwSignal::new(None::<PluginRuntimeView>);
     let sandbox = RwSignal::new(false);
     let busy = RwSignal::new(String::new());
     let toggle_ticket = RwSignal::new(0u64);
@@ -53,8 +57,7 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
             let data=event.data();
             let Ok(message)=message_value(data.clone())else{return;};
             let Some(plugin)=mounted.get_untracked()else{return;};
-            if message["pluginId"]!=plugin["id"]{return;}
-            let id=field(&plugin,&["id"]);
+            if message["pluginId"]!=plugin.id{return;}
             if message["type"] == "AF_PLUGIN_SIZE" {
                 if let Some(height) = message["height"].as_u64() {
                     content_height.set(height.clamp(120, 1600) as u32);
@@ -64,15 +67,16 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
             if message["type"]=="AF_PLUGIN_READY"{
                 post_plugin(&frame, json!({
                     "type": "AF_PLUGIN_INIT",
-                    "pluginId": id,
+                    "pluginId": plugin.id,
                     "theme": context.theme.get_untracked(),
                     "locale": context.locale.get_untracked(),
-                    "capabilities": plugin["capabilities"],
-                    "scopes": plugin["granted_scopes"]
+                    "capabilities": plugin.capabilities,
+                    "scopes": plugin.granted_scopes
                 }));
                 return;
             }
             if message["type"]!="AF_PLUGIN_PROXY_REQUEST"{return;}
+            let id=plugin.id;
             let request_id=message.get("requestId").cloned().unwrap_or(Value::Null);
             let path=message["path"].as_str().unwrap_or_default().trim_start_matches('/');
             let method=message["method"].as_str().unwrap_or("GET").to_ascii_uppercase();
@@ -102,7 +106,7 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                     Ok(payload)=>json!({"type":"AF_PLUGIN_PROXY_RESPONSE","pluginId":id,"requestId":request_id,"ok":true,"status":200,"payload":payload}),
                     Err(e)=>proxy_error(&id,request_id,e.status,&e.message),
                 };
-                if plugin_sandbox_is_local() && mounted.try_with_untracked(|p|p.as_ref().is_some_and(|p|p["id"]==id)).unwrap_or(false)&&sandbox.try_get_untracked()==Some(true){post_plugin(&frame,reply);}
+                if plugin_sandbox_is_local() && mounted.try_with_untracked(|p|p.as_ref().is_some_and(|p|p.id==id)).unwrap_or(false)&&sandbox.try_get_untracked()==Some(true){post_plugin(&frame,reply);}
             });
         })));
     }
@@ -125,15 +129,15 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
         }
     });
     Effect::new(move |_| {
-        let data = resource.data.get();
-        if let Some(plugin) = mounted.get_untracked() {
-            if data["plugins"].as_array().is_some_and(|plugins| {
-                !plugins
-                    .iter()
-                    .any(|p| p["id"] == plugin["id"] && p["enabled"] == true)
-            }) {
-                sandbox.set(false);
-            }
+        let mounted_id = mounted.with_untracked(|plugin| Some(plugin.as_ref()?.id.clone()));
+        let stopped = resource.data.with(|data| {
+            let (Some(data), Some(id)) = (data, mounted_id) else {
+                return false;
+            };
+            !data.plugins.iter().any(|p| p.id == id && p.enabled)
+        });
+        if stopped {
+            sandbox.set(false);
         }
     });
     Effect::new(move |_| {
@@ -150,9 +154,8 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
         }
     });
     let can_read_services = Signal::derive(move || context.can_read_area(PeerArea::Services));
-    let plugin_rows =
-        Signal::derive(move || resource.data.with(|data| plugin_rows_ref(data).to_vec()));
-    let toggle = move |plugin: Value| {
+    let plugin_rows = Signal::derive(move || resource.data.get().unwrap_or_default().plugins);
+    let toggle = move |id: String, enabled: bool| {
         if !context.is_admin_untracked()
             || !context.can_write_area_untracked(PeerArea::Services)
             || !busy.get_untracked().is_empty()
@@ -169,36 +172,33 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
             toggle_ticket,
             ticket,
         );
-        let id = field(&plugin, &["id"]);
-        let action = if plugin["enabled"] == true {
-            "stop"
-        } else {
-            "start"
-        };
+        let request = json!(PluginControlRequest {
+            action: if enabled { "stop" } else { "start" }.into(),
+            port: None,
+        });
         busy.set(id.clone());
         let mut busy_guard =
             crate::tabs::busy::ValueBusyGuard::for_generation(busy, toggle_ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .post(
+                .post_typed::<PluginControlReceipt>(
                     &format!(
                         "/api/v1/admin/plugins/{}/control",
                         js_sys::encode_uri_component(&id)
                     ),
-                    Some(&json!({"action":action})),
+                    Some(&request),
                 )
                 .await;
             if busy.is_disposed() || !fence.is_valid() {
                 return;
             }
             busy_guard.release();
-            match result {
-                Ok(_) => {
-                    if context.can_read_area_untracked(PeerArea::Services) {
-                        resource.refresh();
-                    }
-                }
-                Err(e) => context.toast(tt(context, &e.message), true),
+            if let Err(e) = result {
+                context.toast(tt(context, &e.message), true);
+            }
+            // After an error too: the change may have been made all the same.
+            if context.can_read_area_untracked(PeerArea::Services) {
+                resource.refresh();
             }
         });
     };
@@ -263,7 +263,7 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
             {move || {
                 resource
                     .data
-                    .with(|data| data["rejected"].as_array().cloned().unwrap_or_default())
+                    .with(|data| data.as_ref().map(|data| data.rejected.clone()).unwrap_or_default())
                     .into_iter()
                     .map(|item| {
                         view! {
@@ -271,7 +271,7 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                                 <div class="af-mkt-callout-row">
                                     <Icon name=IconName::CircleAlert class="af-mkt-callout-icon" />
                                     <span>
-                                        {move || tt_with(context, "Rejected manifest {id}: {reason}", &[("id", &(field(&item, &["id"])).to_string()), ("reason", &(field(&item, &["error"])).to_string())])}
+                                        {move || tt_with(context, "Rejected manifest {id}: {reason}", &[("id", &item.id), ("reason", &item.error)])}
                                     </span>
                                 </div>
                             </div>
@@ -288,16 +288,16 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                         .get()
                         .into_iter()
                         .map(|plugin| {
-                            let id = field(&plugin, &["id"]);
-                            let name = field(&plugin, &["name", "id"]);
-                            let enabled = plugin["enabled"] == true;
-                            let control = plugin.clone();
+                            let id = plugin.id.clone();
+                            let name = plugin_name(&plugin).to_string();
+                            let enabled = plugin.enabled;
+                            let control_id = id.clone();
                             let open_plugin = plugin.clone();
                             let menu_name = name.clone();
                             let title_name = name.clone();
                             let toggle_testid = format!("toggle-plugin-{id}");
-                            let description = field(&plugin, &["description"]);
-                            let meta = [id.clone(), field(&plugin, &["version"])]
+                            let description = plugin.description.clone();
+                            let meta = [id.clone(), plugin.version.clone()]
                                 .into_iter()
                                 .filter(|part| !part.is_empty())
                                 .collect::<Vec<_>>()
@@ -322,7 +322,7 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                                             .area_block_reason(crate::state::PeerArea::Services, true)
                                             .unwrap_or_default()
                                     }
-                                    on:click=move |_| toggle(control.clone())
+                                    on:click=move |_| toggle(control_id.clone(), enabled)
                                 >
                                     <Icon name=if enabled { IconName::Square } else { IconName::Play } />
                                     {move || tt(
@@ -348,14 +348,14 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                                             <Badge
                                                 label=if !enabled {
                                                     "Stopped"
-                                                } else if plugin["healthy"] == true {
+                                                } else if plugin.healthy {
                                                     "Healthy"
                                                 } else {
                                                     "Degraded"
                                                 }
                                                 tone=if !enabled {
                                                     "muted"
-                                                } else if plugin["healthy"] == true {
+                                                } else if plugin.healthy {
                                                     "success"
                                                 } else {
                                                     "warning"
@@ -369,13 +369,10 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                                     <div class="af-mkt-scopes-block">
                                         <p class="af-mkt-scopes-lbl">{move || tt(context, "Granted scopes")}</p>
                                         <div class="af-mkt-scopes">
-                                            {plugin["granted_scopes"]
-                                                .as_array()
+                                            {plugin
+                                                .granted_scopes
                                                 .into_iter()
-                                                .flatten()
-                                                .map(|scope| {
-                                                    let method = field(scope, &["method"]);
-                                                    let route = field(scope, &["route"]);
+                                                .map(|PluginScopeRule { method, route }| {
                                                     let title = if method.is_empty() {
                                                         route.clone()
                                                     } else {
@@ -451,7 +448,7 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                 </div>
             </Show>
             <Modal open=sandbox title=Signal::derive(move || mounted.with(|plugin| {
-                plugin.as_ref().map(|p| tt_with(context, "Plugin Sandbox: {name}", &[("name", &field(p, &["name", "id"]))]))
+                plugin.as_ref().map(|p| tt_with(context, "Plugin Sandbox: {name}", &[("name", plugin_name(p))]))
                     .unwrap_or_else(|| tt(context, "Plugin Sandbox"))
             }))>
                 {move || {
@@ -461,7 +458,7 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                     mounted
                         .get()
                         .map(|plugin| {
-                            let sandbox_name = field(&plugin, &["name", "id"]);
+                            let sandbox_name = plugin_name(&plugin).to_string();
                             view! {
                                 <iframe
                                     node_ref=iframe
@@ -471,7 +468,7 @@ pub(super) fn PluginCatalog(resource: ApiResource) -> impl IntoView {
                                     title=move || tt_with(context, "Plugin Sandbox: {name}", &[("name", &sandbox_name)])
                                     src=format!(
                                         "/api/v1/auth/plugins/{}/ui",
-                                        js_sys::encode_uri_component(&field(&plugin, &["id"])),
+                                        js_sys::encode_uri_component(&plugin.id),
                                     )
                                     height=move || content_height.get().to_string()
                                     class="af-plugin-frame"

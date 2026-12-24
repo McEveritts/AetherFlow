@@ -11,11 +11,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PluginScopeRule {
-    pub method: String,
-    pub route: String,
-}
+pub use af_models::api_services::{PluginRuntimeView, PluginScopeRule};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -125,31 +121,6 @@ pub struct PluginRegistryState {
     pub allocated_port: u16,
     pub token_epoch: i64,
     pub status: String,
-    pub last_health_at: Option<String>,
-    pub last_error: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PluginRuntimeView {
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    pub sdk: String,
-    pub contract_version: String,
-    pub runtime_status: String,
-    pub description: String,
-    pub author: String,
-    pub permissions: Vec<String>,
-    pub granted_scopes: Vec<PluginScopeRule>,
-    pub enabled: bool,
-    pub status: String,
-    pub healthy: bool,
-    pub allocated_port: u16,
-    pub health_path: String,
-    pub ui_url: String,
-    pub proxy_base_url: String,
-    pub slot: String,
-    pub capabilities: Vec<String>,
     pub last_health_at: Option<String>,
     pub last_error: String,
 }

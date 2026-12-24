@@ -23,82 +23,74 @@ fn local_test_model(provider: &str, value: &Value) -> Option<String> {
     ((runtime.is_empty() || runtime == provider) && !local.is_empty()).then_some(local)
 }
 
-fn cli_enabled_draft_key(provider: &str) -> &'static str {
-    match provider {
-        PROVIDER_CLAUDE_CLI => "claude_cli_enabled",
-        PROVIDER_CODEX_CLI => "codex_cli_enabled",
-        _ => "gemini_acp_enabled",
-    }
+fn draft_string(value: &Value, field: &str) -> Option<String> {
+    value[field].as_str().map(str::to_string)
 }
 
-/// `POST /api/v1/admin/settings/test-ai` takes snake_case fields. Masked `****`
-/// keys tell the server to use the stored key.
-pub(super) fn build_test_ai_payload(provider: &str, value: &Value) -> Value {
-    let mut payload = json!({ "provider": provider });
+/// Masked `****` keys tell the server to use the stored key.
+pub(super) fn build_test_ai_request(provider: &str, value: &Value) -> TestAiConnectionRequest {
     let default_model = text(value, "aiModel").trim().to_string();
     let matching_default = (crate::tabs::ai_chat::valid_model(&default_model)
         && model_matches_provider(provider, &default_model))
     .then_some(default_model);
+    let mut request = TestAiConnectionRequest {
+        provider: Some(provider.into()),
+        ..Default::default()
+    };
     match provider_info(provider).map(|info| info.kind) {
         Some(ProviderKind::Local) => {
-            if let Some(field) = endpoint_field(provider) {
-                let endpoint = value[field].clone();
-                payload["endpoint"] = endpoint.clone();
-                let specific = match provider {
-                    PROVIDER_OLLAMA => "ollama_endpoint",
-                    PROVIDER_LM_STUDIO => "lm_studio_endpoint",
-                    _ => "anthropic_endpoint",
-                };
-                payload[specific] = endpoint;
-            }
-            if provider == PROVIDER_ANTHROPIC_LOCAL {
-                payload["anthropic_api_key"] = value["anthropicApiKey"].clone();
-            }
-            payload["local_provider"] = json!(provider);
-            if let Some(model) = local_test_model(provider, value) {
-                payload["model"] = json!(model);
+            request.local_provider = Some(provider.into());
+            request.model = local_test_model(provider, value);
+            request.endpoint =
+                endpoint_field(provider).and_then(|field| draft_string(value, field));
+            let endpoint = request.endpoint.clone();
+            match provider {
+                PROVIDER_OLLAMA => request.ollama_endpoint = endpoint,
+                PROVIDER_LM_STUDIO => request.lm_studio_endpoint = endpoint,
+                _ => {
+                    request.anthropic_endpoint = endpoint;
+                    request.anthropic_api_key = draft_string(value, "anthropicApiKey");
+                }
             }
         }
         Some(ProviderKind::Cli) => {
-            if let Some(field) = cli_enabled_field(provider) {
-                // The server reads the draft switch under the settings key's
-                // snake_case name, for example `claude_cli_enabled`.
-                payload[cli_enabled_draft_key(provider)] =
-                    json!(value[field].as_bool().unwrap_or(false));
-            }
-            if provider == PROVIDER_GEMINI_ACP {
-                let agent = text(value, "geminiAcpAgent");
-                payload["gemini_acp_agent"] = json!(if agent.is_empty() {
-                    "gemini"
-                } else {
-                    agent.as_str()
-                });
-            }
-            if let Some(model) = matching_default {
-                payload["model"] = json!(model);
+            request.model = matching_default;
+            let enabled =
+                cli_enabled_field(provider).map(|field| value[field].as_bool().unwrap_or(false));
+            match provider {
+                PROVIDER_CLAUDE_CLI => request.claude_cli_enabled = enabled,
+                PROVIDER_CODEX_CLI => request.codex_cli_enabled = enabled,
+                _ => {
+                    request.gemini_acp_enabled = enabled;
+                    request.gemini_acp_agent = draft_string(value, "geminiAcpAgent")
+                        .filter(|agent| !agent.is_empty())
+                        .or_else(|| Some("gemini".into()));
+                }
             }
         }
         Some(ProviderKind::Cloud) | None => {
-            let key = match provider {
-                PROVIDER_OPENAI => ("openai_api_key", "openaiApiKey"),
-                PROVIDER_ANTHROPIC => ("anthropic_api_key", "anthropicApiKey"),
-                _ => ("gemini_api_key", "geminiApiKey"),
-            };
-            payload[key.0] = value[key.1].clone();
-            if provider == PROVIDER_ANTHROPIC {
-                payload["anthropic_endpoint"] = value["anthropicEndpoint"].clone();
-            }
-            if let Some(model) = matching_default {
-                payload["model"] = json!(model);
+            request.model = matching_default;
+            match provider {
+                PROVIDER_OPENAI => request.openai_api_key = draft_string(value, "openaiApiKey"),
+                PROVIDER_ANTHROPIC => {
+                    request.anthropic_api_key = draft_string(value, "anthropicApiKey");
+                    request.anthropic_endpoint = draft_string(value, "anthropicEndpoint");
+                }
+                _ => request.gemini_api_key = draft_string(value, "geminiApiKey"),
             }
         }
     }
-    payload
+    request
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The body as it is sent.
+    fn build_test_ai_payload(provider: &str, value: &Value) -> Value {
+        json!(build_test_ai_request(provider, value))
+    }
     use af_models::ai_models::{DEFAULT_CLAUDE, DEFAULT_GEMINI, DEFAULT_OPENAI};
 
     fn base_settings(ai_model: &str) -> Value {
@@ -151,5 +143,45 @@ mod tests {
             let payload = build_test_ai_payload("gemini", &base_settings(mismatched));
             assert!(payload.get("model").is_none(), "{mismatched:?}");
         }
+    }
+
+    #[test]
+    fn local_and_cli_tests_send_the_bodies_they_always_sent() {
+        let mut settings = base_settings(DEFAULT_GEMINI);
+        settings["localProvider"] = json!("ollama");
+        assert_eq!(
+            build_test_ai_payload("ollama", &settings),
+            json!({
+                "provider": "ollama",
+                "local_provider": "ollama",
+                "model": "qwen2.5-coder:7b",
+                "endpoint": "http://127.0.0.1:11434",
+                "ollama_endpoint": "http://127.0.0.1:11434",
+            })
+        );
+        assert_eq!(
+            build_test_ai_payload("anthropic-local", &settings),
+            json!({
+                "provider": "anthropic-local",
+                "local_provider": "anthropic-local",
+                "endpoint": "https://api.anthropic.com",
+                "anthropic_endpoint": "https://api.anthropic.com",
+                "anthropic_api_key": "ant-key",
+            })
+        );
+        assert_eq!(
+            build_test_ai_payload("gemini-acp", &settings),
+            json!({
+                "provider": "gemini-acp",
+                "model": DEFAULT_GEMINI,
+                "gemini_acp_enabled": false,
+                "gemini_acp_agent": "gemini",
+            })
+        );
+        settings["claudeCliEnabled"] = json!(true);
+        assert_eq!(
+            build_test_ai_payload("claude-cli", &settings),
+            json!({"provider": "claude-cli", "claude_cli_enabled": true})
+        );
     }
 }
