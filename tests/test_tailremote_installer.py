@@ -416,7 +416,8 @@ class TailRemoteInstallerTests(unittest.TestCase):
 
         unit = host.path("etc/systemd/system/af-tailremote.service").read_text()
         for line in ("User=tailremote", "Group=tailremote", "NoNewPrivileges=yes", "ProtectHome=yes",
-                     f"ExecStart={host.root}/usr/local/bin/af-tailremote-session", "Restart=always"):
+                     f"ExecStart={host.root}/usr/local/bin/af-tailremote-session", "Restart=always",
+                     "SuccessExitStatus=143"):
             self.assertIn(line + "\n", unit)
         session = host.path("usr/local/bin/af-tailremote-session")
         self.assertEqual(stat.S_IMODE(session.stat().st_mode), 0o755)
@@ -717,6 +718,21 @@ exit 3
         self.assertEqual(lines[2:], ["sway stopped"])
         self.assertFalse((runtime / "wayland-0").exists())
         self.assertFalse((runtime / "sway-ipc.1.1.sock").exists())
+
+        # A stop from systemd ends both processes. The unit counts this exit code as success.
+        log.unlink()
+        host.write("usr/bin/tailremote", f"""#!/bin/sh
+echo started >> {log}
+exec /usr/bin/sleep 60
+""")
+        session = subprocess.Popen([str(host.path("usr/local/bin/af-tailremote-session"))], env=env)
+        self.addCleanup(session.kill)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not (log.exists() and "started" in log.read_text()):
+            time.sleep(0.05)
+        session.terminate()
+        self.assertEqual(session.wait(timeout=15), 143)
+        self.assertEqual(log.read_text().splitlines()[1:], ["started", "sway stopped"])
 
         host.write("usr/bin/sway", "#!/bin/sh\nexit 1\n")
         result = subprocess.run([str(host.path("usr/local/bin/af-tailremote-session"))], env=env,

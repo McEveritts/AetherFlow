@@ -479,6 +479,8 @@ ExecStart=${SESSION_BIN}
 Restart=always
 RestartSec=5
 TimeoutStopSec=15
+# The session script exits with 143 on a normal stop.
+SuccessExitStatus=143
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
