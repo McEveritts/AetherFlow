@@ -735,7 +735,7 @@ pub fn start_app_update_watcher() {
 
     let interval = resolve_update_watch_interval();
 
-    tokio::spawn(async move {
+    crate::spawn_supervised("app update watcher", move || async move {
         tracing::info!(
             initial_delay_secs = 45,
             interval_secs = interval.as_secs(),

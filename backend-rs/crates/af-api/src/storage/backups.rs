@@ -3,6 +3,7 @@ use super::stream_file;
 use super::updater::get_local_version;
 use crate::auth::{api_error, blocking_auth_work, secure_cookie_enabled, AuthUser};
 use crate::ws::{build_set_cookie, extract_client_ip, extract_client_ip_for_peer, extract_cookie};
+use af_models::crash::Mutex;
 use axum::extract::{Path, Query, Request};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
@@ -18,7 +19,6 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path as StdPath, PathBuf};
-use std::sync::Mutex;
 use std::time::{Duration as StdDuration, Instant};
 
 static VALID_BACKUP_FILENAME_RE: Lazy<Regex> =

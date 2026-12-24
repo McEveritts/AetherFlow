@@ -17,6 +17,7 @@ mod handlers;
 mod service;
 mod store;
 
+use af_models::crash::Mutex;
 use crypto::{
     build_scoped_share_cookie, extract_unlock_credential, mint_scoped_unlock_token,
     revoke_unlock_sessions_for_share, verify_scoped_unlock_token,
@@ -77,7 +78,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -129,7 +130,7 @@ pub(crate) enum ShareRuntime {
     Production,
     #[allow(dead_code)]
     Isolated {
-        conn: Arc<Mutex<Connection>>,
+        conn: Arc<std::sync::Mutex<Connection>>,
         base_root: PathBuf,
         policy: PolicyAuthorizer,
     },

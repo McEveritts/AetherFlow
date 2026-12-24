@@ -480,7 +480,7 @@ pub fn start_mediaflow_poller() {
         return;
     }
 
-    tokio::spawn(async move {
+    crate::spawn_supervised("mediaflow queue", || async move {
         reconcile_mediaflow_startup();
         tracing::info!(
             interval_secs = 10,

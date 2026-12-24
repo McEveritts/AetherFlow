@@ -8,6 +8,7 @@ use super::scan_cursor::{
     validate_mediaflow_directory, PagedScanOutcome, MAX_SCAN_DEPTH, MAX_SCAN_FILES,
 };
 use crate::auth::api_error;
+use af_models::crash::Mutex;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use chrono::Utc;
@@ -15,7 +16,6 @@ use once_cell::sync::Lazy;
 use rusqlite::params;
 use std::collections::HashMap;
 use std::path::{Path as StdPath, PathBuf};
-use std::sync::Mutex;
 
 #[derive(Default, Clone)]
 struct EnricherState {

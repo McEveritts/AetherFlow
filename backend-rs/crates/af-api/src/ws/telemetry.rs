@@ -431,13 +431,13 @@ pub(super) fn websocket_message_for_peer_session(
 }
 
 pub fn start_metrics_broadcast_loop() {
-    let telemetry = Arc::clone(&TELEMETRY);
-    tokio::spawn(telemetry.metrics_loop(|| {
-        serde_json::to_value(af_hardware::get_system_metrics_core()).unwrap_or_default()
-    }));
-
-    let telemetry = Arc::clone(&TELEMETRY);
-    tokio::spawn(
-        telemetry.services_loop(|| Ok(serde_json::to_value(af_services::get_active_services()?)?)),
-    );
+    af_services::spawn_supervised("live metrics", || {
+        Arc::clone(&TELEMETRY).metrics_loop(|| {
+            serde_json::to_value(af_hardware::get_system_metrics_core()).unwrap_or_default()
+        })
+    });
+    af_services::spawn_supervised("live service status", || {
+        Arc::clone(&TELEMETRY)
+            .services_loop(|| Ok(serde_json::to_value(af_services::get_active_services()?)?))
+    });
 }

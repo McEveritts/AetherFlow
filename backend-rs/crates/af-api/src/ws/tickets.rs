@@ -9,6 +9,7 @@ use crate::peers::{
 };
 use af_db::peers::{self as db_peers, AccessMap};
 use af_models::api_session::WsTicket;
+use af_models::crash::Mutex;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Query};
 use axum::http::{HeaderMap, StatusCode};
@@ -17,7 +18,7 @@ use once_cell::sync::Lazy;
 use rand::RngCore;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tokio::time::MissedTickBehavior;

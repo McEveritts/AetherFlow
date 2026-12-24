@@ -1472,9 +1472,11 @@ pub(crate) fn cached_local_capabilities_nonblocking(
         let state_arc = Arc::clone(state);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                let probed = probe_capabilities(&CapabilitiesConfig::from_env())
-                    .await
-                    .ok();
+                // In a task of its own, so that a crash does not leave the refresh marked as running.
+                let probe = tokio::spawn(async {
+                    probe_capabilities(&CapabilitiesConfig::from_env()).await
+                });
+                let probed = probe.await.ok().and_then(Result::ok);
                 {
                     let mut guard = state_arc
                         .local_caps_cache

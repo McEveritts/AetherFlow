@@ -7,6 +7,7 @@
 //! 4. [`start_app_update_watcher`] & [`refresh_all_package_updates`] / [`refresh_package_update_by_id`] / [`get_package_update_map`] —
 //!    upstream GitHub / apt / git-tag release checker and thread-safe update cache.
 
+use af_models::crash::Mutex;
 use af_models::Package;
 use af_release::lifecycle::libc;
 use chrono::{Timelike, Utc};
@@ -18,10 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Mutex,
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 
@@ -41,7 +39,7 @@ pub fn start_metrics_recorder() {
         return;
     }
 
-    tokio::spawn(async move {
+    crate::spawn_supervised("metrics recorder", || async move {
         tracing::info!(
             interval_secs = 60,
             retention_days = 90,
@@ -316,7 +314,7 @@ pub fn start_heal_worker(interval_secs: u64) {
 
     let period = Duration::from_secs(interval_secs.max(1));
 
-    tokio::spawn(async move {
+    crate::spawn_supervised("af-heal", move || async move {
         tracing::info!(
             interval_secs = period.as_secs(),
             max_retries = MAX_HEAL_RETRIES,
@@ -791,7 +789,7 @@ pub fn start_smart_backup_scheduler() {
         return;
     }
 
-    tokio::spawn(async move {
+    crate::spawn_supervised("backup scheduler", || async move {
         tracing::info!(interval_mins = 30, "smart backup scheduler initialized");
 
         ensure_smart_backup_columns();

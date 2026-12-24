@@ -3,6 +3,7 @@ use super::deploy_rollback::{
     DeployStage,
 };
 use crate::auth::{api_error, AuthUser};
+use af_models::crash::Mutex;
 use axum::body::Body;
 use axum::extract::{Path, Query};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -11,7 +12,6 @@ use chrono::Utc;
 use once_cell::sync::Lazy;
 use rusqlite::OptionalExtension;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use tokio::sync::broadcast;
 
 pub(super) static DEPLOY_STREAMS: Lazy<Mutex<HashMap<String, broadcast::Sender<String>>>> =

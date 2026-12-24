@@ -2,6 +2,7 @@ use super::accounting;
 use super::backups::{percent_decode_header_utf8, VALID_UPLOAD_SESSION_ID_RE};
 use super::stream_file;
 use crate::auth::{api_error, AuthUser};
+use af_models::crash::Mutex;
 use axum::extract::{Multipart, Path, Query};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
@@ -11,7 +12,7 @@ use std::env;
 use std::fs;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path as StdPath, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
 
 const MAX_UPLOAD_SIZE: usize = 50 * 1024 * 1024; // 50 MiB

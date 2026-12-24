@@ -1,4 +1,5 @@
 use crate::auth::{self, ActiveSubject, AuthUser, SessionClaims};
+use af_models::crash::Mutex;
 use af_models::APP_LAUNCH_EXCHANGE_PATH;
 use af_runner::package_executor::{requires_external_app_auth, GATEWAY_APP_HEADER};
 use axum::body::to_bytes;
@@ -12,7 +13,7 @@ use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use url::Url;
 

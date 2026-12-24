@@ -13,9 +13,39 @@ use std::time::{Duration, Instant};
 // SQLite Connection Pool, WAL PRAGMAs & Schema Migrations
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub(crate) static DB_POOL: Lazy<RwLock<Option<Pool<SqliteConnectionManager>>>> =
+/// Hands connections back without an open transaction.
+///
+/// The pool has one writer. A crash between a plain `BEGIN` and its `COMMIT` would otherwise
+/// return it in the middle of a transaction: every later write would join that transaction, and
+/// all of them would be lost at the next restart.
+#[derive(Debug)]
+pub struct ConnectionManager(pub(crate) SqliteConnectionManager);
+
+impl r2d2::ManageConnection for ConnectionManager {
+    type Connection = Connection;
+    type Error = rusqlite::Error;
+
+    fn connect(&self) -> Result<Connection, rusqlite::Error> {
+        self.0.connect()
+    }
+
+    fn is_valid(&self, conn: &mut Connection) -> Result<(), rusqlite::Error> {
+        self.0.is_valid(conn)
+    }
+
+    /// Runs whenever a connection is returned to the pool, which drops a broken one.
+    fn has_broken(&self, conn: &mut Connection) -> bool {
+        if conn.is_autocommit() {
+            return false;
+        }
+        tracing::error!("rolled back a database transaction that was left open");
+        conn.execute_batch("ROLLBACK").is_err()
+    }
+}
+
+pub(crate) static DB_POOL: Lazy<RwLock<Option<Pool<ConnectionManager>>>> =
     Lazy::new(|| RwLock::new(None));
-pub(crate) static DB_READ_POOL: Lazy<RwLock<Option<Pool<SqliteConnectionManager>>>> =
+pub(crate) static DB_READ_POOL: Lazy<RwLock<Option<Pool<ConnectionManager>>>> =
     Lazy::new(|| RwLock::new(None));
 pub(crate) static DB_PATH_RESOLVED: Lazy<RwLock<String>> = Lazy::new(|| RwLock::new(String::new()));
 
@@ -75,7 +105,7 @@ pub fn get_db_path() -> String {
     resolve_db_path()
 }
 
-pub type DbConn = r2d2::PooledConnection<r2d2_sqlite::SqliteConnectionManager>;
+pub type DbConn = r2d2::PooledConnection<ConnectionManager>;
 
 pub fn get_conn() -> anyhow::Result<DbConn> {
     let pool = DB_POOL
@@ -106,7 +136,7 @@ pub fn get_read_conn() -> anyhow::Result<DbConn> {
 /// them again before they are reused.
 const STATEMENT_CACHE_CAPACITY: usize = 64;
 
-pub(crate) fn build_read_pool(db_path: &str) -> anyhow::Result<Pool<SqliteConnectionManager>> {
+pub(crate) fn build_read_pool(db_path: &str) -> anyhow::Result<Pool<ConnectionManager>> {
     let manager = SqliteConnectionManager::file(db_path)
         .with_flags(OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
         .with_init(|conn| {
@@ -121,7 +151,7 @@ pub(crate) fn build_read_pool(db_path: &str) -> anyhow::Result<Pool<SqliteConnec
         .max_size(8)
         .min_idle(Some(1))
         .connection_timeout(Duration::from_secs(2))
-        .build(manager)?)
+        .build(ConnectionManager(manager))?)
 }
 
 pub(crate) fn apply_pragmas(conn: &Connection) {
@@ -387,6 +417,39 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    #[test]
+    fn a_crash_inside_a_transaction_does_not_break_the_only_writer() {
+        let path = temp_db_path("crash");
+        let pool = Pool::builder()
+            .max_size(1)
+            .build(ConnectionManager(SqliteConnectionManager::file(&path)))
+            .unwrap();
+        pool.get()
+            .unwrap()
+            .execute_batch("CREATE TABLE example (id INTEGER);")
+            .unwrap();
+
+        let crashing = pool.clone();
+        let crashed = std::thread::spawn(move || {
+            let conn = crashing.get().unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO example VALUES (1);")
+                .unwrap();
+            panic!("injected crash");
+        });
+        assert!(crashed.join().is_err());
+
+        let conn = pool.get().unwrap();
+        assert!(conn.is_autocommit());
+        assert_eq!(count(&conn, "example"), 0, "half a transaction was kept");
+        conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO example VALUES (2); COMMIT;")
+            .unwrap();
+        // Another connection sees it, so it was really committed.
+        assert_eq!(count(&Connection::open(&path).unwrap(), "example"), 1);
+        drop(conn);
+        drop(pool);
+        remove_db(&path);
     }
 
     /// Commit frames in a WAL file, one for each transaction.
