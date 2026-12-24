@@ -4,8 +4,9 @@ use super::webhook::{
     delivery_retry_backoff_secs, prepare_channel_request, sanitize_diagnostic_error,
     send_prepared_channel_request, ChannelDispatchError, PreparedChannelRequest,
 };
-use crate::ws::broadcast_ws_message;
-use af_models::api_notifications::{Notification, NotificationEvent, NotificationRule};
+use crate::ws::broadcast_live_event;
+use af_models::api_notifications::{Notification, NotificationRule};
+use af_models::live_events::LiveEvent;
 use chrono::Utc;
 use futures::stream::{self, StreamExt};
 use rusqlite::{params, OptionalExtension};
@@ -357,14 +358,6 @@ pub(super) fn complete_claimed_delivery_in_conn(
     Ok(DeliveryReceiptCommit::Committed(next_status))
 }
 
-fn broadcast_triggered_notification(notification: &Notification) {
-    let event = NotificationEvent::new(notification.clone());
-    match serde_json::to_value(&event) {
-        Ok(message) => broadcast_ws_message(&message),
-        Err(error) => tracing::warn!(%error, "Failed to encode a notification event"),
-    }
-}
-
 async fn drain_due_deliveries_once() {
     let now = Utc::now();
     // All claims in the batch expire together. Reserve one second for the whole-second
@@ -508,7 +501,7 @@ async fn drain_due_deliveries_once() {
         .await;
 }
 
-pub(super) async fn evaluate_active_rules_once() {
+pub(crate) async fn evaluate_active_rules_once() {
     let rules = match tokio::task::spawn_blocking(|| -> anyhow::Result<Vec<RuleWithState>> {
         let conn = af_db::get_read_conn()?;
         let mut stmt = conn.prepare(&format!(
@@ -595,7 +588,9 @@ pub(super) async fn evaluate_active_rules_once() {
                     queued_deliveries = committed.queued_deliveries,
                     "Committed rule notification and delivery intents"
                 );
-                broadcast_triggered_notification(&committed.notification);
+                broadcast_live_event(&LiveEvent::Notification {
+                    data: committed.notification,
+                });
             }
             Ok(Ok(None)) => {}
             Ok(Err(error)) => {

@@ -371,5 +371,4 @@ pub(crate) struct ServerStateSnapshot {
     pub(crate) live_samples: Vec<Sample>,
     pub(crate) pending: usize,
     pub(crate) notifications: Vec<Notification>,
-    pub(crate) banners: Vec<String>,
 }

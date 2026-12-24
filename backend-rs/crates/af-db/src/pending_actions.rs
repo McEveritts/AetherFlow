@@ -1,5 +1,6 @@
 use chrono::Utc;
 use rusqlite::{params, CachedStatement, Connection};
+use std::sync::Mutex;
 
 use crate::pool::{get_conn, get_read_conn};
 pub use af_models::api_notifications::PendingAction;
@@ -101,12 +102,36 @@ pub fn count_pending_actions() -> anyhow::Result<i64> {
     count_pending_actions_with_connection(&conn)
 }
 
+/// The same total that a page of pending actions reports.
 pub(crate) fn count_pending_actions_with_connection(conn: &Connection) -> anyhow::Result<i64> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT COUNT(*) FROM pending_actions WHERE COALESCE(status, 'pending') = 'pending'",
-        )?
-        .query_row([], |row| row.get(0))?)
+    let (_, total) = query_pending_actions_with_connection(conn, "pending", 1, 0)?;
+    Ok(total)
+}
+
+static PENDING_ACTIONS_OBSERVER: Mutex<Option<fn(i64)>> = Mutex::new(None);
+
+/// Calls `observer` with the new number of pending actions after every change to it,
+/// whoever made the change. It runs on the thread that made it, so it must not block.
+pub fn observe_pending_actions(observer: fn(i64)) {
+    *PENDING_ACTIONS_OBSERVER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(observer);
+}
+
+/// Reports the number of pending actions after a committed change.
+fn announce_pending_actions(conn: &Connection) {
+    // Counting under the lock keeps the reports in order: the last one sees every
+    // change that was committed before it.
+    let observer = PENDING_ACTIONS_OBSERVER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(observer) = *observer else {
+        return;
+    };
+    match count_pending_actions_with_connection(conn) {
+        Ok(total) => observer(total),
+        Err(error) => tracing::warn!(%error, "Could not count the pending actions"),
+    }
 }
 
 pub fn queue_action(
@@ -142,7 +167,7 @@ pub fn queue_action_with_source_cap(
         Ok(conn) => conn,
         Err(err) => return QueueActionOutcome::DbError(err.to_string()),
     };
-    queue_action_with_connection(
+    let outcome = queue_action_with_connection(
         &mut conn,
         classification,
         source,
@@ -150,7 +175,11 @@ pub fn queue_action_with_source_cap(
         reason,
         deduplicate_pending,
         source_cap,
-    )
+    );
+    if outcome.queued_action_id().is_some() {
+        announce_pending_actions(&conn);
+    }
+    outcome
 }
 
 pub(crate) fn queue_action_with_connection(
@@ -527,6 +556,7 @@ pub fn resolve_action(
     if changed == 0 {
         anyhow::bail!("Action not found or already resolved");
     }
+    announce_pending_actions(&conn);
     get_pending_action_by_id_with_connection(&conn, action_id)?
         .ok_or_else(|| anyhow::anyhow!("Action disappeared after resolve"))
 }

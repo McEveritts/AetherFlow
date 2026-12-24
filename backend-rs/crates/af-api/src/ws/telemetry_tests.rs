@@ -1,7 +1,8 @@
 use super::Telemetry;
 use af_models::api_services::{
-    LiveFrame, ServiceComponentStatus, ServiceInventory, ServiceStatusItem, TelemetryUpdate,
+    ServiceComponentStatus, ServiceInventory, ServiceStatusItem, TelemetryUpdate,
 };
+use af_models::live_events::LiveEvent;
 use af_models::{PackageJobOutcomeRecord, SystemMetrics};
 use serde_json::{json, Value};
 use std::future::Future;
@@ -9,6 +10,25 @@ use std::sync::{mpsc, Arc};
 use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::{broadcast, oneshot};
+
+/// Everything the server broadcasts from now on, before it is reduced for each viewer.
+pub(crate) fn subscribe_to_live_events() -> broadcast::Receiver<String> {
+    super::telemetry::TELEMETRY.broadcast.subscribe()
+}
+
+pub(crate) async fn broadcast_metrics(cpu_usage: f64) {
+    super::telemetry::TELEMETRY
+        .collect_metrics(move || Some(metrics(cpu_usage)))
+        .await;
+}
+
+pub(crate) fn readable_by_account(message: &str, admin: bool) -> Option<String> {
+    super::websocket_message_for_session(message.into(), admin)
+}
+
+pub(crate) fn readable_by_peer(message: &str, access: &af_db::peers::AccessMap) -> Option<String> {
+    super::websocket_message_for_peer_session(message.into(), access)
+}
 
 fn inventory(item: ServiceStatusItem) -> ServiceInventory {
     ServiceInventory::from([("Fixture".to_string(), item)])
@@ -20,6 +40,13 @@ fn service(status: &str) -> ServiceInventory {
         status: status.into(),
         ..Default::default()
     })
+}
+
+fn metrics_update(event: LiveEvent) -> TelemetryUpdate {
+    match event {
+        LiveEvent::Metrics { data } => *data,
+        other => panic!("not a metrics update: {other:?}"),
+    }
 }
 
 fn metrics(cpu_usage: f64) -> SystemMetrics {
@@ -158,8 +185,8 @@ async fn viewers_receive_exactly_the_allowed_service_fields() {
     );
 
     // The dashboard reads the reduced frame with the same type as the full one.
-    let decoded: LiveFrame<TelemetryUpdate> = serde_json::from_value(viewer).unwrap();
-    let services = decoded.data.services.unwrap();
+    let decoded = metrics_update(serde_json::from_value(viewer).unwrap());
+    let services = decoded.services.unwrap();
     assert_eq!(services["Fixture"].active_port, 18080);
     assert_eq!(services["Fixture"].api_key, "");
     let last_job = services["Fixture"].last_job.as_ref().unwrap();
@@ -174,9 +201,9 @@ async fn viewers_receive_exactly_the_allowed_service_fields() {
         ..Default::default()
     };
     let peer = super::websocket_message_for_peer_session(message, &access).unwrap();
-    let peer: LiveFrame<TelemetryUpdate> = serde_json::from_str(&peer).unwrap();
-    assert_eq!(peer.data.services, None);
-    assert_eq!(peer.data.system.cpu_usage, 12.5);
+    let peer = metrics_update(serde_json::from_str(&peer).unwrap());
+    assert_eq!(peer.services, None);
+    assert_eq!(peer.system.cpu_usage, 12.5);
 }
 
 #[tokio::test]
@@ -252,8 +279,7 @@ async fn failed_service_snapshot_preserves_known_inventory_until_recovery() {
     let telemetry = Arc::new(Telemetry::new());
     let services = |telemetry: &Telemetry| {
         let frame = telemetry.metrics_message(&metrics(12.0)).unwrap();
-        let frame: LiveFrame<TelemetryUpdate> = serde_json::from_str(&frame).unwrap();
-        frame.data.services
+        metrics_update(serde_json::from_str(&frame).unwrap()).services
     };
     let known = service("running");
     let refresh = telemetry

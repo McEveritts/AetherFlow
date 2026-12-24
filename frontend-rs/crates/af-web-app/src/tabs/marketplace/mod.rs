@@ -57,6 +57,7 @@ pub fn MarketplaceTab() -> impl IntoView {
         write_epoch: RwSignal::new(0),
         poll_epoch: RwSignal::new(0),
         polling: RwSignal::new(false),
+        silence: StoredValue::new(BTreeMap::new()),
         deployment: RwSignal::new(None),
         drawer: RwSignal::new(false),
     };
@@ -174,19 +175,28 @@ pub fn MarketplaceTab() -> impl IntoView {
                         );
                     }
                     if !job.active {
-                        finished.push((row.id, job.status.clone(), job.error.clone()));
+                        finished.push((row.id, job.clone()));
                     }
                 }
             }
         });
         if !finished.is_empty() {
             untrack(|| {
-                for (id, status, error) in finished {
-                    ops.announce(&id, &status, error);
+                for (id, job) in finished {
+                    ops.ended(&id, &job);
                 }
-                context.marketplace_revision.update(|r| *r += 1);
             });
         }
+    });
+    Effect::new(move |seen: Option<BTreeMap<_, _>>| {
+        let reports = context.package_progress.get();
+        let seen = seen.unwrap_or_default();
+        for (id, report) in &reports {
+            if seen.get(id) != Some(report) {
+                ops.follow(report);
+            }
+        }
+        reports
     });
     let interval = StoredValue::new_local(Some(gloo_timers::callback::Interval::new(
         2000,
@@ -194,14 +204,7 @@ pub fn MarketplaceTab() -> impl IntoView {
             if !context.can_read_area_untracked(PeerArea::Marketplace) {
                 return;
             }
-            ops.poll();
-            if ops
-                .jobs
-                .with_untracked(|jobs| jobs.values().any(|j| j.active && j.accepted))
-                && !catalog.loading.get_untracked()
-            {
-                catalog.refresh();
-            }
+            ops.tick();
         },
     )));
     on_cleanup(move || interval.set_value(None));

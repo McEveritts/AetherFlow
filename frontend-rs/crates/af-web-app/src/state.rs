@@ -46,7 +46,7 @@ pub use tabs::{clamp_tab_for_role, stroke_icon, TabId};
 use af_models::api_notifications::Notification;
 use af_web_core::{
     api::{json_body, storage_set, ApiClient, ApiError, INVALID_RESPONSE},
-    models::{api_services::ServiceInventory, SystemMetrics, User},
+    models::{api_services::ServiceInventory, PackageProgressEvent, SystemMetrics, User},
     ws::ConnectionState,
 };
 use leptos::prelude::*;
@@ -149,12 +149,14 @@ pub struct AppContext {
     pub transfers: RwSignal<Vec<TransferSummary>>,
     pub toasts: RwSignal<Vec<Toast>>,
     reported_mismatches: StoredValue<BTreeSet<String>>,
-    pub banners: RwSignal<Vec<String>>,
     pub command_open: RwSignal<bool>,
     pub notifications_open: RwSignal<bool>,
     pub mobile_open: RwSignal<bool>,
     pub history_revision: RwSignal<u64>,
+    /// Counts up when the catalogue and the plugins must be read again.
     pub marketplace_revision: RwSignal<u64>,
+    /// The newest live report of each package's job.
+    pub package_progress: RwSignal<BTreeMap<String, PackageProgressEvent>>,
 }
 impl AppContext {
     pub fn new() -> Self {
@@ -226,12 +228,12 @@ impl AppContext {
             transfers: RwSignal::new(vec![]),
             toasts: RwSignal::new(vec![]),
             reported_mismatches: StoredValue::new(BTreeSet::new()),
-            banners: RwSignal::new(vec![]),
             command_open: RwSignal::new(false),
             notifications_open: RwSignal::new(false),
             mobile_open: RwSignal::new(false),
             history_revision: RwSignal::new(0),
             marketplace_revision: RwSignal::new(0),
+            package_progress: RwSignal::new(BTreeMap::new()),
         };
         provide_context(af_web_ui::UiLocale(Signal::derive(move || {
             context.catalog_revision.get();
@@ -704,7 +706,6 @@ impl AppContext {
             live_samples: self.live_samples.get_untracked(),
             pending: save_pending,
             notifications: self.notifications.get_untracked(),
-            banners: self.banners.get_untracked(),
         };
         self.server_cache.update(|cache| {
             cache.insert(current, snapshot);
@@ -742,13 +743,49 @@ impl AppContext {
         self.live_error.set(None);
         self.live_samples.set(restored.live_samples);
         self.pending.set(restored.pending);
+        self.package_progress.set(BTreeMap::new());
         self.notifications.set(restored.notifications);
-        self.banners.set(restored.banners);
         self.transfers.set(vec![]);
         self.connection.set(ConnectionState::Connecting);
         self.notifications_open.set(false);
         self.command_open.set(false);
         true
+    }
+    /// The newest live report of this job, or `None` when it has not reported yet.
+    pub(crate) fn live_package_job(
+        self,
+        package_id: &str,
+        job_id: &str,
+        started_at: &str,
+    ) -> Option<PackageProgressEvent> {
+        self.package_progress.with_untracked(|jobs| {
+            jobs.get(package_id)
+                .filter(|last| match (job_id, started_at) {
+                    // An older server names no job. What follows the end of one is the next.
+                    ("", "") => last.job_id.is_empty() && last.finished_at.is_none(),
+                    ("", _) => last.started_at == started_at,
+                    _ => last.job_id == job_id,
+                })
+                .cloned()
+        })
+    }
+    /// Records what a package job reports. An installer prints hundreds of lines, so only
+    /// the start and the end of a job reload the Marketplace. Returns whether this one did.
+    pub(crate) fn publish_package_progress(self, event: PackageProgressEvent) -> bool {
+        let reload =
+            match self.live_package_job(&event.package_id, &event.job_id, &event.started_at) {
+                None => true,
+                // A line that was still on its way when the job ended.
+                Some(last) if last.finished_at.is_some() => return false,
+                Some(_) => event.finished_at.is_some(),
+            };
+        self.package_progress.update(|jobs| {
+            jobs.insert(event.package_id.clone(), event);
+        });
+        if reload {
+            self.marketplace_revision.update(|v| *v = v.wrapping_add(1));
+        }
+        reload
     }
     pub fn exit_to_local_server(self) {
         let _ = self.select_server(None);
@@ -1475,10 +1512,10 @@ impl AppContext {
         self.services.set(None);
         self.live_samples.set(vec![]);
         self.pending.set(0);
+        self.package_progress.set(BTreeMap::new());
         self.pending_subtab.set(None);
         self.notifications.set(vec![]);
         self.transfers.set(vec![]);
-        self.banners.set(vec![]);
         self.connection.set(ConnectionState::Connecting);
         self.mobile_open.set(false);
         self.command_open.set(false);

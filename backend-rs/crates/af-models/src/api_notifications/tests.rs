@@ -278,14 +278,10 @@ fn notification_bodies_keep_their_wire_format() {
     personal_json["read"] = json!(true);
     assert_wire(
         NotificationsPage {
-            notifications: vec![broadcast.clone(), personal],
+            notifications: vec![broadcast, personal],
             unread_count: Some(1),
         },
         json!({ "notifications": [broadcast_json, personal_json], "unread_count": 1 }),
-    );
-    assert_wire(
-        NotificationEvent::new(broadcast),
-        json!({ "type": "NOTIFICATION", "data": broadcast_json }),
     );
     assert_wire(
         NotificationAck::new("Rule updated"),

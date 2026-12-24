@@ -1,6 +1,7 @@
-use crate::ws::broadcast_ws_message;
+use crate::ws::broadcast_live_event;
 use af_models::api_services::DiagnosticFailure;
-use af_models::{AppIngressConfig, PackageProgressEvent, PACKAGE_PROGRESS_EVENT};
+use af_models::live_events::LiveEvent;
+use af_models::{AppIngressConfig, PackageProgressEvent};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use std::env;
@@ -220,8 +221,7 @@ pub(in crate::routes) fn finish_package_lifecycle_with_recovery_and_retention(
         return;
     };
 
-    broadcast_ws_message(&PackageProgressEvent {
-        kind: PACKAGE_PROGRESS_EVENT.to_string(),
+    broadcast_live_event(&LiveEvent::PackageProgress(PackageProgressEvent {
         package_id: pkg_id.to_string(),
         job_id: outcome.job_id,
         action: action.to_string(),
@@ -232,7 +232,7 @@ pub(in crate::routes) fn finish_package_lifecycle_with_recovery_and_retention(
         finished_at: Some(outcome.finished_at),
         expected_target_version: expected_target_version.map(str::to_string),
         achieved_version: achieved_version.map(str::to_string),
-    });
+    }));
 }
 
 pub(in crate::routes) struct SystemUpdateLifecycleBlock {
@@ -492,8 +492,7 @@ pub(in crate::routes) fn emit_package_progress(
         return;
     };
     let progress = info.progress;
-    broadcast_ws_message(&PackageProgressEvent {
-        kind: PACKAGE_PROGRESS_EVENT.to_string(),
+    broadcast_live_event(&LiveEvent::PackageProgress(PackageProgressEvent {
         package_id: pkg_id.to_string(),
         job_id: job_id.to_string(),
         action: action.to_string(),
@@ -504,7 +503,7 @@ pub(in crate::routes) fn emit_package_progress(
         finished_at: None,
         expected_target_version: target,
         achieved_version: None,
-    });
+    }));
 }
 
 pub(in crate::routes) fn is_oneshot_service_unit(unit: &str) -> bool {

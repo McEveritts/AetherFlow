@@ -14,6 +14,7 @@ pub mod app_metadata;
 mod constant_time;
 pub use constant_time::constant_time_eq;
 mod lenient;
+pub mod live_events;
 mod marketplace;
 pub mod md5;
 pub mod secret_zeroize;

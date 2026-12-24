@@ -1,9 +1,7 @@
 use crate::api::{ApiError, INVALID_RESPONSE};
 pub use crate::models::api_services::LogStreamFilter;
-use crate::models::api_services::{
-    LiveFrame, LogStreamEntry, ServiceInventory, TelemetryUpdate, LOG_ENTRY_EVENT,
-    METRICS_UPDATE_EVENT,
-};
+use crate::models::api_services::{LogStreamEntry, ServiceInventory};
+use crate::models::live_events::LiveEvent;
 use crate::models::{api_session::WsTicket, SystemMetrics};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -51,33 +49,32 @@ pub enum TransportEvent {
     Services(ServiceInventory),
     /// The server sent live data that this dashboard cannot read, for this reason.
     Unreadable(String),
-    Control(Value),
+    /// Every other message from the server.
+    Live(LiveEvent),
 }
 
-/// Turns one telemetry message into events. Metrics arrive about once a second,
-/// so they are decoded straight from the text. Only another frame, or one that
-/// does not match, is parsed again.
+/// Why `text` could not be read as a live event, or `None` when it is not one at all.
+fn unreadable_event(text: &str, error: serde_json::Error) -> Option<String> {
+    let frame: Value = serde_json::from_str(text).ok()?;
+    frame["type"].is_string().then(|| error.to_string())
+}
+
 fn read_telemetry_frame(text: &str, emit: impl Fn(TransportEvent)) {
-    let mismatch = match serde_json::from_str::<LiveFrame<TelemetryUpdate>>(text) {
-        Ok(frame) if frame.kind == METRICS_UPDATE_EVENT => {
+    match serde_json::from_str::<LiveEvent>(text) {
+        Ok(LiveEvent::Metrics { data }) => {
             // Null means "not known yet", which must not clear a list that is.
-            if let Some(services) = frame.data.services {
+            if let Some(services) = data.services {
                 emit(TransportEvent::Services(services));
             }
-            return emit(TransportEvent::Metrics(Box::new(frame.data.system)));
+            emit(TransportEvent::Metrics(Box::new(data.system)));
         }
-        Ok(_) => None,
-        Err(error) => Some(error),
-    };
-    let Ok(frame) = serde_json::from_str::<Value>(text) else {
-        return;
-    };
-    match (frame["type"].as_str(), mismatch) {
-        (Some(METRICS_UPDATE_EVENT), Some(error)) => {
-            emit(TransportEvent::Unreadable(error.to_string()));
+        Ok(LiveEvent::Unknown) => {}
+        Ok(event) => emit(TransportEvent::Live(event)),
+        Err(error) => {
+            if let Some(reason) = unreadable_event(text, error) {
+                emit(TransportEvent::Unreadable(reason));
+            }
         }
-        (None | Some("PONG"), _) => {}
-        _ => emit(TransportEvent::Control(frame)),
     }
 }
 
@@ -126,13 +123,10 @@ pub fn build_logs_ws_url(location_protocol: &str, host: &str, ticket: &str) -> S
 }
 
 fn read_log_frame(text: &str) -> Option<LogStreamEvent> {
-    match serde_json::from_str::<LiveFrame<LogStreamEntry>>(text) {
-        Ok(frame) => (frame.kind == LOG_ENTRY_EVENT).then_some(LogStreamEvent::Entry(frame.data)),
-        Err(error) => {
-            let frame: Value = serde_json::from_str(text).ok()?;
-            (frame["type"] == LOG_ENTRY_EVENT)
-                .then(|| LogStreamEvent::Unreadable(error.to_string()))
-        }
+    match serde_json::from_str::<LiveEvent>(text) {
+        Ok(LiveEvent::LogEntry { data }) => Some(LogStreamEvent::Entry(data)),
+        Ok(_) => None,
+        Err(error) => unreadable_event(text, error).map(LogStreamEvent::Unreadable),
     }
 }
 
@@ -939,20 +933,28 @@ mod tests {
     }
 
     #[test]
-    fn other_frames_stay_complete_control_events() {
-        for frame in [
-            json!({"type": "package:progress", "package_id": "sonarr", "progress": 40}),
-            json!({"type": "MAINTENANCE", "message": "Restarting"}),
+    fn other_events_are_passed_on_and_unknown_messages_are_ignored() {
+        let events_for = events;
+        let events = events_for(json!({"type": "PENDING_ACTIONS", "data": {"total": 2}}));
+        assert!(
+            matches!(
+                &events[..],
+                [TransportEvent::Live(LiveEvent::PendingActions { data })] if data.total == 2
+            ),
+            "{events:?}"
+        );
+        let events = events_for(json!({"type": "PENDING_ACTIONS", "data": {"total": "2"}}));
+        assert!(
+            matches!(&events[..], [TransportEvent::Unreadable(_)]),
+            "{events:?}"
+        );
+        for ignored in [
+            json!({"type": "PONG"}),
             json!({"type": "ACTION_QUEUED", "data": {"system": {}, "services": null}}),
+            json!({"data": 1}),
+            json!([1]),
         ] {
-            let events = events(frame.clone());
-            let [TransportEvent::Control(event)] = &events[..] else {
-                panic!("{events:?}");
-            };
-            assert_eq!(*event, frame);
-        }
-        for ignored in [json!({"type": "PONG"}), json!({"data": 1}), json!([1])] {
-            assert!(events(ignored).is_empty());
+            assert!(events_for(ignored).is_empty());
         }
     }
 

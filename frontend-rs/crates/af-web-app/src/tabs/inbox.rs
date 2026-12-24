@@ -662,7 +662,7 @@ fn ApprovalInbox() -> impl IntoView {
                 *entry = action.into();
             }
         });
-        context.pending.update(|n| *n = n.saturating_sub(1));
+        // The new number comes from the server. A live event may have brought it already.
         if context.can_read_area_untracked(PeerArea::Services) {
             resource.refresh();
             pending.refresh();

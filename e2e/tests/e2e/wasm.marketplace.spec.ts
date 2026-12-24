@@ -5,8 +5,10 @@ import {
   buildMarketplaceCatalog,
   installAetherFlowMocks,
   installAppNetworkUsageMock,
+  installLiveConnection,
   installMarketplaceMock,
   trackPageHealth,
+  type LiveConnection,
   type MarketplaceMock,
   type MockAppNetworkUsage,
   type MockAppNetworkUsageReport,
@@ -14,6 +16,7 @@ import {
 } from './support/mockAetherFlow';
 
 const CATALOG_PATH = '/api/v1/public/marketplace';
+const PLUGINS_PATH = '/api/v1/auth/plugins';
 const TRAFFIC_PATH = '/api/v1/auth/system/network/apps';
 const INSTALLER_FAILED = 'The package installer failed. Rollback and data recovery are not confirmed; check application state before retrying.';
 const HOMEBOX_DOWNGRADE = 'Refusing channel-switch downgrade to 0.21.0: HomeBox SQLite migrations are forward-only.';
@@ -27,7 +30,12 @@ const packagePath = (id: string, action: string) => `/api/v1/admin/packages/${id
 const progressPath = (id: string) => `/api/v1/auth/packages/${id}/progress`;
 
 /** Every scenario fails on an undeclared console error, page error, CSP violation or HTTP error. */
-const test = base.extend<{ health: PageHealth; market: MarketplaceMock }>({
+const test = base.extend<{
+  health: PageHealth;
+  market: MarketplaceMock;
+  live: LiveConnection;
+  liveMarket: MarketplaceMock;
+}>({
   health: [async ({ page }, use) => {
     const health = await trackPageHealth(page);
     await use(health);
@@ -36,6 +44,13 @@ const test = base.extend<{ health: PageHealth; market: MarketplaceMock }>({
   market: async ({ page, health: _health }, use) => {
     await installAetherFlowMocks(page, { authenticated: true });
     await use(await installMarketplaceMock(page));
+  },
+  live: async ({ page, health: _health }, use) => {
+    await installAetherFlowMocks(page, { authenticated: true, enableWS: true });
+    await use(await installLiveConnection(page));
+  },
+  liveMarket: async ({ page, live }, use) => {
+    await use(await installMarketplaceMock(page, buildMarketplaceCatalog(), (event) => live.push(event)));
   },
 });
 
@@ -54,6 +69,10 @@ function toast(page: Page, message: string) {
 
 function errorToast(page: Page, message: string) {
   return page.locator('.af-toasts').getByRole('alert').filter({ hasText: message });
+}
+
+function connected(page: Page) {
+  return page.getByText('API connected', { exact: true });
 }
 
 async function openMarketplace(page: Page): Promise<void> {
@@ -461,6 +480,73 @@ test.describe('Marketplace lifecycle contract', () => {
     });
     await expect(page.locator('.af-toasts').getByText(/^Operation completed/)).toHaveCount(0);
   });
+});
+
+test.describe('Marketplace live progress contract', () => {
+  test('reads the catalog again only when a job starts and when it ends', async ({ page, liveMarket: market }) => {
+    await openMarketplace(page);
+    await expect(connected(page)).toBeVisible();
+    const reads: string[] = [];
+    page.on('request', (request) => {
+      const { pathname } = new URL(request.url());
+      if ([CATALOG_PATH, PLUGINS_PATH].includes(pathname)) reads.push(pathname);
+    });
+
+    await cardAction(page, 'Bazarr', 'Install').click();
+    await expect(toast(page, 'Installation started for bazarr')).toBeVisible();
+    const bazarr = card(page, 'Bazarr');
+    for (let line = 1; line <= 60; line += 1) {
+      await market.report('bazarr', 5 + line, `Unpacking file ${line}`);
+    }
+    await expect(bazarr.getByText('Unpacking file 60', { exact: true })).toBeVisible();
+    await expect(bazarr.getByText('65%', { exact: true })).toBeVisible();
+    expect(reads.sort()).toEqual([PLUGINS_PATH, CATALOG_PATH]);
+
+    await market.finish('bazarr');
+    await expect(toast(page, 'Operation completed for bazarr')).toHaveCount(1);
+    await expect(bazarr.getByText('Installed 1.5.3', { exact: true })).toBeVisible();
+    expect(reads.sort()).toEqual([PLUGINS_PATH, PLUGINS_PATH, CATALOG_PATH, CATALOG_PATH]);
+    expect(market.progressPolls, 'nothing is polled while events arrive').toEqual([]);
+  });
+
+  test('shows a job that somebody else started, and why it failed', async ({ page, live, liveMarket: market }) => {
+    await openMarketplace(page);
+    await expect(connected(page)).toBeVisible();
+    const homebox = card(page, 'HomeBox');
+    const receipt = { job_id: 'job-elsewhere', action: 'update', started_at: '2026-12-01T12:00:00.000Z' };
+    const event = { type: 'package:progress', package_id: 'homebox', progress: 40, line: 'Downloading', ...receipt };
+
+    Object.assign(market.app('homebox'), { status: 'updating', job_id: receipt.job_id, started_at: receipt.started_at });
+    live.push({ ...event, status: 'updating' });
+    await expect(homebox.getByText('Updating', { exact: true })).toBeVisible();
+
+    const finished_at = '2026-12-01T12:01:00.000Z';
+    Object.assign(market.app('homebox'), {
+      status: 'installed',
+      last_job: { ...receipt, status: 'failed', finished_at, sanitized_summary: HOMEBOX_DOWNGRADE },
+    });
+    live.push({ ...event, status: 'failed', line: INSTALLER_FAILED, finished_at });
+    await expect(errorToast(page, HOMEBOX_DOWNGRADE)).toHaveCount(1);
+    await expect(homebox.getByText('Failed', { exact: true })).toBeVisible();
+  });
+
+  for (const lost of ['the connection', 'the last message']) {
+    test(`notices the end of a job after losing ${lost}`, async ({ page, live, liveMarket: market }) => {
+      await openMarketplace(page);
+      await expect(connected(page)).toBeVisible();
+      await cardAction(page, 'Bazarr', 'Install').click();
+      const bazarr = card(page, 'Bazarr');
+      await market.report('bazarr', 40, 'Downloading Bazarr 1.5.3');
+      await expect(bazarr.getByText('Downloading Bazarr 1.5.3', { exact: true })).toBeVisible();
+
+      if (lost === 'the connection') await live.drop();
+      else live.push = () => {};
+      await market.finish('bazarr');
+      // A working connection is trusted for ten seconds before the page asks.
+      await expect(toast(page, 'Operation completed for bazarr')).toHaveCount(1, { timeout: 15_000 });
+      await expect(bazarr.getByText('Installed 1.5.3', { exact: true })).toBeVisible();
+    });
+  }
 });
 
 test.describe('Marketplace update channel contract', () => {

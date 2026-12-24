@@ -280,3 +280,15 @@ AetherFlow pushes initial hardware state, live service status, log streams, and 
 - **Log Stream WebSocket (Admin Only)**: `wss://<host>/api/v1/auth/ws/logs` — accepts an optional `?ticket=<ticket>` (requested by the WASM dashboard via `/api/v1/auth/ws/ticket` and validated when non-empty) and requires an administrator `aetherflow_session` cookie or `Authorization: Bearer` header (`403 FORBIDDEN` for non-admins); cookie sessions require a matching/`ALLOWED_CORS_ORIGIN` `Origin`, while non-browser `Bearer` clients may omit `Origin`.
 
 Upon connection, the server immediately sends an initial `METRICS_UPDATE` snapshot containing cached CPU, memory, storage, GPU, network, and service states so dashboard charts and status badges populate without waiting for the next polling interval.
+
+Every message is a JSON object with a `type`. `af-models/src/live_events.rs` defines all of them for the server and the dashboard. Clients should ignore a `type` they do not know.
+
+| `type` | Content | Sent | Who receives it |
+| :--- | :--- | :--- | :--- |
+| `METRICS_UPDATE` | `data.system`, `data.services` | About once a second | Every account; administrators get the full service details. Peers get `services: null` without `services: read`. |
+| `NOTIFICATION` | `data`: the new notification | When an alert rule raises a notification | Every account and peer |
+| `package:progress` | `package_id`, `job_id`, `action`, `status`, `progress`, `line`, `started_at`; `finished_at` only on the last message of a job | For every step of a package job | Every account, with a general `line` unless it is an administrator. Peers need `marketplace: read`. |
+| `PENDING_ACTIONS` | `data.total`: the `total` of `GET /api/v1/admin/actions/pending` | When an action is queued, approved, or rejected | Administrators, and peers with `services: read` |
+| `LOG_ENTRY` | `data`: one log line | Log stream only | Administrators, and peers with `services: read` |
+
+Messages can be lost when a client is too slow, so treat them as a hint and keep reading the API now and then.

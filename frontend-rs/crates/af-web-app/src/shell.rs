@@ -5,8 +5,8 @@ use crate::state::{
 use crate::tabs::typed_feedback::is_decode_error;
 use af_models::api_notifications::{NotificationsPage, PendingActionsPage};
 use af_web_core::{
-    api::{decode_json, invalid_response, ApiClient, ApiError},
-    models::api_session::{LiveEvent, LiveEventKind},
+    api::{invalid_response, ApiClient, ApiError},
+    models::live_events::LiveEvent,
     worker::{SearchItem, SearchMatch, WorkerRequest, WorkerResponse},
     worker_pool::WorkerPool,
     ws::{BrowserConnection, ConnectionState, TransportEvent},
@@ -85,6 +85,7 @@ struct ShellRefreshState {
     request: RwSignal<u64>,
     metrics: RwSignal<u64>,
     notifications: RwSignal<u64>,
+    approvals: RwSignal<u64>,
     in_flight: StoredValue<Option<(u64, AbortHandle)>, LocalStorage>,
 }
 
@@ -94,6 +95,7 @@ impl ShellRefreshState {
             request: RwSignal::new(0),
             metrics: RwSignal::new(0),
             notifications: RwSignal::new(0),
+            approvals: RwSignal::new(0),
             in_flight: StoredValue::new_local(None),
         }
     }
@@ -180,23 +182,22 @@ pub(crate) fn pending_total(page: &PendingActionsPage) -> Result<usize, ApiError
         .ok_or_else(|| invalid_response("pending actions without a total"))
 }
 
-/// Applies a socket message that is not telemetry.
+/// Applies a live event. There is no wildcard on purpose: a new event does not compile
+/// until the dashboard handles it.
 fn apply_live_event(context: AppContext, revisions: ShellRefreshState, event: LiveEvent) {
-    match event.kind {
-        LiveEventKind::Notification => spawn_local(load_notifications(context, revisions)),
-        LiveEventKind::PackageProgress => context.marketplace_revision.update(|v| *v += 1),
-        LiveEventKind::ActionQueued => {
-            if context.can_read_area_untracked(PeerArea::Services) {
-                context.pending.update(|v| *v += 1);
+    match event {
+        LiveEvent::Notification { .. } => spawn_local(load_notifications(context, revisions)),
+        LiveEvent::PackageProgress(event) => {
+            context.publish_package_progress(event);
+        }
+        LiveEvent::PendingActions { data } => {
+            if context.is_admin_untracked() && context.can_read_area_untracked(PeerArea::Services) {
+                revisions.approvals.update(|n| *n = n.wrapping_add(1));
+                context.pending.set(data.total as usize);
             }
         }
-        LiveEventKind::Maintenance => {
-            let message = event
-                .message
-                .unwrap_or_else(|| context.t("Shell.maintenance"));
-            context.banners.update(|banners| banners.push(message));
-        }
-        LiveEventKind::Other => {}
+        // The connection turns metrics into its own events, and log lines have their own socket.
+        LiveEvent::Metrics { .. } | LiveEvent::LogEntry { .. } | LiveEvent::Unknown => {}
     }
 }
 
@@ -260,6 +261,7 @@ fn refresh_shell(context: AppContext, revisions: ShellRefreshState) {
                 && context.area_revocation_epoch_untracked(PeerArea::Services)
                     == services_grant_epoch
             {
+                let approvals_revision = revisions.approvals.get_untracked();
                 let pending = ApiClient
                     .get_typed::<PendingActionsPage>(
                         "/api/v1/admin/actions/pending?status=pending&limit=1",
@@ -271,6 +273,8 @@ fn refresh_shell(context: AppContext, revisions: ShellRefreshState) {
                     || !context.can_read_area_untracked(PeerArea::Services)
                     || context.area_revocation_epoch_untracked(PeerArea::Services)
                         != services_grant_epoch
+                    // A live event has already brought a newer number.
+                    || revisions.approvals.try_get_untracked() != Some(approvals_revision)
                 {
                     return;
                 }
@@ -368,6 +372,8 @@ fn AuthenticatedShell() -> impl IntoView {
                         history_gap.set(tracker);
                         if refetch {
                             context.history_revision.update(|v| *v += 1);
+                            // A package job may have ended while nothing was listening.
+                            context.marketplace_revision.update(|v| *v += 1);
                         }
                     }
                     TransportEvent::Metrics(metrics) => {
@@ -378,10 +384,7 @@ fn AuthenticatedShell() -> impl IntoView {
                         context.publish_live_services(services);
                     }
                     TransportEvent::Unreadable(reason) => context.publish_unreadable(reason),
-                    TransportEvent::Control(event) => match decode_json(event) {
-                        Ok(event) => apply_live_event(context, revisions, event),
-                        Err(error) => context.report_mismatch(&error),
-                    },
+                    TransportEvent::Live(event) => apply_live_event(context, revisions, event),
                 }
             },
         )));
@@ -1338,21 +1341,6 @@ pub fn GlobalBanners() -> impl IntoView {
             <Show when=move || matches!(context.connection.get(), ConnectionState::Reconnecting | ConnectionState::Fallback)>
                 <div role="status" class="af-notice af-notice-warn mx-4 md:mx-8 my-4">{move || context.t("Shell.reconnecting")}</div>
             </Show>
-            {move || context.banners.get().into_iter().enumerate().map(|(index, banner)| view! {
-                <div role="alert" class="af-notice af-notice-warn mx-4 my-3 flex justify-between gap-3">
-                    <span>{banner}</span>
-                    <button
-                        aria-label=move || context.t("Shell.dismissBanner")
-                        on:click=move |_| context.banners.update(|banners| {
-                            if index < banners.len() {
-                                banners.remove(index);
-                            }
-                        })
-                    >
-                        {shell_icon("close")}
-                    </button>
-                </div>
-            }).collect_view()}
         </div>
     }
 }
@@ -1678,7 +1666,8 @@ pub fn ToastContainer() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use af_web_core::api::INVALID_RESPONSE;
+    use af_models::{api_notifications::PendingActionsTotal, PackageProgressEvent};
+    use af_web_core::api::{decode_json, INVALID_RESPONSE};
 
     struct ActiveServerGuard;
     impl ActiveServerGuard {
@@ -1709,17 +1698,62 @@ mod tests {
     }
 
     #[test]
-    fn live_events_update_the_shell() {
+    fn only_an_administrator_sees_the_number_of_waiting_approvals() {
         Owner::new().with(|| {
             let context = AppContext::new();
             let revisions = ShellRefreshState::new();
-            let send = |body| apply_live_event(context, revisions, decode_json(body).unwrap());
-            send(json!({"type":"package:progress","package_id":"sonarr","progress":10}));
-            assert_eq!(context.marketplace_revision.get_untracked(), 1);
-            send(json!({"type":"MAINTENANCE","data":{"message":"Restarting"}}));
-            assert_eq!(context.banners.get_untracked(), ["Restarting"]);
-            send(json!({"type":"SOMETHING_NEW","data":3}));
-            assert_eq!(context.marketplace_revision.get_untracked(), 1);
+            let send = |total| {
+                let data = PendingActionsTotal { total };
+                apply_live_event(context, revisions, LiveEvent::PendingActions { data });
+                context.pending.get_untracked()
+            };
+            context.user.set(Some(json!({"id": 2, "role": "user"})));
+            assert_eq!(send(4), 0);
+            context.user.set(Some(json!({"id": 1, "role": "admin"})));
+            assert_eq!(send(4), 4);
+            // The message carries the total, so a missed one corrects itself.
+            assert_eq!(send(1), 1);
+        });
+    }
+
+    #[test]
+    fn installer_output_reloads_the_marketplace_only_when_a_job_starts_and_ends() {
+        Owner::new().with(|| {
+            let context = AppContext::new();
+            let revisions = ShellRefreshState::new();
+            // Returns how often the Marketplace was reloaded so far.
+            let send = |package: &str, job: &str, line: String, finished: Option<&str>| {
+                let event = LiveEvent::PackageProgress(PackageProgressEvent {
+                    package_id: package.into(),
+                    job_id: job.into(),
+                    status: "installing".into(),
+                    line,
+                    finished_at: finished.map(str::to_string),
+                    ..Default::default()
+                });
+                apply_live_event(context, revisions, event);
+                context.marketplace_revision.get_untracked()
+            };
+            // An older server does not name its jobs.
+            for (reloads, job) in [(0, "job-1"), (2, "job-2"), (4, ""), (6, "")] {
+                for line in 0..50 {
+                    assert_eq!(
+                        send("sonarr", job, format!("line {line}"), None),
+                        reloads + 1
+                    );
+                }
+                let end = Some("2026-12-01T10:01:00Z");
+                assert_eq!(send("sonarr", job, "Done".into(), end), reloads + 2);
+                if !job.is_empty() {
+                    // A line that was still on its way, and the end once more.
+                    assert_eq!(send("sonarr", job, "late".into(), None), reloads + 2);
+                    assert_eq!(send("sonarr", job, "Done".into(), end), reloads + 2);
+                }
+            }
+            // Two apps at once do not hide each other.
+            assert_eq!(send("radarr", "job-3", "line".into(), None), 9);
+            assert_eq!(send("sonarr", "job-4", "line".into(), None), 10);
+            assert_eq!(send("radarr", "job-3", "line".into(), None), 10);
         });
     }
 

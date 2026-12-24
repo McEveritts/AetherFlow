@@ -372,15 +372,10 @@ pub struct PackageProgress {
     pub last_job: Option<PackageJobOutcomeRecord>,
 }
 
-pub const PACKAGE_PROGRESS_EVENT: &str = "package:progress";
-
-/// The WebSocket frame for one step or the end of a package job.
+/// The live message for one step or the end of a package job.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct PackageProgressEvent {
-    /// Always [`PACKAGE_PROGRESS_EVENT`].
-    #[serde(rename = "type")]
-    pub kind: String,
     pub package_id: String,
     pub job_id: String,
     pub action: String,
@@ -388,7 +383,7 @@ pub struct PackageProgressEvent {
     pub progress: i32,
     pub line: String,
     pub started_at: String,
-    /// Set on the last frame of a job.
+    /// Set on the last message of a job, and only there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -150,31 +150,10 @@ pub struct OutlineManagerConfig {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// WebSocket frames
+// Live messages: the payloads of `LiveEvent`
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A frame whose payload is in `data`. Package progress is not one of them: see
-/// [`crate::PackageProgressEvent`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct LiveFrame<T> {
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub data: T,
-}
-
-impl<T> LiveFrame<T> {
-    pub fn new(kind: &str, data: T) -> Self {
-        Self {
-            kind: kind.to_string(),
-            data,
-        }
-    }
-}
-
-pub const METRICS_UPDATE_EVENT: &str = "METRICS_UPDATE";
-pub const LOG_ENTRY_EVENT: &str = "LOG_ENTRY";
-
-/// The payload of [`METRICS_UPDATE_EVENT`], sent about once a second.
+/// Hardware readings and the state of every service.
 ///
 /// The server fills it with borrowed data, which is why both fields are generic.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -185,7 +164,7 @@ pub struct TelemetryUpdate<System = SystemMetrics, Services = ServiceInventory> 
     pub services: Option<Services>,
 }
 
-/// The payload of [`LOG_ENTRY_EVENT`].
+/// One line of the live log.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct LogStreamEntry {

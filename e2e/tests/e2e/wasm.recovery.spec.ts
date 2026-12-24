@@ -1,5 +1,5 @@
-import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
-import { installAetherFlowMocks } from './support/mockAetherFlow';
+import { expect, test, type Page } from '@playwright/test';
+import { installAetherFlowMocks, installLiveConnection } from './support/mockAetherFlow';
 
 const sessionPath = '/api/v1/auth/session';
 const connected = (page: Page) => page.getByText('API connected', { exact: true });
@@ -18,15 +18,7 @@ async function installConnectedMocks(page: Page, userRole: 'admin' | 'user' = 'a
   // Specific page routes registered later take precedence.
   await page.route('**/api/**', route => route.fulfill({ status: 404, json: { message: 'Unmocked recovery API' } }));
   await installAetherFlowMocks(page, { authenticated: true, setupRequired: false, enableWS: true, userRole });
-  await page.route('**/api/v1/auth/ws/ticket', route => route.fulfill({ json: { ticket: 'recovery-fixture' } }));
-  let live: WebSocketRoute | undefined;
-  await page.routeWebSocket(/\/api\/v1\/auth\/ws(?:\?|$)/, socket => {
-    live = socket;
-    socket.onMessage(message => {
-      if (message === '{"type":"PING"}') socket.send('{"type":"PONG"}');
-    });
-  });
-  return { push: (event: object) => live?.send(JSON.stringify(event)) };
+  return installLiveConnection(page);
 }
 
 const plugin = { id: 'telemetry-inspector', name: 'Telemetry Inspector', version: '1.0.0', enabled: true, healthy: true };

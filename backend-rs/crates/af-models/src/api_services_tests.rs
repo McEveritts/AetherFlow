@@ -108,60 +108,6 @@ fn service_responses_keep_their_wire_format() {
 }
 
 #[test]
-fn log_stream_frames_keep_their_wire_format() {
-    let entry = LogStreamEntry {
-        timestamp: text("2026-12-01T10:00:00+0000"),
-        source: text("journald"),
-        unit: text("sonarr"),
-        priority: text("info"),
-        message: text("ready"),
-        hostname: Some(text("media")),
-    };
-    same_wire(
-        LiveFrame::new(LOG_ENTRY_EVENT, entry.clone()),
-        json!({"type": "LOG_ENTRY", "data": {
-            "timestamp": "2026-12-01T10:00:00+0000", "source": "journald", "unit": "sonarr",
-            "priority": "info", "message": "ready", "hostname": "media",
-        }}),
-    );
-    // The greeting has no host name key at all.
-    let greeting = LogStreamEntry {
-        hostname: None,
-        ..entry
-    };
-    assert!(to_value(greeting).unwrap().get("hostname").is_none());
-}
-
-#[test]
-fn telemetry_frames_need_metrics_but_not_services() {
-    let update: LiveFrame<TelemetryUpdate> =
-        from_value(json!({"type": "METRICS_UPDATE", "data": {"system": {}, "services": null}}))
-            .unwrap();
-    assert_eq!(update.data.services, None);
-    // A server that calls the metrics something else must not read as an idle host.
-    assert!(from_value::<TelemetryUpdate>(json!({"metrics": {}, "services": {}})).is_err());
-
-    let metrics = SystemMetrics {
-        cpu_usage: 12.5,
-        ..Default::default()
-    };
-    let inventory = ServiceInventory::new();
-    assert_eq!(
-        to_value(LiveFrame::new(
-            METRICS_UPDATE_EVENT,
-            TelemetryUpdate {
-                system: &metrics,
-                services: Some(&inventory),
-            },
-        ))
-        .unwrap(),
-        json!({"type": "METRICS_UPDATE", "data": {
-            "system": to_value(&metrics).unwrap(), "services": {},
-        }})
-    );
-}
-
-#[test]
 fn an_unknown_field_or_state_from_another_release_does_not_fail_the_inventory() {
     let inventory: ServiceInventory = from_value(json!({
         "Sonarr": {"id": "sonarr", "status": "hibernating", "shard": 3},

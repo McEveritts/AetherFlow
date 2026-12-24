@@ -102,6 +102,7 @@ pub(super) fn short_test_socket_path(filename: &str) -> std::path::PathBuf {
 }
 
 mod assistant_notification_wire;
+mod live_events;
 mod marketplace_catalog;
 mod marketplace_lifecycle;
 mod marketplace_policies;

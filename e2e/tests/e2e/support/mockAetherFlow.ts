@@ -1,4 +1,4 @@
-import { expect, type Page, type Route } from '@playwright/test';
+import { expect, type Page, type Route, type WebSocketRoute } from '@playwright/test';
 
 type UserRole = 'admin' | 'user';
 
@@ -1247,6 +1247,39 @@ export interface MarketplaceMockError {
   message: string;
 }
 
+export interface LiveConnection {
+  /** Sends one live event. It is lost while the connection is down. */
+  push: (event: object) => void;
+  /** Closes the connection and every later attempt to open it again. */
+  drop: () => Promise<void>;
+}
+
+/** The live socket of the dashboard. Needs `installAetherFlowMocks` with `enableWS`. */
+export async function installLiveConnection(page: Page): Promise<LiveConnection> {
+  let live: WebSocketRoute | undefined;
+  let down = false;
+  await page.route('**/api/v1/auth/ws/ticket', (route) => json(route, { ticket: 'live-fixture' }));
+  await page.routeWebSocket(/\/api\/v1\/auth\/ws(?:\?|$)/, async (socket) => {
+    if (down) {
+      await socket.close();
+      return;
+    }
+    live = socket;
+    socket.onMessage((message) => {
+      if (message === '{"type":"PING"}') socket.send('{"type":"PONG"}');
+    });
+  });
+  return {
+    push: (event) => {
+      if (!down) live?.send(JSON.stringify(event));
+    },
+    drop: async () => {
+      down = true;
+      await live?.close();
+    },
+  };
+}
+
 export interface MarketplaceMock {
   /** Every package write the UI sent, in order. */
   writes: MarketplaceMockRequest[];
@@ -1254,7 +1287,7 @@ export interface MarketplaceMock {
   progressPolls: string[];
   /** The server's current row, for assertions and for changes made outside this browser. */
   app: (id: string) => MockMarketplaceApp;
-  /** Moves the active job of `id`; the UI shows it on its next poll. */
+  /** Moves the active job of `id`. Without a live connection the UI shows it on its next poll. */
   report: (id: string, progress: number, line: string) => Promise<void>;
   /** Ends the active job of `id`. It succeeds unless a failure is given. */
   finish: (
@@ -1276,11 +1309,13 @@ export interface MarketplaceMock {
  * A stateful Marketplace backend that follows `routes/marketplace/{dispatch,handlers,lifecycle}.rs`:
  * the same admission rules, receipts and payload shapes. Jobs advance only when the
  * spec calls `report` or `finish`, so every UI state can be asserted without timing.
+ * With `push`, every step of a job is also sent as a live event, as the server does.
  * Register it after `installAetherFlowMocks`.
  */
 export async function installMarketplaceMock(
   page: Page,
   apps: MockMarketplaceApp[] = buildMarketplaceCatalog(),
+  push?: LiveConnection['push'],
 ): Promise<MarketplaceMock> {
   interface ActiveJob {
     job_id: string;
@@ -1323,6 +1358,18 @@ export async function installMarketplaceMock(
       ?? 'Removing application.',
   });
 
+  const pushProgress = (id: string, job: ActiveJob, end: object = {}) => push?.({
+    type: 'package:progress',
+    package_id: id,
+    job_id: job.job_id,
+    action: job.action,
+    status: job.status,
+    progress: job.progress,
+    line: job.last_line,
+    started_at: job.started_at,
+    ...end,
+  });
+
   const mock: MarketplaceMock = {
     writes: [],
     progressPolls: [],
@@ -1332,12 +1379,13 @@ export async function installMarketplaceMock(
       return app;
     },
     report: async (id, progress, line) => {
-      Object.assign(await activeJob(id), { progress, last_line: line });
+      const job = Object.assign(await activeJob(id), { progress, last_line: line });
+      pushProgress(id, job);
     },
     finish: async (id, failure) => {
       const job = await activeJob(id);
       const app = mock.app(id);
-      undelivered.set(id, { jobId: job.job_id, row: runningRow(app, job) });
+      if (!push) undelivered.set(id, { jobId: job.job_id, row: runningRow(app, job) });
       const receipt: MockPackageJobReceipt = {
         job_id: job.job_id,
         action: job.action,
@@ -1369,8 +1417,15 @@ export async function installMarketplaceMock(
         receipt.achieved_version = app.installed_version;
       }
       app.last_job = receipt;
-      messages.set(id, failure?.message ?? 'Operation completed.');
+      const message = failure?.message ?? 'Operation completed.';
+      messages.set(id, message);
       active.delete(id);
+      pushProgress(id, job, {
+        status: receipt.status,
+        progress: failure ? job.progress : 100,
+        line: message,
+        finished_at: receipt.finished_at,
+      });
     },
     forget: async (id) => {
       mock.app(id).status = (await activeJob(id)).prior_status;
@@ -1524,6 +1579,7 @@ export async function installMarketplaceMock(
       purge,
     };
     active.set(id, job);
+    pushProgress(id, job);
     await json(route, {
       message: {
         install: 'Installation started successfully',
