@@ -273,9 +273,10 @@ pub async fn bandwidth_analyze() -> Response {
             plan.limit
         )
     };
+    let metrics_context = get_system_metrics_context().await;
     let prompt = format!(
         "Analyze the current server state and recommend optimal torrent bandwidth limits.\n\n{}\n\nActive Streams: {} (Transcodes: {}), total stream bitrate {:.1} Mbit/s\nDisk I/O: {:.2} MB/s\n{}\n{}\n\nAll limits are KiB/s (1 KiB/s = 8.192 kbit/s). Stay inside the allowed range of each direction.\n\nReturn a JSON object with these exact fields:\n- \"recommended_upload_kbps\": integer (in KiB/s)\n- \"recommended_download_kbps\": integer (in KiB/s)\n- \"reasoning\": string (1-2 sentences explaining why)\n- \"confidence\": float (0.0-1.0)\n- \"swarm_health\": string (\"healthy\", \"congested\", or \"underutilized\")\n- \"suggestions\": array of strings (2-3 actionable tips)\n\nOnly return valid JSON, no markdown fences.",
-        get_system_metrics_context(),
+        metrics_context,
         inputs.active_streams,
         inputs.active_transcodes,
         inputs.stream_mbps,

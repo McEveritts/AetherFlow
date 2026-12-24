@@ -475,24 +475,27 @@ pub fn format_bytes(bytes: f64) -> String {
 
 /// Host CPU, Memory, Disk, Network, Process, and GPU metrics, sampled at most every
 /// 800ms. A collection that takes longer than a second leaves callers with the last
-/// finished sample, or `None` when there is none yet.
+/// finished sample. The first collection has none to fall back on, so callers wait for
+/// it up to ten seconds and then get `None`. Do not call this on an async thread.
 pub fn get_system_metrics_core() -> Option<SystemMetrics> {
-    latest_sample(&LATEST, collect_system_metrics).map(|sample| sample.metrics)
+    latest_sample(&LATEST, collect_system_metrics, STUCK_COLLECTION_WARNING)
+        .map(|sample| sample.metrics)
 }
 
 /// Like [`get_system_metrics_core`], but `None` when the sample is older than `max_age`.
 /// An old sample repeats its byte counters, which reads as an idle network.
 pub fn get_system_metrics_within(max_age: Duration) -> Option<SystemMetrics> {
-    latest_sample(&LATEST, collect_system_metrics)
+    latest_sample(&LATEST, collect_system_metrics, STUCK_COLLECTION_WARNING)
         .filter(|sample| sample.finished.elapsed() < max_age)
         .map(|sample| sample.metrics)
 }
 
 /// Collects on a thread of its own, one at a time, so a mount that never answers
-/// holds that thread and no caller.
+/// holds that thread and no caller. `first_wait` applies while there is no sample yet.
 fn latest_sample(
     latest: &'static (Mutex<LatestSample>, Condvar),
     collect: fn() -> SystemMetrics,
+    first_wait: Duration,
 ) -> Option<Sample> {
     let (lock, finished) = latest;
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -516,7 +519,11 @@ fn latest_sample(
         state.collecting_since = thread.spawn(run).ok().map(|_| Instant::now());
     }
     if let Some(since) = state.collecting_since {
-        let wait = MAX_METRICS_WAIT.saturating_sub(since.elapsed());
+        let limit = match state.sample {
+            Some(_) => MAX_METRICS_WAIT,
+            None => first_wait,
+        };
+        let wait = limit.saturating_sub(since.elapsed());
         state = finished
             .wait_timeout_while(state, wait, |s| s.collecting_since == Some(since))
             .unwrap_or_else(|e| e.into_inner())
@@ -1488,7 +1495,7 @@ mod tests {
         collect: fn() -> SystemMetrics,
     ) -> Vec<Option<f64>> {
         let callers: Vec<_> = (0..100)
-            .map(|_| std::thread::spawn(move || latest_sample(latest, collect)))
+            .map(|_| std::thread::spawn(move || latest_sample(latest, collect, MAX_METRICS_WAIT)))
             .collect();
         let samples = callers.into_iter().map(|caller| caller.join().unwrap());
         samples.map(|s| s.map(|s| s.metrics.cpu_usage)).collect()
@@ -1532,8 +1539,19 @@ mod tests {
     #[test]
     fn crashed_collection_does_not_stop_the_next_one() {
         let latest: &'static _ = Box::leak(Box::default());
-        assert!(latest_sample(latest, || panic!("collector crash")).is_none());
-        assert!(latest_sample(latest, SystemMetrics::default).is_some());
+        let ask = |collect| latest_sample(latest, collect, MAX_METRICS_WAIT);
+        assert!(ask(|| panic!("collector crash")).is_none());
+        assert!(ask(SystemMetrics::default).is_some());
+    }
+
+    #[test]
+    fn slow_first_collection_is_waited_for() {
+        fn slow() -> SystemMetrics {
+            std::thread::sleep(MAX_METRICS_WAIT * 3 / 2);
+            SystemMetrics::default()
+        }
+        let latest: &'static _ = Box::leak(Box::default());
+        assert!(latest_sample(latest, slow, MAX_METRICS_WAIT * 10).is_some());
     }
 
     #[test]
