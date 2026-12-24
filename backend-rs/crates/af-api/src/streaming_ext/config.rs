@@ -34,7 +34,7 @@ pub(super) fn try_get_stored_jellyfin_config() -> anyhow::Result<(String, String
         .to_string();
     let mut enabled = true;
 
-    let conn = af_db::get_conn()?;
+    let conn = af_db::get_read_conn()?;
     if let Some((db_name, db_url, db_key, db_enabled)) = conn
         .query_row(
             "SELECT name, url, api_key, enabled FROM streaming_servers WHERE provider = 'jellyfin'",
@@ -110,7 +110,7 @@ pub(super) fn try_get_stored_emby_config_fail_closed(
         cfg.api_key.clear();
     }
 
-    let conn = af_db::get_conn()?;
+    let conn = af_db::get_read_conn()?;
     if let Some((db_name, db_url, db_key, db_enabled, db_srv_id)) = conn
         .query_row(
             "SELECT name, url, api_key, enabled, COALESCE(server_id, '') FROM streaming_servers WHERE provider = 'emby'",
@@ -193,7 +193,7 @@ pub(super) fn try_get_stored_plex_config_fail_closed() -> anyhow::Result<PlexSer
         expected_server_id: String::new(),
     };
 
-    let conn = af_db::get_conn()?;
+    let conn = af_db::get_read_conn()?;
     if let Some((name, url, raw_key, enabled, server_id)) = conn
         .query_row(
             "SELECT COALESCE(NULLIF(TRIM(name), ''), 'Plex Media Server'), \
@@ -274,6 +274,39 @@ pub(super) fn try_get_stored_provider_config(
         let config = try_get_stored_emby_config_fail_closed()?;
         Ok((config.name, config.url, config.api_key, config.enabled))
     }
+}
+
+/// Saved name, URL, key, enabled flag and pinned identity, read off the async threads.
+pub(super) async fn load_provider_source(
+    provider: &str,
+) -> anyhow::Result<(String, String, String, bool, String)> {
+    let provider = provider.to_string();
+    tokio::task::spawn_blocking(move || {
+        let (name, url, key, enabled) = try_get_stored_provider_config(&provider)?;
+        let conn = af_db::get_read_conn()?;
+        let server_id = query_stored_provider_server_id(&conn, &provider)?;
+        Ok((name, url, key, enabled, server_id))
+    })
+    .await?
+}
+
+/// Identity pinned for the server saved under this URL. The connection goes back
+/// to the pool before this returns, so no caller keeps one during a network request.
+pub(super) async fn pinned_server_id(
+    provider: &'static str,
+    clean_url: &str,
+) -> anyhow::Result<Option<String>> {
+    let clean_url = clean_url.to_string();
+    tokio::task::spawn_blocking(move || {
+        Ok(af_db::get_read_conn()?
+            .query_row(
+                "SELECT COALESCE(server_id, '') FROM streaming_servers WHERE provider = ?1 AND RTRIM(url, '/') = ?2",
+                params![provider, clean_url],
+                |row| row.get(0),
+            )
+            .optional()?)
+    })
+    .await?
 }
 
 pub(super) fn query_stored_provider_server_id(

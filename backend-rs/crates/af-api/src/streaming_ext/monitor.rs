@@ -141,7 +141,7 @@ pub(crate) fn enrich_sessions_with_observed_metrics(
     if sessions.is_empty() {
         return;
     }
-    let conn = match af_db::get_conn() {
+    let conn = match af_db::get_read_conn() {
         Ok(conn) => conn,
         Err(error) => {
             tracing::warn!(%error, provider, "failed to open DB while enriching live session metrics");
@@ -184,7 +184,7 @@ pub(super) fn enrich_all_sessions_with_observed_metrics(sessions: &mut [ActiveSt
     if sessions.is_empty() {
         return;
     }
-    let conn = match af_db::get_conn() {
+    let conn = match af_db::get_read_conn() {
         Ok(conn) => conn,
         Err(error) => {
             tracing::warn!(%error, "failed to open DB while enriching dashboard live sessions");
@@ -787,13 +787,13 @@ pub(super) async fn verify_monitor_source(
         let identity: JellyfinSystemInfo = serde_json::from_slice(&body)?;
         identity.id
     };
-    let (_, current_url, current_key, enabled) = try_get_stored_provider_config(provider)?;
-    if !enabled || current_url.trim_end_matches('/') != clean_url || current_key != api_key {
-        anyhow::bail!("Provider configuration changed during verification");
-    }
     let provider = provider.to_string();
     let api_key = api_key.to_string();
     tokio::task::spawn_blocking(move || {
+        let (_, current_url, current_key, enabled) = try_get_stored_provider_config(&provider)?;
+        if !enabled || current_url.trim_end_matches('/') != clean_url || current_key != api_key {
+            anyhow::bail!("Provider configuration changed during verification");
+        }
         let connection = af_db::get_conn()?;
         persist_verified_source_with_key(&connection, &provider, &clean_url, &api_key, &identity_id)
     })

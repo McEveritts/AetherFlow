@@ -61,12 +61,20 @@ pub fn start_metrics_recorder() {
         loop {
             ticker.tick().await;
 
-            record_metrics_snapshot(
-                &mut prev_net_rx,
-                &mut prev_net_tx,
-                &mut prev_net_source,
-                &mut prev_sample_at,
-            );
+            // A missing or old sample would record a dip that never happened.
+            let sampled = tokio::task::spawn_blocking(|| {
+                af_hardware::get_system_metrics_within(Duration::from_secs(60))
+            })
+            .await;
+            if let Ok(Some(metrics)) = sampled {
+                record_metrics_snapshot(
+                    metrics,
+                    &mut prev_net_rx,
+                    &mut prev_net_tx,
+                    &mut prev_net_source,
+                    &mut prev_sample_at,
+                );
+            }
             crate::network_usage::sample().await;
 
             if last_prune.elapsed() >= Duration::from_secs(3600) {
@@ -107,12 +115,12 @@ fn ensure_metrics_history_columns_with_connection(conn: &rusqlite::Connection) {
 }
 
 fn record_metrics_snapshot(
+    metrics: af_models::SystemMetrics,
     prev_net_rx: &mut Option<u64>,
     prev_net_tx: &mut Option<u64>,
     prev_net_source: &mut String,
     prev_sample_at: &mut Option<Instant>,
 ) {
-    let metrics = af_hardware::get_system_metrics_core();
     let now_inst = Instant::now();
     let timestamp = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
 

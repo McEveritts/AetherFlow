@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -126,7 +126,9 @@ pub fn get_read_conn() -> anyhow::Result<DbConn> {
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     match pool {
-        Some(pool) => pool.get().map_err(Into::into),
+        Some(pool) => pool
+            .get()
+            .map_err(|e| anyhow::anyhow!("Failed to acquire SQLite connection: {}", e)),
         None => get_conn(),
     }
 }
@@ -320,62 +322,149 @@ pub fn prune_expired_active_sessions(conn: &Connection, now: i64) -> rusqlite::R
 pub const PRUNE_NOTIFICATION_DELIVERY_LOG_SQL: &str =
     "DELETE FROM notification_delivery_log WHERE status IN ('delivered', 'failed', 'uncertain') AND replace(CAST(created_at AS TEXT), 'T', ' ') < datetime('now', '-90 days')";
 
+/// Read notifications go after 30 days, unread ones after 90.
+///
+/// A broadcast (`user_id IS NULL`) counts as read once everyone who can sign in
+/// has read it; peer accounts never do, so they are left out. A notification
+/// that still has to be delivered stays, because the delivery needs its text.
+const PRUNE_NOTIFICATIONS_SQL: &str = "
+    DELETE FROM notifications
+    WHERE replace(CAST(created_at AS TEXT), 'T', ' ') < datetime('now', '-30 days')
+      AND (
+          replace(CAST(created_at AS TEXT), 'T', ' ') < datetime('now', '-90 days')
+          OR COALESCE(read, 0) != 0
+          OR (user_id IS NULL AND NOT EXISTS (
+              SELECT 1 FROM users u
+              WHERE LOWER(TRIM(COALESCE(u.account_type, ''))) != 'peer'
+                AND NOT EXISTS (
+                    SELECT 1 FROM notification_reads nr
+                    WHERE nr.notification_id = notifications.id AND nr.user_id = u.id
+                )
+          ))
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM notification_delivery_log d
+          WHERE d.notification_id = notifications.id AND d.status IN ('pending', 'sending')
+      )";
+
+const PRUNE_NOTIFICATION_READS_SQL: &str = "
+    DELETE FROM notification_reads
+    WHERE NOT EXISTS (SELECT 1 FROM notifications n WHERE n.id = notification_id)";
+
+/// The name of a cleanup that failed, and the error.
+type PruneFailure = (&'static str, String);
+
+/// When each failing cleanup was last logged, and with which error.
+static LOGGED_PRUNE_FAILURES: Lazy<Mutex<HashMap<&'static str, (String, Instant)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// Pruning runs every 15 minutes, so the same failure is logged once a day.
+const PRUNE_FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+
 pub fn prune_expired_data() {
-    if let Ok(conn) = get_conn() {
-        prune_expired_data_with_connection(&conn);
+    let failures = match get_conn() {
+        Ok(conn) => prune_expired_data_with_connection(&conn),
+        Err(error) => vec![("database connection", error.to_string())],
+    };
+    let now = Instant::now();
+    let mut logged = LOGGED_PRUNE_FAILURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for (cleanup, error) in failures {
+        if should_log_prune_failure(&mut logged, cleanup, &error, now) {
+            tracing::warn!(cleanup, %error, "Database cleanup failed");
+        }
     }
 }
 
+fn should_log_prune_failure(
+    logged: &mut HashMap<&'static str, (String, Instant)>,
+    cleanup: &'static str,
+    error: &str,
+    now: Instant,
+) -> bool {
+    if logged.get(cleanup).is_some_and(|(last_error, at)| {
+        last_error == error && now.duration_since(*at) < PRUNE_FAILURE_LOG_INTERVAL
+    }) {
+        return false;
+    }
+    logged.insert(cleanup, (error.to_string(), now));
+    true
+}
+
 /// Runs every pruning statement in one transaction, so the batch is one WAL
-/// commit. The statements stay independent: SQLite undoes only the one that fails.
-pub(crate) fn prune_expired_data_with_connection(conn: &Connection) {
+/// commit. The statements stay independent: SQLite undoes only the one that
+/// fails. Returns the ones that failed.
+pub(crate) fn prune_expired_data_with_connection(conn: &Connection) -> Vec<PruneFailure> {
+    let mut failures = Vec::new();
     let tx = match rusqlite::Transaction::new_unchecked(
         conn,
         rusqlite::TransactionBehavior::Immediate,
     ) {
         Ok(tx) => Some(tx),
         Err(error) => {
-            tracing::warn!(%error, "Pruning expired data without a shared transaction");
+            failures.push(("shared transaction", error.to_string()));
             None
         }
     };
     let now = Utc::now();
     let now_rfc3339 = now.to_rfc3339();
+    let mut check = |cleanup: &'static str, result: rusqlite::Result<usize>| {
+        if let Err(error) = result {
+            failures.push((cleanup, error.to_string()));
+        }
+    };
     let param_queries = [
         // Retain used = 1 authorization-code tombstones until expires_at for RFC 6749 §4.1.2 reuse detection.
-        "DELETE FROM oidc_auth_codes WHERE expires_at < ?1",
-        "DELETE FROM oidc_device_codes WHERE expires_at < ?1",
-        "DELETE FROM oidc_refresh_tokens WHERE expires_at < ?1",
+        (
+            "oidc_auth_codes",
+            "DELETE FROM oidc_auth_codes WHERE expires_at < ?1",
+        ),
+        (
+            "oidc_device_codes",
+            "DELETE FROM oidc_device_codes WHERE expires_at < ?1",
+        ),
+        (
+            "oidc_refresh_tokens",
+            "DELETE FROM oidc_refresh_tokens WHERE expires_at < ?1",
+        ),
     ];
-    for query_sql in param_queries {
-        let _ = conn.execute(query_sql, params![now_rfc3339]);
+    for (cleanup, query_sql) in param_queries {
+        check(cleanup, conn.execute(query_sql, params![now_rfc3339]));
     }
-    let _ = prune_expired_active_sessions(conn, now.timestamp());
-    let _ = conn.execute(
-        "DELETE FROM mfa_challenges WHERE expires_at <= ?1",
-        params![now.timestamp()],
+    check(
+        "active_sessions",
+        prune_expired_active_sessions(conn, now.timestamp()),
+    );
+    check(
+        "mfa_challenges",
+        conn.execute(
+            "DELETE FROM mfa_challenges WHERE expires_at <= ?1",
+            params![now.timestamp()],
+        ),
     );
 
     let static_queries = [
-        "DELETE FROM revoked_tokens WHERE expires_at IS NOT NULL AND TRIM(expires_at) != '' AND datetime(expires_at) IS NOT NULL AND datetime(expires_at) <= datetime('now')",
-        PRUNE_METRICS_HISTORY_SQL,
-        crate::PRUNE_APP_NETWORK_USAGE_SQL,
-        "DELETE FROM login_history WHERE replace(CAST(created_at AS TEXT), 'T', ' ') < datetime('now', '-90 days')",
-        "DELETE FROM streaming_bandwidth_samples WHERE replace(CAST(timestamp AS TEXT), 'T', ' ') < datetime('now', '-90 days')",
-        PRUNE_NOTIFICATION_DELIVERY_LOG_SQL,
+        ("revoked_tokens", "DELETE FROM revoked_tokens WHERE expires_at IS NOT NULL AND TRIM(expires_at) != '' AND datetime(expires_at) IS NOT NULL AND datetime(expires_at) <= datetime('now')"),
+        ("metrics_history", PRUNE_METRICS_HISTORY_SQL),
+        ("app_network_usage", crate::PRUNE_APP_NETWORK_USAGE_SQL),
+        ("login_history", "DELETE FROM login_history WHERE replace(CAST(created_at AS TEXT), 'T', ' ') < datetime('now', '-90 days')"),
+        ("streaming_bandwidth_samples", "DELETE FROM streaming_bandwidth_samples WHERE replace(CAST(timestamp AS TEXT), 'T', ' ') < datetime('now', '-90 days')"),
+        ("notification_delivery_log", PRUNE_NOTIFICATION_DELIVERY_LOG_SQL),
+        ("notifications", PRUNE_NOTIFICATIONS_SQL),
+        ("notification_reads", PRUNE_NOTIFICATION_READS_SQL),
     ];
-    for query_sql in static_queries {
-        let _ = conn.execute(query_sql, []);
+    for (cleanup, query_sql) in static_queries {
+        check(cleanup, conn.execute(query_sql, []));
     }
     if let Some(tx) = tx {
         // A full disk or an I/O error ends the transaction by itself. Whatever
         // ran after that has already been committed on its own.
         if !conn.is_autocommit() {
-            if let Err(error) = tx.commit() {
-                tracing::warn!(%error, "Could not commit pruned data");
-            }
+            check("commit", tx.commit().map(|()| 0));
         }
     }
+    failures
 }
 
 #[cfg(test)]
@@ -393,12 +482,17 @@ mod tests {
         CREATE TABLE app_network_usage (hour_start INTEGER);
         CREATE TABLE login_history (created_at TEXT);
         CREATE TABLE streaming_bandwidth_samples (timestamp TEXT);
-        CREATE TABLE notification_delivery_log (status TEXT, created_at TEXT);
+        CREATE TABLE notification_delivery_log (
+            status TEXT, created_at TEXT, notification_id INTEGER);
+        CREATE TABLE users (id INTEGER, account_type TEXT);
+        CREATE TABLE notifications (
+            id INTEGER, user_id INTEGER, read BOOLEAN, created_at TEXT);
+        CREATE TABLE notification_reads (notification_id INTEGER, user_id INTEGER);
         INSERT INTO metrics_history VALUES ('2001-01-01 00:00:00'), (datetime('now'));
         INSERT INTO login_history VALUES ('2001-01-01T00:00:00Z'), (datetime('now'));
         INSERT INTO oidc_auth_codes VALUES ('2001-01-01T00:00:00Z'), ('9999-01-01T00:00:00Z');
         INSERT INTO notification_delivery_log VALUES
-            ('delivered', '2001-01-01'), ('pending', '2001-01-01');";
+            ('delivered', '2001-01-01', 1), ('pending', '2001-01-01', 2);";
 
     fn count(conn: &Connection, table: &str) -> i64 {
         conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
@@ -475,8 +569,12 @@ mod tests {
         ))
         .unwrap();
 
-        prune_expired_data_with_connection(&conn);
+        let failures = prune_expired_data_with_connection(&conn);
 
+        let failed: Vec<_> = failures.iter().map(|(cleanup, _)| *cleanup).collect();
+        assert_eq!(failed, ["oidc_device_codes", "login_history"]);
+        assert!(failures[0].1.contains("no such table"), "{failures:?}");
+        assert_eq!(failures[1].1, "kept");
         assert!(conn.is_autocommit());
         let wal = fs::read(format!("{}-wal", path.display())).unwrap();
         assert_eq!(wal_commits(&wal), 1);
@@ -486,6 +584,22 @@ mod tests {
         assert_eq!(count(&conn, "login_history"), 2);
         drop(conn);
         remove_db(&path);
+    }
+
+    #[test]
+    fn the_same_cleanup_failure_is_logged_once_a_day() {
+        let mut logged = HashMap::new();
+        let start = Instant::now();
+        let mut log = |cleanup, error, hours: u64| {
+            let now = start + Duration::from_secs(hours * 60 * 60);
+            should_log_prune_failure(&mut logged, cleanup, error, now)
+        };
+        assert!(log("login_history", "disk full", 0));
+        assert!(!log("login_history", "disk full", 1));
+        assert!(log("mfa_challenges", "disk full", 1));
+        assert!(log("login_history", "malformed", 2));
+        assert!(!log("login_history", "malformed", 25));
+        assert!(log("login_history", "malformed", 26));
     }
 
     #[test]
