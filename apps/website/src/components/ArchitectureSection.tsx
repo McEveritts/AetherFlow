@@ -134,7 +134,7 @@ function FallbackArchitectureSvg() {
       <text x="812" y="322" fill="#94a3b8" fontFamily="system-ui, sans-serif" fontSize="12">Plex · Jellyfin · *Arr · qBittorrent · WireGuard</text>
       <text x="812" y="344" fill="#94a3b8" fontFamily="ui-monospace, monospace" fontSize="11">af-release transient self-update units</text>
       <text x="812" y="366" fill="#94a3b8" fontFamily="ui-monospace, monospace" fontSize="11">wg-quick@afpeer0 + NFSv4.2 .mount units</text>
-      <text x="812" y="388" fill="#34d399" fontFamily="ui-monospace, monospace" fontSize="10.5">Debian 12/13 · Ubuntu 22.04/24.04 LTS</text>
+      <text x="812" y="388" fill="#34d399" fontFamily="ui-monospace, monospace" fontSize="10.5">Debian 13+ · Ubuntu 24.04+ LTS</text>
     </svg>
   );
 }

@@ -47,6 +47,9 @@ class _ChannelLibTestCase(unittest.TestCase):
                 "LOCK_DIR": str(self.root / "install"),
                 "LOGFILE": str(self.root / "test.log"),
                 "AETHERFLOW_SKIP_ENV_FILES": "1",
+                # Without these, common.sh looks for the host's credentials and generates new ones.
+                "MASTER_USER": "fixture-user",
+                "MASTER_PASS": "fixture-password",
             }
         )
         for key, value in overrides.items():

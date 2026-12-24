@@ -14,18 +14,338 @@ pub(super) enum RuntimeFilter {
     Gokapi,
     CodeServer,
     Changedetection,
+    VncHome,
+    Syncthing,
 }
 
-// Keep in sync with DISPATCHARR_EXCLUDES in packages/lib/state_restore.sh
-const DISPATCHARR_DATA_EXCLUDES: &[&str] = &[
-    "media/cached_epg",
-    "media/cached_m3u",
-    "cache",
-    "logo_cache",
-    "logs",
-    "backups",
-    "recordings",
+/// Paths left out of a snapshot, as (package, target, patterns). An excluded path stays live on
+/// restore, so only list bulk data that updates never migrate, data the app can rebuild, the
+/// app's own backups, and plaintext bootstrap passwords. A pattern is relative to the target and
+/// matches one entry; `*` matches any run of characters inside a path component.
+///
+/// `opt/` rows are program trees whose installers keep their own full rollback copy. Every other
+/// row must match BULK_EXCLUDES and af_state_snapshot_filter_for_path in
+/// packages/lib/state_restore.sh.
+const BULK_PAYLOADS: &[(&str, &str, &[&str])] = &[
+    // Torrent and Usenet clients: default download folders inside the service home.
+    (
+        "qbittorrent",
+        "var/lib/qbittorrent",
+        &["Downloads", ".cache"],
+    ),
+    ("deluge", "var/lib/deluge", &["Downloads"]),
+    (
+        "transmission",
+        "var/lib/transmission-daemon",
+        &["downloads", "Downloads"],
+    ),
+    ("rtorrent", "var/lib/rtorrent", &["downloads"]),
+    ("sabnzbd", "var/lib/sabnzbd", &["Downloads"]),
+    (
+        "nzbget",
+        "var/lib/nzbget",
+        &["dst", "inter", "tmp", "completed", "intermediate"],
+    ),
+    ("pyload", "var/lib/pyload", &["Downloads"]),
+    ("metube", "var/lib/metube", &["downloads", "temp"]),
+    ("kapowarr", "var/lib/kapowarr", &["temp_downloads"]),
+    // Library managers: cover art is downloaded again, Backups/ holds zipped database copies.
+    ("sonarr", "var/lib/sonarr", SERVARR_EXCLUDES),
+    ("radarr", "var/lib/radarr", SERVARR_EXCLUDES),
+    ("lidarr", "var/lib/lidarr", SERVARR_EXCLUDES),
+    ("readarr", "var/lib/readarr", SERVARR_EXCLUDES),
+    ("prowlarr", "var/lib/prowlarr", SERVARR_EXCLUDES),
+    ("bazarr", "var/lib/bazarr", &["backup", "cache", "log"]),
+    ("listenarr", "var/lib/listenarr", &["config/cache"]),
+    ("mylar3", "var/lib/mylar3", &["cache", "logs", "backup"]),
+    ("overseerr", "var/lib/overseerr", &["cache", "logs"]),
+    ("overseerr", "opt/overseerr", &[".next/cache"]),
+    ("jellyseerr", "var/lib/jellyseerr", &["cache", "logs"]),
+    ("jellyseerr", "opt/jellyseerr", &[".next/cache"]),
+    (
+        "tautulli",
+        "var/lib/tautulli",
+        &["backups", "cache", "exports", "logs"],
+    ),
+    // autobrr and qui copy their whole database before every schema migration.
+    (
+        "autobrr",
+        "var/lib/autobrr",
+        &["autobrr.db_sv*.backup", "logs"],
+    ),
+    ("qui", "var/lib/qui", &["backups", "qui-*.db", "logs"]),
+    // Media servers and readers.
+    (
+        "threadfin",
+        "var/lib/threadfin",
+        &["conf/backup", "conf/cache", "temp"],
+    ),
+    ("navidrome", "var/lib/navidrome", &["music", "cache"]),
+    ("mopidy", "var/lib/mopidy", &["local/images"]),
+    (
+        "kavita",
+        "opt/Kavita",
+        &[
+            "config/cache",
+            "config/cache-long",
+            "config/temp",
+            "config/backups",
+            "config/covers",
+            "config/bookmarks",
+            "config/logs",
+        ],
+    ),
+    ("calibreweb", "opt/calibre-web", &["cps/cache"]),
+    // Regenerable EPG/M3U/logo caches, logs, rotating backups and DVR recordings can grow past
+    // the snapshot ceiling; keep the ownership marker, plugins, logos and uploads.
+    (
+        "dispatcharr",
+        "var/lib/dispatcharr",
+        &[
+            "media/cached_epg",
+            "media/cached_m3u",
+            "cache",
+            "logo_cache",
+            "logs",
+            "backups",
+            "recordings",
+        ],
+    ),
+    // The Python venv (torch + sentence-transformers) and build-time frontend node_modules
+    // exceed the 2 GiB ceiling; the installer keeps /opt/dispatcharr.af-backup.*/app.
+    (
+        "dispatcharr",
+        "opt/dispatcharr",
+        &["env", "frontend/node_modules"],
+    ),
+    ("owncast", "var/lib/owncast", &["data/hls", "data/tmp"]),
+    ("mediamtx", "var/lib/mediamtx", &["recordings"]),
+    ("kiwix", "var/lib/kiwix", &["zim"]),
+    // Regenerable previews/transcodes and scraped image blobs can be many GB; the installer
+    // backs up stash-go.sqlite itself before migrations.
+    (
+        "stash",
+        "var/lib/stash",
+        &["generated", "cache", "blobs", "backups"],
+    ),
+    (
+        "photoprism",
+        "var/lib/photoprism",
+        &[
+            "originals",
+            "import",
+            "storage/cache",
+            "storage/sidecar",
+            "storage/backup",
+            "storage/backups",
+        ],
+    ),
+    // ~1 GB of bundled binaries/libs/assets; stage_app_archive keeps /opt/photoprism.af-backup.*.
+    ("photoprism", "opt/photoprism", &["bin", "lib", "assets"]),
+    // Built with HOME=/var/lib/piped: cargo, gradle, npm and copied Rust toolchain caches.
+    (
+        "piped",
+        "var/lib/piped",
+        &[
+            ".cargo",
+            ".cache",
+            ".gradle",
+            ".local",
+            ".npm",
+            "tools",
+            "rust-toolchain-*",
+            "backend-build-*",
+        ],
+    ),
+    (
+        "piped",
+        "opt/piped",
+        &["frontend/node_modules", "proxy/target"],
+    ),
+    ("invidious", "var/lib/invidious", &[".cache", "cache"]),
+    // Files, notes and code: user payloads stay live, databases and settings are kept.
+    ("nextcloud", "var/lib/nextcloud", &["data"]),
+    ("rclone", "var/lib/rclone", &["cache"]),
+    ("vikunja", "var/lib/vikunja", &["files"]),
+    ("homebox", "var/lib/homebox", &["data"]),
+    ("readeck", "var/lib/readeck", &["bookmarks"]),
+    ("memos", "var/lib/memos", &["assets", ".thumbnail_cache"]),
+    // Trilium's own rotating database backups duplicate document.db.
+    (
+        "trilium",
+        "var/lib/trilium",
+        &["backup", "log", "tmp", "anonymized-db"],
+    ),
+    (
+        "opengist",
+        "var/lib/opengist",
+        &["repos", "tmp", "opengist.index"],
+    ),
+    (
+        "gitea",
+        "var/lib/gitea",
+        &[
+            "data/gitea-repositories",
+            "data/lfs",
+            "data/packages",
+            "data/attachments",
+            "data/actions_artifacts",
+            "data/actions_log",
+            "data/repo-archive",
+            "data/indexers",
+            "data/tmp",
+            "log",
+        ],
+    ),
+    (
+        "vaultwarden",
+        "var/lib/vaultwarden",
+        &[
+            "data/attachments",
+            "data/sends",
+            "data/icon_cache",
+            "data/tmp",
+        ],
+    ),
+    (
+        "bookstack",
+        "var/lib/bookstack",
+        &["storage-uploads", "public-uploads", "backups"],
+    ),
+    (
+        "bookstack",
+        "var/www/bookstack",
+        &["storage/uploads", "public/uploads"],
+    ),
+    (
+        "stirling-pdf",
+        "var/lib/stirling-pdf",
+        &[
+            "storage",
+            "tmp",
+            "pipeline/watchedFolders",
+            "pipeline/finishedFolders",
+            "logs",
+        ],
+    ),
+    // torch, sentence-transformers and llama-index; the installer keeps $BACKUP_DIR/app.
+    ("paperless-ngx", "opt/paperless", &[".venv"]),
+    // Automation, chat and AI.
+    (
+        "n8n",
+        "var/lib/n8n",
+        &[".n8n/binaryData", ".n8n/storage", ".n8n/.cache", ".cache"],
+    ),
+    // ~2 GiB of npm packages; the installer copies /opt/n8n to its own rollback directory.
+    ("n8n", "opt/n8n", &["node_modules"]),
+    ("nodered", "var/lib/nodered", &[".npm"]),
+    ("ntfy", "var/lib/ntfy", &["attachments"]),
+    ("thelounge", "var/lib/thelounge", &["uploads", "storage"]),
+    ("tuwunel", "var/lib/tuwunel", &["media"]),
+    ("ollama", "var/lib/ollama", &["models"]),
+    // Multi-GB CUDA/ROCm runtimes exceed the snapshot ceiling; the installer's
+    // stage_app_archive already keeps a full rollback copy of /opt/ollama.
+    ("ollama", "opt/ollama", &["bin", "lib"]),
+    ("open-webui", "var/lib/open-webui", &["cache", "uploads"]),
+    // The venv (torch + ~290 wheels) and bundled CPython exceed the ceiling; the installer
+    // keeps its own /opt/open-webui.af-backup.* rollback copy.
+    ("open-webui", "opt/open-webui", &[".venv", "python"]),
+    // Plaintext bootstrap/legacy admin password files must never enter a snapshot.
+    ("open-webui", "etc/open-webui", &[".bootstrap-admin.env"]),
+    ("dagu", "etc/dagu", &[".initial-admin.password"]),
+    (
+        "dagu",
+        "var/lib/dagu",
+        &[
+            "logs",
+            "data/dag-runs",
+            "data/artifacts",
+            "initial-admin.password",
+        ],
+    ),
+    (
+        "stirling-pdf",
+        "etc/stirling-pdf",
+        &["initial-admin-credentials.txt"],
+    ),
+    // Servers and monitoring. Prometheus blocks (ULID names) are immutable once written; the
+    // write-ahead log and head chunks are kept.
+    ("prometheus", "var/lib/prometheus", &["01*"]),
+    // Query logs reach many GB at the default 90-day retention.
+    (
+        "adguardhome",
+        "opt/AdGuardHome",
+        &["data/querylog.json", "data/querylog.json.1"],
+    ),
+    // Previous and rotated blocklist databases; gravity.db is kept.
+    (
+        "pihole",
+        "etc/pihole",
+        &["gravity_old.db", "gravity_backups", "listsCache"],
+    ),
+    ("upsnap", "var/lib/upsnap", &["pb_data/backups"]),
+    ("mchub", "var/lib/mchub", &["backups"]),
+    // Game-server worlds, backups, downloaded binaries and caches can be many GB.
+    (
+        "pufferpanel",
+        "var/lib/pufferpanel",
+        &["servers", "backups", "cache", "binaries"],
+    ),
 ];
+
+const SERVARR_EXCLUDES: &[&str] = &["MediaCover", "Backups", "logs"];
+
+/// Plug-in caches, and the dated copies Plex keeps beside each live library database.
+const PLEX_PLUGIN_EXCLUDES: &[&str] = &[
+    "Library/Application Support/Plex Media Server/Plug-in Support/Caches",
+    "Library/Application Support/Plex Media Server/Plug-in Support/Databases/com.plexapp.plugins.library.db-2*",
+    "Library/Application Support/Plex Media Server/Plug-in Support/Databases/com.plexapp.plugins.library.blobs.db-2*",
+];
+
+fn matches_pattern(relative: &Path, pattern: &str) -> bool {
+    let mut names = relative.components();
+    let mut parts = pattern.split('/');
+    loop {
+        let (name, part) = match (names.next(), parts.next()) {
+            (None, None) => return true,
+            (Some(name), Some(part)) => (name.as_os_str().as_encoded_bytes(), part),
+            _ => return false,
+        };
+        let matched = match part.split_once('*') {
+            None => name == part.as_bytes(),
+            Some((prefix, suffix)) => {
+                name.len() >= prefix.len() + suffix.len()
+                    && name.starts_with(prefix.as_bytes())
+                    && name.ends_with(suffix.as_bytes())
+            }
+        };
+        if !matched {
+            return false;
+        }
+    }
+}
+
+// The desktop user's home: browser profiles, caches and downloads can be many GB. Keep only the
+// VNC server settings and the receipts, which are all an installer writes there.
+fn vnc_home_excludes(relative: &Path, name: &str) -> bool {
+    match relative.parent().and_then(Path::to_str) {
+        Some("") => {
+            !matches!(name, ".vnc" | ".kasmpasswd" | ".local") && !is_receipt_file_name(name)
+        }
+        Some(".local") => name != "share",
+        Some(".local/share") => name != "mcvnc",
+        _ => false,
+    }
+}
+
+// New synced folders default to a directory in the service home. Keep the configuration, keys
+// and index database.
+fn syncthing_excludes(relative: &Path, name: &str, is_dir: bool) -> bool {
+    is_dir
+        && relative.components().count() == 1
+        && !matches!(name, ".local" | ".config")
+        && !name.starts_with("index-")
+}
 
 // The IDE user's home (/var/lib/code-server) is writable anywhere by the IDE user: workspaces,
 // toolchains, extensions and editor caches can exceed the snapshot ceiling. Snapshot an
@@ -65,87 +385,18 @@ impl RuntimeFilter {
             ("nextcloud", Some("var/www/nextcloud" | "var/www/html/nextcloud")) => Self::Nextcloud,
             ("paperless-ngx", Some("var/lib/paperless")) => Self::Paperless,
             ("calibreweb", Some("var/lib/calibre-library")) => Self::Calibre,
-            // Regenerable EPG/M3U/logo caches, logs, rotating backups and DVR recordings
-            // can grow past the snapshot ceiling; keep the ownership marker, plugins,
-            // logos and uploads.
-            ("dispatcharr", Some("var/lib/dispatcharr")) => {
-                Self::BulkPayload(DISPATCHARR_DATA_EXCLUDES)
-            }
-            // The Python venv (torch + sentence-transformers) and build-time frontend
-            // node_modules exceed the 2 GiB ceiling; installpackage-dispatcharr keeps
-            // its own atomic /opt/dispatcharr.af-backup.*/app rollback copy.
-            ("dispatcharr", Some("opt/dispatcharr")) => {
-                Self::BulkPayload(&["env", "frontend/node_modules"])
-            }
             ("copyparty", Some("var/lib/copyparty")) => Self::Copyparty,
-            // Downloaded media, photo originals, model weights and ML caches are
-            // operator payloads that installers never migrate; keep app state only.
-            ("ntfy", Some("var/lib/ntfy")) => Self::BulkPayload(&["attachments"]),
-            ("metube", Some("var/lib/metube")) => Self::BulkPayload(&["downloads", "temp"]),
-            ("photoprism", Some("var/lib/photoprism")) => Self::BulkPayload(&[
-                "originals",
-                "import",
-                "storage/cache",
-                "storage/backup",
-                "storage/backups",
-            ]),
-            // ~1 GB of bundled binaries/libs/assets; stage_app_archive keeps /opt/photoprism.af-backup.*.
-            ("photoprism", Some("opt/photoprism")) => Self::BulkPayload(&["bin", "lib", "assets"]),
-            ("ollama", Some("var/lib/ollama")) => Self::BulkPayload(&["models"]),
-            // Multi-GB CUDA/ROCm runtimes exceed the snapshot ceiling; the installer's
-            // stage_app_archive already keeps a full rollback copy of /opt/ollama.
-            ("ollama", Some("opt/ollama")) => Self::BulkPayload(&["bin", "lib"]),
-            ("open-webui", Some("var/lib/open-webui")) => Self::BulkPayload(&["cache", "uploads"]),
-            // The venv (torch + ~290 wheels) and bundled CPython exceed the ceiling;
-            // the installer keeps its own /opt/open-webui.af-backup.* rollback copy.
-            ("open-webui", Some("opt/open-webui")) => Self::BulkPayload(&[".venv", "python"]),
-            // Plaintext bootstrap admin password must never enter a snapshot.
-            ("open-webui", Some("etc/open-webui")) => Self::BulkPayload(&[".bootstrap-admin.env"]),
             ("gokapi", Some("var/lib/gokapi")) => Self::Gokapi,
-            ("vikunja", Some("var/lib/vikunja")) => Self::BulkPayload(&["files"]),
             ("code-server", Some("var/lib/code-server")) => Self::CodeServer,
-            ("kiwix", Some("var/lib/kiwix")) => Self::BulkPayload(&["zim"]),
-            ("mediamtx", Some("var/lib/mediamtx")) => Self::BulkPayload(&["recordings"]),
-            ("bookstack", Some("var/lib/bookstack")) => {
-                Self::BulkPayload(&["storage-uploads", "public-uploads", "backups"])
-            }
-            ("bookstack", Some("var/www/bookstack")) => {
-                Self::BulkPayload(&["storage/uploads", "public/uploads"])
-            }
-            ("stirling-pdf", Some("var/lib/stirling-pdf")) => Self::BulkPayload(&[
-                "storage",
-                "tmp",
-                "pipeline/watchedFolders",
-                "pipeline/finishedFolders",
-                "logs",
-            ]),
-            ("kapowarr", Some("var/lib/kapowarr")) => Self::BulkPayload(&["temp_downloads"]),
-            ("homebox", Some("var/lib/homebox")) => Self::BulkPayload(&["data"]),
-            ("readeck", Some("var/lib/readeck")) => Self::BulkPayload(&["bookmarks"]),
-            // Plaintext bootstrap/legacy admin password files must never enter a snapshot.
-            ("dagu", Some("var/lib/dagu")) => Self::BulkPayload(&[
-                "logs",
-                "data/dag-runs",
-                "data/artifacts",
-                "initial-admin.password",
-            ]),
-            ("dagu", Some("etc/dagu")) => Self::BulkPayload(&[".initial-admin.password"]),
-            ("stirling-pdf", Some("etc/stirling-pdf")) => {
-                Self::BulkPayload(&["initial-admin-credentials.txt"])
-            }
-            ("tuwunel", Some("var/lib/tuwunel")) => Self::BulkPayload(&["media"]),
-            // Game-server worlds, backups, downloaded binaries and caches can be many GB.
-            ("pufferpanel", Some("var/lib/pufferpanel")) => {
-                Self::BulkPayload(&["servers", "backups", "cache", "binaries"])
-            }
             ("changedetection", Some("var/lib/changedetection")) => Self::Changedetection,
-            // Regenerable previews/transcodes and scraped image blobs can be many GB;
-            // the installer backs up stash-go.sqlite itself before migrations.
-            ("stash", Some("var/lib/stash")) => Self::BulkPayload(&["generated", "cache", "blobs"]),
-            // Trilium's own rotating database backups duplicate document.db.
-            ("trilium", Some("var/lib/trilium")) => Self::BulkPayload(&["backup", "log"]),
-            ("mylar3", Some("var/lib/mylar3")) => Self::BulkPayload(&["cache", "logs"]),
-            _ => Self::None,
+            ("novnc", Some("var/lib/novnc"))
+            | ("kasmvnc", Some("var/lib/kasmvnc"))
+            | ("mcvnc", Some("var/lib/mcvnc")) => Self::VncHome,
+            ("syncthing", Some("var/lib/syncthing")) => Self::Syncthing,
+            _ => BULK_PAYLOADS
+                .iter()
+                .find(|(id, path, _)| *id == package && logical == Some(*path))
+                .map_or(Self::None, |(_, _, patterns)| Self::BulkPayload(patterns)),
         }
     }
 
@@ -170,6 +421,9 @@ impl RuntimeFilter {
                             | "Logs"
                             | "Updates"
                     )
+                    || PLEX_PLUGIN_EXCLUDES
+                        .iter()
+                        .any(|pattern| matches_pattern(relative, pattern))
             }
             Self::MediaServer => {
                 is_dir
@@ -188,11 +442,12 @@ impl RuntimeFilter {
                             | "sqlitebackups"
                             | "log"
                             | "logs"
+                            | "recordings"
                     )
             }
             Self::Silo => matches!(
                 name.to_ascii_lowercase().as_str(),
-                "cache" | "downloads" | "transcode" | "transcodes" | "log" | "logs"
+                "cache" | "downloads" | "transcode" | "transcodes" | "log" | "logs" | "artwork"
             ),
             Self::Nextcloud => {
                 relative.components().count() == 1
@@ -201,9 +456,10 @@ impl RuntimeFilter {
                         bytes == b"data" || bytes.starts_with(b"updater-")
                     })
             }
-            Self::Paperless => {
-                relative == Path::new("media") || relative == Path::new("data/index")
-            }
+            Self::Paperless => matches!(
+                relative.to_str(),
+                Some("media" | "consume" | "export" | "data/index" | "data/llm_index")
+            ),
             Self::Calibre => {
                 !is_dir
                     && !is_receipt_file_name(name)
@@ -235,10 +491,15 @@ impl RuntimeFilter {
                         && relative.components().count() == 3
                         && relative.starts_with("hist"))
             }
-            Self::BulkPayload(paths) => paths.iter().any(|path| relative == Path::new(path)),
+            Self::BulkPayload(patterns) => patterns
+                .iter()
+                .any(|pattern| matches_pattern(relative, pattern)),
             Self::CodeServer => code_server_excludes(relative, name),
+            Self::VncHome => vnc_home_excludes(relative, name),
+            Self::Syncthing => syncthing_excludes(relative, name, is_dir),
             // Per-watch <uuid>/ dirs hold unbounded history snapshots, screenshots and fetched
-            // HTML; keep only the watch/tag definitions and the history index.
+            // HTML; keep only the watch/tag definitions and the history index. The app's own
+            // backup archives sit beside them.
             Self::Changedetection => {
                 let mut components = relative.components();
                 let first = components
@@ -246,11 +507,12 @@ impl RuntimeFilter {
                     .and_then(|c| c.as_os_str().to_str())
                     .unwrap_or_default();
                 let depth = relative.components().count();
-                is_uuid_like(first)
-                    && depth >= 2
-                    && !(depth == 2
-                        && !is_dir
-                        && matches!(name, "watch.json" | "tag.json" | "history.txt"))
+                matches_pattern(relative, "changedetection-backup-*.zip")
+                    || is_uuid_like(first)
+                        && depth >= 2
+                        && !(depth == 2
+                            && !is_dir
+                            && matches!(name, "watch.json" | "tag.json" | "history.txt"))
             }
             // Shared upload blobs (40-hex SHA1 names, chunk-<uuid>) sit beside the
             // SQLite database in data/; keep any SQLite DB and its journals.
@@ -1063,6 +1325,161 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// The name af_state_snapshot_filter_for_path gives a state directory; program trees have none.
+    fn shell_filter_name(target: &str) -> Option<String> {
+        match target.rsplit_once('/')? {
+            ("var/lib", "nextcloud") => Some("nextcloud-data".into()),
+            ("var/lib", name) => Some(name.into()),
+            ("etc", name) => Some(format!("{name}-etc")),
+            ("var/www", name) => Some(format!("{name}-www")),
+            ("opt", _) => None,
+            _ => panic!("no shell filter name for {target}"),
+        }
+    }
+
+    /// Captures and restores with one payload over the ceiling at each excluded path.
+    fn assert_payloads_stay_live(
+        package: &str,
+        target: &str,
+        kept: &[&str],
+        payloads: &[impl AsRef<Path>],
+    ) {
+        use std::os::unix::fs::MetadataExt;
+
+        let (root, env) = fixture();
+        let live = env.fs_root.as_ref().unwrap().join(target);
+        for rel in kept {
+            std::fs::create_dir_all(live.join(rel).parent().unwrap()).unwrap();
+            std::fs::write(live.join(rel), "original").unwrap();
+        }
+        let mut inodes = Vec::new();
+        for payload in payloads {
+            let bulk = live.join(payload).join("bulk.bin");
+            std::fs::create_dir_all(bulk.parent().unwrap()).unwrap();
+            std::fs::File::create(&bulk)
+                .unwrap()
+                .set_len(DEFAULT_MAX_SNAPSHOT_BYTES + 1)
+                .unwrap();
+            inodes.push((bulk.clone(), std::fs::metadata(&bulk).unwrap().ino()));
+        }
+
+        let mut snapshot = PackageRuntimeSnapshot::capture(package, &[], &env, false)
+            .unwrap_or_else(|e| panic!("{package} {target}: {e}"));
+        let backup = snapshot
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                RuntimeSnapshotEntry::Directory {
+                    target_path,
+                    backup_path,
+                    ..
+                } if *target_path == live => Some(backup_path.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{package} does not snapshot {target}"));
+        for (idx, rel) in kept.iter().enumerate() {
+            assert!(
+                backup.join(rel).is_file(),
+                "{package}: kept entry #{idx} must be copied"
+            );
+            std::fs::write(live.join(rel), "changed").unwrap();
+        }
+        for (idx, payload) in payloads.iter().enumerate() {
+            assert!(
+                !backup.join(payload).exists(),
+                "{package}: excluded entry #{idx} must not be copied"
+            );
+        }
+
+        snapshot
+            .restore()
+            .unwrap_or_else(|e| panic!("{package} {target}: {e}"));
+        for (idx, rel) in kept.iter().enumerate() {
+            assert_eq!(
+                std::fs::read_to_string(live.join(rel)).unwrap(),
+                "original",
+                "{package}: kept entry #{idx}"
+            );
+        }
+        for (idx, (bulk, inode)) in inodes.into_iter().enumerate() {
+            assert_eq!(
+                std::fs::metadata(&bulk).unwrap().ino(),
+                inode,
+                "{package}: excluded entry #{idx} must stay live"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bulk_payloads_stay_live_and_out_of_the_ceiling() {
+        let _env_guard = crate::ENV_TEST_MUTEX.blocking_lock();
+        let mut targets = std::collections::HashSet::new();
+        for (package, target, patterns) in BULK_PAYLOADS {
+            assert!(targets.insert(target), "duplicate row for {target}");
+            let payloads: Vec<String> = patterns
+                .iter()
+                .map(|pattern| pattern.replace('*', "2026"))
+                .collect();
+            assert_payloads_stay_live(package, target, &["kept.conf"], &payloads);
+        }
+    }
+
+    #[test]
+    fn home_and_media_payloads_stay_live_and_out_of_the_ceiling() {
+        let _env_guard = crate::ENV_TEST_MUTEX.blocking_lock();
+        let plex = "Library/Application Support/Plex Media Server";
+        let plex_db = format!("{plex}/Plug-in Support/Databases/com.plexapp.plugins.library");
+        assert_payloads_stay_live(
+            "plex",
+            "var/lib/plexmediaserver",
+            &[
+                &format!("{plex}/Preferences.xml"),
+                &format!("{plex_db}.db"),
+                &format!("{plex_db}.db-wal"),
+                &format!("{plex_db}.blobs.db"),
+            ],
+            &[
+                format!("{plex_db}.db-2026-12-01"),
+                format!("{plex_db}.blobs.db-2026-12-01"),
+                format!("{plex}/Plug-in Support/Caches"),
+            ],
+        );
+        assert_payloads_stay_live(
+            "jellyfin",
+            "var/lib/jellyfin",
+            &["data/jellyfin.db"],
+            &["data/livetv/recordings"],
+        );
+        assert_payloads_stay_live("silo", "var/lib/silo", &["silo.db"], &["artwork"]);
+        assert_payloads_stay_live(
+            "paperless-ngx",
+            "var/lib/paperless",
+            &["data/db.sqlite3"],
+            &["media", "consume", "export", "data/index", "data/llm_index"],
+        );
+        assert_payloads_stay_live(
+            "changedetection",
+            "var/lib/changedetection",
+            &["url-watches.json"],
+            &["changedetection-backup-20261201.zip"],
+        );
+        assert_payloads_stay_live(
+            "syncthing",
+            "var/lib/syncthing",
+            &["config.xml", "key.pem", "index-v2/main.db"],
+            &["Sync", "Photos"],
+        );
+        for package in ["novnc", "kasmvnc", "mcvnc"] {
+            assert_payloads_stay_live(
+                package,
+                &format!("var/lib/{package}"),
+                &[".vnc/passwd", ".kasmpasswd", ".local/share/mcvnc/state"],
+                &[".cache", ".config", "Downloads", ".local/share/Trash"],
+            );
+        }
+    }
+
     #[test]
     fn test_state_restore_runtime_filter_parity_table_matches_shell() {
         #[derive(serde::Deserialize)]
@@ -1079,7 +1496,25 @@ mod tests {
         let raw = std::fs::read_to_string(&table_path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", table_path.display()));
         let cases: Vec<ParityCase> = serde_json::from_str(&raw).expect("valid parity table JSON");
-        assert!(cases.len() >= 50, "parity table must cover all six filters");
+        assert!(cases.len() >= 50, "parity table must cover every filter");
+
+        // Every state-directory pattern needs a case, so a rule cannot be added to one side only.
+        for (_, target, patterns) in BULK_PAYLOADS {
+            let Some(name) = shell_filter_name(target) else {
+                continue;
+            };
+            for pattern in *patterns {
+                assert!(
+                    cases.iter().any(|case| case.filter == name
+                        && case.excluded
+                        && case
+                            .rel
+                            .as_deref()
+                            .is_some_and(|rel| matches_pattern(Path::new(rel), pattern))),
+                    "no parity case for {pattern} in {target}"
+                );
+            }
+        }
 
         for case in &cases {
             let filter = match case.filter.as_str() {
@@ -1089,8 +1524,17 @@ mod tests {
                 "nextcloud" => RuntimeFilter::Nextcloud,
                 "paperless" => RuntimeFilter::Paperless,
                 "calibre" => RuntimeFilter::Calibre,
-                "dispatcharr" => RuntimeFilter::BulkPayload(DISPATCHARR_DATA_EXCLUDES),
-                other => panic!("unexpected filter {other:?} in parity table"),
+                "copyparty" => RuntimeFilter::Copyparty,
+                "gokapi" => RuntimeFilter::Gokapi,
+                "code-server" => RuntimeFilter::CodeServer,
+                "changedetection" => RuntimeFilter::Changedetection,
+                "vnc-home" => RuntimeFilter::VncHome,
+                "syncthing" => RuntimeFilter::Syncthing,
+                other => BULK_PAYLOADS
+                    .iter()
+                    .find(|(_, target, _)| shell_filter_name(target).as_deref() == Some(other))
+                    .map(|(_, _, patterns)| RuntimeFilter::BulkPayload(patterns))
+                    .unwrap_or_else(|| panic!("unexpected filter {other:?} in parity table")),
             };
             let rel_buf: PathBuf = if let Some(ref rel) = case.rel {
                 PathBuf::from(rel)

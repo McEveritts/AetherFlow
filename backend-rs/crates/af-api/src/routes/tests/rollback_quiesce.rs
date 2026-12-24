@@ -3,7 +3,9 @@ use super::*;
 #[tokio::test]
 async fn test_candidate_receipt_restoration_quiesces_stopped_units_before_restoring_and_restarts_afterward(
 ) {
-    let _env_lock = RECEIPT_TEST_MUTEX.lock().unwrap();
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     let temp_dir =
         std::env::temp_dir().join(format!("af-test-quiesce-order-{}", uuid::Uuid::new_v4()));
     let _ = std::fs::create_dir_all(&temp_dir);
@@ -96,7 +98,9 @@ async fn test_candidate_receipt_restoration_quiesces_stopped_units_before_restor
 
 #[tokio::test]
 async fn test_candidate_receipt_quiesce_failure_skips_restoration_and_restart() {
-    let _env_lock = RECEIPT_TEST_MUTEX.lock().unwrap();
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     let temp_dir =
         std::env::temp_dir().join(format!("af-test-quiesce-fail-{}", uuid::Uuid::new_v4()));
     let _ = std::fs::create_dir_all(&temp_dir);

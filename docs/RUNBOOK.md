@@ -69,7 +69,7 @@
 
 ### Prerequisites
 
-- **Target OS**: Debian 12/13 (Bookworm/Trixie) or Ubuntu 22.04/24.04 LTS (`systemd`; Peer Clustering NFS/transcode requires Debian 13).
+- **Target OS**: Debian 13+ (Trixie or newer) or Ubuntu 24.04+ (`systemd`; Peer Clustering NFS/transcode requires Debian 13).
 - **Control Plane Runtime**: The control plane and dashboard require no Node.js, Go, or Redis daemons (compiled into `aetherflow-api`, `bin/af`, `bin/speedtest-backend`, and `bin/af-transcode` with bundled SQLite). Individual Marketplace applications (such as Palate, Maintainerr, Seerr, Flood, n8n, The Lounge, Piped, and Uptime Kuma) install and use Node.js as required.
 - **Mandatory Host Runtime Dependencies**: Production hosts require `python3` and `openssl` for `af-release` Sigstore/SLSA provenance verification (`deploy/verify-provenance.py`, the standalone bundle attestation verifier), deferred core service restarts, `deploy/log-retention.py` (the `/var/log/aetherflow` log-rotation helper), and `deploy/release-manager.sh`.
 

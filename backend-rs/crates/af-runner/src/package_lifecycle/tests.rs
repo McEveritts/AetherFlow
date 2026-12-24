@@ -8,6 +8,7 @@ use futures::future::BoxFuture;
 use rusqlite::Connection;
 use tokio::sync::mpsc;
 
+mod catalog_parity;
 mod coordination;
 mod policies_and_rollback;
 mod update_channels;
@@ -61,7 +62,7 @@ impl LifecycleBackend for FakeBackend {
             (Some(_), None) => false,
             (None, Some(_)) => !self.inactive_after_start,
             (None, None) => {
-                if matches!(unit, "recyclarr" | "scrutiny-collector") {
+                if matches!(unit, "recyclarr" | "scrutiny-collector" | "af-mopidy-scan") {
                     self.active_oneshots.iter().any(|u| u == unit)
                 } else {
                     true

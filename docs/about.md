@@ -82,7 +82,7 @@ AetherFlow v4.1.0 applies defense-in-depth controls across the host ([Security G
 
 - **Home Server & Media Operators** managing bare-metal Linux media and automation stacks (single-node or multi-server via Peer Clustering) without Docker.
 - **Seedbox Operators** requiring user disk quotas, automated subdomain routing, and multi-app lifecycle management.
-- **Systems Administrators** seeking a compiled Rust control plane and unified [`af` CLI](./rust-admin-cli.md) for Debian 12/13 and Ubuntu 22.04/24.04 nodes.
+- **Systems Administrators** seeking a compiled Rust control plane and unified [`af` CLI](./rust-admin-cli.md) for Debian 13+ and Ubuntu 24.04+ nodes.
 
 > [!TIP]
 > Start with the [Quickstart Guide](./quickstart.md) or browse the full [Documentation Index](./README.md).

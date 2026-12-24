@@ -49,7 +49,7 @@ pub fn app_network_usage_since(
     conn: &Connection,
     start: i64,
 ) -> rusqlite::Result<Vec<AppNetworkUsage>> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT app_id, SUM(rx_bytes), SUM(tx_bytes) FROM app_network_usage
           WHERE hour_start >= ?1 GROUP BY app_id
           ORDER BY SUM(rx_bytes) + SUM(tx_bytes) DESC, app_id",
@@ -69,13 +69,10 @@ pub fn app_network_usage_first_hour(
     conn: &Connection,
     start: i64,
 ) -> rusqlite::Result<Option<i64>> {
-    conn.query_row(
-        "SELECT MIN(hour_start) FROM app_network_usage WHERE hour_start >= ?1",
-        [start],
-        |row| row.get(0),
-    )
-    .optional()
-    .map(Option::flatten)
+    conn.prepare_cached("SELECT MIN(hour_start) FROM app_network_usage WHERE hour_start >= ?1")?
+        .query_row([start], |row| row.get(0))
+        .optional()
+        .map(Option::flatten)
 }
 
 #[cfg(test)]
@@ -108,5 +105,23 @@ mod tests {
         );
         assert_eq!(app_network_usage_first_hour(&db, 0).unwrap(), Some(7_200));
         assert_eq!(app_network_usage_first_hour(&db, 99_999).unwrap(), None);
+    }
+
+    #[test]
+    fn usage_queries_only_read_the_requested_hours() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(APP_NETWORK_USAGE_SCHEMA).unwrap();
+        for sql in [
+            "SELECT app_id, SUM(rx_bytes) FROM app_network_usage WHERE hour_start >= ?1 GROUP BY app_id",
+            "SELECT MIN(hour_start) FROM app_network_usage WHERE hour_start >= ?1",
+        ] {
+            let plan: String = db
+                .query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [0], |r| r.get(3))
+                .unwrap();
+            assert!(
+                plan.contains("SEARCH app_network_usage USING PRIMARY KEY (hour_start>?)"),
+                "{plan}"
+            );
+        }
     }
 }

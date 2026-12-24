@@ -14,7 +14,7 @@ import unittest
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from installer_test_helpers import ROOT, common_functions, read_common_sh_source, replace_paths_once
+from installer_test_helpers import ROOT, common_functions, read_common_sh_source, replace_paths_once, shell_mock
 
 
 SERVARR_APPS = {
@@ -61,94 +61,59 @@ SERVARR_APPS = {
 }
 
 
-FAKE_HOST_COMMAND = r'''#!/usr/bin/python3
-import json, os, pathlib, shutil, subprocess, sys
-
-root = pathlib.Path(os.environ["TEST_ROOT"])
-cmd = pathlib.Path(sys.argv[0]).name
-args = sys.argv[1:]
-
-with (root / "commands.jsonl").open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps([cmd, *args]) + "\n")
-
-if cmd == "dpkg":
-    if "--compare-versions" in args:
-        if os.path.exists("/usr/bin/dpkg"):
-            sys.exit(subprocess.run(["/usr/bin/dpkg", *args]).returncode)
-        sys.path.insert(0, "__AF_TESTS_DIR__")
-        from installer_test_helpers import dpkg_compare_versions_exit_code
-        sys.exit(dpkg_compare_versions_exit_code(args))
-    print(os.environ.get("TEST_ARCH", "amd64"))
-elif cmd == "curl":
-    # Drain stdin if -K - was supplied (af_github_curl auth header).
-    if "-K" in args:
-        idx = args.index("-K")
-        if idx + 1 < len(args) and args[idx + 1] == "-":
-            sys.stdin.read()
-    url = next((a for a in reversed(args) if a.startswith("http://") or a.startswith("https://")), "")
-    out_path = None
-    if "-o" in args:
-        out_path = args[args.index("-o") + 1]
-    write_out = None
-    if "-w" in args:
-        write_out = args[args.index("-w") + 1]
-
-    if url.startswith("http://127.0.0.1:"):
-        print('{"status":"OK"}')
-        sys.exit(0)
-
-    routes = json.loads((root / "curl-routes.json").read_text(encoding="utf-8"))
-    if url not in routes:
-        sys.stderr.write(f"mock curl 404 for {url}\n")
-        sys.exit(22)
-    entry = routes[url]
-    if "exit" in entry:
-        sys.exit(int(entry["exit"]))
-    if "redirect_effective" in entry and write_out == "%{url_effective}":
-        if out_path and out_path != "/dev/null":
-            pathlib.Path(out_path).write_text("", encoding="utf-8")
-        sys.stdout.write(entry["redirect_effective"])
-        sys.exit(0)
-    if "file" in entry:
-        src = pathlib.Path(entry["file"])
-        if out_path:
-            shutil.copyfile(src, out_path)
-        else:
-            sys.stdout.buffer.write(src.read_bytes())
-        sys.exit(0)
-    body = entry["json"] if "json" in entry else entry.get("text", "")
-    if not isinstance(body, str):
-        body = json.dumps(body)
-    if out_path and out_path != "/dev/null":
-        pathlib.Path(out_path).write_text(body, encoding="utf-8")
-    else:
-        sys.stdout.write(body)
-    sys.exit(0)
-elif cmd == "systemctl":
-    active = root / ("active-" + os.environ["TEST_APP"])
-    if args and args[0] == "show":
-        print("LoadState=loaded\nActiveState=" + ("active" if active.exists() else "inactive"))
-    elif args and args[0] == "is-active":
-        sys.exit(0 if active.exists() else 3)
-    elif args and args[0] == "stop":
-        active.unlink(missing_ok=True)
-    elif args and args[0] in ("enable", "restart", "start"):
-        active.touch()
-elif cmd == "tar":
-    if "-C" in args:
-        dest = pathlib.Path(args[args.index("-C") + 1]).resolve()
-        if not dest.is_relative_to(root.resolve()):
-            raise RuntimeError(f"Extraction escaped fixture root: {dest}")
-    sys.exit(subprocess.run(["/usr/bin/tar", *args]).returncode)
-elif cmd == "mv":
-    sys.exit(subprocess.run(["/usr/bin/mv", *args]).returncode)
-elif cmd == "getent":
-    sys.exit(2)
-elif cmd in ("apt-get", "id", "chown", "useradd", "userdel", "groupdel", "sleep"):
-    sys.exit(0)
-else:
-    raise RuntimeError((cmd, args))
-'''
+# Each installer run starts these commands dozens of times, so they are shell rather than Python.
+FAKE_HOST_COMMAND = shell_mock(r"""
+cmd=${0##*/}
+CALL_LOG=$TEST_ROOT/commands.jsonl
+log_call "$cmd" "$@"
+case $cmd in
+    dpkg)
+        case " $* " in *' --compare-versions '*) compare_versions "$@" ;; esac
+        echo "${TEST_ARCH:-amd64}" ;;
+    curl)
+        parse_curl_args "$@"
+        case $url in http://127.0.0.1:*) echo '{"status":"OK"}'; exit 0 ;; esac
+        while read -r known kind value; do
+            [ "$known" = "$url" ] || continue
+            case $kind in
+                exit) exit "$value" ;;
+                redirect)
+                    [ "$write_out" != '%{url_effective}' ] || printf %s "$value"
+                    [ -z "$output" ] || : > "$output" ;;
+                file) send_body "$value" ;;
+            esac
+            exit 0
+        done < "$TEST_ROOT/curl-routes"
+        echo "mock curl 404 for $url" >&2
+        exit 22 ;;
+    systemctl)
+        active=$TEST_ROOT/active-$TEST_APP
+        case ${1:-} in
+            show)
+                [ -e "$active" ] && state=active || state=inactive
+                printf 'LoadState=loaded\nActiveState=%s\n' "$state" ;;
+            is-active) [ -e "$active" ] || exit 3 ;;
+            stop) /usr/bin/rm -f -- "$active" ;;
+            enable | restart | start) : > "$active" ;;
+        esac ;;
+    tar)
+        previous=
+        for arg; do
+            if [ "$previous" = -C ]; then
+                case $(/usr/bin/readlink -f -- "$arg")/ in
+                    "$(/usr/bin/readlink -f -- "$TEST_ROOT")"/*) ;;
+                    *) echo "Extraction escaped fixture root: $arg" >&2; exit 1 ;;
+                esac
+            fi
+            previous=$arg
+        done
+        exec /usr/bin/tar "$@" ;;
+    mv) exec /usr/bin/mv "$@" ;;
+    getent) exit 2 ;;
+    apt-get | id | chown | useradd | userdel | groupdel | sleep) ;;
+    *) echo "unexpected host command: $cmd $*" >&2; exit 1 ;;
+esac
+""")
 
 
 class ServarrChannelFixture(unittest.TestCase):
@@ -196,7 +161,6 @@ class ServarrChannelFixture(unittest.TestCase):
         ):
             (self.root / directory).mkdir(parents=True, exist_ok=True)
 
-        fake_cmd = FAKE_HOST_COMMAND.replace("__AF_TESTS_DIR__", str(Path(__file__).resolve().parent))
         for command in (
             "dpkg",
             "curl",
@@ -213,7 +177,7 @@ class ServarrChannelFixture(unittest.TestCase):
             "mv",
         ):
             exe = self.root / "bin" / command
-            exe.write_text(fake_cmd, encoding="utf-8")
+            exe.write_text(FAKE_HOST_COMMAND, encoding="utf-8")
             exe.chmod(0o755)
 
         helpers = self.rebase(self._get_helpers_template())
@@ -289,8 +253,22 @@ remove_lock() { rm -f "$TEST_ROOT/install/.$1.lock"; }
             (self.root / f"install/.{app}.lock").write_text("installed\n", encoding="utf-8")
             (self.root / f"active-{app}").touch()
 
+    def write_curl_routes(self):
+        """Write one `URL KIND VALUE` line per route for the curl mock; JSON bodies become files."""
+        lines = []
+        for index, (url, entry) in enumerate(self.routes.items()):
+            if "json" in entry:
+                body = self.root / f"curl-body-{index}"
+                body.write_text(json.dumps(entry["json"]), encoding="utf-8")
+                entry = {"file": str(body)}
+            elif "redirect_effective" in entry:
+                entry = {"redirect": entry["redirect_effective"]}
+            ((kind, value),) = entry.items()
+            lines.append(f"{url} {kind} {value}\n")
+        (self.root / "curl-routes").write_text("".join(lines), encoding="utf-8")
+
     def run_installer(self, app, **env_overrides):
-        (self.root / "curl-routes.json").write_text(json.dumps(self.routes), encoding="utf-8")
+        self.write_curl_routes()
         commands_log = self.root / "commands.jsonl"
         if commands_log.exists():
             commands_log.unlink()

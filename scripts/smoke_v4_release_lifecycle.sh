@@ -3,9 +3,9 @@
 # AetherFlow v4 Release Lifecycle Smoke Harness (Non-Destructive & Isolated)
 #
 # Deterministically validates in an isolated temporary root (${TMPDIR:-/var/tmp}):
-#   1. Supported OS matrix preflight detection across Ubuntu 20.04/22.04/24.04,
-#      Debian 11/12/13 (trixie with empty VERSION_ID), and Kali rolling, plus
-#      rejection of unsupported distributions/versions.
+#   1. The installer's own OS check accepts Debian 13+ (including testing, which
+#      has no VERSION_ID), Ubuntu 24.04+, and Kali rolling, and rejects older
+#      releases and other distributions.
 #   2. Fresh installer (`setup/modules/modern_stack.sh`) prebuilt v4 Rust release
 #      pull with SHA-256 verification, external WASM assets, and native API, CLI,
 #      and LibreSpeed companion binaries.
@@ -175,6 +175,13 @@ echo "=== Phase 1: Supported OS Matrix Preflight ==="
 OS_TEST_DIR="${WORK_DIR}/os-matrix"
 mkdir -p "${OS_TEST_DIR}"
 
+# Run the check from the installer itself so this matrix cannot drift from it.
+OS_GATE="${OS_TEST_DIR}/os-gate.sh"
+{
+    sed -n '/^version_ge() {$/,/^}$/p; /^bootstrap_check_supported_os() {$/,/^}$/p' "${ROOT_DIR}/setup/AetherFlow-Setup"
+    printf 'bootstrap_check_supported_os\n'
+} > "${OS_GATE}"
+
 check_os_profile() {
     local label="$1"
     local expect_ok="$2"
@@ -182,50 +189,33 @@ check_os_profile() {
     local os_file="${OS_TEST_DIR}/os-release-${label}"
     printf '%s\n' "${os_release_content}" > "${os_file}"
 
-    local rc=0
-    bash -c '
-        version_ge() {
-            [[ "$(printf "%s\n%s\n" "$2" "$1" | sort -V | head -n1)" == "$2" ]]
-        }
-        . "$1"
-        distro="${ID:-unknown}"
-        version="${VERSION_ID:-0}"
-        case "$distro" in
-            ubuntu)
-                version_ge "$version" "20.04" || exit 1
-                ;;
-            debian)
-                if [[ -z "${VERSION_ID:-}" && ("${VERSION_CODENAME:-}" == "trixie" || "${PRETTY_NAME:-}" =~ [Tt]rixie) ]]; then
-                    version="13"
-                fi
-                version_ge "$version" "11" || exit 1
-                ;;
-            kali)
-                ;;
-            *)
-                exit 1
-                ;;
-        esac
-    ' _ "${os_file}" || rc=$?
+    local rc=0 output=""
+    output="$(env -i PATH="${PATH}" AF_OS_RELEASE_FILE="${os_file}" bash "${OS_GATE}" 2>&1)" || rc=$?
 
     if [[ "${expect_ok}" == "1" && "${rc}" -ne 0 ]]; then
-        fail "OS profile ${label} was unexpectedly rejected"
-    elif [[ "${expect_ok}" == "0" && "${rc}" -eq 0 ]]; then
-        fail "Unsupported OS profile ${label} was unexpectedly accepted"
+        fail "OS profile ${label} was unexpectedly rejected (${output})"
+    elif [[ "${expect_ok}" == "0" && ( "${rc}" -ne 1 || "${output}" != Unsupported* ) ]]; then
+        fail "Unsupported OS profile ${label} was not rejected by the OS check (exit ${rc}: ${output})"
     fi
 }
 
-check_os_profile "ubuntu-20.04" 1 $'ID=ubuntu\nVERSION_ID="20.04"\nVERSION_CODENAME=focal'
-check_os_profile "ubuntu-22.04" 1 $'ID=ubuntu\nVERSION_ID="22.04"\nVERSION_CODENAME=jammy'
-check_os_profile "ubuntu-24.04" 1 $'ID=ubuntu\nVERSION_ID="24.04"\nVERSION_CODENAME=noble'
-check_os_profile "debian-11"    1 $'ID=debian\nVERSION_ID="11"\nVERSION_CODENAME=bullseye'
-check_os_profile "debian-12"    1 $'ID=debian\nVERSION_ID="12"\nVERSION_CODENAME=bookworm'
-check_os_profile "debian-13-trixie-sid" 1 $'ID=debian\nVERSION_CODENAME=trixie\nPRETTY_NAME="Debian GNU/Linux trixie/sid"'
-check_os_profile "kali-rolling" 1 $'ID=kali\nID_LIKE=debian\nVERSION_CODENAME=kali-rolling'
-check_os_profile "ubuntu-18.04" 0 $'ID=ubuntu\nVERSION_ID="18.04"\nVERSION_CODENAME=bionic'
-check_os_profile "debian-10"    0 $'ID=debian\nVERSION_ID="10"\nVERSION_CODENAME=buster'
-check_os_profile " rocky-9"     0 $'ID=rocky\nVERSION_ID="9.3"'
-pass "OS matrix preflight verified across Ubuntu 20.04/22.04/24.04, Debian 11/12/13 (trixie), Kali, and unsupported distros"
+check_os_profile "debian-13"      1 $'ID=debian\nVERSION_ID="13"\nVERSION_CODENAME=trixie'
+check_os_profile "debian-13-sid"  1 $'ID=debian\nVERSION_CODENAME=trixie\nPRETTY_NAME="Debian GNU/Linux trixie/sid"'
+check_os_profile "debian-forky"   1 $'ID=debian\nVERSION_CODENAME=forky\nPRETTY_NAME="Debian GNU/Linux forky/sid"'
+check_os_profile "debian-14"      1 $'ID=debian\nVERSION_ID="14"\nVERSION_CODENAME=forky'
+check_os_profile "ubuntu-24.04"   1 $'ID=ubuntu\nVERSION_ID="24.04"\nVERSION_CODENAME=noble'
+check_os_profile "ubuntu-25.04"   1 $'ID=ubuntu\nVERSION_ID="25.04"\nVERSION_CODENAME=plucky'
+check_os_profile "ubuntu-26.04"   1 $'ID=ubuntu\nVERSION_ID="26.04"\nVERSION_CODENAME=resolute'
+check_os_profile "kali-rolling"   1 $'ID=kali\nID_LIKE=debian\nVERSION_CODENAME=kali-rolling'
+check_os_profile "debian-10"      0 $'ID=debian\nVERSION_ID="10"\nVERSION_CODENAME=buster'
+check_os_profile "debian-11"      0 $'ID=debian\nVERSION_ID="11"\nVERSION_CODENAME=bullseye'
+check_os_profile "debian-12"      0 $'ID=debian\nVERSION_ID="12"\nVERSION_CODENAME=bookworm'
+check_os_profile "debian-unknown" 0 $'ID=debian\nVERSION_CODENAME=bookworm'
+check_os_profile "ubuntu-18.04"   0 $'ID=ubuntu\nVERSION_ID="18.04"\nVERSION_CODENAME=bionic'
+check_os_profile "ubuntu-20.04"   0 $'ID=ubuntu\nVERSION_ID="20.04"\nVERSION_CODENAME=focal'
+check_os_profile "ubuntu-22.04"   0 $'ID=ubuntu\nVERSION_ID="22.04"\nVERSION_CODENAME=jammy'
+check_os_profile "rocky-9"        0 $'ID=rocky\nVERSION_ID="9.3"'
+pass "OS check accepts Debian 13/14, Ubuntu 24.04/25.04/26.04 and Kali, and rejects Debian 10-12, Ubuntu 18.04-22.04 and other distributions"
 
 # ==============================================================================
 # PHASE 2: Fresh Installer Prebuilt v4 Pull & Fail-Closed No-Downgrade Check

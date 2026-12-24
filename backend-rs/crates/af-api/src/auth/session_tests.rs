@@ -506,6 +506,8 @@ async fn setup_admin_requires_loopback_or_bootstrap_token_and_unlinks_token_file
     let db_path = tmp.join("setup.sqlite");
     let token_file = tmp.join(".setup-bootstrap-token");
     std::fs::write(&token_file, "boot-secret-token-991\n").unwrap();
+    // Creating the first admin also writes `.master.creds`; keep that under the fixture too.
+    std::env::set_var("AETHERFLOW_FS_ROOT", &tmp);
     std::env::set_var("AETHERFLOW_DATA_DIR", &tmp);
     std::env::set_var("AF_DB_PATH", &db_path);
     std::env::set_var("DB_PATH", &db_path);

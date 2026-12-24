@@ -1667,6 +1667,7 @@
     "checkUpdates": "Rechercher des mises à jour",
     "checkingUpdates": "Recherche de mises à jour…",
     "discover": "Découvrir / Étendre / Connecter",
+    "forwardOnlyUpdate": "{name} ne peut pas revenir à une version antérieure après cette mise à jour. Si la mise à jour échoue, {name} reste sur la version atteinte. Relancez la mise à jour pour la terminer.",
     "installed": "Installé",
     "installedPlugins": "Extensions installées",
     "matchingSummary": "{matching} résultats · {total} applications dans votre catalogue",

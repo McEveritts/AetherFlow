@@ -370,15 +370,13 @@ fn spa_response_inner(req: &Request, read: impl Fn(&str) -> Option<Vec<u8>>) -> 
 mod tests {
     use super::*;
 
-    static STATIC_DIR_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
     struct StaticDir {
         directory: std::path::PathBuf,
         previous: Option<std::ffi::OsString>,
     }
 
     impl StaticDir {
-        // Callers hold STATIC_DIR_LOCK until after this fixture is dropped.
+        // Callers hold `crate::plugins::tests::test_env_lock()` until after this fixture is dropped.
         fn new() -> Self {
             let fixture = Self {
                 directory: env::temp_dir().join(format!("af-embed-{}", uuid::Uuid::new_v4())),
@@ -402,7 +400,7 @@ mod tests {
 
     #[tokio::test]
     async fn static_dir_rejects_oversized_assets() {
-        let _lock = STATIC_DIR_LOCK.lock().await;
+        let _lock = crate::plugins::tests::test_env_lock().lock().await;
         let fixture = StaticDir::new();
         fs::File::create(fixture.directory.join("large.wasm"))
             .unwrap()
@@ -415,7 +413,7 @@ mod tests {
     #[tokio::test]
     async fn static_dir_refuses_symlinks_below_the_canonical_root() {
         use std::os::unix::fs::symlink;
-        let _lock = STATIC_DIR_LOCK.lock().await;
+        let _lock = crate::plugins::tests::test_env_lock().lock().await;
         let fixture = StaticDir::new();
         let root = fixture.directory.join("public");
         fs::create_dir_all(&root).unwrap();
@@ -450,7 +448,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_static_dir_never_uses_another_root() {
-        let _lock = STATIC_DIR_LOCK.lock().await;
+        let _lock = crate::plugins::tests::test_env_lock().lock().await;
         let fixture = StaticDir::new();
         let missing = fixture.directory.join("missing");
         let file = fixture.directory.join("file");
@@ -480,7 +478,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn root_descriptor_stays_confined_when_the_directory_is_replaced() {
-        let _lock = STATIC_DIR_LOCK.lock().await;
+        let _lock = crate::plugins::tests::test_env_lock().lock().await;
         let fixture = StaticDir::new();
         let original = fixture.directory.join("public");
         let moved = fixture.directory.join("original");
@@ -497,7 +495,7 @@ mod tests {
     #[tokio::test]
     async fn outside_sidecars_and_hardlinks_are_not_served() {
         use std::os::unix::fs::symlink;
-        let _lock = STATIC_DIR_LOCK.lock().await;
+        let _lock = crate::plugins::tests::test_env_lock().lock().await;
         let fixture = StaticDir::new();
         let root = fixture.directory.join("public");
         fs::create_dir(&root).unwrap();
@@ -549,7 +547,7 @@ mod tests {
     async fn router_fallback_keeps_security_headers() {
         use axum::{middleware, Router};
         use tower::ServiceExt;
-        let _lock = STATIC_DIR_LOCK.lock().await;
+        let _lock = crate::plugins::tests::test_env_lock().lock().await;
         let fixture = StaticDir::new();
         fs::write(fixture.directory.join("index.html"), b"SPA").unwrap();
         let router = Router::new()

@@ -1,6 +1,9 @@
 # AetherFlow shared helpers: symlink-safe copy and restore of app state directories.
 # Sourced by packages/common.sh; do not execute directly.
 
+# Names the filter for an app's state directory. Keep in sync with RuntimeFilter::for_target in
+# backend-rs/crates/af-runner/src/package_lifecycle/snapshot_policy.rs. That file also filters
+# program trees under /opt; those are left out here because installers roll back from this copy.
 af_state_snapshot_filter_for_path() {
     local norm="${1%/}"
     case "$norm" in
@@ -10,7 +13,30 @@ af_state_snapshot_filter_for_path() {
         */var/www/nextcloud|*/var/www/html/nextcloud) printf 'nextcloud\n' ;;
         */var/lib/paperless) printf 'paperless\n' ;;
         */var/lib/calibre-library) printf 'calibre\n' ;;
-        */var/lib/dispatcharr) printf 'dispatcharr\n' ;;
+        */var/lib/copyparty) printf 'copyparty\n' ;;
+        */var/lib/gokapi) printf 'gokapi\n' ;;
+        */var/lib/code-server) printf 'code-server\n' ;;
+        */var/lib/changedetection) printf 'changedetection\n' ;;
+        */var/lib/novnc|*/var/lib/kasmvnc|*/var/lib/mcvnc) printf 'vnc-home\n' ;;
+        */var/lib/syncthing) printf 'syncthing\n' ;;
+        */var/lib/nextcloud) printf 'nextcloud-data\n' ;;
+        */var/www/bookstack) printf 'bookstack-www\n' ;;
+        */etc/open-webui) printf 'open-webui-etc\n' ;;
+        */etc/dagu) printf 'dagu-etc\n' ;;
+        */etc/stirling-pdf) printf 'stirling-pdf-etc\n' ;;
+        */etc/pihole) printf 'pihole-etc\n' ;;
+        */var/lib/autobrr|*/var/lib/bazarr|*/var/lib/bookstack|*/var/lib/dagu|*/var/lib/deluge|\
+        */var/lib/dispatcharr|*/var/lib/gitea|*/var/lib/homebox|*/var/lib/invidious|*/var/lib/jellyseerr|\
+        */var/lib/kapowarr|*/var/lib/kiwix|*/var/lib/lidarr|*/var/lib/listenarr|*/var/lib/mchub|*/var/lib/mediamtx|\
+        */var/lib/memos|*/var/lib/metube|*/var/lib/mopidy|*/var/lib/mylar3|*/var/lib/n8n|*/var/lib/navidrome|\
+        */var/lib/nodered|*/var/lib/ntfy|*/var/lib/nzbget|*/var/lib/ollama|*/var/lib/open-webui|*/var/lib/opengist|\
+        */var/lib/overseerr|*/var/lib/owncast|*/var/lib/photoprism|*/var/lib/piped|*/var/lib/prometheus|\
+        */var/lib/prowlarr|*/var/lib/pufferpanel|*/var/lib/pyload|*/var/lib/qbittorrent|*/var/lib/qui|\
+        */var/lib/radarr|*/var/lib/rclone|*/var/lib/readarr|*/var/lib/readeck|*/var/lib/rtorrent|*/var/lib/sabnzbd|\
+        */var/lib/sonarr|*/var/lib/stash|*/var/lib/stirling-pdf|*/var/lib/tautulli|*/var/lib/thelounge|\
+        */var/lib/threadfin|*/var/lib/transmission-daemon|*/var/lib/trilium|*/var/lib/tuwunel|*/var/lib/upsnap|\
+        */var/lib/vaultwarden|*/var/lib/vikunja)
+            printf '%s\n' "${norm##*/}" ;;
         *) return 1 ;;
     esac
 }
@@ -38,25 +64,136 @@ with contextlib.suppress(OSError, ValueError):
 PROTECTED_EXACT = frozenset(("", "/", "/etc", "/opt", "/srv", "/var", "/var/lib", "/var/www", "/home", "/usr", "/data"))
 
 # Keep in sync with RuntimeFilter::excludes in backend-rs/crates/af-runner/src/package_lifecycle/snapshot_policy.rs
-VALID_FILTERS = ("plex", "media-server", "silo", "nextcloud", "paperless", "calibre", "dispatcharr")
+VALID_FILTERS = (
+    "plex", "media-server", "silo", "nextcloud", "paperless", "calibre",
+    "copyparty", "gokapi", "code-server", "changedetection", "vnc-home", "syncthing",
+)
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+PLEX_ROOT = ("Library", "Application Support", "Plex Media Server")
 PLEX_EXCLUDES = frozenset(("Cache", "Media", "Metadata", "Codecs", "Crash Reports", "Diagnostics", "Logs", "Updates"))
+PLEX_PLUGIN_EXCLUDES = (
+    "Caches",
+    "Databases/com.plexapp.plugins.library.db-2*",
+    "Databases/com.plexapp.plugins.library.blobs.db-2*",
+)
 MEDIA_SERVER_EXCLUDES = frozenset((
     "cache", ".cache", "transcodes", "transcoding-temp", "metadata", "trickplay",
-    "subtitles", "attachments", "keyframes", "backups", "sqlitebackups", "log", "logs",
+    "subtitles", "attachments", "keyframes", "backups", "sqlitebackups", "log", "logs", "recordings",
 ))
-SILO_EXCLUDES = frozenset(("cache", "downloads", "transcode", "transcodes", "log", "logs"))
-DISPATCHARR_EXCLUDES = frozenset((
-    ("media", "cached_epg"),
-    ("media", "cached_m3u"),
-    ("cache",),
-    ("logo_cache",),
-    ("logs",),
-    ("backups",),
-    ("recordings",),
-))
+SILO_EXCLUDES = frozenset(("cache", "downloads", "transcode", "transcodes", "log", "logs", "artwork"))
+PAPERLESS_EXCLUDES = frozenset(("media", "consume", "export", "data/index", "data/llm_index"))
 CALIBRE_KEEP_EXTS = frozenset((".db", ".db-wal", ".db-shm", ".json", ".conf", ".ini", ".yaml", ".yml", ".toml", ".cfg"))
 RECEIPT_NAMES = frozenset((".af-version", ".af-components.json"))
+# (parent directory, the only entries kept in it); everything below other directories is kept.
+# No line below may be a lone "}": tests cut shell functions out of this file at the first one.
+CODE_SERVER_KEEP = dict((
+    ((), ("data", ".config", "extensions")),
+    (("data",), ("User", "Machine")),
+    (("data", "User"), ("settings.json", "keybindings.json", "tasks.json", "snippets")),
+    ((".config",), ("code-server",)),
+    (("extensions",), ("extensions.json", ".obsolete")),
+))
+VNC_HOME_KEEP = dict((
+    ((), (".vnc", ".kasmpasswd", ".local", *RECEIPT_NAMES)),
+    ((".local",), ("share",)),
+    ((".local", "share"), ("mcvnc",)),
+))
+# Patterns relative to the state directory; "*" matches any run of characters inside one name.
+# Keep in sync with BULK_PAYLOADS in snapshot_policy.rs, which explains each entry.
+BULK_EXCLUDES = dict((
+    ("qbittorrent", ("Downloads", ".cache")),
+    ("deluge", ("Downloads",)),
+    ("transmission-daemon", ("downloads", "Downloads")),
+    ("rtorrent", ("downloads",)),
+    ("sabnzbd", ("Downloads",)),
+    ("nzbget", ("dst", "inter", "tmp", "completed", "intermediate")),
+    ("pyload", ("Downloads",)),
+    ("metube", ("downloads", "temp")),
+    ("kapowarr", ("temp_downloads",)),
+    ("sonarr", ("MediaCover", "Backups", "logs")),
+    ("radarr", ("MediaCover", "Backups", "logs")),
+    ("lidarr", ("MediaCover", "Backups", "logs")),
+    ("readarr", ("MediaCover", "Backups", "logs")),
+    ("prowlarr", ("MediaCover", "Backups", "logs")),
+    ("bazarr", ("backup", "cache", "log")),
+    ("listenarr", ("config/cache",)),
+    ("mylar3", ("cache", "logs", "backup")),
+    ("overseerr", ("cache", "logs")),
+    ("jellyseerr", ("cache", "logs")),
+    ("tautulli", ("backups", "cache", "exports", "logs")),
+    ("autobrr", ("autobrr.db_sv*.backup", "logs")),
+    ("qui", ("backups", "qui-*.db", "logs")),
+    ("threadfin", ("conf/backup", "conf/cache", "temp")),
+    ("navidrome", ("music", "cache")),
+    ("mopidy", ("local/images",)),
+    ("dispatcharr", ("media/cached_epg", "media/cached_m3u", "cache", "logo_cache", "logs", "backups", "recordings")),
+    ("owncast", ("data/hls", "data/tmp")),
+    ("mediamtx", ("recordings",)),
+    ("kiwix", ("zim",)),
+    ("stash", ("generated", "cache", "blobs", "backups")),
+    ("photoprism", ("originals", "import", "storage/cache", "storage/sidecar", "storage/backup", "storage/backups")),
+    ("piped", (".cargo", ".cache", ".gradle", ".local", ".npm", "tools", "rust-toolchain-*", "backend-build-*")),
+    ("invidious", (".cache", "cache")),
+    ("nextcloud-data", ("data",)),
+    ("rclone", ("cache",)),
+    ("vikunja", ("files",)),
+    ("homebox", ("data",)),
+    ("readeck", ("bookmarks",)),
+    ("memos", ("assets", ".thumbnail_cache")),
+    ("trilium", ("backup", "log", "tmp", "anonymized-db")),
+    ("opengist", ("repos", "tmp", "opengist.index")),
+    ("gitea", (
+        "data/gitea-repositories",
+        "data/lfs",
+        "data/packages",
+        "data/attachments",
+        "data/actions_artifacts",
+        "data/actions_log",
+        "data/repo-archive",
+        "data/indexers",
+        "data/tmp",
+        "log",
+    )),
+    ("vaultwarden", ("data/attachments", "data/sends", "data/icon_cache", "data/tmp")),
+    ("bookstack", ("storage-uploads", "public-uploads", "backups")),
+    ("bookstack-www", ("storage/uploads", "public/uploads")),
+    ("stirling-pdf", ("storage", "tmp", "pipeline/watchedFolders", "pipeline/finishedFolders", "logs")),
+    ("n8n", (".n8n/binaryData", ".n8n/storage", ".n8n/.cache", ".cache")),
+    ("nodered", (".npm",)),
+    ("ntfy", ("attachments",)),
+    ("thelounge", ("uploads", "storage")),
+    ("tuwunel", ("media",)),
+    ("ollama", ("models",)),
+    ("open-webui", ("cache", "uploads")),
+    ("open-webui-etc", (".bootstrap-admin.env",)),
+    ("dagu-etc", (".initial-admin.password",)),
+    ("dagu", ("logs", "data/dag-runs", "data/artifacts", "initial-admin.password")),
+    ("stirling-pdf-etc", ("initial-admin-credentials.txt",)),
+    ("prometheus", ("01*",)),
+    ("pihole-etc", ("gravity_old.db", "gravity_backups", "listsCache")),
+    ("upsnap", ("pb_data/backups",)),
+    ("mchub", ("backups",)),
+    ("pufferpanel", ("servers", "backups", "cache", "binaries")),
+))
+VALID_FILTERS += tuple(BULK_EXCLUDES)
+
+
+def matches_pattern(rel_parts, pattern):
+    parts = pattern.split("/")
+    if len(parts) != len(rel_parts):
+        return False
+    for name, part in zip(rel_parts, parts):
+        prefix, star, suffix = part.partition("*")
+        if not star:
+            if name != part:
+                return False
+        elif len(name) < len(prefix) + len(suffix) or not name.startswith(prefix) or not name.endswith(suffix):
+            return False
+    return True
+
+
+def is_uuid_like(name):
+    return len(name) == 36 and all(c == "-" if i in (8, 13, 18, 23) else c in "0123456789abcdefABCDEF" for i, c in enumerate(name))
 
 
 def is_excluded(filter_name, rel_parts, is_dir):
@@ -65,7 +202,11 @@ def is_excluded(filter_name, rel_parts, is_dir):
     name = rel_parts[-1]
     lower = name.translate(_ASCII_LOWER)
     if filter_name == "plex":
-        return len(rel_parts) == 4 and rel_parts[:3] == ("Library", "Application Support", "Plex Media Server") and name in PLEX_EXCLUDES
+        if rel_parts[:3] != PLEX_ROOT:
+            return False
+        if len(rel_parts) == 4:
+            return name in PLEX_EXCLUDES
+        return rel_parts[3:4] == ("Plug-in Support",) and any(matches_pattern(rel_parts[4:], p) for p in PLEX_PLUGIN_EXCLUDES)
     if filter_name == "media-server":
         return is_dir and lower in MEDIA_SERVER_EXCLUDES
     if filter_name == "silo":
@@ -73,16 +214,32 @@ def is_excluded(filter_name, rel_parts, is_dir):
     if filter_name == "nextcloud":
         return len(rel_parts) == 1 and (name == "data" or name.startswith("updater-"))
     if filter_name == "paperless":
-        return rel_parts == ("media",) or rel_parts == ("data", "index")
+        return "/".join(rel_parts) in PAPERLESS_EXCLUDES
     if filter_name == "calibre":
         if is_dir or name in RECEIPT_NAMES:
             return False
         dot = lower.rfind(".")
         ext = lower[dot:] if dot > 0 else ""
         return ext not in CALIBRE_KEEP_EXTS
-    if filter_name == "dispatcharr":
-        return rel_parts in DISPATCHARR_EXCLUDES
-    return False
+    if filter_name == "copyparty":
+        return rel_parts == ("files",) or (is_dir and len(rel_parts) == 3 and rel_parts[0] == "hist" and name in ("th", "ac"))
+    if filter_name == "gokapi":
+        if is_dir or len(rel_parts) != 2 or rel_parts[0] != "data":
+            return False
+        base = next((name.removesuffix(s) for s in ("-wal", "-shm", "-journal") if name.endswith(s)), name)
+        return not (name.startswith("gokapi.sqlite") or base.endswith((".sqlite", ".sqlite3", ".db")))
+    if filter_name in ("code-server", "vnc-home"):
+        keep = (CODE_SERVER_KEEP if filter_name == "code-server" else VNC_HOME_KEEP).get(rel_parts[:-1])
+        return keep is not None and name not in keep
+    if filter_name == "changedetection":
+        if matches_pattern(rel_parts, "changedetection-backup-*.zip"):
+            return True
+        if len(rel_parts) < 2 or not is_uuid_like(rel_parts[0]):
+            return False
+        return is_dir or len(rel_parts) != 2 or name not in ("watch.json", "tag.json", "history.txt")
+    if filter_name == "syncthing":
+        return is_dir and len(rel_parts) == 1 and name not in (".local", ".config") and not name.startswith("index-")
+    return any(matches_pattern(rel_parts, pattern) for pattern in BULK_EXCLUDES.get(filter_name, ()))
 
 
 _RENAMEAT2 = None

@@ -467,6 +467,25 @@ impl TorrentRpcApplyError {
             rollback_verified: None,
         }
     }
+
+    /// The API's flat error body. The Dashboard reads `partial_apply` and
+    /// `message` from the top level to explain a change it cannot confirm.
+    pub(super) fn into_response(self) -> Response {
+        if !self.outcome_unknown && !self.partial_apply && self.rollback_verified.is_none() {
+            return api_error(self.status, self.code, self.message);
+        }
+        (
+            self.status,
+            Json(serde_json::json!({
+                "code": self.code,
+                "message": self.message,
+                "outcome_unknown": self.outcome_unknown,
+                "partial_apply": self.partial_apply,
+                "rollback_verified": self.rollback_verified,
+            })),
+        )
+            .into_response()
+    }
 }
 
 pub(super) async fn apply_transmission_bandwidth_to_url(
@@ -1145,21 +1164,5 @@ pub async fn bandwidth_apply(Json(req): Json<serde_json::Value>) -> Response {
         }
     }
 
-    if last_err.outcome_unknown || last_err.partial_apply || last_err.rollback_verified.is_some() {
-        return (
-            last_err.status,
-            Json(serde_json::json!({
-                "error": {
-                    "code": last_err.code,
-                    "message": last_err.message,
-                    "outcome_unknown": last_err.outcome_unknown,
-                    "partial_apply": last_err.partial_apply,
-                    "rollback_verified": last_err.rollback_verified,
-                }
-            })),
-        )
-            .into_response();
-    }
-
-    api_error(last_err.status, last_err.code, last_err.message)
+    last_err.into_response()
 }

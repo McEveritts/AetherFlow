@@ -41,7 +41,7 @@ export function InstallSection() {
               Deploy on clean Debian or Ubuntu in minutes
             </h2>
             <p className="mt-4 text-base leading-relaxed text-slate-300">
-              Taken verbatim from <code className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-xs text-indigo-200">README.md</code>. Deploy on a clean <strong>Debian 12/13 (Bookworm/Trixie)</strong> or <strong>Ubuntu 22.04/24.04 LTS</strong> host with zero container daemon overhead.
+              Taken verbatim from <code className="rounded bg-white/[0.06] px-1.5 py-0.5 font-mono text-xs text-indigo-200">README.md</code>. Deploy on a clean <strong>Debian 13+ (Trixie/Forky)</strong> or <strong>Ubuntu 24.04+ LTS</strong> host with zero container daemon overhead.
             </p>
 
             <div className="mt-6 space-y-3 text-sm text-slate-300">

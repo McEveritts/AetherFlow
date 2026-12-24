@@ -551,7 +551,7 @@ pub(in crate::routes) async fn check_package_updates() -> Response {
         }
     };
     let updates_available = records.iter().filter(|r| r.update_available).count();
-    let pkg_repo_urls: HashMap<String, String> = af_services::get_packages()
+    let pkg_repo_urls: HashMap<String, String> = af_services::get_package_catalog()
         .unwrap_or_default()
         .into_iter()
         .map(|p| {
@@ -604,17 +604,19 @@ pub(in crate::routes) async fn check_package_updates() -> Response {
 }
 
 pub(in crate::routes) async fn check_single_package_update(Path(id): Path<String>) -> Response {
-    let Ok(pkgs) = af_services::get_packages() else {
-        return api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "INTERNAL_ERROR",
-            "Failed to load package catalog configuration",
-        );
+    let Ok(pkgs) = af_services::get_package_catalog() else {
+        return marketplace_unavailable();
     };
     let Some(pkg) = pkgs.into_iter().find(|p| p.name == id) else {
         return api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "Package not found");
     };
-    let record = af_services::workers::refresh_package_update_by_id_for_admin(&pkg.name).await;
+    // The refresh reads locks and the job journal itself; its error means they
+    // could not be confirmed.
+    let Ok(record) =
+        af_services::workers::try_refresh_package_update_by_id_for_admin(&pkg.name).await
+    else {
+        return marketplace_unavailable();
+    };
     let record = record.map(sanitize_package_update_record);
     Json(build_single_package_update_response(&pkg.name, record)).into_response()
 }
@@ -639,7 +641,7 @@ pub(in crate::routes) fn build_single_package_update_response(
     let update_source_key = record
         .as_ref()
         .map(|r| sanitize_url_or_source_key_for_api(&r.source_key));
-    let update_repo_url = af_services::get_packages()
+    let update_repo_url = af_services::get_package_catalog()
         .ok()
         .and_then(|pkgs| pkgs.into_iter().find(|p| p.name == pkg_name))
         .map(|p| sanitize_url_or_source_key_for_api(&p.update_repo_url))

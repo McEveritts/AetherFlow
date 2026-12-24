@@ -14,7 +14,9 @@
 //! Apache and again for the app. WireGuard runs in the kernel and has no unit. A
 //! running NFS server keeps its sockets outside its unit's cgroup. Neither can be
 //! measured here.
-use crate::service_status::status_command_output;
+use crate::service_status::{
+    is_queryable_unit_name, status_command_output, systemd_show_blocks, MAX_UNITS_PER_SHOW,
+};
 use crate::ServiceStatusItem;
 use once_cell::sync::Lazy;
 use serde::Serialize;
@@ -138,29 +140,27 @@ fn parse_counter(value: &str) -> Option<u64> {
 
 /// One entry per requested unit, in request order.
 fn parse_show_output(stdout: &str) -> Vec<UnitSample> {
-    stdout
-        .split("\n\n")
-        .filter(|block| !block.trim().is_empty())
-        .map(|block| {
-            let mut sample = UnitSample::default();
-            let (mut rx, mut tx) = (None, None);
-            for (key, value) in block.lines().filter_map(|line| line.split_once('=')) {
-                match key {
-                    "Id" => sample.id = value.to_string(),
-                    "ActiveState" => {
-                        sample.active = matches!(value, "active" | "activating" | "reloading")
-                    }
-                    "InvocationID" => sample.invocation = value.to_string(),
-                    "IPAccounting" => sample.accounting = value == "yes",
-                    "IPIngressBytes" => rx = parse_counter(value),
-                    "IPEgressBytes" => tx = parse_counter(value),
-                    _ => {}
+    let mut samples = Vec::with_capacity(MAX_UNITS_PER_SHOW);
+    samples.extend(systemd_show_blocks(stdout).map(|block| {
+        let mut sample = UnitSample::default();
+        let (mut rx, mut tx) = (None, None);
+        for (key, value) in block.lines().filter_map(|line| line.split_once('=')) {
+            match key {
+                "Id" => sample.id = value.to_string(),
+                "ActiveState" => {
+                    sample.active = matches!(value, "active" | "activating" | "reloading")
                 }
+                "InvocationID" => sample.invocation = value.to_string(),
+                "IPAccounting" => sample.accounting = value == "yes",
+                "IPIngressBytes" => rx = parse_counter(value),
+                "IPEgressBytes" => tx = parse_counter(value),
+                _ => {}
             }
-            sample.counters = rx.zip(tx);
-            sample
-        })
-        .collect()
+        }
+        sample.counters = rx.zip(tx);
+        sample
+    }));
+    samples
 }
 
 /// Traffic since `previous`. Without one, the counter may cover days that were
@@ -290,25 +290,38 @@ impl Sampler {
     }
 }
 
+/// One sample per unit of `apps`, in order. A unit that systemd cannot be asked
+/// about gets an empty sample, which [`Sampler::record`] skips.
 fn read_units(apps: &[App]) -> anyhow::Result<Vec<UnitSample>> {
-    let mut args = vec!["show", SHOW_PROPERTIES, "--"];
-    args.extend(
-        apps.iter()
-            .flat_map(|app| app.units.iter().map(String::as_str)),
-    );
-    let requested = args.len() - 3;
-    let output = status_command_output("systemctl", &args, SHOW_TIMEOUT)?;
-    anyhow::ensure!(
-        output.status.success(),
-        "systemctl show failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    let samples = parse_show_output(&String::from_utf8_lossy(&output.stdout));
-    anyhow::ensure!(
-        samples.len() == requested,
-        "systemctl show returned {} of {requested} units",
-        samples.len()
-    );
+    let units: Vec<&str> = apps
+        .iter()
+        .flat_map(|app| app.units.iter().map(String::as_str))
+        .collect();
+    let mut samples = vec![UnitSample::default(); units.len()];
+    let readable: Vec<usize> = (0..units.len())
+        .filter(|index| is_queryable_unit_name(units[*index]))
+        .collect();
+    for group in readable.chunks(MAX_UNITS_PER_SHOW) {
+        let mut args = Vec::with_capacity(3 + group.len());
+        args.extend(["show", SHOW_PROPERTIES, "--"]);
+        args.extend(group.iter().map(|index| units[*index]));
+        let output = status_command_output("systemctl", &args, SHOW_TIMEOUT)?;
+        anyhow::ensure!(
+            output.status.success(),
+            "systemctl show failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let answers = parse_show_output(&String::from_utf8_lossy(&output.stdout));
+        anyhow::ensure!(
+            answers.len() == group.len(),
+            "systemctl show returned {} of {} units",
+            answers.len(),
+            group.len()
+        );
+        for (index, answer) in group.iter().zip(answers) {
+            samples[*index] = answer;
+        }
+    }
     Ok(samples)
 }
 
@@ -393,11 +406,11 @@ pub fn current_rates() -> Option<HashMap<String, AppRate>> {
 
 /// Sums the rates of `ids`. `None` if none of them was measured.
 pub fn combined_rate(rates: &HashMap<String, AppRate>, ids: &[&str]) -> Option<AppRate> {
-    let ids: HashSet<&str> = ids.iter().copied().collect();
-    rates
-        .iter()
-        .filter(|(id, _)| ids.contains(id.as_str()))
-        .map(|(_, rate)| *rate)
+    ids.iter()
+        .enumerate()
+        // An ID that is named twice counts once.
+        .filter(|(index, id)| !ids[..*index].contains(*id))
+        .filter_map(|(_, id)| rates.get(*id).copied())
         .reduce(|a, b| AppRate {
             rx_bytes_per_sec: a.rx_bytes_per_sec + b.rx_bytes_per_sec,
             tx_bytes_per_sec: a.tx_bytes_per_sec + b.tx_bytes_per_sec,
@@ -578,5 +591,91 @@ mod tests {
         );
         assert_eq!(measurable_unit("wg-quick@wg0"), None);
         assert_eq!(measurable_unit("recyclarr.timer"), None);
+    }
+
+    #[test]
+    fn combined_rates_count_each_named_app_once() {
+        let rate = |rx, tx| AppRate {
+            rx_bytes_per_sec: rx,
+            tx_bytes_per_sec: tx,
+        };
+        let rates = HashMap::from([
+            ("deluge".to_string(), rate(1.0, 10.0)),
+            ("rtorrent".to_string(), rate(2.0, 20.0)),
+            ("plex".to_string(), rate(4.0, 40.0)),
+        ]);
+        let ids = ["deluge", "rtorrent", "deluge", "absent"];
+        assert_eq!(combined_rate(&rates, &ids), Some(rate(3.0, 30.0)));
+        assert_eq!(combined_rate(&rates, &["absent"]), None);
+        assert_eq!(combined_rate(&rates, &[]), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn large_fleets_are_read_in_groups_and_unsafe_names_are_skipped() {
+        use crate::inventory_regressions::{isolated, Fixture};
+        if !isolated(
+            "network_usage::tests::large_fleets_are_read_in_groups_and_unsafe_names_are_skipped",
+        ) {
+            return;
+        }
+        let fixture = Fixture::new();
+        // The unit number is its byte count.
+        let show = r#"
+printf '%s\n' "$*" >> "$AF_STATUS_CALLS"
+shift 3
+for unit; do
+  number=${unit#unit-}; number=${number%.service}
+  printf 'Id=%s\nActiveState=active\nInvocationID=x\nIPAccounting=yes\nIPIngressBytes=%s\nIPEgressBytes=0\n\n' "$unit" "$number"
+done
+"#;
+        fixture.command("systemctl", show);
+        let calls = || {
+            let calls = std::fs::read_to_string(&fixture.calls).unwrap_or_default();
+            let _ = std::fs::remove_file(&fixture.calls);
+            calls.lines().count()
+        };
+        for count in [1, 96, 97, 250] {
+            let units: Vec<String> = (0..count).map(|i| format!("unit-{i}.service")).collect();
+            let units: Vec<&str> = units.iter().map(String::as_str).collect();
+            let apps = [
+                app("first", &units[..count / 2]),
+                app("second", &units[count / 2..]),
+            ];
+            let samples = read_units(&apps).unwrap();
+            assert_eq!(samples.len(), count);
+            for (index, sample) in samples.iter().enumerate() {
+                assert_eq!(sample.id, units[index]);
+                assert_eq!(sample.counters, Some((index as u64, 0)));
+            }
+            assert_eq!(calls(), count.div_ceil(MAX_UNITS_PER_SHOW));
+        }
+
+        let apps = [app(
+            "mixed",
+            &[
+                "unit-1.service",
+                "--all.service",
+                "a b.service",
+                "t@.service",
+                "unit-2.service",
+            ],
+        )];
+        let samples = read_units(&apps).unwrap();
+        let ids: Vec<&str> = samples.iter().map(|sample| sample.id.as_str()).collect();
+        assert_eq!(ids, ["unit-1.service", "", "", "", "unit-2.service"]);
+        let mut sampler = Sampler::default();
+        assert!(sampler
+            .record(&apps, &samples, Instant::now())
+            .needs_accounting
+            .is_empty());
+        assert_eq!(sampler.baselines.len(), 2);
+
+        fixture.command("systemctl", "printf 'Id=unit-1.service\\n'\n");
+        let error = read_units(&apps).unwrap_err().to_string();
+        assert_eq!(error, "systemctl show returned 1 of 2 units");
+        fixture.command("systemctl", "echo refused >&2; exit 1\n");
+        let error = read_units(&apps).unwrap_err().to_string();
+        assert_eq!(error, "systemctl show failed: refused");
     }
 }

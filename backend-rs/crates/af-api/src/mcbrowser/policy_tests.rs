@@ -604,7 +604,9 @@ fn ordered_regex_rules_persist_last_match_wins_and_reject_invalid_patterns() {
 
 #[tokio::test]
 async fn http_routes_enforce_auth_csrf_admin_policy_preferences_and_usage() {
-    let _guard = super::super::TEST_DATABASE_LOCK.lock().await;
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     let _db = IsolatedTestDb::new();
 
     {

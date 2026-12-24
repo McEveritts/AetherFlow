@@ -1,4 +1,5 @@
 use super::*;
+use crate::service_status::query_systemd_units_batch_with_timeout;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar};
 
@@ -159,47 +160,89 @@ pub(super) fn collect(
     observations
 }
 
+enum Probe<'a> {
+    /// All systemd units, in a few calls.
+    Units,
+    Pm2,
+    Metadata(&'a String),
+}
+
+/// Time for one probe, or `None` after the deadline.
+fn probe_timeout(deadline: Instant) -> Option<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    (!remaining.is_zero()).then(|| remaining.min(Duration::from_secs(2)))
+}
+
 fn observe(plan: &Plan, deadline: Instant, observations: &Mutex<Observations>) {
+    let mut probes = Vec::with_capacity(2 + plan.metadata.len());
+    if !plan.policies.is_empty() {
+        probes.push(Probe::Units);
+    }
+    if plan.include_pm2 {
+        probes.push(Probe::Pm2);
+    }
+    probes.extend(plan.metadata.iter().map(Probe::Metadata));
+
+    run_probes(&probes, deadline, |probe, timeout| match probe {
+        Probe::Units => observe_units(&plan.policies, deadline, timeout, observations),
+        Probe::Pm2 => {
+            let value = get_pm2_services_with_timeout(timeout).ok();
+            observations.lock().unwrap().pm2 = value;
+        }
+        Probe::Metadata(app_name) => {
+            let value = mutators::get_app_runtime_meta_until(app_name, deadline);
+            observations
+                .lock()
+                .unwrap()
+                .metadata
+                .insert(app_name.to_string(), value);
+        }
+    });
+}
+
+/// Reads every unit in groups, then those without an answer one by one.
+fn observe_units(
+    policies: &[ServiceComponentPolicy],
+    deadline: Instant,
+    timeout: Duration,
+    observations: &Mutex<Observations>,
+) {
+    let statuses = query_systemd_units_batch_with_timeout(policies, timeout);
+    let mut unanswered = Vec::new();
+    {
+        let mut observations = observations.lock().unwrap();
+        for (policy, status) in policies.iter().zip(statuses) {
+            match status {
+                Some(status) => {
+                    observations.units.insert(policy.unit.clone(), status);
+                }
+                None => unanswered.push(policy),
+            }
+        }
+    }
+    run_probes(&unanswered, deadline, |policy, timeout| {
+        let value =
+            query_systemd_unit_with_timeout(&policy.unit, policy.role, policy.configured, timeout);
+        observations
+            .lock()
+            .unwrap()
+            .units
+            .insert(policy.unit.clone(), value);
+    });
+}
+
+/// Runs `probe` for every item on up to [`MAX_PROBES`] threads. Starts none after
+/// the deadline.
+fn run_probes<T: Sync>(items: &[T], deadline: Instant, probe: impl Fn(&T, Duration) + Sync) {
     let next = AtomicUsize::new(0);
-    let status_count = plan.policies.len() + usize::from(plan.include_pm2);
-    let count = status_count + plan.metadata.len();
     std::thread::scope(|scope| {
-        for _ in 0..MAX_PROBES.min(count) {
-            scope.spawn(|| loop {
-                let index = next.fetch_add(1, Ordering::Relaxed);
-                if index >= count {
-                    break;
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let timeout = remaining.min(Duration::from_secs(2));
-                if index >= status_count {
-                    let app_name = &plan.metadata[index - status_count];
-                    let value = mutators::get_app_runtime_meta_until(app_name, deadline);
-                    observations
-                        .lock()
-                        .unwrap()
-                        .metadata
-                        .insert(app_name.clone(), value);
-                } else if plan.include_pm2 && index == 0 {
-                    let value = get_pm2_services_with_timeout(timeout).ok();
-                    observations.lock().unwrap().pm2 = value;
-                } else if let Some(policy) =
-                    plan.policies.get(index - usize::from(plan.include_pm2))
-                {
-                    let value = query_systemd_unit_with_timeout(
-                        &policy.unit,
-                        policy.role,
-                        policy.configured,
-                        timeout,
-                    );
-                    observations
-                        .lock()
-                        .unwrap()
-                        .units
-                        .insert(policy.unit.clone(), value);
+        for _ in 0..MAX_PROBES.min(items.len()) {
+            scope.spawn(|| {
+                while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let Some(timeout) = probe_timeout(deadline) else {
+                        break;
+                    };
+                    probe(item, timeout);
                 }
             });
         }

@@ -1667,6 +1667,7 @@
     "checkUpdates": "Søg efter opdateringer",
     "checkingUpdates": "Søger efter opdateringer…",
     "discover": "Opdag / Udvid / Forbind",
+    "forwardOnlyUpdate": "{name} kan ikke gå tilbage til en ældre version efter denne opdatering. Hvis opdateringen mislykkes, bliver {name} på den version, den nåede. Kør opdateringen igen for at gøre den færdig.",
     "installed": "Installeret",
     "installedPlugins": "Installerede plugins",
     "matchingSummary": "{matching} matcher · {total} programmer i dit katalog",

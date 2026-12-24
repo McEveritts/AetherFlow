@@ -77,8 +77,6 @@ pub(super) fn short_test_socket_path(filename: &str) -> std::path::PathBuf {
     }
 }
 
-pub(super) static RECEIPT_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 mod marketplace_catalog;
 mod marketplace_lifecycle;
 mod marketplace_policies;

@@ -1,8 +1,4 @@
-#![allow(clippy::await_holding_lock)]
-
-use super::{
-    init_isolated_streaming_db, mark_dashboard_fixtures_as_observed, TEST_STREAMING_DB_LOCK,
-};
+use super::{init_isolated_streaming_db, mark_dashboard_fixtures_as_observed};
 use crate::auth::AuthUser;
 use crate::streaming_ext::{
     build_streaming_dashboard, get_streaming_dashboard_handler, query_streaming_analytics,
@@ -16,9 +12,9 @@ use std::collections::HashMap;
 
 #[test]
 fn test_dashboard_preserves_imported_estimates_without_double_counting_confirmed_time() {
-    let _guard = TEST_STREAMING_DB_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     let path = init_isolated_streaming_db("imported_estimates");
     let now = Utc::now();
     let old = (now - chrono::Duration::days(45))
@@ -196,9 +192,9 @@ fn test_dashboard_preserves_imported_estimates_without_double_counting_confirmed
 
 #[tokio::test]
 async fn test_nonadmin_dashboard_withholds_unscoped_legacy_cohorts() {
-    let _guard = TEST_STREAMING_DB_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     let db_path = init_isolated_streaming_db("dashboard_private_scope");
     {
         let conn = af_db::get_conn().unwrap();
@@ -234,9 +230,9 @@ async fn test_nonadmin_dashboard_withholds_unscoped_legacy_cohorts() {
 
 #[tokio::test]
 async fn test_streaming_dashboard_contract_filters_and_redaction() {
-    let _guard = TEST_STREAMING_DB_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     let db_path = init_isolated_streaming_db("contract_filters");
 
     // 1. Verify empty state contract (empty arrays [], coming_soon statuses, zero metrics)

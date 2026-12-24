@@ -1,5 +1,5 @@
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, CachedStatement, Connection};
 use serde::{Deserialize, Serialize};
 
 use crate::pool::{get_conn, get_read_conn};
@@ -27,30 +27,56 @@ pub struct PendingAction {
     pub job_unit: Option<String>,
 }
 
-fn pending_actions_has_job_unit(conn: &Connection) -> bool {
-    conn.prepare("PRAGMA table_info(pending_actions)")
-        .and_then(|mut stmt| {
-            let mut rows = stmt.query([])?;
-            while let Some(row) = rows.next()? {
-                let name: String = row.get(1)?;
-                if name.eq_ignore_ascii_case("job_unit") {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        })
-        .unwrap_or(false)
+/// A query for every column of [`PendingAction`], in the order that
+/// [`map_pending_action_row`] reads them.
+struct PendingActionSelect {
+    current: &'static str,
+    /// For a table created before the `job_unit` column was added.
+    legacy: &'static str,
 }
 
-fn pending_action_select_columns(conn: &Connection) -> &'static str {
-    if pending_actions_has_job_unit(conn) {
-        "id, COALESCE(classification, 'warn'), COALESCE(source, ''), COALESCE(action, ''), COALESCE(reason, ''), COALESCE(status, 'pending'), COALESCE(CAST(created_at AS TEXT), ''), CAST(resolved_at AS TEXT), resolved_by, execution_log, NULLIF(TRIM(COALESCE(job_unit, '')), '')"
-    } else {
-        "id, COALESCE(classification, 'warn'), COALESCE(source, ''), COALESCE(action, ''), COALESCE(reason, ''), COALESCE(status, 'pending'), COALESCE(CAST(created_at AS TEXT), ''), CAST(resolved_at AS TEXT), resolved_by, execution_log, NULL"
+macro_rules! select_pending_actions {
+    (@sql $job_unit:literal, $($tail:literal),+) => {
+        concat!(
+            "SELECT id, COALESCE(classification, 'warn'), COALESCE(source, ''), \
+             COALESCE(action, ''), COALESCE(reason, ''), COALESCE(status, 'pending'), \
+             COALESCE(CAST(created_at AS TEXT), ''), CAST(resolved_at AS TEXT), resolved_by, \
+             execution_log, ",
+            $job_unit,
+            " FROM pending_actions ",
+            $($tail),+
+        )
+    };
+    ($($tail:literal),+) => {
+        PendingActionSelect {
+            current: select_pending_actions!(@sql "NULLIF(TRIM(COALESCE(job_unit, '')), '')", $($tail),+),
+            legacy: select_pending_actions!(@sql "NULL", $($tail),+),
+        }
+    };
+}
+
+impl PendingActionSelect {
+    /// Tries the current schema first, so only a legacy table costs a second attempt.
+    fn prepare<'conn>(&self, conn: &'conn Connection) -> rusqlite::Result<CachedStatement<'conn>> {
+        match conn.prepare_cached(self.current) {
+            Err(error) if lacks_job_unit(&error) => conn.prepare_cached(self.legacy),
+            prepared => prepared,
+        }
     }
 }
 
-fn map_pending_action_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingAction> {
+/// Whether a statement failed because this database has no `pending_actions.job_unit`.
+fn lacks_job_unit(error: &rusqlite::Error) -> bool {
+    let message = match error {
+        rusqlite::Error::SqlInputError { msg, .. } => msg,
+        rusqlite::Error::SqliteFailure(_, Some(msg)) => msg,
+        _ => return false,
+    };
+    message.contains("no such column: job_unit")
+        || message.contains("no such table: pending_actions")
+}
+
+pub(crate) fn map_pending_action_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingAction> {
     Ok(PendingAction {
         id: r.get(0)?,
         classification: r.get(1)?,
@@ -94,11 +120,11 @@ pub fn count_pending_actions() -> anyhow::Result<i64> {
 }
 
 pub(crate) fn count_pending_actions_with_connection(conn: &Connection) -> anyhow::Result<i64> {
-    Ok(conn.query_row(
-        "SELECT COUNT(*) FROM pending_actions WHERE COALESCE(status, 'pending') = 'pending'",
-        [],
-        |row| row.get::<_, i64>(0),
-    )?)
+    Ok(conn
+        .prepare_cached(
+            "SELECT COUNT(*) FROM pending_actions WHERE COALESCE(status, 'pending') = 'pending'",
+        )?
+        .query_row([], |row| row.get(0))?)
 }
 
 pub fn queue_action(
@@ -363,16 +389,16 @@ pub(crate) fn finalize_queued_action_by_job_unit_with_connection(
     );
     let unit = job_unit.trim();
     anyhow::ensure!(!unit.is_empty(), "job_unit is required");
-    if !pending_actions_has_job_unit(conn) {
-        return Ok(0);
-    }
     let now = Utc::now().to_rfc3339();
     let changed = conn.execute(
         "UPDATE pending_actions SET status = ?1, resolved_at = ?2, execution_log = ?3 \
          WHERE job_unit = ?4 AND status IN ('approved', 'queued')",
         params![final_status, now, execution_log, unit],
-    )?;
-    Ok(changed)
+    );
+    match changed {
+        Err(error) if lacks_job_unit(&error) => Ok(0),
+        changed => Ok(changed?),
+    }
 }
 
 pub fn list_queued_actions_with_receipts(limit: i64) -> anyhow::Result<Vec<PendingAction>> {
@@ -384,14 +410,15 @@ pub(crate) fn list_queued_actions_with_receipts_with_connection(
     conn: &Connection,
     limit: i64,
 ) -> anyhow::Result<Vec<PendingAction>> {
-    if !pending_actions_has_job_unit(conn) {
-        return Ok(Vec::new());
-    }
+    const QUEUED: PendingActionSelect = select_pending_actions!(
+        "WHERE status = 'queued' AND NULLIF(TRIM(COALESCE(job_unit, '')), '') IS NOT NULL \
+         ORDER BY created_at DESC, id DESC LIMIT ?1"
+    );
     let limit = limit.clamp(1, 100);
-    let cols = pending_action_select_columns(conn);
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {cols} FROM pending_actions WHERE status = 'queued' AND NULLIF(TRIM(COALESCE(job_unit, '')), '') IS NOT NULL ORDER BY created_at DESC, id DESC LIMIT ?1",
-    ))?;
+    let mut stmt = match QUEUED.prepare(conn) {
+        Err(error) if lacks_job_unit(&error) => return Ok(Vec::new()),
+        prepared => prepared?,
+    };
     let rows = stmt.query_map(params![limit], map_pending_action_row)?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
@@ -402,11 +429,10 @@ pub fn list_pending_actions(mut limit: i64, offset: i64) -> anyhow::Result<Vec<P
     } else if limit > 500 {
         limit = 500;
     }
+    const LIST: PendingActionSelect =
+        select_pending_actions!("ORDER BY created_at DESC, id DESC LIMIT ?1 OFFSET ?2");
     let conn = get_read_conn()?;
-    let cols = pending_action_select_columns(&conn);
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {cols} FROM pending_actions ORDER BY created_at DESC LIMIT ?1 OFFSET ?2",
-    ))?;
+    let mut stmt = LIST.prepare(&conn)?;
     let rows = stmt.query_map(params![limit, offset.max(0)], map_pending_action_row)?;
     let mut actions = Vec::new();
     for r in rows {
@@ -424,6 +450,38 @@ pub fn query_pending_actions(
     query_pending_actions_with_connection(&conn, status_filter, limit, offset)
 }
 
+/// The count and page queries behind one status filter, or `None` for an unknown
+/// filter. A filter on a single status binds it as the first parameter.
+fn queries_for_status(status_filter: &str) -> Option<(&'static str, PendingActionSelect)> {
+    macro_rules! filtered {
+        ($filter:literal) => {
+            filtered!($filter, $filter)
+        };
+        ($count_filter:literal, $page_filter:literal) => {
+            (
+                concat!("SELECT COUNT(*) FROM pending_actions ", $count_filter),
+                select_pending_actions!(
+                    $page_filter,
+                    " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+                ),
+            )
+        };
+    }
+    Some(match status_filter {
+        "all" | "" => filtered!(""),
+        // Most rows match, so the page walks the date index and stops at the limit. The `+`
+        // keeps SQLite from collecting and sorting every match through the status index.
+        "approved_history" => filtered!(
+            "WHERE COALESCE(status, 'pending') IN ('approved', 'queued', 'executed', 'failed', 'unavailable')",
+            "WHERE +COALESCE(status, 'pending') IN ('approved', 'queued', 'executed', 'failed', 'unavailable')"
+        ),
+        "pending" | "approved" | "queued" | "rejected" | "executed" | "failed" | "unavailable" => {
+            filtered!("WHERE COALESCE(status, 'pending') = ?")
+        }
+        _ => return None,
+    })
+}
+
 pub(crate) fn query_pending_actions_with_connection(
     conn: &Connection,
     status_filter: &str,
@@ -432,32 +490,21 @@ pub(crate) fn query_pending_actions_with_connection(
 ) -> anyhow::Result<(Vec<PendingAction>, i64)> {
     let limit = if limit <= 0 { 50 } else { limit.clamp(1, 500) };
     let offset = offset.max(0);
-    let predicate = match status_filter {
-        "all" | "" => "1 = 1",
-        "pending" => "COALESCE(status, 'pending') = 'pending'",
-        "approved_history" => {
-            "COALESCE(status, 'pending') IN ('approved', 'queued', 'executed', 'failed', 'unavailable')"
-        }
-        "approved" | "queued" | "rejected" | "executed" | "failed" | "unavailable" => {
-            "COALESCE(status, 'pending') = ?"
-        }
-        _ => anyhow::bail!("Invalid status filter"),
+    let Some((count_sql, page)) = queries_for_status(status_filter) else {
+        anyhow::bail!("Invalid status filter");
     };
     let mut bindings = Vec::<rusqlite::types::Value>::new();
-    if predicate.ends_with("= ?") {
+    if !matches!(status_filter, "all" | "" | "approved_history") {
         bindings.push(status_filter.to_owned().into());
     }
-    let total = conn.query_row(
-        &format!("SELECT COUNT(*) FROM pending_actions WHERE {predicate}"),
-        rusqlite::params_from_iter(bindings.iter()),
-        |row| row.get::<_, i64>(0),
-    )?;
+    let total = conn
+        .prepare_cached(count_sql)?
+        .query_row(rusqlite::params_from_iter(bindings.iter()), |row| {
+            row.get::<_, i64>(0)
+        })?;
     bindings.push(limit.into());
     bindings.push(offset.into());
-    let cols = pending_action_select_columns(conn);
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {cols} FROM pending_actions WHERE {predicate} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
-    ))?;
+    let mut stmt = page.prepare(conn)?;
     let rows = stmt.query_map(
         rusqlite::params_from_iter(bindings.iter()),
         map_pending_action_row,
@@ -474,8 +521,8 @@ pub(crate) fn get_pending_action_by_id_with_connection(
     conn: &Connection,
     action_id: i64,
 ) -> anyhow::Result<Option<PendingAction>> {
-    let cols = pending_action_select_columns(conn);
-    let mut stmt = conn.prepare(&format!("SELECT {cols} FROM pending_actions WHERE id = ?1",))?;
+    const BY_ID: PendingActionSelect = select_pending_actions!("WHERE id = ?1");
+    let mut stmt = BY_ID.prepare(conn)?;
     let res = stmt.query_row(params![action_id], map_pending_action_row);
     match res {
         Ok(action) => Ok(Some(action)),
@@ -500,4 +547,115 @@ pub fn resolve_action(
     }
     get_pending_action_by_id_with_connection(&conn, action_id)?
         .ok_or_else(|| anyhow::anyhow!("Action disappeared after resolve"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::{ensure_hot_query_indexes, ensure_pending_actions_schema_invariants};
+
+    const LEGACY_TABLE: &str = "CREATE TABLE pending_actions (
+        id INTEGER PRIMARY KEY, classification TEXT, source TEXT, action TEXT, reason TEXT,
+        status TEXT, created_at TEXT, resolved_at TEXT, resolved_by TEXT, execution_log TEXT);
+        INSERT INTO pending_actions (id, source, action, status, created_at) VALUES
+            (1, 'FlowAI', 'a', NULL, '2026-01-01'), (2, 'FlowAI', 'b', 'queued', '2026-01-02'),
+            (3, 'af-heal', 'c', 'pending', '2026-01-02');";
+
+    fn ids(actions: &[PendingAction]) -> Vec<i64> {
+        actions.iter().map(|action| action.id).collect()
+    }
+
+    #[test]
+    fn a_table_without_job_unit_is_still_readable_and_upgrades_in_place() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(LEGACY_TABLE).unwrap();
+
+        let (actions, total) = query_pending_actions_with_connection(&conn, "all", 50, 0).unwrap();
+        assert_eq!((ids(&actions), total), (vec![3, 2, 1], 3));
+        assert!(actions.iter().all(|action| action.job_unit.is_none()));
+        let (pending, total) =
+            query_pending_actions_with_connection(&conn, "pending", 50, 0).unwrap();
+        assert_eq!((ids(&pending), total), (vec![3, 1], 2));
+        assert_eq!(count_pending_actions_with_connection(&conn).unwrap(), 2);
+        let queued = get_pending_action_by_id_with_connection(&conn, 2).unwrap();
+        assert_eq!(queued.unwrap().status, "queued");
+        assert_eq!(
+            list_queued_actions_with_receipts_with_connection(&conn, 10).unwrap(),
+            []
+        );
+        let finalized =
+            finalize_queued_action_by_job_unit_with_connection(&conn, "x.service", "failed", "");
+        assert_eq!(finalized.unwrap(), 0);
+
+        // The statements cached above must not hide the column once it exists.
+        ensure_pending_actions_schema_invariants(&conn).unwrap();
+        ensure_hot_query_indexes(&conn);
+        conn.execute("UPDATE pending_actions SET job_unit = 'x.service'", [])
+            .unwrap();
+        let queued = list_queued_actions_with_receipts_with_connection(&conn, 10).unwrap();
+        assert_eq!(ids(&queued), [2]);
+        assert_eq!(queued[0].job_unit.as_deref(), Some("x.service"));
+        let (actions, _) = query_pending_actions_with_connection(&conn, "all", 50, 0).unwrap();
+        assert_eq!(ids(&actions), [3, 2, 1]);
+        assert!(actions.iter().all(|action| action.job_unit.is_some()));
+    }
+
+    #[test]
+    fn a_missing_table_is_an_error_only_where_rows_were_asked_for() {
+        let conn = Connection::open_in_memory().unwrap();
+        assert!(query_pending_actions_with_connection(&conn, "all", 50, 0).is_err());
+        assert!(get_pending_action_by_id_with_connection(&conn, 1).is_err());
+        assert!(count_pending_actions_with_connection(&conn).is_err());
+        assert_eq!(
+            list_queued_actions_with_receipts_with_connection(&conn, 10).unwrap(),
+            []
+        );
+        let error = query_pending_actions_with_connection(&conn, "nonsense", 50, 0).unwrap_err();
+        assert_eq!(error.to_string(), "Invalid status filter");
+    }
+
+    fn plan(conn: &Connection, sql: &str) -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let bindings = vec!["1"; stmt.parameter_count()];
+        stmt.query_map(rusqlite::params_from_iter(bindings), |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .join(" | ")
+    }
+
+    #[test]
+    fn approval_queries_are_answered_from_indexes() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(LEGACY_TABLE).unwrap();
+        ensure_pending_actions_schema_invariants(&conn).unwrap();
+        ensure_hot_query_indexes(&conn);
+        for (filter, index) in [
+            ("all", "idx_pending_actions_created_id"),
+            ("approved_history", "idx_pending_actions_created_id"),
+            ("pending", "idx_pending_actions_coalesce_status_created_id"),
+            ("queued", "idx_pending_actions_coalesce_status_created_id"),
+        ] {
+            let (_, page) = queries_for_status(filter).unwrap();
+            let plan = plan(&conn, page.current);
+            assert!(plan.contains(index), "{filter}: {plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{filter}: {plan}");
+        }
+        for (sql, index) in [
+            (
+                queries_for_status("pending").unwrap().0,
+                "SEARCH pending_actions USING COVERING INDEX idx_pending_actions_coalesce_status",
+            ),
+            (
+                "SELECT 1 FROM pending_actions WHERE COALESCE(status, 'pending') = 'pending'
+                  AND source = ?1 AND action = ?2",
+                "idx_pending_actions_coalesce_status_source_action (<expr>=? AND source=? AND action=?)",
+            ),
+        ] {
+            let plan = plan(&conn, sql);
+            assert!(plan.contains(index), "{sql}: {plan}");
+        }
+    }
 }

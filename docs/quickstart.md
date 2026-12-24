@@ -4,7 +4,7 @@ Deploy AetherFlow v4.0.7 (`amd64` / `arm64` prebuilt control-plane releases) on 
 
 ## Prerequisites
 
-- **Operating System**: Debian 12/13 (Bookworm/Trixie) or Ubuntu 22.04/24.04 LTS (`GLIBC >= 2.35`, `systemd >= 249`). *(Basic Peer Clustering pairing and remote management work across these targets, while NFSv4.2 media sharing and distributed Jellyfin transcoding require **Debian 13 `trixie`**. In `v4.0.3`, `setup/AetherFlow-Setup` preflight checks do not reject older Debian or Ubuntu IDs automatically; verify Debian 12+ or Ubuntu 22.04+ before bootstrapping.)*
+- **Operating System**: Debian 13+ (Trixie or newer) or Ubuntu 24.04+. Kali Linux rolling is also accepted. *(Basic Peer Clustering pairing and remote management work across these targets, while NFSv4.2 media sharing and distributed Jellyfin transcoding require **Debian 13 `trixie`**.)* Setup stops on older releases, including Debian 12 and Ubuntu 22.04; upgrade the operating system first.
 - **Host Runtime Dependencies & Privileges**: Root or `sudo` access, with `python3` and `openssl` installed on the target server (mandatory for release provenance checks, deferred restarts, and log retention; installed during bootstrap if missing).
 - **Network, DNS & Firewall**: Ports `80/tcp` and `443/tcp` reachable for Let's Encrypt TLS (plus `51821/udp` between peers if configuring Peer Clustering in Step 5); DNS records for your control-plane host (for example `node.example.com`) plus wildcard `*.example.com` (or per-app A/AAAA records matching your `baseDomain`) for `<app>.<baseDomain>` HTTPS ingress. Raw-IP installations use a self-signed Apache2 certificate until a domain is configured.
 - **Clean Host**: A freshly installed Linux server avoids existing Apache, port, and unit conflicts.
@@ -114,7 +114,7 @@ By default, `AetherFlow-Setup` writes `BIND_ADDR=127.0.0.1` and `PORT=8080` in `
 
 ## 5. Optional: Pair a Second Server (Peer Clustering)
 
-To link two AetherFlow hosts over an AetherFlow-managed WireGuard mesh (`afpeer0`) for delegated remote management (Debian 12/13 or Ubuntu 22.04/24.04), or NFSv4.2 media sharing and distributed Jellyfin transcoding (**Debian 13 `trixie`** hosts; see [Peer Clustering](./peer-clustering.md)):
+To link two AetherFlow hosts over an AetherFlow-managed WireGuard mesh (`afpeer0`) for delegated remote management (Debian 13+ or Ubuntu 24.04+), or NFSv4.2 media sharing and distributed Jellyfin transcoding (**Debian 13 `trixie`** hosts; see [Peer Clustering](./peer-clustering.md)):
 
 1. On the receiving server, open **Cluster** (`/?tab=cluster`), click **Allow a server to manage this one**, verify the HTTPS origin, WireGuard endpoint, and separate **WireGuard UDP port** field (default `51821`), click **Open pairing window**, and copy the single-use 10-minute pairing string. *(For private LAN/VLAN HTTPS origins, set `AF_PEER_ALLOW_PRIVATE_PAIRING_URLS=true` in `/etc/aetherflow/aetherflow.env` and restart `aetherflow-api.service` on the initiating server.)*
 2. On the initiating server, open **Cluster**, click **Pair with a server**, paste the pairing string, select the local WireGuard endpoint, and click **Start pairing**.

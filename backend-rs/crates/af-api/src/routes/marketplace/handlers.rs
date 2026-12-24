@@ -296,7 +296,7 @@ pub(in crate::routes) async fn set_package_channel(
                     )
                 })?;
 
-            let pkgs = af_services::get_packages().map_err(|_| {
+            let pkgs = af_services::workers::get_package_update_inventory().map_err(|_| {
                 api_error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "STATUS_UNAVAILABLE",

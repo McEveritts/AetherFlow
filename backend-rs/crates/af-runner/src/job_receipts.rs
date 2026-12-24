@@ -74,6 +74,35 @@ pub(crate) fn verify_entry(
     Ok(())
 }
 
+fn flock(file: &File, operation: libc::c_int) -> Result<()> {
+    if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// A file whose `flock` is released explicitly on drop.
+///
+/// Closing the descriptor is not enough. `flock` belongs to the open file description, and any
+/// process spawned from another thread holds a duplicate of it between `fork` and `exec`
+/// (`O_CLOEXEC` only takes effect at `exec`), so a lock released by `close` alone can outlive its
+/// owner for a moment and make the next `LOCK_NB` attempt fail with `EAGAIN`. `LOCK_UN` releases
+/// it for every duplicate at once.
+struct LockedFile(File);
+
+impl LockedFile {
+    fn acquire(file: File, operation: libc::c_int) -> Result<Self> {
+        flock(&file, operation)?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for LockedFile {
+    fn drop(&mut self) {
+        let _ = flock(&self.0, libc::LOCK_UN);
+    }
+}
+
 pub struct ReceiptDirectory {
     chain: Vec<(OsString, File)>,
 }
@@ -494,7 +523,7 @@ struct ReceiptLock {
     directory: ReceiptDirectory,
     name: OsString,
     lock_name: OsString,
-    file: File,
+    file: LockedFile,
 }
 
 impl ReceiptLock {
@@ -516,9 +545,7 @@ impl ReceiptLock {
         } else {
             libc::LOCK_SH | libc::LOCK_NB
         };
-        if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
-            return Err(Error::last_os_error());
-        }
+        let file = LockedFile::acquire(file, operation)?;
         let guard = Self {
             directory,
             name: name.to_os_string(),
@@ -531,7 +558,7 @@ impl ReceiptLock {
 
     fn verify(&self) -> Result<()> {
         self.directory.verify()?;
-        verify_entry(self.directory.file(), &self.lock_name, &self.file, false)
+        verify_entry(self.directory.file(), &self.lock_name, &self.file.0, false)
     }
 
     fn read(&self) -> Result<Option<(SelfUpdateJobStatus, File)>> {
@@ -799,7 +826,7 @@ fn launch_owner_path(path: &Path) -> PathBuf {
 pub struct LaunchOwner {
     directory: ReceiptDirectory,
     _lease_directory: ReceiptDirectory,
-    _file: File,
+    _file: LockedFile,
 }
 
 impl LaunchOwner {
@@ -836,10 +863,8 @@ pub fn begin_launch(path: &Path) -> Result<LaunchOwner> {
         libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
         0o600,
     )?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(Error::last_os_error());
-    }
-    file.sync_all()?;
+    let file = LockedFile::acquire(file, libc::LOCK_EX | libc::LOCK_NB)?;
+    file.0.sync_all()?;
     lease_directory.file().sync_all()?;
     guard.verify()?;
     let owner_path = launch_owner_path(path);
@@ -894,13 +919,14 @@ fn launch_is_alive_locked(guard: ReceiptLock, required: bool) -> Result<bool> {
         .directory
         .child(lease_path.file_name().unwrap(), false)?;
     let file = directory.open_file(OsStr::new(owner.trim()), libc::O_RDONLY, 0)?;
-    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    let alive = if locked == 0 {
-        false
-    } else if Error::last_os_error().kind() == ErrorKind::WouldBlock {
-        true
-    } else {
-        return Err(Error::last_os_error());
+    let alive = match flock(&file, libc::LOCK_EX | libc::LOCK_NB) {
+        Ok(()) => {
+            // Leaving the probe's own lock behind would make a dead owner look alive next time.
+            flock(&file, libc::LOCK_UN)?;
+            false
+        }
+        Err(error) if error.kind() == ErrorKind::WouldBlock => true,
+        Err(error) => return Err(error),
     };
     guard.verify()?;
     directory.verify()?;

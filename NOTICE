@@ -1,0 +1,29 @@
+AetherFlow
+Copyright (C) 2026 McEveritts
+
+AetherFlow is free software, licensed under the GNU General Public License,
+version 3 (GPL-3.0). The full license text is in LICENSE.md.
+
+Derived from QuickBox
+---------------------
+
+AetherFlow began as a fork of QuickBox, a seedbox installer and package manager
+released under the same license:
+
+    QuickBox Copyright (C) 2017-2022 QuickBox.io
+    Licensed under GNU General Public License v3.0
+    https://github.com/QuickBox/QuickBox
+
+AetherFlow has since been modified extensively; the changes are recorded in this
+repository's history and in CHANGELOG.md. These scripts still contain code
+derived from QuickBox and carry both copyright notices:
+
+    setup/AetherFlow-Setup
+    packages/system/af         (originally packages/system/box)
+    packages/system/setdisk
+
+Some modules in setup/modules/ were split out of the original setup script and
+also contain QuickBox code.
+
+AetherFlow is an independent project and is not affiliated with or endorsed by
+QuickBox.io.

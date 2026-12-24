@@ -2,9 +2,9 @@
 # Module: 05-finalize.sh
 
 # Adapt vsftpd TLS version directives to match the installed vsftpd binary's parseconf table:
-# - vsftpd 3.0.5 (Debian 13 / Ubuntu 22.04+): ssl_tlsv11 / ssl_tlsv12 / ssl_tlsv13 (no underscore)
+# - vsftpd 3.0.5 (Debian 13+ / Ubuntu 24.04+): ssl_tlsv11 / ssl_tlsv12 / ssl_tlsv13 (no underscore)
 # - alternate patched builds: ssl_tlsv1_1 / ssl_tlsv1_2 / ssl_tlsv1_3
-# - vsftpd 3.0.3 (Debian 11/12): lacks per-version TLS 1.1+ toggles (uses OpenSSL defaults with ssl_tlsv1=NO)
+# - older or custom builds: lack per-version TLS 1.1+ toggles (uses OpenSSL defaults with ssl_tlsv1=NO)
 function _af_vsftpd_sync_tls_directives() {
 	local conf_path="$1"
 	local vsftpd_bin="${2:-}"

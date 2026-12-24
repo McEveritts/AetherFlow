@@ -31,7 +31,8 @@ use crate::pool::{
     apply_pragmas, build_read_pool, migrate, DB_PATH_RESOLVED, DB_POOL, DB_READ_POOL,
 };
 use crate::schema::{
-    ensure_column, ensure_pending_actions_schema_invariants, ensure_security_schema_invariants,
+    ensure_column, ensure_hot_query_indexes, ensure_pending_actions_schema_invariants,
+    ensure_security_schema_invariants,
 };
 
 pub use app_network_usage::{
@@ -1004,6 +1005,8 @@ pub fn init_db() -> anyhow::Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_metrics_history_ts_id ON metrics_history(timestamp DESC, id DESC);
          CREATE INDEX IF NOT EXISTS idx_metrics_history_norm_ts_id ON metrics_history(replace(CAST(timestamp AS TEXT), 'T', ' ') DESC, id DESC);",
     );
+
+    ensure_hot_query_indexes(&conn);
 
     let env_domain = env::var("AETHERFLOW_BASE_DOMAIN")
         .or_else(|_| env::var("AETHERFLOW_DOMAIN"))

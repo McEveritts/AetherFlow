@@ -92,6 +92,37 @@ where
     TEST_UPSTREAM_CACHE_CLOCK_ADVANCE.scope(age, future).await
 }
 
+/// The upstream-cache settings of the current task. A spawned task starts with
+/// no task-locals, so parallel checks carry these across explicitly; otherwise
+/// an admin check would silently fall back to the 15-minute background window.
+#[derive(Clone, Copy)]
+pub(in crate::workers) struct UpstreamCacheScope {
+    max_age: Duration,
+    #[cfg(test)]
+    clock_advance: Duration,
+}
+
+impl UpstreamCacheScope {
+    pub(in crate::workers) fn capture() -> Self {
+        Self {
+            max_age: current_upstream_cache_max_age(),
+            #[cfg(test)]
+            clock_advance: TEST_UPSTREAM_CACHE_CLOCK_ADVANCE
+                .try_with(|d| *d)
+                .unwrap_or(Duration::ZERO),
+        }
+    }
+
+    pub(in crate::workers) async fn run<F>(self, future: F) -> F::Output
+    where
+        F: std::future::Future,
+    {
+        #[cfg(test)]
+        let future = TEST_UPSTREAM_CACHE_CLOCK_ADVANCE.scope(self.clock_advance, future);
+        UPSTREAM_CACHE_MAX_AGE.scope(self.max_age, future).await
+    }
+}
+
 pub(in crate::workers) static APP_UPDATE_WATCHER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[allow(clippy::type_complexity)]

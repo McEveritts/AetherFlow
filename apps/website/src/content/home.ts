@@ -39,7 +39,7 @@ export const heroContent = {
     href: RELEASES_URL,
   },
   trustPills: [
-    'Debian 12/13 · Ubuntu 22.04/24.04',
+    'Debian 13+ · Ubuntu 24.04+',
     'Zero Go · Zero Docker · Zero Redis',
     'Sigstore & SLSA v1 Provenance',
     'GPL-3.0 Open Source',
@@ -595,7 +595,7 @@ export const peerClusteringContent = {
 export const installCommands = {
   interactive: {
     label: 'Interactive Bare-Metal Setup',
-    badge: 'Debian 12/13 · Ubuntu 22.04/24.04 LTS',
+    badge: 'Debian 13+ · Ubuntu 24.04+ LTS',
     command: `sudo apt-get update && sudo apt-get -y upgrade
 sudo apt-get -y install git curl
 sudo git clone https://github.com/McEveritts/AetherFlow.git /opt/AetherFlow

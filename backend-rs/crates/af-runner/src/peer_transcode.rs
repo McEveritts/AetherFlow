@@ -42,7 +42,7 @@ use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
-use axum::{Extension, Json};
+use axum::Json;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1608,20 +1608,13 @@ fn mode_grants(mode: u32, owner: u32, group: u32, uid: u32, gid: u32, want: u32)
 }
 
 fn read_transcode_env_real_ffmpeg_from(path: &Path) -> Option<String> {
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
-    let mut text = String::new();
-    file.take(MAX_MANAGED_FILE_BYTES as u64)
-        .read_to_string(&mut text)
-        .ok()?;
-    text.lines()
+    let dir = ReceiptDirectory::open_existing(path.parent()?).ok()??;
+    let bytes = dir
+        .read_regular_bounded(path.file_name()?, MAX_MANAGED_FILE_BYTES)
+        .ok()??;
+    std::str::from_utf8(&bytes)
+        .ok()?
+        .lines()
         .filter_map(|line| line.trim().strip_prefix("AF_TRANSCODE_REAL_FFMPEG="))
         .next_back()
         .map(|value| {
@@ -2268,6 +2261,36 @@ async fn poll_flock_until(
 // PeerTranscodePathsConfig & PeerTranscodeManager
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// The `/proc/<pid>` files the manager reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcFile {
+    Cgroup,
+    Cmdline,
+    Environ,
+    Stat,
+    Status,
+}
+
+impl ProcFile {
+    fn file_name(self) -> &'static OsStr {
+        OsStr::new(match self {
+            Self::Cgroup => "cgroup",
+            Self::Cmdline => "cmdline",
+            Self::Environ => "environ",
+            Self::Stat => "stat",
+            Self::Status => "status",
+        })
+    }
+}
+
+/// Whether `name` exists in the held directory. A symlinked unit counts when its target exists,
+/// as it does for systemd.
+fn directory_contains(dir: &ReceiptDirectory, name: &str) -> bool {
+    c_name(OsStr::new(name)).is_ok_and(|name| unsafe {
+        libc::faccessat(dir.file().as_raw_fd(), name.as_ptr(), libc::F_OK, 0) == 0
+    })
+}
+
 /// Injectable filesystem & identity configuration for [`PeerTranscodeManager`].
 #[derive(Debug, Clone)]
 pub struct PeerTranscodePathsConfig {
@@ -2402,6 +2425,46 @@ impl PeerTranscodePathsConfig {
             jellyfin_verify_timeout: JELLYFIN_VERIFY_TIMEOUT,
         }
     }
+
+    /// Refuses a configured location that is relative, contains `..`, or holds a NUL byte.
+    fn validate_paths(&self) -> Result<(), PeerTranscodeError> {
+        let locations = [
+            &self.shim_dir,
+            &self.jellyfin_encoding_xml,
+            &self.jellyfin_tmp_dir,
+            &self.jellyfin_cache_dir,
+            &self.silo_env_file,
+            &self.silo_tmp_dir,
+            &self.silo_cache_dir,
+            &self.transcode_marker_dir,
+            &self.dispatcher_runtime_dir,
+            &self.worker_runtime_dir,
+            &self.tmpfiles_dir,
+            &self.systemd_dir,
+            &self.exports_dir,
+            &self.state_dir,
+            &self.transcode_env_file,
+            &self.legacy_transcode_env_file,
+            &self.proc_dir,
+            &self.cgroup_root,
+        ]
+        .into_iter()
+        .chain(&self.fs_root)
+        .chain(&self.extra_bind_media_roots)
+        .chain(&self.transcode_bin_override)
+        .chain(&self.real_ffprobe_override);
+        for path in locations {
+            if !path.is_absolute()
+                || path.components().any(|part| part == Component::ParentDir)
+                || path.as_os_str().as_bytes().contains(&0)
+            {
+                return Err(PeerTranscodeError::InvalidInput(format!(
+                    "Configured transcode path {path:?} must be absolute, without '..' or NUL bytes"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 struct SiloEnvBackup {
@@ -2509,6 +2572,7 @@ impl PeerTranscodeManager {
         config: PeerTranscodePathsConfig,
         runner: Arc<dyn CommandRunner>,
     ) -> Result<Self, PeerTranscodeError> {
+        config.validate_paths()?;
         let tunnel_cidr = TranscodeTunnelCidr::parse_subnet(&config.tunnel_cidr)?;
         Ok(Self {
             config,
@@ -3657,8 +3721,12 @@ impl PeerTranscodeManager {
         Ok(())
     }
 
-    fn read_proc_file(&self, pid: u32, name: &str) -> Option<Vec<u8>> {
-        let file = File::open(self.config.proc_dir.join(pid.to_string()).join(name)).ok()?;
+    fn read_proc_file(&self, pid: u32, file: ProcFile) -> Option<Vec<u8>> {
+        let pid_dir =
+            ReceiptDirectory::open_existing(&self.config.proc_dir.join(pid.to_string())).ok()??;
+        let file = pid_dir
+            .open_file(file.file_name(), libc::O_RDONLY, 0)
+            .ok()?;
         let mut bytes = Vec::new();
         file.take(MAX_PROC_FILE_BYTES)
             .read_to_end(&mut bytes)
@@ -3668,7 +3736,7 @@ impl PeerTranscodeManager {
 
     /// Parses `(comm, ppid)` from `/proc/<pid>/stat`.
     fn parse_proc_stat_comm_ppid(&self, pid: u32) -> Option<(String, u32)> {
-        let stat_bytes = self.read_proc_file(pid, "stat")?;
+        let stat_bytes = self.read_proc_file(pid, ProcFile::Stat)?;
         let stat_str = String::from_utf8_lossy(&stat_bytes);
         let open_paren = stat_str.find('(')?;
         let close_paren = stat_str.rfind(')')?;
@@ -3691,7 +3759,7 @@ impl PeerTranscodeManager {
                 return true;
             }
         }
-        if let Some(cmdline_bytes) = self.read_proc_file(pid, "cmdline") {
+        if let Some(cmdline_bytes) = self.read_proc_file(pid, ProcFile::Cmdline) {
             if let Some(argv0) = cmdline_bytes.split(|b| *b == 0).next() {
                 let argv0_str = String::from_utf8_lossy(argv0);
                 let base = Path::new(argv0_str.as_ref())
@@ -3711,7 +3779,7 @@ impl PeerTranscodeManager {
     /// path reported by `/proc/<main_pid>/cgroup`, falling back to `system.slice/<service_unit>`).
     fn read_cgroup_procs_for_unit(&self, service_unit: &str, main_pid: u32) -> Option<Vec<u32>> {
         let mut candidate_paths = Vec::new();
-        if let Some(cg_bytes) = self.read_proc_file(main_pid, "cgroup") {
+        if let Some(cg_bytes) = self.read_proc_file(main_pid, ProcFile::Cgroup) {
             let cg_text = String::from_utf8_lossy(&cg_bytes);
             for line in cg_text.lines() {
                 if let Some(rel) = line.trim().strip_prefix("0::") {
@@ -3777,15 +3845,14 @@ impl PeerTranscodeManager {
                 .any(|pid| self.is_ffmpeg_or_transcode_pid(pid));
         }
 
-        let Ok(entries) = fs::read_dir(&self.config.proc_dir) else {
+        let Ok(Some(proc_dir)) = ReceiptDirectory::open_existing(&self.config.proc_dir) else {
             return false;
         };
-        for entry in entries.flatten() {
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|s| s.parse::<u32>().ok())
-            else {
+        let Ok(names) = proc_dir.names() else {
+            return false;
+        };
+        for name in names {
+            let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
                 continue;
             };
             if pid == main_pid {
@@ -3826,7 +3893,7 @@ impl PeerTranscodeManager {
         let Some(tc_gid) = self.resolve_transcode_access_gid() else {
             return false;
         };
-        let Some(status_bytes) = self.read_proc_file(pid, "status") else {
+        let Some(status_bytes) = self.read_proc_file(pid, ProcFile::Status) else {
             return false;
         };
         let Some(gids) = parse_proc_status_gids(&status_bytes) else {
@@ -3846,10 +3913,10 @@ impl PeerTranscodeManager {
         let missing_tc_group = self.pid_missing_transcode_group(pid);
         match desc.shim_wiring {
             ShimWiring::JellyfinFfmpegOpt => {
-                let Some(cmdline) = self.read_proc_file(pid, "cmdline") else {
+                let Some(cmdline) = self.read_proc_file(pid, ProcFile::Cmdline) else {
                     return (false, None, false);
                 };
-                let environ = self.read_proc_file(pid, "environ");
+                let environ = self.read_proc_file(pid, ProcFile::Environ);
                 (
                     true,
                     effective_jellyfin_ffmpeg(&cmdline, environ.as_deref()),
@@ -3857,7 +3924,7 @@ impl PeerTranscodeManager {
                 )
             }
             ShimWiring::SiloFfmpegPathEnv => {
-                let Some(environ) = self.read_proc_file(pid, "environ") else {
+                let Some(environ) = self.read_proc_file(pid, ProcFile::Environ) else {
                     return (false, None, false);
                 };
                 (
@@ -5045,43 +5112,42 @@ impl PeerTranscodeManager {
         Ok(Some(app))
     }
 
+    /// Lists the managed transcode NFS and writable bind `.mount` units in the held `systemd_dir`.
+    fn managed_worker_mounts_locked(
+        &self,
+        systemd_dir: &ReceiptDirectory,
+    ) -> Result<Vec<ManagedWorkerMountPath>, PeerTranscodeError> {
+        let names = systemd_dir.names().map_err(|err| {
+            PeerTranscodeError::Runtime(format!(
+                "Cannot scan systemd directory {}: {err}",
+                self.config.systemd_dir.display()
+            ))
+        })?;
+        Ok(names
+            .iter()
+            .filter_map(|name| name.to_str())
+            .filter(|name| name.ends_with(".mount"))
+            .filter_map(|name| {
+                let bytes = self
+                    .read_managed_file_checked(systemd_dir, name, false)
+                    .ok()??;
+                extract_managed_worker_mount_path(&bytes)
+            })
+            .collect())
+    }
+
     /// Collects all `Where=` paths of managed `# AetherFlow-Peer-Purpose: transcode` `.mount`
     /// units currently present in `systemd_dir`.
     fn collect_managed_transcode_mount_paths_locked(
         &self,
         systemd_dir: &ReceiptDirectory,
     ) -> Result<BTreeSet<String>, PeerTranscodeError> {
-        let mut paths = BTreeSet::new();
-        let entries = match fs::read_dir(&self.config.systemd_dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(paths),
-            Err(err) => {
-                return Err(PeerTranscodeError::Runtime(format!(
-                    "Cannot scan systemd directory {}: {err}",
-                    self.config.systemd_dir.display()
-                )));
-            }
-        };
-        for entry_res in entries {
-            let Ok(entry) = entry_res else {
-                continue;
-            };
-            let file_name_os = entry.file_name();
-            let Some(file_name) = file_name_os.to_str() else {
-                continue;
-            };
-            if !file_name.ends_with(".mount") {
-                continue;
-            }
-            if let Ok(Some(bytes)) = self.read_managed_file_checked(systemd_dir, file_name, false) {
-                if let Some(mount) = extract_managed_worker_mount_path(&bytes) {
-                    if mount.is_transcode_mount {
-                        paths.insert(mount.where_path);
-                    }
-                }
-            }
-        }
-        Ok(paths)
+        Ok(self
+            .managed_worker_mounts_locked(systemd_dir)?
+            .into_iter()
+            .filter(|mount| mount.is_transcode_mount)
+            .map(|mount| mount.where_path)
+            .collect())
     }
 
     /// Restores `o-x` on `app`'s `cache_root` and removes its traverse marker when no managed
@@ -5193,37 +5259,11 @@ impl PeerTranscodeManager {
     ) -> Result<(BTreeSet<String>, BTreeSet<String>), PeerTranscodeError> {
         let mut rw_paths = BTreeSet::new();
         let mut transcode_mount_paths = BTreeSet::new();
-        let entries = match fs::read_dir(&self.config.systemd_dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok((rw_paths, transcode_mount_paths));
+        for mount in self.managed_worker_mounts_locked(systemd_dir)? {
+            if mount.is_transcode_mount {
+                transcode_mount_paths.insert(mount.where_path.clone());
             }
-            Err(err) => {
-                return Err(PeerTranscodeError::Runtime(format!(
-                    "Cannot scan systemd directory {}: {err}",
-                    self.config.systemd_dir.display()
-                )));
-            }
-        };
-        for entry_res in entries {
-            let Ok(entry) = entry_res else {
-                continue;
-            };
-            let file_name_os = entry.file_name();
-            let Some(file_name) = file_name_os.to_str() else {
-                continue;
-            };
-            if !file_name.ends_with(".mount") {
-                continue;
-            }
-            if let Ok(Some(bytes)) = self.read_managed_file_checked(systemd_dir, file_name, false) {
-                if let Some(mount) = extract_managed_worker_mount_path(&bytes) {
-                    if mount.is_transcode_mount {
-                        transcode_mount_paths.insert(mount.where_path.clone());
-                    }
-                    rw_paths.insert(mount.where_path);
-                }
-            }
+            rw_paths.insert(mount.where_path);
         }
         Ok((rw_paths, transcode_mount_paths))
     }
@@ -5595,9 +5635,8 @@ impl PeerTranscodeManager {
                 Some((u, g)) => (Some(u), Some(g)),
                 None => (None, None),
             };
-            let installed = jellyfin_uid.is_some()
-                || self
-                    .is_app_unit_file_present(TranscodeAppId::Jellyfin.descriptor().service_unit);
+            let installed =
+                jellyfin_uid.is_some() || self.is_app_unit_file_present(TranscodeAppId::Jellyfin);
             let shim_access_issue = if shim_installed && (installed || dropin_enabled) {
                 self.shim_access_issue()
             } else {
@@ -8158,21 +8197,16 @@ impl PeerTranscodeManager {
         })
     }
 
-    fn is_app_unit_file_present(&self, service_unit: &str) -> bool {
-        if self.config.systemd_dir.join(service_unit).exists() {
-            return true;
-        }
-        if let Some(root) = self.config.fs_root.as_ref() {
-            return root.join("lib/systemd/system").join(service_unit).exists()
-                || root
-                    .join("usr/lib/systemd/system")
-                    .join(service_unit)
-                    .exists();
-        }
-        Path::new("/lib/systemd/system").join(service_unit).exists()
-            || Path::new("/usr/lib/systemd/system")
-                .join(service_unit)
-                .exists()
+    /// Whether `app`'s service unit is installed in the managed or a vendor unit directory.
+    fn is_app_unit_file_present(&self, app: TranscodeAppId) -> bool {
+        let unit = app.descriptor().service_unit;
+        // On merged-`/usr` hosts `/lib` is a symlink and is skipped; the last entry covers it.
+        let vendor_dirs = ["/lib/systemd/system", "/usr/lib/systemd/system"]
+            .map(|dir| self.resolve_host_path(dir));
+        std::iter::once(&self.config.systemd_dir)
+            .chain(&vendor_dirs)
+            .filter_map(|dir| ReceiptDirectory::open_existing(dir).ok().flatten())
+            .any(|dir| directory_contains(&dir, unit))
     }
 
     async fn is_service_active(&self, service_unit: &str) -> bool {
@@ -8203,7 +8237,7 @@ impl PeerTranscodeManager {
         };
         let (dropin_enabled, dropin_has_ffmpeg_env, dropin_has_tc_group) =
             self.inspect_app_dropin_state_locked(app, shim_path);
-        let installed = uid.is_some() || self.is_app_unit_file_present(desc.service_unit);
+        let installed = uid.is_some() || self.is_app_unit_file_present(app);
 
         let tmp_dir = self.logical_path(self.app_tmp_dir_path(app));
         let cache_dir = self.logical_path(self.app_cache_dir_path(app));
@@ -9471,8 +9505,10 @@ pub async fn execute_peer_transcode_local(
 }
 
 /// Axum HTTP handler for `POST /v1/peer-transcode`.
+///
+/// The manager always comes from the runner's own configuration. A request, including its
+/// extensions, cannot supply the filesystem paths it works on.
 pub async fn handle_peer_transcode(
-    manager_ext: Option<Extension<Arc<PeerTranscodeManager>>>,
     payload: Result<Json<PeerTranscodeRequest>, JsonRejection>,
 ) -> Response {
     let req = match payload {
@@ -9484,19 +9520,15 @@ pub async fn handle_peer_transcode(
             .into_http_response();
         }
     };
-    let manager = match manager_ext {
-        Some(Extension(mgr)) => mgr,
-        None => match PeerTranscodeManager::from_env() {
-            Ok(mgr) => Arc::new(mgr),
-            Err(err) => return err.into_http_response(),
-        },
+    let manager = match PeerTranscodeManager::from_env() {
+        Ok(manager) => manager,
+        Err(err) => return err.into_http_response(),
     };
 
     // Run mutating operations in a detached Tokio task so caller disconnect cannot abort an
     // in-flight write, exportfs/systemctl apply, rollback, or lock release.
     let result = if req.is_mutating() {
-        let mgr = Arc::clone(&manager);
-        match tokio::spawn(async move { mgr.execute(&req).await }).await {
+        match tokio::spawn(async move { manager.execute(&req).await }).await {
             Ok(res) => res,
             Err(_) => Err(PeerTranscodeError::Runtime(
                 "Peer-transcode operation task terminated unexpectedly".to_string(),
@@ -9530,5 +9562,180 @@ pub async fn handle_peer_transcode(
             }
         }
         Err(err) => err.into_http_response(),
+    }
+}
+
+#[cfg(test)]
+mod path_confinement_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    struct Root(PathBuf);
+
+    impl Root {
+        fn new() -> Self {
+            let root = env::temp_dir().join(format!("af-transcode-paths-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+
+        fn write(&self, rel: &str, text: &str) -> PathBuf {
+            let path = self.0.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+            path
+        }
+
+        fn manager(&self) -> PeerTranscodeManager {
+            PeerTranscodeManager::with_default_runner(PeerTranscodePathsConfig::isolated(&self.0))
+                .unwrap()
+        }
+    }
+
+    impl Drop for Root {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn configured_locations_must_be_absolute_and_free_of_traversal() {
+        PeerTranscodePathsConfig::default()
+            .validate_paths()
+            .unwrap();
+        type Edit = fn(&mut PeerTranscodePathsConfig);
+        let edits: [Edit; 6] = [
+            |config| config.fs_root = Some("fixtures".into()),
+            |config| config.systemd_dir = "/etc/systemd/../../srv".into(),
+            |config| config.proc_dir = "proc".into(),
+            |config| config.transcode_env_file = "/etc/aetherflow\0/transcode.env".into(),
+            |config| config.extra_bind_media_roots = vec!["../media".into()],
+            |config| config.transcode_bin_override = Some("af-transcode".into()),
+        ];
+        for (index, edit) in edits.into_iter().enumerate() {
+            let mut config = PeerTranscodePathsConfig::default();
+            edit(&mut config);
+            assert!(
+                matches!(
+                    PeerTranscodeManager::with_default_runner(config),
+                    Err(PeerTranscodeError::InvalidInput(_))
+                ),
+                "edit {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn transcode_env_is_read_only_through_real_directories_and_files() {
+        let root = Root::new();
+        let line = "AF_TRANSCODE_REAL_FFMPEG=/usr/bin/ffmpeg\n";
+        let env_file = root.write("etc/transcode.env", line);
+        let expected = Some("/usr/bin/ffmpeg".to_string());
+        assert_eq!(read_transcode_env_real_ffmpeg_from(&env_file), expected);
+
+        symlink(root.0.join("etc"), root.0.join("linked")).unwrap();
+        symlink(&env_file, root.0.join("etc/linked.env")).unwrap();
+        fs::hard_link(root.write("etc/a.env", line), root.0.join("etc/b.env")).unwrap();
+        root.write("etc/large.env", &line.repeat(MAX_MANAGED_FILE_BYTES / 40));
+        for refused in [
+            "linked/transcode.env",
+            "etc/linked.env",
+            "etc/b.env",
+            "etc/large.env",
+            "etc",
+            "etc/missing.env",
+            "etc/../etc/transcode.env",
+        ] {
+            assert_eq!(
+                read_transcode_env_real_ffmpeg_from(&root.0.join(refused)),
+                None,
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn proc_files_are_read_below_the_configured_proc_directory_only() {
+        let root = Root::new();
+        let outside = root.write("outside/cmdline", "ffmpeg\0");
+        root.write("proc/41/cmdline", "ffmpeg\0-i\0");
+        fs::create_dir_all(root.0.join("proc/42")).unwrap();
+        symlink(&outside, root.0.join("proc/42/cmdline")).unwrap();
+        symlink(root.0.join("outside"), root.0.join("proc/43")).unwrap();
+        let manager = root.manager();
+        assert_eq!(
+            manager.read_proc_file(41, ProcFile::Cmdline).unwrap(),
+            b"ffmpeg\0-i\0"
+        );
+        for pid in [42, 43, 44] {
+            assert_eq!(manager.read_proc_file(pid, ProcFile::Cmdline), None);
+        }
+
+        // The checks also hold on the kernel's own `/proc`.
+        let live =
+            PeerTranscodeManager::with_default_runner(PeerTranscodePathsConfig::default()).unwrap();
+        for file in [
+            ProcFile::Cgroup,
+            ProcFile::Cmdline,
+            ProcFile::Environ,
+            ProcFile::Stat,
+            ProcFile::Status,
+        ] {
+            assert!(
+                live.read_proc_file(std::process::id(), file).is_some(),
+                "{file:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_active_ffmpeg_child_is_found_by_scanning_proc() {
+        let root = Root::new();
+        root.write("proc/100/stat", "100 (jellyfin) S 1 100");
+        root.write("proc/200/stat", "200 (ffmpeg) S 100 100");
+        root.write("proc/300/stat", "300 (ffmpeg) S 1 300");
+        root.write("proc/version", "Linux");
+        let manager = root.manager();
+        assert!(manager.app_has_active_ffmpeg_processes(JELLYFIN_SERVICE_UNIT, 100));
+        assert!(!manager.app_has_active_ffmpeg_processes(JELLYFIN_SERVICE_UNIT, 300));
+    }
+
+    #[test]
+    fn app_units_are_found_in_managed_and_vendor_directories() {
+        for dir in [
+            "etc/systemd/system",
+            "lib/systemd/system",
+            "usr/lib/systemd/system",
+        ] {
+            let root = Root::new();
+            assert!(!root
+                .manager()
+                .is_app_unit_file_present(TranscodeAppId::Silo));
+            root.write(&format!("{dir}/{SILO_SERVICE_UNIT}"), "[Unit]\n");
+            assert!(root
+                .manager()
+                .is_app_unit_file_present(TranscodeAppId::Silo));
+            assert!(!root
+                .manager()
+                .is_app_unit_file_present(TranscodeAppId::Jellyfin));
+        }
+
+        // Merged `/usr`, with a unit that is itself a symlink.
+        let root = Root::new();
+        let unit = root.write("srv/unit", "[Unit]\n");
+        fs::create_dir_all(root.0.join("usr/lib/systemd/system")).unwrap();
+        symlink("usr/lib", root.0.join("lib")).unwrap();
+        let link = root
+            .0
+            .join("usr/lib/systemd/system")
+            .join(SILO_SERVICE_UNIT);
+        symlink(&unit, &link).unwrap();
+        assert!(root
+            .manager()
+            .is_app_unit_file_present(TranscodeAppId::Silo));
+        fs::remove_file(&unit).unwrap();
+        assert!(!root
+            .manager()
+            .is_app_unit_file_present(TranscodeAppId::Silo));
     }
 }

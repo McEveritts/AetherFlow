@@ -166,6 +166,31 @@ async fn security_receipt_lock_identity_and_contention_fail_closed() {
     assert!(query_self_update_job_at(UNIT, &fixture.path).await.is_err());
 }
 
+/// A process spawned by any other thread shares the lock descriptors until it reaches `exec`.
+/// `try_clone` shares the open file description the same way, without depending on timing.
+#[tokio::test]
+async fn security_receipt_locks_release_while_a_forked_child_still_shares_them() {
+    let _env_guard = crate::ENV_TEST_MUTEX.lock().await;
+    let fixture = Fixture::new();
+    write(&fixture.path, &fixture.terminal).unwrap();
+    let guard = ReceiptLock::acquire(&fixture.path).unwrap();
+    let inherited = guard.file.0.try_clone().unwrap();
+    assert!(query_self_update_job_at(UNIT, &fixture.path).await.is_err());
+    drop(guard);
+    assert_eq!(
+        query_self_update_job_at(UNIT, &fixture.path).await.unwrap(),
+        fixture.terminal
+    );
+    drop(inherited);
+
+    let owner = begin_launch(&fixture.path).unwrap();
+    let inherited = owner._file.0.try_clone().unwrap();
+    assert!(launch_is_alive(&fixture.path).unwrap());
+    drop(owner);
+    assert!(!launch_is_alive(&fixture.path).unwrap());
+    drop(inherited);
+}
+
 #[tokio::test]
 async fn security_receipt_held_directory_rejects_replacement_and_disappearance() {
     let _env_guard = crate::ENV_TEST_MUTEX.lock().await;

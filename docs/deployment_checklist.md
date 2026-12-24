@@ -112,7 +112,7 @@ systemctl cat aetherflow-runner.service | grep -E "WorkingDirectory|ExecStart|Sy
 
 ### Binary Baseline & Reproducibility
 
-- Prebuilt full control-plane release archives (`aetherflow-linux-amd64.tar.gz` and `aetherflow-linux-arm64.tar.gz`) must be built against the **Ubuntu 22.04 (`GLIBC 2.35`)** baseline (`.github/workflows/release.yml` and `.github/workflows/ci.yml`) so dynamically linked binaries run across the supported OS matrix: Ubuntu 22.04, Ubuntu 24.04, Debian 12, and Debian 13. (`armv7` publishes standalone `speedtest-backend` binaries only; in `v4.0.3`, 32-bit ARM hosts lack prebuilt control-plane tarballs.)
+- Prebuilt full control-plane release archives (`aetherflow-linux-amd64.tar.gz` and `aetherflow-linux-arm64.tar.gz`) must be built against the **Ubuntu 22.04 (`GLIBC 2.35`)** baseline (`.github/workflows/release.yml` and `.github/workflows/ci.yml`) so dynamically linked binaries run on every supported host (Debian 13+ and Ubuntu 24.04+). Ubuntu 22.04 is the build environment only, not a supported host. (`armv7` publishes standalone `speedtest-backend` binaries only; in `v4.0.3`, 32-bit ARM hosts lack prebuilt control-plane tarballs.)
 - All release and source builds require a committed workspace `backend-rs/Cargo.lock` and compile with `--locked` (`cargo test --workspace --locked`, `cargo build --release --locked --bin aetherflow-api --bin af --bin speedtest-backend --bin af-transcode`).
 - Release archives package `aetherflow-api`, `bin/af`, `bin/speedtest-backend`, and `bin/af-transcode`, external `web/dist/`, canonical `config/`, `packages/`, `deploy/`, `plugins/telemetry-inspector/`, and `.version`, accompanied by `SHA256SUMS` and GitHub Sigstore/SLSA build provenance attestations.
 

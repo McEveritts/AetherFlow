@@ -1,9 +1,7 @@
 use chrono::Utc;
-use once_cell::sync::Lazy;
-use std::sync::Mutex;
 
-pub(crate) static TEST_STREAMING_DB_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
-
+/// Points the process-wide database at a fresh file. Callers run in their own process because
+/// every other test shares this environment and connection pool.
 pub(crate) fn init_isolated_streaming_db(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "af_streaming_test_{}_{}_{}",

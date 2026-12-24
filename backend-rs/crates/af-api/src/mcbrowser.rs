@@ -43,9 +43,6 @@ const PREVIEW_CONCURRENCY_LIMIT: usize = 8;
 
 static UPLOAD_SEMAPHORE: Lazy<Arc<Semaphore>> = Lazy::new(|| Arc::new(Semaphore::new(8)));
 
-#[cfg(test)]
-pub(crate) static TEST_DATABASE_LOCK: Lazy<AsyncMutex<()>> = Lazy::new(|| AsyncMutex::new(()));
-
 static USER_MUTATION_STRIPES: Lazy<Vec<Arc<AsyncMutex<()>>>> = Lazy::new(|| {
     (0..USER_LOCK_STRIPES)
         .map(|_| Arc::new(AsyncMutex::new(())))

@@ -1667,6 +1667,7 @@
     "checkUpdates": "检查更新",
     "checkingUpdates": "正在检查更新…",
     "discover": "发现 / 扩展 / 连接",
+    "forwardOnlyUpdate": "此次更新后，{name} 无法恢复到旧版本。如果更新失败，{name} 会停留在已达到的版本。再次运行更新即可完成。",
     "installed": "已安装",
     "installedPlugins": "已安装插件",
     "matchingSummary": "{matching} 项匹配 · 目录中共 {total} 个应用",

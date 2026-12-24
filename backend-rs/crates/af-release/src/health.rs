@@ -43,7 +43,6 @@ pub fn is_healthy_status(status: &str) -> bool {
     matches!(status, "ready" | "ok")
 }
 
-const TRANSCODE_SHIM_RELATIVE_PATH: &str = "usr/lib/aetherflow/transcode/ffmpeg";
 const TRANSCODE_ENV_DIR_RELATIVE: &str = "etc/aetherflow-transcode";
 const TRANSCODE_ENV_FILE_RELATIVE: &str = "etc/aetherflow-transcode/transcode.env";
 const LEGACY_TRANSCODE_ENV_FILE_RELATIVE: &str = "etc/aetherflow/transcode.env";
@@ -52,7 +51,6 @@ const TMPFILES_DIR_RELATIVE: &str = "etc/tmpfiles.d";
 const TRANSCODE_TMPFILES_CONF_NAME: &str = "aetherflow-transcode.conf";
 const SILO_TRANSCODE_TMPFILES_CONF_NAME: &str = "aetherflow-transcode-silo.conf";
 const DEFAULT_TRANSCODE_ENV_LOGICAL: &str = "/etc/aetherflow-transcode/transcode.env";
-const DEFAULT_TRANSCODE_SHIM_LOGICAL: &str = "/usr/lib/aetherflow/transcode/ffmpeg";
 const DEFAULT_DISPATCHER_RUNTIME_DIR: &str = "/run/aetherflow-transcode";
 const DEFAULT_WORKER_RUNTIME_DIR: &str = "/run/aetherflow-transcode-worker";
 const DEFAULT_MESA_SHADER_CACHE_DIR: &str = "/var/cache/aetherflow-transcode-worker/mesa-cache";
@@ -114,10 +112,10 @@ pub(crate) fn packaged_systemd_directory(config: &ReleaseConfig) -> ReleaseResul
     }
 }
 
-/// Resolves the installed transcode shim path (`/usr/lib/aetherflow/transcode/ffmpeg`),
-/// rebased under `config.isolated_root` when isolated so tests never touch host `/usr/lib`.
+/// Resolves the installed transcode shim path: `TRANSCODE_SHIM_PATH` when configured, otherwise
+/// `/usr/lib/aetherflow/transcode/ffmpeg` rebased under `config.isolated_root` when isolated.
 pub fn resolve_transcode_shim_path(config: &ReleaseConfig) -> PathBuf {
-    resolve_root_relative(config, TRANSCODE_SHIM_RELATIVE_PATH)
+    config.transcode_shim_path.clone()
 }
 
 fn resolve_root_relative(config: &ReleaseConfig, rel: &str) -> PathBuf {
@@ -230,9 +228,11 @@ fn render_app_transcode_dropin(
     desc: &TranscodeAppDescriptor,
     transcode_env_path: &str,
     ffmpeg_env_path: &str,
+    shim_path: &str,
 ) -> String {
     let escaped_env = escape_systemd_specifiers(transcode_env_path);
     let escaped_ffmpeg_env = escape_systemd_specifiers(ffmpeg_env_path);
+    let escaped_shim = escape_systemd_specifiers(shim_path);
     match desc.shim_wiring {
         ShimWiring::JellyfinFfmpegOpt => format!(
             "{PEER_MANAGED_HEADER}\n\
@@ -240,7 +240,7 @@ fn render_app_transcode_dropin(
              SupplementaryGroups={TRANSCODE_ACCESS_GROUP}\n\
              EnvironmentFile=-{escaped_env}\n\
              EnvironmentFile=-{escaped_ffmpeg_env}\n\
-             Environment={}={DEFAULT_TRANSCODE_SHIM_LOGICAL}\n\
+             Environment={}={escaped_shim}\n\
              Environment=TMPDIR={}\n",
             desc.ffmpeg_env_var, desc.default_tmp_dir
         ),
@@ -498,10 +498,12 @@ fn resolve_worker_binary_logical(
     Ok(parse_worker_exec_binary(prev_unit))
 }
 
-/// Ensures the two AetherFlow-owned transcode shim directories (`.../usr/lib/aetherflow` and
-/// `.../usr/lib/aetherflow/transcode`) are searchable by `jellyfin` when an installed regular
-/// shim binary exists. Never modifies `/usr/lib` or higher ancestors.
+/// Ensures the shim's directory and that directory's parent (by default
+/// `.../usr/lib/aetherflow/transcode` and `.../usr/lib/aetherflow`) are searchable by `jellyfin`
+/// when an installed regular shim binary exists. Never modifies higher ancestors, `/`, or
+/// anything at or above `config.isolated_root`.
 pub fn ensure_transcode_shim_dirs_traversable(config: &ReleaseConfig) -> ReleaseResult<bool> {
+    config.validate_transcode_shim_path()?;
     let shim_path = resolve_transcode_shim_path(config);
     crate::fs_security::ensure_no_symlink_ancestors(&shim_path)?;
 
@@ -529,22 +531,18 @@ pub fn ensure_transcode_shim_dirs_traversable(config: &ReleaseConfig) -> Release
         }
     }
 
-    let shim_dir = shim_path
-        .parent()
-        .ok_or_else(|| ReleaseError::PathValidation {
-            path: shim_path.clone(),
-            reason: "transcode shim path has no parent directory".to_string(),
-        })?;
-    let aetherflow_lib_dir = shim_dir
-        .parent()
-        .ok_or_else(|| ReleaseError::PathValidation {
-            path: shim_dir.to_path_buf(),
-            reason: "transcode shim parent directory has no parent".to_string(),
-        })?;
-
-    let changed_parent = crate::fs_security::ensure_dir_searchable_nofollow(aetherflow_lib_dir)?;
-    let changed_dir = crate::fs_security::ensure_dir_searchable_nofollow(shim_dir)?;
-    Ok(changed_parent || changed_dir)
+    let boundary = config.isolated_root.as_deref().unwrap_or(Path::new("/"));
+    let shim_dirs: Vec<&Path> = shim_path
+        .ancestors()
+        .skip(1)
+        .take(2)
+        .take_while(|dir| *dir != boundary)
+        .collect();
+    let mut changed = false;
+    for dir in shim_dirs.into_iter().rev() {
+        changed |= crate::fs_security::ensure_dir_searchable_nofollow(dir)?;
+    }
+    Ok(changed)
 }
 
 #[cfg(unix)]
@@ -649,6 +647,7 @@ pub fn reconcile_peer_transcode_state(
 ) -> ReleaseResult<TranscodeReconcileReport> {
     let mut report = TranscodeReconcileReport::default();
 
+    config.validate_transcode_shim_path()?;
     let shim_path = resolve_transcode_shim_path(config);
     crate::fs_security::ensure_no_symlink_ancestors(&shim_path)?;
     let shim_present = match fs::symlink_metadata(&shim_path) {
@@ -816,6 +815,7 @@ pub fn reconcile_peer_transcode_state(
                         desc,
                         DEFAULT_TRANSCODE_ENV_LOGICAL,
                         &ffmpeg_env_logical,
+                        &shim_logical,
                     );
 
                     let env_changed = prev_env.as_deref() != Some(rendered_env.as_bytes());
@@ -1269,6 +1269,7 @@ fn build_target_reconcile_command(
     cmd.env("SYSTEMD_UNITS_SRC", &config.systemd_units_src);
     cmd.env("SYSTEMD_UNITS_DST", &config.systemd_units_dst);
     cmd.env("CLI_BIN_DIR", &config.cli_bin_dir);
+    cmd.env("TRANSCODE_SHIM_PATH", &config.transcode_shim_path);
     if let Some(ref root) = config.isolated_root {
         cmd.env("AETHERFLOW_RELEASE_ROOT", root);
     }
@@ -1471,6 +1472,8 @@ fn extract_child_error_detail(stdout: &[u8], stderr: &[u8]) -> String {
 /// lagging by one release.
 ///
 /// Falls back cleanly to in-process [`reconcile_peer_transcode_state`] when:
+/// - `TRANSCODE_SHIM_PATH` is customized: older target releases ignore it and would point the
+///   app drop-ins back at the default path (`deploy/release-manager.sh` skips the handoff too),
 /// - no executable target release `af` binary is present under `config.current_link`,
 /// - an older target release binary (e.g., during rollback) does not recognize the
 ///   `release reconcile-transcode` subcommand, or
@@ -1522,6 +1525,14 @@ fn reconcile_peer_transcode_state_for_active_release_inner(
             &config.log_file,
             "WARN",
             "Nested Stage 3 peer transcode handoff detected; running peer transcode reconciliation in-process.",
+        );
+        return reconcile_peer_transcode_state(config);
+    }
+    if config.has_custom_transcode_shim_path() {
+        crate::engine::append_jsonl_log(
+            &config.log_file,
+            "INFO",
+            "Custom TRANSCODE_SHIM_PATH is active; skipping target release CLI handoff and running peer transcode reconciliation in-process.",
         );
         return reconcile_peer_transcode_state(config);
     }
@@ -1654,8 +1665,8 @@ fn reconcile_peer_transcode_state_for_active_release_inner(
     }
 }
 
-/// Atomically refreshes an already-installed transcode shim (`.../usr/lib/aetherflow/transcode/ffmpeg`)
-/// from the active release's `bin/af-transcode` binary.
+/// Atomically refreshes an already-installed transcode shim ([`resolve_transcode_shim_path`]) from
+/// the active release's `bin/af-transcode` binary.
 ///
 /// - Stays dormant (`Ok(false)`) when the shim file does not exist or when the active release
 ///   does not include `bin/af-transcode` (legacy bundle compatibility).
@@ -1664,6 +1675,7 @@ fn reconcile_peer_transcode_state_for_active_release_inner(
 /// - Copies via an exclusive sibling temp file (`0755`, `O_NOFOLLOW`), fsyncs, closes the write
 ///   descriptor, and atomically `rename`s over `ffmpeg` to prevent `ETXTBSY` and partial binaries.
 pub fn refresh_installed_transcode_shim(config: &ReleaseConfig) -> ReleaseResult<bool> {
+    config.validate_transcode_shim_path()?;
     let shim_path = resolve_transcode_shim_path(config);
     crate::fs_security::ensure_no_symlink_ancestors(&shim_path)?;
 

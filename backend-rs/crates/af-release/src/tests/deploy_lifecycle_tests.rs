@@ -810,6 +810,177 @@ fn reconcile_peer_transcode_state_migrates_legacy_setup_and_stays_dormant_on_sta
     assert_eq!(fs::read_to_string(&victim).unwrap(), "UNTOUCHED");
 }
 
+/// Writes an AetherFlow-managed `20-aetherflow-transcode.conf` drop-in for `unit`.
+#[cfg(unix)]
+fn seed_managed_app_dropin(cfg: &ReleaseConfig, unit: &str) -> PathBuf {
+    let dropin_dir = cfg.systemd_units_dst.join(format!("{unit}.d"));
+    fs::create_dir_all(&dropin_dir).unwrap();
+    fs::write(
+        dropin_dir.join("20-aetherflow-transcode.conf"),
+        format!(
+            "{}\n[Service]\n",
+            af_models::peer_managed::PEER_MANAGED_HEADER
+        ),
+    )
+    .unwrap();
+    dropin_dir
+}
+
+#[cfg(unix)]
+#[test]
+fn custom_transcode_shim_path_is_refreshed_and_rendered_everywhere() {
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode_of = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+    let sb = TempSandbox::new("custom-transcode-shim");
+    let custom_shim = sb.path().join("opt/media-tools/100%/ffmpeg");
+    let env = HashMap::from([(
+        "TRANSCODE_SHIM_PATH".to_string(),
+        custom_shim.to_string_lossy().into_owned(),
+    )]);
+    let cfg = ReleaseConfig::load_for_root_with_env(Some(sb.path()), None, &env).unwrap();
+    assert_eq!(
+        crate::health::resolve_transcode_shim_path(&cfg),
+        custom_shim
+    );
+
+    let release = cfg.releases_dir.join("1700000100");
+    fs::create_dir_all(release.join("bin")).unwrap();
+    fs::write(release.join("bin/af-transcode"), b"new-shim").unwrap();
+    std::os::unix::fs::symlink(&release, &cfg.current_link).unwrap();
+
+    // A shim left at the default location is not the configured one and must be ignored.
+    let default_shim = sb.path().join("usr/lib/aetherflow/transcode/ffmpeg");
+    fs::create_dir_all(default_shim.parent().unwrap()).unwrap();
+    fs::write(&default_shim, b"default-location-shim").unwrap();
+    assert!(!crate::health::ensure_transcode_shim_dirs_traversable(&cfg).unwrap());
+    assert!(!crate::health::refresh_installed_transcode_shim(&cfg).unwrap());
+
+    let shim_dir = custom_shim.parent().unwrap();
+    let tools_dir = shim_dir.parent().unwrap();
+    let opt_dir = tools_dir.parent().unwrap();
+    fs::create_dir_all(shim_dir).unwrap();
+    fs::write(&custom_shim, b"old-shim").unwrap();
+    for dir in [shim_dir, tools_dir, opt_dir] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert!(crate::health::ensure_transcode_shim_dirs_traversable(&cfg).unwrap());
+    assert_eq!(mode_of(shim_dir), 0o711);
+    assert_eq!(mode_of(tools_dir), 0o711);
+    assert_eq!(mode_of(opt_dir), 0o700, "higher ancestors stay untouched");
+
+    assert!(crate::health::refresh_installed_transcode_shim(&cfg).unwrap());
+    assert_eq!(fs::read(&custom_shim).unwrap(), b"new-shim");
+    assert_eq!(fs::read(&default_shim).unwrap(), b"default-location-shim");
+
+    let jellyfin_dir = seed_managed_app_dropin(&cfg, "jellyfin.service");
+    let silo_unit = af_models::transcode_apps::TranscodeAppId::Silo
+        .descriptor()
+        .service_unit;
+    let silo_dir = seed_managed_app_dropin(&cfg, silo_unit);
+    let report = crate::health::reconcile_peer_transcode_state(&cfg).unwrap();
+    assert!(report.jellyfin_dropin_changed);
+
+    // Unit files expand `%` specifiers, environment files do not. Both use the logical path.
+    let jellyfin_conf =
+        fs::read_to_string(jellyfin_dir.join("20-aetherflow-transcode.conf")).unwrap();
+    assert!(
+        jellyfin_conf.contains("Environment=JELLYFIN_FFMPEG=/opt/media-tools/100%%/ffmpeg\n"),
+        "{jellyfin_conf}"
+    );
+    let jellyfin_env =
+        fs::read_to_string(jellyfin_dir.join("20-aetherflow-transcode.env")).unwrap();
+    assert!(
+        jellyfin_env.contains("JELLYFIN_FFMPEG_OPT=--ffmpeg=/opt/media-tools/100%/ffmpeg\n"),
+        "{jellyfin_env}"
+    );
+    let silo_env = fs::read_to_string(silo_dir.join("20-aetherflow-transcode.env")).unwrap();
+    assert!(
+        silo_env.contains("=/opt/media-tools/100%/ffmpeg\n"),
+        "{silo_env}"
+    );
+    for rendered in [&jellyfin_conf, &jellyfin_env, &silo_env] {
+        assert!(!rendered.contains("/usr/lib/aetherflow/transcode/ffmpeg"));
+        assert!(!rendered.contains(sb.path().to_str().unwrap()));
+    }
+    assert!(!crate::health::reconcile_peer_transcode_state(&cfg)
+        .unwrap()
+        .any_changes());
+}
+
+#[cfg(unix)]
+#[test]
+fn transcode_shim_dir_modes_never_change_at_or_above_isolated_root() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sb = TempSandbox::new("shim-dir-boundary");
+    let outer = sb.path().join("outer");
+    let root = outer.join("root");
+    fs::create_dir_all(&root).unwrap();
+    let mut cfg = ReleaseConfig::for_root(&root);
+    cfg.transcode_shim_path = root.join("ffmpeg");
+    fs::write(&cfg.transcode_shim_path, b"shim").unwrap();
+    for dir in [&outer, &root] {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    assert!(!crate::health::ensure_transcode_shim_dirs_traversable(&cfg).unwrap());
+    for dir in [&outer, &root] {
+        assert_eq!(
+            fs::metadata(dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn custom_transcode_shim_path_skips_target_release_handoff() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sb = TempSandbox::new("custom-shim-handoff");
+    let mut cfg = ReleaseConfig::for_root(sb.path());
+    let release = cfg.releases_dir.join("1700000200");
+    fs::create_dir_all(release.join("bin")).unwrap();
+    std::os::unix::fs::symlink(&release, &cfg.current_link).unwrap();
+    let seen_shim = sb.path().join("child-saw-shim-path");
+    let target_af = release.join("bin/af");
+    fs::write(
+        &target_af,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s' \"$TRANSCODE_SHIM_PATH\" > '{}'\n\
+             printf '%s\\n' '{{\"status\":\"ok\",\"domain\":\"release\",\"action\":\"reconcile-transcode\",\"data\":{{}}}}'\n",
+            seen_shim.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&target_af, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Default path: the target release reconciles and is told which shim path is in effect.
+    crate::health::reconcile_peer_transcode_state_for_active_release(&cfg).unwrap();
+    assert_eq!(
+        fs::read_to_string(&seen_shim).unwrap(),
+        cfg.transcode_shim_path.to_string_lossy()
+    );
+    fs::remove_file(&seen_shim).unwrap();
+
+    // Custom path: a target that predates TRANSCODE_SHIM_PATH would render the default again.
+    cfg.transcode_shim_path = sb.path().join("opt/media-tools/ffmpeg");
+    let dropin_dir = seed_managed_app_dropin(&cfg, "jellyfin.service");
+    let active = crate::health::reconcile_peer_transcode_state_for_active_release(&cfg).unwrap();
+    assert!(active.jellyfin_dropin_changed);
+    crate::health::reconcile_peer_transcode_state_for_rollback(&cfg).unwrap();
+    assert!(!seen_shim.exists(), "target release CLI must not run");
+    assert!(
+        fs::read_to_string(dropin_dir.join("20-aetherflow-transcode.conf"))
+            .unwrap()
+            .contains("Environment=JELLYFIN_FFMPEG=/opt/media-tools/ffmpeg\n")
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn stage3_reconcile_handoff_fails_closed_on_symlink_real_error_and_timeout() {

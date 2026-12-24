@@ -23,16 +23,16 @@ gloo-timers = { version = "0.3", features = ["futures"] }
 gloo-events = "0.2"
 web-sys = { version = "=0.3.107", features = [
   "Window", "Document", "HtmlDocument", "Location", "History", "Storage", "StorageEvent", "Navigator",
-  "Event", "EventTarget", "CustomEvent", "KeyboardEvent", "FocusEvent", "MouseEvent", "PointerEvent", "WheelEvent", "InputEvent", "SubmitEvent",
+  "Event", "EventTarget", "CustomEvent", "KeyboardEvent", "FocusEvent", "MouseEvent", "PointerEvent", "WheelEvent", "SubmitEvent",
   "ScrollIntoViewOptions", "ScrollLogicalPosition",
   "HtmlElement", "Element", "Node", "NodeList", "HtmlInputElement", "HtmlTextAreaElement", "HtmlSelectElement",
   "HtmlDialogElement", "HtmlAnchorElement", "HtmlFormElement", "HtmlIFrameElement", "DomRect", "CssStyleDeclaration",
   "Request", "RequestInit", "RequestCredentials", "RequestCache", "Headers", "Response", "AbortSignal", "AbortController",
   "ReadableStream", "ReadableStreamDefaultReader",
-  "WebSocket", "MessageEvent", "CloseEvent", "ErrorEvent", "Worker", "WorkerOptions", "WorkerType", "DedicatedWorkerGlobalScope",
+  "WebSocket", "MessageEvent", "CloseEvent", "Worker", "WorkerOptions", "WorkerType",
   "ResizeObserver", "ResizeObserverEntry", "Clipboard", "Blob", "BlobPropertyBag", "Url", "UrlSearchParams",
-  "File", "FileList", "DataTransfer", "DataTransferItem", "DataTransferItemList", "DragEvent", "FormData",
-  "ServiceWorkerContainer", "ServiceWorkerRegistration", "VisibilityState", "BroadcastChannel", "console"
+  "File", "FileList", "DataTransfer", "DragEvent", "FormData",
+  "ServiceWorkerContainer", "BroadcastChannel", "console"
 ] }
 
 [profile.release]
@@ -43,3 +43,19 @@ panic = "abort"
 # wasm-bindgen reads target feature metadata before wasm-opt and the finalizer
 # remove development sections from the published modules.
 strip = "none"
+
+# Build-machine helpers such as `compress-assets` never ship, so favor compile
+# time over size: no LTO, parallel codegen.
+[profile.host-tool]
+inherits = "release"
+opt-level = 2
+lto = false
+codegen-units = 16
+
+# The host tool only needs a fast Brotli encoder; its other crates come from
+# af-web-core's test dependencies and are never called.
+[profile.host-tool.package."*"]
+opt-level = 0
+
+[profile.host-tool.package.brotli]
+opt-level = 2

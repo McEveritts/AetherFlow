@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from installer_test_helpers import (  # noqa: E402
     find_unrebased_host_paths,
     rebase_host_paths,
+    shell_mock,
     stage_common_sh_into,
 )
 
@@ -26,21 +27,124 @@ MASTER_PASS = "correct-horse-battery-9"
 FINGERPRINT = "F6403F6544A38863DAA0B6E03F01618A51312F3F"
 
 # One program stands in for every host command. It keeps package, service and
-# account state in a JSON file and enforces the rules GitLab's package enforces.
-FAKE_HOST = r'''#!/usr/bin/env python3
-import json, os, re, subprocess, sys
+# account state in a JSON file. Queries and simple flags are answered in shell,
+# because an install makes well over a hundred of them; the rest goes to FAKE_GITLAB.
+FAKE_HOST = shell_mock(r"""
+name=${0##*/}
+CALL_LOG=$FAKE_ROOT/calls.jsonl
+state=$FAKE_ROOT/state.json
+unit=$FAKE_ROOT/usr/lib/systemd/system/gitlab-runsvdir.service
+log_call "$name" "$@"
+
+# get INDENT KEY: print a value from the state file, which has one key per line.
+# Top-level keys are indented by one space, accounts by two and list items have no key.
+get() {
+    while IFS= read -r line; do
+        case $line in
+            "$1\"$2\": "*)
+                line=${line#*": "} line=${line%,} line=${line#\"}
+                printf '%s\n' "${line%\"}"
+                return ;;
+        esac
+    done < "$state"
+    return 1
+}
+set_flag() { /usr/bin/sed -i "s/^ \"$1\": [a-z]*/ \"$1\": $2/" "$state"; }
+running() { [ "$(get ' ' running)" = true ]; }
+last_word() { for word; do :; done; printf '%s\n' "$word"; }
+
+case $name in
+    apt-get)
+        case " $* " in *' update '*) exit 0 ;; esac ;;
+    apt-cache)
+        while IFS= read -r line; do
+            case $line in
+                ' "available": '*) listed=1 ;;
+                '  "'*)
+                    line=${line#*\"}
+                    [ -z "${listed:-}" ] ||
+                        echo " gitlab-ce | ${line%%\"*} | https://packages.gitlab.com trixie/main amd64 Packages" ;;
+                *) listed= ;;
+            esac
+        done < "$state"
+        exit 0 ;;
+    apt-mark)
+        [ "$1" = hold ] && set_flag held true || set_flag held false
+        exit 0 ;;
+    dpkg)
+        [ "$1" != --print-architecture ] || { echo amd64; exit 0; }
+        compare_versions "$@" ;;
+    dpkg-query)
+        status=$(get ' ' status)
+        [ "$(last_word "$@")" = gitlab-ce ] && [ "$status" != not-installed ] || exit 1
+        for word; do
+            case $word in -f=*) print_dpkg_format "${word#-f=}" "$status" "$(get ' ' version)" ;; esac
+        done
+        exit 0 ;;
+    systemctl)
+        case $1 in
+            stop)
+                [ -e "$unit" ] || { echo 'Failed to stop gitlab-runsvdir.service: Unit not loaded.' >&2; exit 5; }
+                set_flag running false ;;
+            start) [ ! -e "$unit" ] || set_flag running true ;;
+            is-active)
+                running && active=active code=0 || active=inactive code=3
+                case " $* " in *' --quiet '*) ;; *) echo "$active" ;; esac
+                exit "$code" ;;
+            show)
+                running && active=active sub=running pid=42 || active=inactive sub=dead pid=0
+                [ -e "$unit" ] && load=loaded || load=not-found
+                for word; do
+                    case $word in
+                        --property=LoadState) echo "LoadState=$load" ;;
+                        --property=ActiveState) echo "ActiveState=$active" ;;
+                        --property=SubState) echo "SubState=$sub" ;;
+                        --property=MainPID) echo "MainPID=$pid" ;;
+                        --property=UnitFileState) echo UnitFileState=disabled ;;
+                        --property=*) echo "${word#--property=}=" ;;
+                    esac
+                done ;;
+        esac
+        exit 0 ;;
+    gitlab-psql)
+        running || exit 2
+        case $(last_word "$@") in
+            'SELECT 1') echo 1 ;;
+            *'= 4'*) get ' ' failed ;;
+            *) get ' ' pending ;;
+        esac
+        exit 0 ;;
+    curl) running && exit 0 || exit 7 ;;
+    gpg)
+        echo 'pub:-:4096:1:3F01618A51312F3F:::::::::'
+        echo "fpr:::::::::$(get ' ' fingerprint):"
+        echo 'sub:::::::'
+        echo 'fpr:::::::::AAAA:'
+        exit 0 ;;
+    getent)
+        home=$(get '  ' "$2") || exit 2
+        echo "$2:x:998:998::$home:/bin/sh"
+        exit 0 ;;
+    sshd) printf 'port 2222\naddressfamily any\n'; exit 0 ;;
+    systemd-detect-virt) exit 1 ;;
+    chown) exit 0 ;;
+esac
+exec "$FAKE_ROOT/fake-gitlab" "$name" "$@"
+""")
+
+# The commands that change packages, services and accounts, with the rules GitLab's package enforces.
+FAKE_GITLAB = r'''#!/usr/bin/python3 -IS
+import json, os, sys
 from pathlib import Path
 
 root = Path(os.environ["FAKE_ROOT"])
 state_path = root / "state.json"
 state = json.loads(state_path.read_text())
-name, args = Path(sys.argv[0]).name, sys.argv[1:]
-with (root / "calls.jsonl").open("a") as log:
-    log.write(json.dumps([name, *args]) + "\n")
+name, args = sys.argv[1], sys.argv[2:]
 
 
 def finish(code=0, out="", err=""):
-    state_path.write_text(json.dumps(state))
+    state_path.write_text(json.dumps(state, indent=1))
     sys.stdout.write(out)
     sys.stderr.write(err)
     sys.exit(code)
@@ -105,48 +209,6 @@ if name == "apt-get":
         finish(100, "dpkg: error processing package gitlab-ce (--configure):\n")
     finish()
 
-if name == "apt-cache":
-    rows = [f" gitlab-ce | {v} | https://packages.gitlab.com trixie/main amd64 Packages\n" for v in state["available"]]
-    finish(out="".join(rows))
-
-if name == "apt-mark":
-    state["held"] = args[0] == "hold"
-    finish()
-
-if name == "dpkg":
-    if args[0] == "--print-architecture":
-        finish(out="amd64\n")
-    finish(subprocess.run([sys.executable, os.environ["FAKE_DPKG_COMPARE"], *args]).returncode)
-
-if name == "dpkg-query":
-    if args[-1] != "gitlab-ce" or state["status"] == "not-installed":
-        finish(1)
-    text = next(a for a in args if a.startswith("-f="))[3:]
-    text = text.replace("${db:Status-Status}", state["status"]).replace("${Version}", state["version"])
-    finish(out=text.replace("\\n", "\n"))
-
-if name == "systemctl":
-    unit = root / "usr/lib/systemd/system/gitlab-runsvdir.service"
-    if args[0] == "stop":
-        if not unit.exists():
-            finish(5, err="Failed to stop gitlab-runsvdir.service: Unit not loaded.\n")
-        state["running"] = False
-    if args[0] == "start" and unit.exists():
-        state["running"] = True
-    if args[0] == "is-active":
-        finish(0 if state["running"] else 3, "" if "--quiet" in args else ("active\n" if state["running"] else "inactive\n"))
-    if args[0] == "show":
-        values = {
-            "LoadState": "loaded" if unit.exists() else "not-found",
-            "ActiveState": "active" if state["running"] else "inactive",
-            "SubState": "running" if state["running"] else "dead",
-            "MainPID": "42" if state["running"] else "0",
-            "UnitFileState": "disabled",
-        }
-        wanted = re.findall(r"--property=(\w+)", " ".join(args))
-        finish(out="".join(f"{key}={values.get(key, '')}\n" for key in wanted))
-    finish()
-
 if name == "gitlab-ctl":
     if args[0] == "stop":
         state["running"] = False
@@ -169,37 +231,16 @@ if name == "gitlab-ctl":
             finish(1)
     finish()
 
-if name == "gitlab-psql":
-    if not state["running"]:
-        finish(2)
-    query = args[-1]
-    finish(out=str(1 if query == "SELECT 1" else state["failed" if "= 4" in query else "pending"]) + "\n")
-
 if name == "gitlab-rails":
     sys.stdin.read()
     state["root_password"] = os.environ.get("AF_GITLAB_ROOT_PASSWORD")
     finish(out=f"AF_RESULT {state['password_result']} root\n")
 
-if name == "curl":
-    finish(0 if state["running"] else 7)
-
-if name == "gpg":
-    finish(out=f"pub:-:4096:1:3F01618A51312F3F:::::::::\nfpr:::::::::{state['fingerprint']}:\nsub:::::::\nfpr:::::::::AAAA:\n")
-
-if name == "getent":
-    home = state["accounts"].get(args[1])
-    if home is None:
-        finish(2)
-    finish(out=f"{args[1]}:x:998:998::{home}:/bin/sh\n")
-
 if name in ("userdel", "groupdel"):
     state["accounts"].pop(args[-1], None)
     finish()
 
-if name == "sshd":
-    finish(out="port 2222\naddressfamily any\n")
-
-finish(1 if name == "systemd-detect-virt" else 0)
+raise SystemExit(f"unexpected host command: {name} {args}")
 '''
 
 FAKE_COMMANDS = (
@@ -235,6 +276,9 @@ class FakeHost:
         fake = self.root / "bin/apt-get"
         fake.write_text(FAKE_HOST)
         fake.chmod(0o755)
+        fake_gitlab = self.root / "fake-gitlab"
+        fake_gitlab.write_text(FAKE_GITLAB)
+        fake_gitlab.chmod(0o755)
         for command in FAKE_COMMANDS:
             (self.root / "bin" / command).symlink_to(fake)
         stage_common_sh_into(self.root / "packages", rebase_root=self.root)
@@ -254,7 +298,7 @@ class FakeHost:
     def set(self, **changes):
         path = self.root / "state.json"
         state = json.loads(path.read_text()) if path.exists() else {}
-        path.write_text(json.dumps({**state, **changes}))
+        path.write_text(json.dumps({**state, **changes}, indent=1))
 
     def path(self, relative):
         return self.root / relative
@@ -281,7 +325,6 @@ class FakeHost:
         env.update({
             "PATH": f"{self.root}/bin:/usr/bin:/bin",
             "FAKE_ROOT": str(self.root),
-            "FAKE_DPKG_COMPARE": str(ROOT / "tests/installer_test_helpers.py"),
             "LOCK_DIR": str(self.root / "install"),
             "AF_TRANSACTION_ROOT": str(self.root / "var/backups/tx"),
             "AF_TEST_DISABLE_DETACHED_HELPERS": "1",

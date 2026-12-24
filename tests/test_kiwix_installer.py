@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Focused OCI whiteout, hostile-layer rejection, setuid stripping, and tarball cross-check tests for Kiwix."""
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -14,7 +15,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tests"))
-from installer_test_helpers import common_functions, read_common_sh_source
+from installer_test_helpers import common_functions, read_common_sh_source, shell_mock
 
 _REWRITE_PREFIXES = (
     "/usr/local", "/opt", "/var", "/etc", "/mnt", "/install", "/run", "/home", "/root",
@@ -42,231 +43,94 @@ def _get_install_source():
     return _INSTALL_SOURCE_CACHE
 
 
-MOCK_HOST_CMD = r'''#!/usr/bin/python3
-import hashlib
-import json
-import os
-from pathlib import Path
-import subprocess
-import sys
-
-DEFAULT_ROOT = '__TEST_ROOT__'
-root = Path(os.environ.get('TEST_ROOT') or DEFAULT_ROOT)
-env_file = root / '.af-test-env.json'
-snap = json.loads(env_file.read_text()) if env_file.exists() else {}
-
-
-def cfg(key, default=''):
-    return os.environ.get(key, snap.get(key, default))
-
-
-command = Path(sys.argv[0]).name
-args = sys.argv[1:]
-version = cfg('TEST_VERSION', '3.8.2')
-arch = cfg('TEST_ARCH', 'amd64')
-md5_mode = cfg('TEST_MD5_MODE', 'valid')             # valid | mismatch | missing
-tarball_mode = cfg('TEST_TARBALL_MODE', 'match')     # match | mismatch | missing-binary | download-fail
-
-if command == 'curl' and '-K' in args and '-' in args:
-    sys.stdin.read()
-
-if command in ('apt-get', 'chown', 'useradd', 'usermod', 'userdel', 'groupdel', 'sleep'):
-    if command == 'useradd':
-        (root / 'users' / args[-1]).parent.mkdir(parents=True, exist_ok=True)
-        (root / 'users' / args[-1]).touch()
-    elif command == 'userdel':
-        (root / 'users' / args[-1]).unlink(missing_ok=True)
-elif command == 'id':
-    user = args[-1] if args else ''
-    if (root / 'users' / user).exists():
-        print('999')
-        sys.exit(0)
-    sys.exit(1)
-elif command == 'getent':
-    if len(args) >= 2 and args[0] in ('passwd', 'group'):
-        if (root / 'users' / args[1]).exists():
-            print(f'{args[1]}:x:999:999::/var/lib/kiwix:/usr/sbin/nologin')
-            sys.exit(0)
-        sys.exit(2)
-    sys.exit(2)
-elif command == 'dpkg':
-    if '--compare-versions' in args:
-        if os.path.exists('/usr/bin/dpkg'):
-            sys.exit(subprocess.run(['/usr/bin/dpkg', *args]).returncode)
-        sys.path.insert(0, '__TESTS_DIR__')
-        from installer_test_helpers import dpkg_compare_versions_exit_code
-        sys.exit(dpkg_compare_versions_exit_code(args))
-    elif '--print-architecture' in args:
-        print(arch)
-elif command == 'mountpoint':
-    sys.exit(32)
-elif command == 'install':
-    cleaned = []
-    i = 0
-    while i < len(args):
-        if args[i] in ('-o', '-g'):
-            i += 2
-        else:
-            cleaned.append(args[i])
-            i += 1
-    os.execv('/usr/bin/install', ['/usr/bin/install', *cleaned])
-elif command == 'systemctl':
-    state_dir = root / 'systemd-state'
-    state_dir.mkdir(parents=True, exist_ok=True)
-    sub = args[0] if args else ''
-    unit_args = [a for a in args[1:] if not a.startswith('-')]
-    unit = unit_args[0] if unit_args else ''
-    unit_key = unit[:-8] if unit.endswith('.service') else unit
-    active_file = state_dir / f'{unit_key}.active'
-    enabled_file = state_dir / f'{unit_key}.enabled'
-    if sub == 'daemon-reload':
-        pass
-    elif sub == 'is-active':
-        up = active_file.exists()
-        if '--quiet' not in args:
-            print('active' if up else 'inactive')
-        sys.exit(0 if up else 3)
-    elif sub == 'is-enabled':
-        en = enabled_file.exists()
-        if '--quiet' not in args:
-            print('enabled' if en else 'disabled')
-        sys.exit(0 if en else 1)
-    elif sub == 'show':
-        up = active_file.exists()
-        en = enabled_file.exists()
-        print(f"LoadState=loaded\nActiveState={'active' if up else 'inactive'}\nMainPID={4321 if up else 0}\nUnitFileState={'enabled' if en else 'disabled'}")
-    elif sub == 'enable':
-        enabled_file.touch()
-        if '--now' in args:
-            active_file.touch()
-    elif sub == 'disable':
-        enabled_file.unlink(missing_ok=True)
-    elif sub in ('start', 'restart'):
-        active_file.touch()
-    elif sub == 'stop':
-        active_file.unlink(missing_ok=True)
-    elif sub == 'reset-failed':
-        pass
-elif command == 'curl':
-    target = None
-    for opt in ('-o', '--output'):
-        if opt in args:
-            target = args[args.index(opt) + 1]
-    url = next((a for a in args if a.startswith('http://') or a.startswith('https://')), '')
-
-    def emit_bytes(data):
-        if target and target != '/dev/null':
-            Path(target).parent.mkdir(parents=True, exist_ok=True)
-            Path(target).write_bytes(data)
-        elif target != '/dev/null':
-            try:
-                sys.stdout.buffer.write(data)
-                sys.stdout.buffer.flush()
-            except BrokenPipeError:
-                sys.exit(141)
-
-    if url.startswith(('http://127.0.0.1:', 'http://[::1]:', 'http://127.0.0.2:')):
-        emit_bytes(b'<?xml version="1.0" encoding="UTF-8"?><feed><title>OPDS Catalog Root</title></feed>\n')
-        sys.exit(0)
-
-    if 'github.com/kiwix/kiwix-tools/releases/latest' in url:
-        if '-w' in args and '%{url_effective}' in args:
-            print(f'https://github.com/kiwix/kiwix-tools/releases/tag/{version}')
-            sys.exit(0)
-        emit_bytes(json.dumps({'tag_name': version, 'assets': []}).encode())
-        sys.exit(0)
-    if 'api.github.com/repos/kiwix/kiwix-tools/releases/latest' in url:
-        emit_bytes(json.dumps({'tag_name': version, 'assets': []}).encode())
-        sys.exit(0)
-
-    if url.startswith('https://download.kiwix.org/release/kiwix-tools/'):
-        tar_bytes = (root / 'release.tar.gz').read_bytes()
-        tar_md5 = hashlib.md5(tar_bytes).hexdigest()
-        bare = url.split('?', 1)[0]
-        if bare.endswith('.sha256'):
-            sys.exit(22)
-        if bare.endswith('.md5'):
-            if md5_mode == 'missing':
-                sys.exit(22)
-            digest = '0' * 32 if md5_mode == 'mismatch' else tar_md5
-            name = bare.rsplit('/', 1)[-1][:-len('.md5')]
-            emit_bytes(f'{digest}  {name}\n'.encode())
-            sys.exit(0)
-        if bare.endswith('.tar.gz'):
-            if tarball_mode == 'download-fail':
-                sys.exit(22)
-            emit_bytes(tar_bytes)
-            sys.exit(0)
-        sys.exit(22)
-
-    if url.startswith('https://ghcr.io/token'):
-        emit_bytes(json.dumps({'token': 'fixture-oci-token'}).encode())
-        sys.exit(0)
-    if url.startswith('https://ghcr.io/v2/kiwix/kiwix-tools/'):
-        resource = url.removeprefix('https://ghcr.io/v2/kiwix/kiwix-tools/')
-
-        layer_files = sorted((root / 'oci-layers').glob('*.tar.gz'))
-        layer_entries = []
-        layer_blobs = {}
-        for lf in layer_files:
-            lb = lf.read_bytes()
-            digest = 'sha256:' + hashlib.sha256(lb).hexdigest()
-            layer_entries.append({'digest': digest, 'size': len(lb)})
-            layer_blobs['blobs/' + digest] = lb
-
-        host_oci_arch, host_oci_variant = {
-            'amd64': ('amd64', ''),
-            'arm64': ('arm64', ''),
-            'armhf': ('arm', 'v6'),
-        }.get(arch, ('amd64', ''))
-
-        cfg_doc = {'os': 'linux', 'architecture': host_oci_arch, 'config': {}}
-        if host_oci_variant:
-            cfg_doc['variant'] = host_oci_variant
-
-        cfg_bytes = json.dumps(cfg_doc).encode()
-        cfg_digest = 'sha256:' + hashlib.sha256(cfg_bytes).hexdigest()
-        manifest_bytes = json.dumps({
-            'schemaVersion': 2,
-            'config': {'digest': cfg_digest, 'size': len(cfg_bytes)},
-            'layers': layer_entries,
-        }).encode()
-        manifest_digest = 'sha256:' + hashlib.sha256(manifest_bytes).hexdigest()
-
-        other_digest = 'sha256:' + ('a' * 64)
-        manifests = []
-        for plat_arch, plat_var in (('amd64', ''), ('arm64', ''), ('arm', 'v7'), ('arm', 'v6'), ('386', '')):
-            is_host = (plat_arch == host_oci_arch and plat_var == host_oci_variant)
-            plat = {'os': 'linux', 'architecture': plat_arch}
-            if plat_var:
-                plat['variant'] = plat_var
-            manifests.append({
-                'digest': manifest_digest if is_host else other_digest,
-                'size': len(manifest_bytes) if is_host else 600,
-                'platform': plat,
-            })
-
-        index_bytes = json.dumps({
-            'schemaVersion': 2,
-            'manifests': manifests,
-        }).encode()
-
-        if resource == f'manifests/{version}':
-            emit_bytes(index_bytes)
-            sys.exit(0)
-        if resource == f'manifests/{manifest_digest}':
-            emit_bytes(manifest_bytes)
-            sys.exit(0)
-        if resource == f'blobs/{cfg_digest}':
-            emit_bytes(cfg_bytes)
-            sys.exit(0)
-        if resource in layer_blobs:
-            emit_bytes(layer_blobs[resource])
-            sys.exit(0)
-        sys.exit(22)
-
-    sys.exit(22)
-'''
+# An install makes about a dozen of these calls, most of them curl, so they are shell, not Python.
+# The fixture writes every response body to http/ first; see KiwixFixture.write_http_responses.
+MOCK_HOST_CMD = shell_mock(r"""
+root=${TEST_ROOT:-__TEST_ROOT__}
+command=${0##*/}
+for last; do :; done
+case $command in
+    useradd) : > "$root/users/$last" ;;
+    userdel) /usr/bin/rm -f -- "$root/users/$last" ;;
+    apt-get | chown | usermod | groupdel | sleep) ;;
+    id) [ -n "${last:-}" ] && [ -e "$root/users/$last" ] || exit 1; echo 999 ;;
+    getent)
+        case ${1:-} in passwd | group) ;; *) exit 2 ;; esac
+        [ -n "${2:-}" ] && [ -e "$root/users/$2" ] || exit 2
+        echo "$2:x:999:999::/var/lib/kiwix:/usr/sbin/nologin" ;;
+    dpkg)
+        case " $* " in
+            *' --compare-versions '*) compare_versions "$@" ;;
+            *' --print-architecture '*) IFS= read -r arch < "$root/http/arch"; echo "$arch" ;;
+        esac ;;
+    mountpoint) exit 32 ;;
+    install)
+        # Keep everything except -o OWNER and -g GROUP, which need root.
+        count=$# skip=
+        for arg; do
+            if [ -n "$skip" ]; then skip=
+            else case $arg in -o | -g) skip=1 ;; *) set -- "$@" "$arg" ;; esac
+            fi
+        done
+        shift "$count"
+        exec /usr/bin/install "$@" ;;
+    systemctl)
+        action=${1:-} quiet= now= unit=
+        [ $# -eq 0 ] || shift
+        for arg; do
+            case $arg in
+                --quiet) quiet=1 ;;
+                --now) now=1 ;;
+                -*) ;;
+                *) unit=${unit:-$arg} ;;
+            esac
+        done
+        active=$root/systemd-state/${unit%.service}.active enabled=$root/systemd-state/${unit%.service}.enabled
+        [ -e "$active" ] && state=active pid=4321 || state=inactive pid=0
+        [ -e "$enabled" ] && file_state=enabled || file_state=disabled
+        case $action in
+            is-active)
+                [ -n "$quiet" ] || echo "$state"
+                [ "$state" = active ] || exit 3 ;;
+            is-enabled)
+                [ -n "$quiet" ] || echo "$file_state"
+                [ "$file_state" = enabled ] || exit 1 ;;
+            show)
+                printf 'LoadState=loaded\nActiveState=%s\nMainPID=%s\nUnitFileState=%s\n' "$state" "$pid" "$file_state" ;;
+            enable) : > "$enabled"; [ -z "$now" ] || : > "$active" ;;
+            disable) /usr/bin/rm -f -- "$enabled" ;;
+            start | restart) : > "$active" ;;
+            stop) /usr/bin/rm -f -- "$active" ;;
+        esac ;;
+    curl)
+        parse_curl_args "$@"
+        case $url in
+            'http://127.0.0.1:'* | 'http://[::1]:'* | 'http://127.0.0.2:'*) body=opds ;;
+            *//github.com/kiwix/kiwix-tools/releases/latest*)
+                [ "$write_out" != '%{url_effective}' ] || { /usr/bin/cat "$root/http/latest-url"; exit 0; }
+                body=latest ;;
+            *//api.github.com/repos/kiwix/kiwix-tools/releases/latest*) body=latest ;;
+            https://download.kiwix.org/release/kiwix-tools/*)
+                url=${url%%\?*}
+                case $url in
+                    *.sha256) exit 22 ;;
+                    *.md5)
+                        [ -e "$root/http/md5" ] || exit 22
+                        IFS= read -r digest < "$root/http/md5"
+                        url=${url##*/}
+                        echo "$digest  ${url%.md5}" > "$root/http/md5-line"
+                        body=md5-line ;;
+                    *.tar.gz) body=tarball ;;
+                    *) exit 22 ;;
+                esac ;;
+            https://ghcr.io/token*) body=token ;;
+            https://ghcr.io/v2/kiwix/kiwix-tools/*) body=oci/${url#https://ghcr.io/v2/kiwix/kiwix-tools/} ;;
+            *) exit 22 ;;
+        esac
+        [ -f "$root/http/$body" ] || exit 22
+        send_body "$root/http/$body" ;;
+esac
+""")
 
 
 class KiwixFixture:
@@ -299,31 +163,67 @@ class KiwixFixture:
             "users",
             "systemd-state",
             "oci-layers",
+            "http/oci/manifests",
+            "http/oci/blobs",
         ):
             (self.root / rel).mkdir(parents=True, exist_ok=True)
 
-        self._write_env_snap()
         self._install_mock_commands()
         self._stage_common_and_scripts()
         self.build_artifacts(version, arch)
 
-    def _write_env_snap(self):
-        (self.root / ".af-test-env.json").write_text(json.dumps({
-            "TEST_ROOT": str(self.root),
-            "TEST_VERSION": self.version,
-            "TEST_ARCH": self.arch,
-            "TEST_MD5_MODE": self.md5_mode,
-            "TEST_TARBALL_MODE": self.tarball_mode,
-        }))
+    def write_http_responses(self):
+        """Write the release server and OCI registry responses for the current artifacts and modes."""
+        http = self.root / "http"
+
+        def respond(name, body):
+            (http / name).write_bytes(body if isinstance(body, bytes) else json.dumps(body).encode())
+
+        respond("arch", f"{self.arch}\n".encode())
+        respond("opds", b'<?xml version="1.0" encoding="UTF-8"?><feed><title>OPDS Catalog Root</title></feed>\n')
+        respond("latest", {"tag_name": self.version, "assets": []})
+        respond("latest-url", f"https://github.com/kiwix/kiwix-tools/releases/tag/{self.version}\n".encode())
+        respond("token", {"token": "fixture-oci-token"})
+
+        tarball = (self.root / "release.tar.gz").read_bytes()
+        if self.tarball_mode != "download-fail":
+            respond("tarball", tarball)
+        if self.md5_mode != "missing":
+            digest = "0" * 32 if self.md5_mode == "mismatch" else hashlib.md5(tarball).hexdigest()
+            respond("md5", f"{digest}\n".encode())
+
+        def blob(data):
+            digest = "sha256:" + hashlib.sha256(data).hexdigest()
+            return {"digest": digest, "size": len(data)}
+
+        layers = []
+        for path in sorted((self.root / "oci-layers").glob("*.tar.gz")):
+            data = path.read_bytes()
+            layers.append(blob(data))
+            respond(f"oci/blobs/{layers[-1]['digest']}", data)
+
+        host = {"amd64": ("amd64", ""), "arm64": ("arm64", ""), "armhf": ("arm", "v6")}[self.arch]
+        config = {"os": "linux", "architecture": host[0], "config": {}}
+        if host[1]:
+            config["variant"] = host[1]
+        config_bytes = json.dumps(config).encode()
+        respond(f"oci/blobs/{blob(config_bytes)['digest']}", config_bytes)
+
+        manifest = json.dumps({"schemaVersion": 2, "config": blob(config_bytes), "layers": layers}).encode()
+        respond(f"oci/manifests/{blob(manifest)['digest']}", manifest)
+
+        platforms = []
+        for architecture, variant in (("amd64", ""), ("arm64", ""), ("arm", "v7"), ("arm", "v6"), ("386", "")):
+            entry = blob(manifest) if (architecture, variant) == host else {"digest": "sha256:" + "a" * 64, "size": 600}
+            entry["platform"] = {"os": "linux", "architecture": architecture}
+            if variant:
+                entry["platform"]["variant"] = variant
+            platforms.append(entry)
+        respond(f"oci/manifests/{self.version}", {"schemaVersion": 2, "manifests": platforms})
 
     def _install_mock_commands(self):
-        host_cmd = (
-            MOCK_HOST_CMD
-            .replace("__TEST_ROOT__", str(self.root))
-            .replace("__TESTS_DIR__", str(ROOT / "tests"))
-        )
         host_bin = self.root / "host-command"
-        host_bin.write_text(host_cmd)
+        host_bin.write_text(MOCK_HOST_CMD.replace("__TEST_ROOT__", str(self.root)))
         host_bin.chmod(0o755)
         for name in (
             "apt-get", "dpkg", "systemctl", "id", "getent", "chown",
@@ -427,7 +327,7 @@ load_master_credentials() {{ :; }}
         self.build_oci_layers(version, payloads=payloads)
 
     def run_install(self, extra_env=None):
-        self._write_env_snap()
+        self.write_http_responses()
         env = {
             "PATH": f"{self.root / 'mock-bin'}:/usr/bin:/bin",
             "HOME": str(self.root),

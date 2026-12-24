@@ -49,6 +49,11 @@ fn empty_reason(status: &str) -> &'static str {
     }
 }
 
+/// Explains why listed totals no longer grow.
+fn stopped_reason(status: &str) -> Option<&'static str> {
+    (status == "disabled").then(|| empty_reason(status))
+}
+
 /// Width of a bar segment in percent of the busiest app.
 fn share(bytes: f64, busiest: f64) -> f64 {
     if busiest > 0.0 {
@@ -70,6 +75,11 @@ pub(super) fn AppNetworkUsage(days: RwSignal<u32>) -> impl IntoView {
         }),
     );
     let apps = Memo::new(move |_| usage.data.with(decode_app_usage));
+    let status = Memo::new(move |_| {
+        usage
+            .data
+            .with(|v| raw_text(v, &["/status"]).unwrap_or_default())
+    });
     let expanded = RwSignal::new(false);
     let busiest = move || apps.with(|apps| apps.first().map_or(0.0, AppUsage::total));
     let visible = move || {
@@ -81,6 +91,9 @@ pub(super) fn AppNetworkUsage(days: RwSignal<u32>) -> impl IntoView {
         apps.with(|apps| apps.iter().take(limit).cloned().collect::<Vec<_>>())
     };
     let measured_since = move || {
+        if usage.error.get().is_some() {
+            return None;
+        }
         let raw = usage.data.with(|v| raw_text(v, &["/measured_since"]))?;
         let at = af_web_core::charts::parse_utc_timestamp_str_ms(&raw)?;
         let date = af_web_core::format::format_date_ms(at, &crate::tabs::l10n::locale(context));
@@ -99,7 +112,7 @@ pub(super) fn AppNetworkUsage(days: RwSignal<u32>) -> impl IntoView {
                     <p class="af-ov-chart-cov">{measured_since}</p>
                 </div>
                 <Show
-                    when=move || apps.with(|apps| !apps.is_empty())
+                    when=move || usage.error.get().is_none() && apps.with(|apps| !apps.is_empty())
                     fallback=move || view! {
                         <p role="note" class="af-ov-empty-note">
                             {move || {
@@ -108,10 +121,7 @@ pub(super) fn AppNetworkUsage(days: RwSignal<u32>) -> impl IntoView {
                                 } else if usage.loading.get() {
                                     tt(context, "Loading selected history window…")
                                 } else {
-                                    let status = usage.data.with(|v| {
-                                        raw_text(v, &["/status"]).unwrap_or_default()
-                                    });
-                                    tt(context, empty_reason(&status))
+                                    tt(context, status.with(|status| empty_reason(status)))
                                 }
                             }}
                         </p>
@@ -177,10 +187,16 @@ pub(super) fn AppNetworkUsage(days: RwSignal<u32>) -> impl IntoView {
                         </button>
                     </Show>
                     <p role="note" class="af-ov-apps-note">
-                        {move || tt(
-                            context,
-                            "Includes traffic between apps on this server, so the sum can exceed the totals above. VPN tunnels and network file sharing are not listed.",
-                        )}
+                        {move || {
+                            let note = tt(
+                                context,
+                                "Includes traffic between apps on this server, so the sum can exceed the totals above. VPN tunnels and network file sharing are not listed.",
+                            );
+                            match status.with(|status| stopped_reason(status)) {
+                                Some(reason) => format!("{} {note}", tt(context, reason)),
+                                None => note,
+                            }
+                        }}
                     </p>
                 </Show>
             </div>
@@ -205,6 +221,13 @@ mod tests {
         let names: Vec<_> = apps.iter().map(|app| app.name.as_str()).collect();
         assert_eq!(names, ["qBittorrent", "Jellyfin", "plex"]);
         assert!(decode_app_usage(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn stored_totals_say_when_measurement_is_turned_off() {
+        assert_eq!(stopped_reason("disabled"), Some(empty_reason("disabled")));
+        assert_eq!(stopped_reason("active"), None);
+        assert_eq!(stopped_reason("starting"), None);
     }
 
     #[test]

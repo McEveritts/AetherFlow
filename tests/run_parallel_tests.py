@@ -1,34 +1,58 @@
 #!/usr/bin/env python3
-"""Parallel unittest runner for tests/test_*.py preserving setUpClass/tearDownClass isolation."""
+"""Parallel unittest runner for tests/test_*.py preserving setUpClass/tearDownClass isolation.
+
+Discovery imports every selected test module once, then each work unit runs in its own forked
+child. A unit therefore gets a private process (environment, cwd, module globals) without paying
+for a new interpreter and a second import. Test modules must stay free of import-time side effects
+such as temporary directories or threads; those belong in setUpModule/setUpClass/setUp.
+Where os.fork is missing, each unit runs in a new interpreter instead: slower, same results.
+"""
 
 import argparse
 import concurrent.futures
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import IO, Dict, Iterator, List, NoReturn, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
 TESTS_DIR = ROOT / "tests"
 CHUNK_SIZE = 1
 
-WORKER_CODE = """
-import pathlib, sys, unittest
-root = pathlib.Path(sys.argv[1]).resolve()
-tests_dir = str(root / "tests")
-if tests_dir not in sys.path:
-    sys.path.insert(0, tests_dir)
-if str(root) not in sys.path:
-    sys.path.insert(1, str(root))
-suite = unittest.defaultTestLoader.loadTestsFromNames(sys.argv[2:])
-runner = unittest.TextTestRunner(verbosity=2)
-result = runner.run(suite)
-print(f"__PARALLEL_COUNT__={result.testsRun}", flush=True)
-sys.exit(0 if result.wasSuccessful() else 1)
+SPAWN_CODE = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import run_parallel_tests as runner
+runner._add_import_paths()
+runner._run_unit_and_exit(sys.argv[2:])
 """
+
+# Longest units first, so one of them never starts last and holds up the whole run. This is only a
+# scheduling hint: a missing, renamed, or out-of-date entry costs time, never correctness.
+SLOWEST_UNITS: Tuple[str, ...] = (
+    "test_network_installers.NetworkInstallerTests.test_tailscale_failure_propagation_and_private_auth_key_cleanup",
+    "test_release_manager.ReleaseManagerTests.test_health_probe_accepts_rust_ready_body_and_keeps_units",
+    "test_release_manager.ReleaseManagerTests.test_v4_provenance_verification_fails_closed_when_unattested",
+    "test_update_channel_jellyfin.JellyfinUpdateChannelTests.test_fail_closed_on_armhf_bad_channel_bad_version_missing_key_digest_and_stable_fallback",
+    "test_update_channel_servarr.ServarrUpdateChannelTests.test_channel_switch_receipts_and_downgrade_protection",
+    "test_collabora_installer.CollaboraInstallerTests.test_wopi_wildcard_validation_rejects_hostname_only_and_unanchored_allow_all_variants",
+    "test_update_channel_notifiarr.NotifiarrUpdateChannelTests",
+    "test_kiwix_installer.TestKiwixInstaller.test_oci_hostile_layer_paths_rejected_and_setuid_stripped",
+    "test_kiwix_installer.TestKiwixInstaller.test_oci_vs_tarball_crosscheck_and_md5_fail_closed",
+    "test_collabora_installer.CollaboraInstallerTests.test_wopi_classifier_keeps_valid_bracket_and_pcre_quote_and_strips_alpha_allow_all",
+    "test_gitlab_installer.GitLabInstallerTests.test_interrupted_migration_is_finished_by_the_next_run_and_never_downgraded",
+    "test_release_manager.ReleaseManagerTests.test_deploy_refuses_symlinked_transcode_shim_and_parent_dir",
+    "test_gitlab_installer.GitLabInstallerTests.test_update_waits_for_background_migrations",
+    "test_release_manager.ReleaseManagerTests.test_rejected_rollback_snapshots_fail_without_restarting_writers",
+    "test_update_channel_jellyfin.JellyfinUpdateChannelTests.test_channel_switch_nightly_to_stable_restores_main_and_allows_downgrade",
+    "test_gitlab_installer.GitLabInstallerTests.test_long_update_stops_between_versions_and_resumes",
+    "test_safe_restore_path_from_backup.SafeRestorePathFromBackupTests.test_restore_sigkill_preserves_data_writes_recovery_and_warns_next_runs",
+    "test_kiwix_installer.TestKiwixInstaller.test_oci_whiteout_handling",
+)
 
 
 def _has_custom_class_fixture(cls: type) -> bool:
@@ -40,11 +64,15 @@ def _has_custom_class_fixture(cls: type) -> bool:
     return False
 
 
+def _add_import_paths() -> None:
+    sys.path.insert(0, str(TESTS_DIR))
+    sys.path.insert(1, str(ROOT))
+
+
 def discover_work_units(
     patterns: Sequence[str] = ("test_*.py",),
 ) -> Tuple[List[Tuple[List[str], int]], int]:
-    sys.path.insert(0, str(TESTS_DIR))
-    sys.path.insert(1, str(ROOT))
+    _add_import_paths()
     by_class: Dict[str, Tuple[type, set[str]]] = {}
     errors: List[str] = []
 
@@ -85,21 +113,104 @@ def discover_work_units(
     return units, total_tests
 
 
-def run_bucket(idx: int, targets: List[str]) -> Tuple[int, int, int, float, str]:
-    t0 = time.monotonic()
-    proc = subprocess.run(
-        [sys.executable, "-c", WORKER_CODE, str(ROOT), *targets],
-        cwd=str(ROOT),
-        capture_output=True,
-        text=True,
-    )
-    elapsed = time.monotonic() - t0
-    combined = proc.stdout + proc.stderr
+def schedule_key(unit: Tuple[List[str], int]) -> Tuple[int, int, str]:
+    targets, count = unit
+    label = targets[0]
+    rank = SLOWEST_UNITS.index(label) if label in SLOWEST_UNITS else len(SLOWEST_UNITS)
+    return rank, -count, label
+
+
+def _run_unit_and_exit(targets: Sequence[str]) -> NoReturn:
+    os.chdir(ROOT)
+    suite = unittest.defaultTestLoader.loadTestsFromNames(targets)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    print(f"__PARALLEL_COUNT__={result.testsRun}", flush=True)
+    # A normal exit rather than os._exit, so atexit hooks and temporary directory finalizers run.
+    sys.exit(0 if result.wasSuccessful() else 1)
+
+
+def _reported_count(output: str) -> int:
     ran = 0
-    for line in combined.splitlines():
+    for line in output.splitlines():
         if line.startswith("__PARALLEL_COUNT__="):
             ran = int(line.split("=", 1)[1].strip())
-    return idx, proc.returncode, ran, elapsed, combined
+    return ran
+
+
+def run_units(
+    units: Sequence[Tuple[List[str], int]], workers: int
+) -> Iterator[Tuple[int, int, int, float, str]]:
+    """Run each unit in its own process, `workers` at a time, yielding results as units finish."""
+    return (_run_forked if hasattr(os, "fork") else _run_spawned)(units, workers)
+
+
+def _run_spawned(
+    units: Sequence[Tuple[List[str], int]], workers: int
+) -> Iterator[Tuple[int, int, int, float, str]]:
+    def run(idx: int) -> Tuple[int, int, int, float, str]:
+        started = time.monotonic()
+        proc = subprocess.run(
+            [sys.executable, "-c", SPAWN_CODE, str(TESTS_DIR), *units[idx][0]],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+            errors="replace",
+        )
+        output = proc.stdout + proc.stderr
+        return idx, proc.returncode, _reported_count(output), time.monotonic() - started, output
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(run, idx) for idx in range(len(units))]
+        for future in concurrent.futures.as_completed(futures):
+            yield future.result()
+
+
+def _run_forked(
+    units: Sequence[Tuple[List[str], int]], workers: int
+) -> Iterator[Tuple[int, int, int, float, str]]:
+    parent = os.getpid()
+    pending = iter(enumerate(units))
+    running: Dict[int, Tuple[int, float, IO[bytes], IO[bytes]]] = {}
+
+    def start_next() -> None:
+        entry = next(pending, None)
+        if entry is None:
+            return
+        idx, (targets, _) = entry
+        stdout, stderr = tempfile.TemporaryFile(), tempfile.TemporaryFile()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        started = time.monotonic()
+        pid = os.fork()
+        if pid == 0:
+            os.dup2(stdout.fileno(), 1)
+            os.dup2(stderr.fileno(), 2)
+            _run_unit_and_exit(targets)
+        running[pid] = (idx, started, stdout, stderr)
+
+    try:
+        for _ in range(workers):
+            start_next()
+        while running:
+            pid, status = os.wait()
+            if pid not in running:
+                continue
+            idx, started, stdout, stderr = running.pop(pid)
+            elapsed = time.monotonic() - started
+            start_next()
+            output = ""
+            for stream in (stdout, stderr):
+                with stream:
+                    stream.seek(0)
+                    output += stream.read().decode("utf-8", errors="replace")
+            yield idx, os.waitstatus_to_exitcode(status), _reported_count(output), elapsed, output
+    finally:
+        # Only reached with children left when the parent is interrupted. The children share its
+        # terminal and so were interrupted too; let them finish cleaning up. A child unwinding
+        # through this frame on its way out has nothing of its own to wait for.
+        if os.getpid() == parent:
+            for pid in running:
+                os.waitpid(pid, 0)
 
 
 def parse_shard(spec: str) -> Tuple[int, int]:
@@ -194,10 +305,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     workers = int(os.environ.get("AF_TEST_WORKERS", str(default_workers)))
     workers = max(1, min(workers, len(units)))
 
-    # Dynamic work-stealing: submit each work unit individually (largest first)
-    # so fast workers immediately pull remaining units instead of idling behind a
-    # slow static bucket.
-    scheduled_units = sorted(units, key=lambda item: (-item[1], item[0][0]))
+    # Dynamic work-stealing: start each work unit individually (longest first)
+    # so a free worker immediately picks up the next unit instead of idling behind
+    # a slow static bucket.
+    scheduled_units = sorted(units, key=schedule_key)
     print(
         f"[run_parallel_tests] Running {expected_total} tests across {len(scheduled_units)} dynamic work units"
         f"{shard_label} using {workers} parallel workers",
@@ -209,19 +320,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     failed_units: List[Tuple[int, str, int, str]] = []
     unit_timings: List[Tuple[float, int, str]] = []
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        future_map = {
-            pool.submit(run_bucket, idx, targets): (idx, targets[0])
-            for idx, (targets, _) in enumerate(scheduled_units)
-        }
-        for fut in concurrent.futures.as_completed(future_map):
-            idx, label = future_map[fut]
-            _, rc, ran, elapsed, output = fut.result()
-            total_ran += ran
-            unit_timings.append((elapsed, ran, label))
-            if rc != 0:
-                print(f"[unit {idx}] FAIL(rc={rc}): {label} ({ran} tests in {elapsed:.1f}s)", flush=True)
-                failed_units.append((idx, label, rc, output))
+    for idx, rc, ran, elapsed, output in run_units(scheduled_units, workers):
+        label = scheduled_units[idx][0][0]
+        total_ran += ran
+        unit_timings.append((elapsed, ran, label))
+        if rc != 0:
+            print(f"[unit {idx}] FAIL(rc={rc}): {label} ({ran} tests in {elapsed:.1f}s)", flush=True)
+            failed_units.append((idx, label, rc, output))
 
     wall = time.monotonic() - t0
     if failed_units:

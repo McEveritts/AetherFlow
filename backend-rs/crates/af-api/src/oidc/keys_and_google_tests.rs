@@ -507,6 +507,9 @@ fn oidc_key_concurrent_creation_publishes_one_identity() {
 
 #[test]
 fn base_url_ignores_forwarded_headers_unless_trusted() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     let prev_public = env::var("PUBLIC_URL").ok();
     let prev_trust = env::var("TRUST_PROXY_HEADERS").ok();
     let prev_hosts = env::var("ALLOWED_HOSTS").ok();

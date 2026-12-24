@@ -86,6 +86,26 @@ SupplementaryGroups=dialout
 
 Adjust `DeviceAllow=` and `SupplementaryGroups=` (e.g., `gpio` for `/dev/gpiochip0`) to the exact devices your flows require, then run `systemctl daemon-reload && systemctl restart af-nodered.service`. Operator overrides in `/etc/systemd/system/af-nodered.service.d/` are preserved across updates and default (retained) uninstalls, and removed only on purge (`DELETE_DATA=true`).
 
+## Recovering From an Interrupted Rollback
+
+If a failed update is rolled back and the rollback itself is killed (for example, by a power loss), the files it was moving stay in a hidden staging directory beside the original path:
+
+| Original path | Staging directory |
+| --- | --- |
+| `/opt/nodered`, `/opt/nodered-runtime` | `/opt/.nodered.af-restore.*`, `/opt/.nodered-runtime.af-restore.*` |
+| `/etc/nodered` | `/etc/.nodered.af-restore.*` |
+| `/var/lib/nodered` | `/var/lib/.nodered.af-restore.*` |
+| `af-nodered.service` and its `.d` directory | `/etc/systemd/system/.af-nodered.service.af-restore.*`, `/etc/systemd/system/.af-nodered.service.d.af-restore.*` |
+
+The next install or update lists every staging directory that still holds data and stops before changing anything. For each one:
+
+1. Stop Node-RED with `sudo systemctl stop af-nodered.service`.
+2. Read the `RECOVERY` file, if there is one. `previous/` holds the live files from before the rollback, and `restored/` is a copy of the backup.
+3. Compare them with the original path and copy back what you need.
+4. Move the staging directory elsewhere or delete it, then run the update again.
+
+Empty staging directories and unfinished `/opt/.nodered-stage.*` builds are removed automatically.
+
 ## Uninstall vs Purge
 
 - **Default uninstall** (`DELETE_DATA=false`): Stops and removes `af-nodered.service` (and AetherFlow's `10-aetherflow-sandbox.conf` drop-in if present), `/opt/nodered`, and `/opt/nodered-runtime`, while retaining `/var/lib/nodered`, `/etc/nodered` (including `node-runtime-receipt.txt` so subsequent reinstalls still detect Node.js major changes), operator systemd overrides in `/etc/systemd/system/af-nodered.service.d/`, and the `nodered` system user.

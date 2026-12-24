@@ -6,11 +6,11 @@ license.workspace = true
 
 [features]
 default = ["ui"]
-ui = ["dep:af-models", "dep:url", "dep:percent-encoding", "dep:qrcode", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys", "dep:serde-wasm-bindgen", "dep:futures", "dep:gloo-timers", "dep:gloo-events"]
+ui = ["dep:af-models", "dep:chrono", "dep:url", "dep:percent-encoding", "dep:qrcode", "dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:web-sys", "dep:serde-wasm-bindgen", "dep:futures", "dep:gloo-timers", "dep:gloo-events"]
 worker-engine = ["dep:regex", "dep:pulldown-cmark", "dep:pulldown-latex", "dep:ammonia"]
 
 [dependencies]
-chrono = { version = "0.4", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["std"], optional = true }
 af-models = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

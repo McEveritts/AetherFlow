@@ -13,6 +13,7 @@ from tests.installer_test_helpers import (
     find_unrebased_host_paths,
     read_common_sh_source,
     rebase_host_paths,
+    shell_mock,
 )
 
 
@@ -145,39 +146,49 @@ class SyntheticAptEnvironment:
         path.chmod(0o755)
         return path
 
+    def write_dpkg_shim(self, arch="amd64"):
+        """Fake the host architecture; everything else asks the real dpkg."""
+        self.write_executable(
+            self.bin_dir / "dpkg",
+            f"""#!/bin/sh
+[ "${{1:-}}" != --print-architecture ] || {{ echo {arch}; exit 0; }}
+[ ! -x /usr/bin/dpkg ] || exec /usr/bin/dpkg "$@"
+""",
+        )
+
     def _install_shims(self):
+        # The query and service shims run dozens of times per install, so they are shell, not Python.
+        # The dpkg state is one line of json.dumps() output: {"pkg": {"status": "...", "version": "..."}}.
         self.write_executable(
             self.bin_dir / "dpkg-query",
-            r"""#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-
-state = json.loads(Path(os.environ["AF_SYNTH_DPKG_STATE"]).read_text())
-fmt = ""
-pkg = None
-args = sys.argv[1:]
-i = 0
-while i < len(args):
-    a = args[i]
-    if a.startswith("-f="):
-        fmt = a[3:]
-    elif a in ("-f", "--showformat") and i + 1 < len(args):
-        fmt = args[i + 1]
-        i += 1
-    elif not a.startswith("-"):
-        pkg = a
-    i += 1
-
-if not pkg or pkg not in state:
-    sys.stderr.write(f"dpkg-query: no packages found matching {pkg}\n")
-    sys.exit(1)
-
-entry = state[pkg]
-status = entry.get("status", "installed")
-version = entry.get("version", "")
-out = fmt.replace("${db:Status-Status}", status).replace("${Version}", version).replace("\\n", "\n")
-sys.stdout.write(out)
-""",
+            shell_mock(r"""
+format= package= previous=
+for arg; do
+    case $previous in -f | --showformat) format=$arg previous=; continue ;; esac
+    case $arg in
+        -f=*) format=${arg#-f=} ;;
+        -*) ;;
+        *) package=$arg ;;
+    esac
+    previous=$arg
+done
+IFS= read -r state < "$AF_SYNTH_DPKG_STATE"
+entry=${state#*"\"$package\": {"}
+if [ -z "$package" ] || [ "$entry" = "$state" ]; then
+    echo "dpkg-query: no packages found matching $package" >&2
+    exit 1
+fi
+entry=${entry%%\}*}
+field() {
+    case $entry in
+        *"\"$1\": \""*) value=${entry#*"\"$1\": \""} value=${value%%\"*} ;;
+        *) value=$2 ;;
+    esac
+}
+field status installed; status=$value
+field version ''
+print_dpkg_format "$format" "$status" "$value"
+"""),
         )
 
         self.write_executable(
@@ -339,85 +350,57 @@ sys.exit(0)
 """,
         )
 
+        # A unit is active while svc-active/<unit> exists.
+        (self.root / "svc-active").mkdir()
         self.write_executable(
             self.bin_dir / "systemctl",
-            r"""#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
+            shell_mock(r"""
+CALL_LOG=$AF_SYNTH_LOG
+log_call systemctl "$@"
+services=${AF_SYNTH_DPKG_STATE%/*}/svc-active
+IFS= read -r behavior < "$AF_SYNTH_APT_BEHAVIOR"
+case $behavior in *'"fail_service": true'*) broken=1 ;; *) broken= ;; esac
 
-log_path = Path(os.environ["AF_SYNTH_LOG"])
-with log_path.open("a") as fh:
-    fh.write(json.dumps(["systemctl", *sys.argv[1:]]) + "\n")
+command=${1:-} quiet= now= units= active=1
+[ $# -eq 0 ] || shift
+for arg; do
+    case $arg in
+        --quiet) quiet=1 ;;
+        --now) now=1 ;;
+        -*) ;;
+        *) units=1; [ -e "$services/$arg" ] || active= ;;
+    esac
+done
+[ -n "$units" ] && [ -z "$broken" ] || active=
+[ -n "$active" ] && state=active substate=running || state=inactive substate=dead
 
-svc_path = Path(os.environ["AF_SYNTH_DPKG_STATE"]).with_name("svc-state.json")
-svc = json.loads(svc_path.read_text()) if svc_path.exists() else {}
-args = sys.argv[1:]
-behavior = json.loads(Path(os.environ["AF_SYNTH_APT_BEHAVIOR"]).read_text())
-
-cmd = args[0] if args else ""
-units = [a for a in args[1:] if not a.startswith("-") and a != "--"]
-
-if cmd == "is-active":
-    active = bool(units) and all(svc.get(u, False) for u in units) and not behavior.get("fail_service")
-    if "--quiet" not in args:
-        print("active" if active else "inactive")
-    sys.exit(0 if active else 3)
-
-if cmd == "show":
-    active = bool(units) and all(svc.get(u, False) for u in units) and not behavior.get("fail_service")
-    joined = " ".join(args)
-    if "LoadState" in joined:
-        print("loaded")
-    elif "SubState" in joined:
-        print("running" if active else "dead")
-    else:
-        print("active" if active else "inactive")
-    sys.exit(0)
-
-if cmd == "stop":
-    for u in units:
-        svc[u] = False
-    svc_path.write_text(json.dumps(svc))
-    sys.exit(0)
-
-if cmd in ("restart", "start") or (cmd == "enable" and "--now" in args):
-    if behavior.get("fail_service"):
-        sys.stderr.write("Simulated systemd activation failure\n")
-        sys.exit(1)
-    for u in units:
-        svc[u] = True
-    svc_path.write_text(json.dumps(svc))
-    sys.exit(0)
-
-sys.exit(0)
-""",
+case $command in
+    is-active)
+        [ -n "$quiet" ] || echo "$state"
+        [ -n "$active" ] || exit 3 ;;
+    show)
+        case "$*" in
+            *LoadState*) echo loaded ;;
+            *SubState*) echo "$substate" ;;
+            *) echo "$state" ;;
+        esac ;;
+    stop) for arg; do case $arg in -*) ;; *) /usr/bin/rm -f -- "$services/$arg" ;; esac; done ;;
+    start | restart | enable)
+        [ "$command" != enable ] || [ -n "$now" ] || exit 0
+        [ -z "$broken" ] || { echo 'Simulated systemd activation failure' >&2; exit 1; }
+        for arg; do case $arg in -*) ;; *) : > "$services/$arg" ;; esac; done ;;
+esac
+"""),
         )
 
-        self.write_executable(
-            self.bin_dir / "dpkg",
-            r"""#!/usr/bin/env python3
-import os, subprocess, sys
-if len(sys.argv) >= 2 and sys.argv[1] == "--print-architecture":
-    print("amd64")
-    sys.exit(0)
-if os.path.exists("/usr/bin/dpkg"):
-    sys.exit(subprocess.run(["/usr/bin/dpkg", *sys.argv[1:]]).returncode)
-sys.exit(0)
-""",
-        )
+        self.write_dpkg_shim()
 
         for noop in ("chown", "chmod", "useradd", "usermod", "userdel", "groupdel", "lsb_release"):
-            self.write_executable(self.bin_dir / noop, "#!/bin/bash\nexit 0\n")
+            self.write_executable(self.bin_dir / noop, "#!/bin/sh\nexit 0\n")
 
         self.write_executable(
             self.bin_dir / "apt-mark",
-            r"""#!/usr/bin/env python3
-import json, os, sys
-from pathlib import Path
-with Path(os.environ["AF_SYNTH_LOG"]).open("a") as fh:
-    fh.write(json.dumps(["apt-mark", *sys.argv[1:]]) + "\n")
-sys.exit(0)
-""",
+            shell_mock('CALL_LOG=$AF_SYNTH_LOG\nlog_call apt-mark "$@"\n'),
         )
 
         self.write_executable(

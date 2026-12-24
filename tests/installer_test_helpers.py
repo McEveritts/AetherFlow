@@ -273,6 +273,79 @@ def installer_common_functions(*names):
     return common_functions(*dict.fromkeys((*names, *helpers)))
 
 
+# Functions for the fake host commands that installers start dozens of times per run. A Python mock
+# spends about 20 ms starting up and a /bin/sh one under 1 ms, so commands that only log a call,
+# keep a flag or return a fixed answer are written in sh and start with this library. It uses only
+# builtins and absolute paths, because a mock may itself be the first match on PATH.
+SHELL_MOCK_LIB = r"""
+# log_call WORD...: append the words to $CALL_LOG as one line, exactly as json.dumps() writes them.
+log_call() {
+    _line=
+    for _word; do
+        case $_word in
+            *[!\ -~]* | *[\\\"]*)
+                # Quotes, backslashes, control characters and non-ASCII text need real JSON escaping.
+                /usr/bin/python3 -IS -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "$@" >> "$CALL_LOG"
+                return
+                ;;
+        esac
+        _line="$_line, \"$_word\""
+    done
+    printf '[%s]\n' "${_line#, }" >> "$CALL_LOG"
+}
+
+# print_dpkg_format FORMAT STATUS VERSION: what `dpkg-query -W -f=FORMAT` prints for one package.
+print_dpkg_format() {
+    _rest=$1 _text= _status='${db:Status-Status}' _version='${Version}'
+    while [ -n "$_rest" ]; do
+        case $_rest in
+            "$_status"*) _text=$_text$2 _rest=${_rest#"$_status"} ;;
+            "$_version"*) _text=$_text$3 _rest=${_rest#"$_version"} ;;
+            '\n'*) _text="$_text
+" _rest=${_rest#??} ;;
+            *) _text=$_text${_rest%"${_rest#?}"} _rest=${_rest#?} ;;
+        esac
+    done
+    printf '%s' "$_text"
+}
+
+# parse_curl_args ARG...: set $url to the last URL, $output to the -o path and $write_out to the
+# -w format. Reads and discards a config given on standard input with `-K -`.
+parse_curl_args() {
+    url= output= write_out= _previous=
+    for _word; do
+        case $_previous in
+            -o | --output) output=$_word ;;
+            -w | --write-out) write_out=$_word ;;
+            -K | --config) [ "$_word" != - ] || /usr/bin/cat > /dev/null ;;
+        esac
+        case $_word in http://* | https://*) url=$_word ;; esac
+        _previous=$_word
+    done
+}
+
+# send_body FILE: deliver a response body the way curl does, to $output or to standard output.
+send_body() {
+    if [ -z "$output" ]; then
+        /usr/bin/cat -- "$1"
+    elif [ "$output" != /dev/null ]; then
+        /usr/bin/cat -- "$1" > "$output"
+    fi
+}
+
+# compare_versions ARG...: real `dpkg --compare-versions`, or the Python port on other systems.
+compare_versions() {
+    [ ! -x /usr/bin/dpkg ] || exec /usr/bin/dpkg "$@"
+    exec /usr/bin/python3 "__AF_TESTS_DIR__/installer_test_helpers.py" "$@"
+}
+""".replace("__AF_TESTS_DIR__", str(Path(__file__).resolve().parent))
+
+
+def shell_mock(body):
+    """Return the text of an executable /bin/sh mock command that can use SHELL_MOCK_LIB."""
+    return "#!/bin/sh\n" + SHELL_MOCK_LIB + body
+
+
 def dpkg_compare_versions_exit_code(arguments):
     """Evaluate `dpkg --compare-versions <v1> <op> <v2>` using `/usr/bin/dpkg` when available,
     falling back to Debian Policy §5.6.12 pure-Python ordering on non-Debian test hosts."""

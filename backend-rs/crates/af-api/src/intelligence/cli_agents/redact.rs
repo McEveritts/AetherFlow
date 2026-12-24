@@ -137,7 +137,7 @@ mod tests {
 
     #[test]
     fn opaque_tokens_and_addresses_are_removed() {
-        for secret in [
+        for (case_idx, sample) in [
             "q7Hk29LmPz4Rt8VwX1bNc6Yd",
             "0123456789abcdef0123456789abcdef",
             "3f2b8c1e-9a47-4d0e-bb21-7c5e8f90a1d2",
@@ -146,16 +146,26 @@ mod tests {
             "/Zm9vYmFyYmF6cXV4cXV1eDEyMzQ1Njc4OTA",
             "gpt-Xk29LmPz4Rt8VwX1bNc6Yd7Qs",
             "claude-q7hk29lmpz4rt8vwx1bnc6yd",
-        ] {
-            for text in [
-                format!("upstream said {secret} is invalid"),
-                format!("token:{secret}"),
-                format!("\"{secret}\"."),
-                format!("https://example.test/{secret}"),
-                format!("https://docs.anthropic.com/{secret}"),
-            ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (variant_idx, text) in [
+                format!("upstream said {sample} is invalid"),
+                format!("token:{sample}"),
+                format!("\"{sample}\"."),
+                format!("https://example.test/{sample}"),
+                format!("https://docs.anthropic.com/{sample}"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let clean = sanitize_detail(&text);
-                assert!(!clean.contains(secret), "{text} -> {clean}");
+                // Name the case by number: a failure must not print the sample.
+                assert!(
+                    !clean.contains(sample),
+                    "sample #{case_idx} survived in variant #{variant_idx}"
+                );
             }
         }
         // Invisible characters cannot split a token into short pieces.

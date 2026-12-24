@@ -51,13 +51,13 @@ class MarketplaceVersionPinningHardeningTests(unittest.TestCase):
 
         git_wrapper = self.root / "bin/git"
         git_wrapper.write_text(
-            "#!/usr/bin/python3\n"
-            "import os, subprocess, sys\n"
+            "#!/usr/bin/python3 -IS\n"
+            "import os, sys\n"
             "args = sys.argv[1:]\n"
             "if os.environ.get('AF_GIT_FAULT') == 'head_mismatch' and 'rev-parse' in args and any('HEAD' in a for a in args):\n"
             "    print('0000000000000000000000000000000000000000')\n"
             "    sys.exit(0)\n"
-            f"sys.exit(subprocess.run([{REAL_GIT!r}, *args]).returncode)\n",
+            f"os.execv({REAL_GIT!r}, ['git', *args])\n",
             encoding="utf-8",
         )
         git_wrapper.chmod(0o755)

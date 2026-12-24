@@ -1,14 +1,12 @@
-#![allow(clippy::await_holding_lock)]
-
-use super::{init_isolated_streaming_db, TEST_STREAMING_DB_LOCK};
+use super::init_isolated_streaming_db;
 use crate::streaming_ext::monitor::record_live_sessions_snapshot_for_source_inner;
 use af_services::ActiveStreamSession;
 
 #[test]
 fn test_live_snapshot_rolls_back_atomically_when_sqlite_write_fails() {
-    let _guard = TEST_STREAMING_DB_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
     let db_path = init_isolated_streaming_db("reg_snapshot_atomic_rollback");
 
     {

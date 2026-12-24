@@ -6,7 +6,7 @@ This document specifies the architecture, isolation boundaries, clean-OS boot ev
 
 ## 1. Architecture & Isolation Invariants
 
-The clean-host matrix runner ([`scripts/v4_vm_matrix.py`](../scripts/v4_vm_matrix.py)), backed by [`scripts/lib/vm_matrix_helpers.py`](../scripts/lib/vm_matrix_helpers.py) and [`scripts/lib/vm_remote_engine.py`](../scripts/lib/vm_remote_engine.py), orchestrates bare-metal `systemd` virtual machines under QEMU/KVM (`accel=kvm`, `-cpu host`) across the four supported AetherFlow v4 Linux distributions:
+The clean-host matrix runner ([`scripts/v4_vm_matrix.py`](../scripts/v4_vm_matrix.py)), backed by [`scripts/lib/vm_matrix_helpers.py`](../scripts/lib/vm_matrix_helpers.py) and [`scripts/lib/vm_remote_engine.py`](../scripts/lib/vm_remote_engine.py), orchestrates bare-metal `systemd` virtual machines under QEMU/KVM (`accel=kvm`, `-cpu host`) across four Linux cloud images. `debian-13` and `ubuntu-24.04` are supported hosts. `debian-12` and `ubuntu-22.04` are kept only to build and check release binaries against older GLIBC versions; setup no longer installs on them:
 
 | Target ID | Distribution | Official Cloud Image Source | Manifest & Digest |
 | :--- | :--- | :--- | :--- |
@@ -57,7 +57,7 @@ python3 scripts/v4_vm_matrix.py boot-matrix \
 
 ## 3. GLIBC Compatibility & Baseline Builder Path
 
-The supported OS matrix spans four GNU C Library versions:
+The test images span four GNU C Library versions:
 
 - **Ubuntu 22.04 LTS (`jammy`)**: `GLIBC 2.35` (lowest in matrix)
 - **Debian 12 (`bookworm`)**: `GLIBC 2.36`

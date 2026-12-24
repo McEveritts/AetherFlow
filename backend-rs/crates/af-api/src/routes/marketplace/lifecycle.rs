@@ -515,7 +515,10 @@ pub(in crate::routes) fn is_oneshot_service_unit(unit: &str) -> bool {
         .trim()
         .trim_end_matches(".service")
         .to_ascii_lowercase();
-    matches!(lower.as_str(), "recyclarr" | "scrutiny-collector")
+    matches!(
+        lower.as_str(),
+        "recyclarr" | "scrutiny-collector" | "af-mopidy-scan"
+    )
 }
 
 pub(in crate::routes) fn is_restart_eligible_unit(unit: &str) -> bool {
