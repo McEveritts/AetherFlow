@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-pub(super) const MIN_REVOCATION_TTL: Duration = Duration::from_secs(8160);
+pub(super) const MIN_REVOCATION_TTL: Duration = af_db::REVOCATION_TTL;
 pub(super) const ROTATED_TOKEN_GRACE_WINDOW: Duration = Duration::from_secs(10);
 /// Lifetime of a `ROTATED_SESSION_SUCCESSOR` hop (`old_jti -> successor_jti`).
 pub(super) const ROTATED_SESSION_SUCCESSOR_TTL: Duration = Duration::from_secs(86400);

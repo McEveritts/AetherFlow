@@ -6198,6 +6198,20 @@ paths:
           $ref: '#/components/responses/Error'
       security:
         - cookieAuth: []
+  /auth/sessions/activity:
+    post:
+      tags:
+        - Auth
+      summary: Record that the person is using AetherFlow
+      responses:
+        '204':
+          description: The session stays signed in for another 7 days, up to 30 days after sign-in
+        '401':
+          $ref: '#/components/responses/Error'
+      security:
+        - cookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/CsrfToken'
   /auth/sessions/{jti}:
     parameters:
       - in: path

@@ -1,3 +1,4 @@
+mod activity;
 mod preferences;
 mod resources;
 pub mod server;

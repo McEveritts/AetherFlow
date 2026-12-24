@@ -1031,6 +1031,32 @@ pub fn verify_sqlite_snapshot_integrity_with_trusted_uid(
     Ok((user_version, journal_mode, quick_check))
 }
 
+/// Leaves signed-in sessions out of a backup. Restoring one would otherwise
+/// bring back sessions that were signed out after it was taken.
+fn remove_sessions(staging_path: &Path) -> HostBackupResult<()> {
+    (|| -> rusqlite::Result<()> {
+        let conn = Connection::open_with_flags(
+            staging_path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let has_sessions: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'active_sessions')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_sessions {
+            conn.execute("DELETE FROM active_sessions", [])?;
+        }
+        Ok(())
+    })()
+    .map_err(|err| HostBackupError::SqliteSnapshot {
+        db_path: staging_path.to_path_buf(),
+        reason: format!("removing sessions from the snapshot failed: {}", err),
+    })
+}
+
 fn finalize_staged_snapshot(
     source_db_path: &Path,
     staging_path: &Path,
@@ -1038,14 +1064,15 @@ fn finalize_staged_snapshot(
     relative_manifest_path: &str,
     method: SnapshotMethod,
 ) -> HostBackupResult<SqliteSnapshotReceipt> {
-    let (user_version, journal_mode, integrity_check) =
-        match verify_sqlite_snapshot_integrity(staging_path) {
-            Ok(res) => res,
-            Err(err) => {
-                let _ = fs::remove_file(staging_path);
-                return Err(err);
-            }
-        };
+    let (user_version, journal_mode, integrity_check) = match remove_sessions(staging_path)
+        .and_then(|()| verify_sqlite_snapshot_integrity(staging_path))
+    {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = fs::remove_file(staging_path);
+            return Err(err);
+        }
+    };
 
     if let Err(err) = set_private_file_permissions(staging_path, "verified staged SQLite snapshot")
     {

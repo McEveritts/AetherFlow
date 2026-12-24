@@ -401,6 +401,8 @@ pub fn install_session(context: AppContext) {
             }
         });
     });
+    super::activity::install_activity_reports(context);
+    // Keeps live data flowing in an open tab. It does not count as use.
     let interval = StoredValue::new_local(Some(gloo_timers::callback::Interval::new(
         600_000,
         move || {

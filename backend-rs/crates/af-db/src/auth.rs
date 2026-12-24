@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::pool::{get_conn, get_read_conn};
 use crate::schema::ensure_column;
+use crate::session_lifetime::REVOCATION_TTL;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Session Revocation, 2FA Pending & MFA Challenge Store
@@ -50,7 +51,7 @@ pub fn cache_revoked_token(jti: &str, ttl: Duration) {
     if jti.is_empty() {
         return;
     }
-    let ttl = ttl.max(Duration::from_secs(8160));
+    let ttl = ttl.max(REVOCATION_TTL);
     let exp = Instant::now() + ttl;
     if let Ok(mut map) = TOKEN_BLACKLIST.lock() {
         map.retain(|_, v| *v > Instant::now());
@@ -62,7 +63,7 @@ pub fn revoke_token_in_tx(conn: &Connection, jti: &str, ttl: Duration) -> anyhow
     if jti.is_empty() {
         return Ok(());
     }
-    let ttl = ttl.max(Duration::from_secs(8160));
+    let ttl = ttl.max(REVOCATION_TTL);
     if !ensure_revoked_tokens_table(conn) {
         anyhow::bail!("failed to ensure revoked_tokens table");
     }
@@ -113,7 +114,7 @@ pub fn try_consume_session_jti_in_tx(
     if jti.is_empty() {
         return Ok(false);
     }
-    let ttl = ttl.max(Duration::from_secs(8160));
+    let ttl = ttl.max(REVOCATION_TTL);
     if token_revocation_status_with_conn(conn, jti)? {
         return Ok(false);
     }
@@ -192,8 +193,7 @@ pub fn revoke_token(jti: &str, ttl: Duration) -> anyhow::Result<()> {
     if jti.is_empty() {
         return Ok(());
     }
-    // Refresh accepts a token for 7200s after exp (900s), plus 60s clock skew tolerance = 8160s.
-    let ttl = ttl.max(Duration::from_secs(8160));
+    let ttl = ttl.max(REVOCATION_TTL);
     let conn = get_conn()?;
     revoke_token_in_tx(&conn, jti, ttl)?;
     let _ = conn.execute(

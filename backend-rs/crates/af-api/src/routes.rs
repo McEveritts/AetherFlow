@@ -1,8 +1,8 @@
 use crate::auth::{
     admin_only_middleware, auth_middleware, check_setup_needed, csrf_middleware, disable_2fa,
     get_session, issue_csrf_token, list_active_sessions, local_login, logout, mfa_login_verify,
-    refresh_session_with_peer, revoke_session, setup_2fa, setup_admin, verify_2fa,
-    verify_proxy_auth,
+    record_session_activity, refresh_session_with_peer, revoke_session, setup_2fa, setup_admin,
+    verify_2fa, verify_proxy_auth,
 };
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -548,6 +548,7 @@ fn build_v1_tracked_router_with_options(include_peer_routes: bool) -> TrackedRou
         .route("/session", get(get_session))
         .route("/ready", get(authenticated_ready))
         .route("/sessions", get(list_active_sessions))
+        .route("/sessions/activity", post(record_session_activity))
         .route("/sessions/:jti", delete(revoke_session))
         .route("/logout", post(logout))
         .route("/profile", put(update_profile))
