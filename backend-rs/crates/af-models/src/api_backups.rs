@@ -115,9 +115,9 @@ impl From<String> for BackupScheduleMode {
     }
 }
 
-/// The quietest hour of the day, as the backup scheduler measured it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
+/// The quietest hour of the day, as the backup scheduler measured it. Every field
+/// is required: a missing measurement must not read as zero.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OptimalBackupWindowAnalysis {
     pub hour: u32,
     pub optimal_hour: u32,
@@ -155,8 +155,8 @@ pub struct SetBackupScheduleRequest {
 }
 
 /// How many backups the server keeps, and for how long.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BackupRetention {
     pub max_backups: usize,
     pub max_age_days: i64,
@@ -174,8 +174,7 @@ pub struct BackupOverviewSchedule {
     pub running: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupTotals {
     pub count: usize,
     pub bytes: i64,
@@ -333,7 +332,7 @@ mod tests {
             "restore": {"steps": []},
         }))
         .unwrap();
-        assert_eq!(overview.totals, Some(BackupTotals::default()));
+        assert_eq!(overview.totals, Some(BackupTotals { count: 0, bytes: 0 }));
         assert_eq!((overview.retention, overview.schedule), (None, None));
 
         let overview: BackupOverview = serde_json::from_value(json!({
@@ -343,5 +342,19 @@ mod tests {
         let schedule = overview.schedule.unwrap();
         assert_eq!(schedule.mode, Some(BackupScheduleMode::Manual));
         assert_eq!(schedule.optimal_window, None);
+
+        // A number the server left out is an error, never a zero.
+        for partial in [
+            json!({"totals": {"count": 2}}),
+            json!({"retention": {"maxBackups": 10}}),
+            json!({"schedule": {"optimalWindow": {
+                "hour": 3, "confidence": 0.5, "source": "metrics_history", "sample_count": 10,
+                "distinct_hours": 4, "avg_cpu_pct": 1.5, "avg_memory_pct": 20.0,
+                "combined_load_score": 7.25, "reason": "Quietest",
+            }}}),
+        ] {
+            let error = serde_json::from_value::<BackupOverview>(partial).unwrap_err();
+            assert!(error.to_string().starts_with("missing field"), "{error}");
+        }
     }
 }

@@ -72,7 +72,11 @@ fn a_schedule_receipt_keeps_what_it_does_not_mention() {
     let read = |body: Value| serde_json::from_value::<BackupSchedule>(body).unwrap();
     let mut schedule = Some(read(json!({
         "mode": "manual", "running": false,
-        "optimal_window": {"optimal_hour": 3, "reason": "Quietest"},
+        "optimal_window": {
+            "hour": 3, "optimal_hour": 3, "confidence": 0.5, "source": "metrics_history",
+            "sample_count": 10, "distinct_hours": 4, "avg_cpu_pct": 1.5, "avg_memory_pct": 20.0,
+            "combined_load_score": 7.25, "reason": "Quietest",
+        },
     })));
     apply_schedule_receipt(
         &mut schedule,
