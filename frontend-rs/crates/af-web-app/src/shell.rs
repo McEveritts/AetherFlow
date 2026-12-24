@@ -1,9 +1,11 @@
 use crate::state::{
-    app, clamp_tab_for_role, current_path, json_rows, navigate, query_param, stroke_icon,
+    app, clamp_tab_for_role, current_path, navigate, query_param, stroke_icon, try_json_rows_ref,
     ActivePeerHealth, AppContext, PeerArea, TabId,
 };
+use af_models::api_notifications::PendingActionsPage;
 use af_web_core::{
-    api::ApiClient,
+    api::{decode_json, invalid_response, ApiClient, ApiError},
+    models::api_session::{LiveEvent, LiveEventKind},
     worker::{SearchItem, SearchMatch, WorkerRequest, WorkerResponse},
     worker_pool::WorkerPool,
     ws::{BrowserConnection, ConnectionState, TransportEvent},
@@ -81,10 +83,20 @@ pub fn AuthGuard(children: ChildrenFn) -> impl IntoView {
 struct ShellRefreshState {
     request: RwSignal<u64>,
     metrics: RwSignal<u64>,
+    notifications: RwSignal<u64>,
     in_flight: StoredValue<Option<(u64, AbortHandle)>, LocalStorage>,
 }
 
 impl ShellRefreshState {
+    fn new() -> Self {
+        Self {
+            request: RwSignal::new(0),
+            metrics: RwSignal::new(0),
+            notifications: RwSignal::new(0),
+            in_flight: StoredValue::new_local(None),
+        }
+    }
+
     fn finish(self, request: u64) {
         let _ = self.in_flight.try_update_value(|active| {
             if active.as_ref().is_some_and(|(id, _)| *id == request) {
@@ -129,6 +141,54 @@ fn abort_shell_refresh(revisions: ShellRefreshState) {
     });
 }
 
+/// Loads the notification list. A live event can start this while the 30-second refresh
+/// is still waiting, so only the request that started last may publish.
+async fn load_notifications(context: AppContext, revisions: ShellRefreshState) {
+    let epoch = context.session_epoch.get_untracked();
+    let server_epoch = context.server_epoch.get_untracked();
+    revisions.notifications.update(|n| *n = n.wrapping_add(1));
+    let ticket = revisions.notifications.get_untracked();
+    let result = ApiClient.get("/api/v1/auth/notifications").await;
+    if context.session_epoch.try_get_untracked() != Some(epoch)
+        || context.server_epoch.try_get_untracked() != Some(server_epoch)
+        || context.user.try_get_untracked().flatten().is_none()
+        || revisions.notifications.try_get_untracked() != Some(ticket)
+    {
+        return;
+    }
+    match result.and_then(|body| try_json_rows_ref(&body).map(<[_]>::to_vec)) {
+        Ok(notifications) => context.notifications.set(notifications),
+        Err(error) => context.report_mismatch(&error),
+    }
+}
+
+/// Number of actions waiting for approval, as the server reports it.
+pub(crate) fn pending_total(page: &PendingActionsPage) -> Result<usize, ApiError> {
+    page.matching()
+        .map(|total| total as usize)
+        .ok_or_else(|| invalid_response("pending actions without a total"))
+}
+
+/// Applies a socket message that is not telemetry.
+fn apply_live_event(context: AppContext, revisions: ShellRefreshState, event: LiveEvent) {
+    match event.kind {
+        LiveEventKind::Notification => spawn_local(load_notifications(context, revisions)),
+        LiveEventKind::PackageProgress => context.marketplace_revision.update(|v| *v += 1),
+        LiveEventKind::ActionQueued => {
+            if context.can_read_area_untracked(PeerArea::Services) {
+                context.pending.update(|v| *v += 1);
+            }
+        }
+        LiveEventKind::Maintenance => {
+            let message = event
+                .message
+                .unwrap_or_else(|| context.t("Shell.maintenance"));
+            context.banners.update(|banners| banners.push(message));
+        }
+        LiveEventKind::Other => {}
+    }
+}
+
 fn refresh_shell(context: AppContext, revisions: ShellRefreshState) {
     // A slow cohort is allowed to finish. Poll ticks while it is active are
     // coalesced; a later tick starts the next cohort after the guard drops.
@@ -152,7 +212,7 @@ fn refresh_shell(context: AppContext, revisions: ShellRefreshState) {
     let can_read_services = context.can_read_area_untracked(PeerArea::Services);
     spawn_local(async move {
         let work = async move {
-            let (metrics, services, notifications) = futures::join!(
+            let (metrics, services, ()) = futures::join!(
                 ApiClient.get("/api/v1/auth/system/metrics"),
                 async {
                     if can_read_services {
@@ -161,7 +221,7 @@ fn refresh_shell(context: AppContext, revisions: ShellRefreshState) {
                         None
                     }
                 },
-                ApiClient.get("/api/v1/auth/notifications")
+                load_notifications(context, revisions)
             );
             if context.session_epoch.try_get_untracked() != Some(epoch)
                 || context.server_epoch.try_get_untracked() != Some(server_epoch)
@@ -179,35 +239,29 @@ fn refresh_shell(context: AppContext, revisions: ShellRefreshState) {
             if let Some(Ok(services)) = services {
                 context.finish_services_request(services_request, services);
             }
-            if let Ok(notifications) = notifications {
-                context.notifications.set(json_rows(&notifications));
-            }
             if context.is_admin_untracked()
                 && can_read_services
                 && context.can_read_area_untracked(PeerArea::Services)
                 && context.area_revocation_epoch_untracked(PeerArea::Services)
                     == services_grant_epoch
             {
-                if let Ok(pending) = ApiClient
-                    .get("/api/v1/admin/actions/pending?status=pending&limit=1")
-                    .await
+                let pending = ApiClient
+                    .get_typed::<PendingActionsPage>(
+                        "/api/v1/admin/actions/pending?status=pending&limit=1",
+                    )
+                    .await;
+                if context.session_epoch.try_get_untracked() != Some(epoch)
+                    || context.server_epoch.try_get_untracked() != Some(server_epoch)
+                    || revisions.request.try_get_untracked() != Some(request)
+                    || !context.can_read_area_untracked(PeerArea::Services)
+                    || context.area_revocation_epoch_untracked(PeerArea::Services)
+                        != services_grant_epoch
                 {
-                    if context.session_epoch.try_get_untracked() != Some(epoch)
-                        || context.server_epoch.try_get_untracked() != Some(server_epoch)
-                        || revisions.request.try_get_untracked() != Some(request)
-                        || !context.can_read_area_untracked(PeerArea::Services)
-                        || context.area_revocation_epoch_untracked(PeerArea::Services)
-                            != services_grant_epoch
-                    {
-                        return;
-                    }
-                    context.pending.set(
-                        pending["total"]
-                            .as_u64()
-                            .or_else(|| pending["count"].as_u64())
-                            .map(|n| n as usize)
-                            .unwrap_or_else(|| json_rows(&pending).len()),
-                    );
+                    return;
+                }
+                match pending.and_then(|page| pending_total(&page)) {
+                    Ok(total) => context.pending.set(total),
+                    Err(error) => context.report_mismatch(&error),
                 }
             }
         };
@@ -231,11 +285,7 @@ pub fn Dashboard() -> impl IntoView {
 fn AuthenticatedShell() -> impl IntoView {
     let context = app();
     let epoch = context.session_epoch.get_untracked();
-    let revisions = ShellRefreshState {
-        request: RwSignal::new(0),
-        metrics: RwSignal::new(0),
-        in_flight: StoredValue::new_local(None),
-    };
+    let revisions = ShellRefreshState::new();
     on_cleanup(move || abort_shell_refresh(revisions));
     let initial_tab_explicit = query_param("tab").is_some();
     Effect::new(move |_| {
@@ -312,28 +362,9 @@ fn AuthenticatedShell() -> impl IntoView {
                     TransportEvent::Services(services) => {
                         context.publish_live_services(services);
                     }
-                    TransportEvent::Control(event) => match event["type"].as_str() {
-                        Some("MARKETPLACE_UPDATE" | "package:progress" | "SYSTEM_HEAL") => {
-                            context.marketplace_revision.update(|v| *v += 1)
-                        }
-                        Some("ACTION_QUEUED") => {
-                            if context.can_read_area_untracked(PeerArea::Services) {
-                                context.pending.update(|v| *v += 1);
-                            }
-                        }
-                        Some(
-                            "MAINTENANCE" | "MAINTENANCE_MODE" | "SERVER_RESTART"
-                            | "SYSTEM_RESTART",
-                        ) => context.banners.update(|b| {
-                            b.push(
-                                event["data"]["message"]
-                                    .as_str()
-                                    .or_else(|| event["message"].as_str())
-                                    .map(str::to_string)
-                                    .unwrap_or_else(|| context.t("Shell.maintenance")),
-                            )
-                        }),
-                        _ => {}
+                    TransportEvent::Control(event) => match decode_json(event) {
+                        Ok(event) => apply_live_event(context, revisions, event),
+                        Err(error) => context.report_mismatch(&error),
                     },
                 }
             },
@@ -1631,6 +1662,7 @@ pub fn ToastContainer() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use af_web_core::api::INVALID_RESPONSE;
 
     struct ActiveServerGuard;
     impl ActiveServerGuard {
@@ -1643,6 +1675,52 @@ mod tests {
         fn drop(&mut self) {
             af_web_core::api::set_active_server(None);
         }
+    }
+
+    #[test]
+    fn pending_total_reads_both_names_and_reports_a_missing_one() {
+        let total =
+            |body| decode_json::<PendingActionsPage>(body).and_then(|page| pending_total(&page));
+        assert_eq!(
+            total(json!({"actions":[],"filter":"pending","count":1,"total":4,"limit":1})),
+            Ok(4)
+        );
+        assert_eq!(total(json!({"count":0,"actions":[]})), Ok(0));
+        for body in [json!({"actions":[]}), json!({"total":"4"}), json!(null)] {
+            let error = total(body.clone()).expect_err("must not read as zero");
+            assert_eq!(error.code.as_deref(), Some(INVALID_RESPONSE), "{body}");
+        }
+    }
+
+    #[test]
+    fn live_events_update_the_shell() {
+        Owner::new().with(|| {
+            let context = AppContext::new();
+            let revisions = ShellRefreshState::new();
+            let send = |body| apply_live_event(context, revisions, decode_json(body).unwrap());
+            send(json!({"type":"package:progress","package_id":"sonarr","progress":10}));
+            assert_eq!(context.marketplace_revision.get_untracked(), 1);
+            send(json!({"type":"MAINTENANCE","data":{"message":"Restarting"}}));
+            assert_eq!(context.banners.get_untracked(), ["Restarting"]);
+            send(json!({"type":"SOMETHING_NEW","data":3}));
+            assert_eq!(context.marketplace_revision.get_untracked(), 1);
+        });
+    }
+
+    #[test]
+    fn an_unreadable_reply_is_reported_once_and_a_failed_request_is_not() {
+        Owner::new().with(|| {
+            let context = AppContext::new();
+            let mismatch = invalid_response("why");
+            context.report_mismatch(&mismatch);
+            context.report_mismatch(&mismatch);
+            context.report_mismatch(&ApiError {
+                status: 503,
+                message: "Unavailable".into(),
+                code: None,
+            });
+            assert_eq!(context.toasts.get_untracked().len(), 1);
+        });
     }
 
     #[test]

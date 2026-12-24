@@ -170,12 +170,10 @@ pub struct PendingActionsPage {
 }
 
 impl PendingActionsPage {
-    /// Entries matching the filter, or the entries received when the server
-    /// does not say how many match.
-    pub fn matching(&self) -> u64 {
-        self.total
-            .or(self.count)
-            .unwrap_or(self.actions.len() as u64)
+    /// Entries matching the filter, or `None` when the server does not say. A
+    /// count request asks for one entry, so the entries received say nothing.
+    pub fn matching(&self) -> Option<u64> {
+        self.total.or(self.count)
     }
 }
 

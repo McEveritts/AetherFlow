@@ -1,5 +1,6 @@
 //! Explicit human decisions; the backend owns execution and audit timestamps.
 use super::contracts::use_api_typed_when;
+use crate::shell::pending_total;
 use crate::state::{
     app, owned_resource_reads, run_resource_read, AppContext, PeerArea, ResourceReads,
 };
@@ -449,9 +450,12 @@ fn ApprovalInbox() -> impl IntoView {
         Signal::derive(|| "/api/v1/admin/actions/pending?status=pending&limit=1".to_string()),
     );
     let total = Memo::new(move |_| {
-        resource
-            .data
-            .with(|page| page.as_ref().map_or(0, PendingActionsPage::matching) as usize)
+        // A server that sends no total still sent the rows of this page.
+        resource.data.with(|page| {
+            page.as_ref().map_or(0, |page| {
+                page.matching().unwrap_or(page.actions.len() as u64) as usize
+            })
+        })
     });
     let selected = RwSignal::new(None::<PendingAction>);
     let open = RwSignal::new(false);
@@ -486,11 +490,10 @@ fn ApprovalInbox() -> impl IntoView {
         if !can_read_services.get() {
             return;
         }
-        if let Some(total) = pending
-            .data
-            .with(|page| page.as_ref().map(PendingActionsPage::matching))
-        {
-            context.pending.set(total as usize);
+        match pending.data.with(|page| page.as_ref().map(pending_total)) {
+            Some(Ok(total)) => context.pending.set(total),
+            Some(Err(error)) => context.report_mismatch(&error),
+            None => {}
         }
     });
     let rows = Memo::new(move |_| {

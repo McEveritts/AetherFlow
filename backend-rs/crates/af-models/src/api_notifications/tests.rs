@@ -239,9 +239,12 @@ fn the_pending_count_prefers_the_total() {
             .extend(extra.as_object().unwrap().clone());
         serde_json::from_value::<PendingActionsPage>(raw).unwrap()
     };
-    assert_eq!(page(json!({ "count": 1, "total": 40 })).matching(), 40);
-    assert_eq!(page(json!({ "count": 3 })).matching(), 3);
-    assert_eq!(page(json!({})).matching(), 1);
+    assert_eq!(
+        page(json!({ "count": 1, "total": 40 })).matching(),
+        Some(40)
+    );
+    assert_eq!(page(json!({ "count": 3 })).matching(), Some(3));
+    assert_eq!(page(json!({})).matching(), None);
 }
 
 #[test]

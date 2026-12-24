@@ -2,6 +2,7 @@
 use super::*;
 use crate::state::ApiResource;
 pub use crate::state::{use_api_typed, use_api_typed_when};
+pub use af_web_core::models::api_topology::SystemTopology as TopologyEnvelope;
 use leptos::prelude::*;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -96,34 +97,6 @@ fn bank_count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, D::Erro
             .ok_or_else(|| serde::de::Error::custom("Invalid memory bank count"))?,
     };
     i32::try_from(count).map_err(serde::de::Error::custom)
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct TopologyEnvelope {
-    #[serde(deserialize_with = "nullable")]
-    pub nodes: Vec<TopologyRecord>,
-    #[serde(alias = "links", deserialize_with = "nullable")]
-    pub edges: Vec<TopologyEdge>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct TopologyRecord {
-    pub id: String,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct TopologyEdge {
-    #[serde(alias = "from")]
-    pub source: String,
-    #[serde(alias = "to")]
-    pub target: String,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
 }
 
 /// Existing grids and feedback widgets share JSON presentation state. They only

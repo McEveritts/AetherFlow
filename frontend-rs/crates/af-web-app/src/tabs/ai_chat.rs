@@ -1,11 +1,12 @@
 //! FlowAI operations console. Proposals are reviewed exclusively in the inbox.
+use crate::shell::pending_total;
 use crate::state::{app, use_api_typed_when, use_api_when, PeerArea, TabId};
 use crate::tabs::typed_feedback::DecodeFeedback;
 use af_models::ai_models::{self as ai, AiCatalog, ProviderKind};
 use af_models::api_assistant::{AiChatReply, AiChatRequest, ChatMessage};
 use af_models::api_notifications::PendingActionsPage;
 use af_models::SystemMetrics;
-use af_web_core::api::{ApiClient, ApiError};
+use af_web_core::api::{json_body, ApiClient, ApiError};
 use leptos::prelude::*;
 use serde_json::{json, Value};
 use wasm_bindgen_futures::spawn_local;
@@ -710,7 +711,7 @@ pub fn AiChatTab() -> impl IntoView {
             crate::tabs::busy::BusyGuard::for_generation(busy, send_ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .post_typed::<AiChatReply>(endpoint, Some(&json!(request)))
+                .post_typed::<AiChatReply>(endpoint, Some(&json_body(&request)))
                 .await;
             if busy.try_get_untracked().is_none() || !fence.is_valid() {
                 return;
@@ -742,23 +743,22 @@ pub fn AiChatTab() -> impl IntoView {
                         let services_grant =
                             context.area_revocation_epoch_untracked(PeerArea::Services);
                         context.pending.update(|n| *n = (*n).max(1));
-                        if let Ok(page) = ApiClient
+                        let page = ApiClient
                             .get_typed::<PendingActionsPage>(
                                 "/api/v1/admin/actions/pending?status=pending&limit=1",
                             )
-                            .await
+                            .await;
+                        if context.pending.try_get_untracked().is_some()
+                            && context.session_epoch.try_get_untracked() == Some(session_epoch)
+                            && context.server_epoch.try_get_untracked() == Some(server_epoch)
+                            && context.area_revocation_epoch_untracked(PeerArea::Services)
+                                == services_grant
+                            && context.is_admin_untracked()
+                            && context.can_read_area_untracked(PeerArea::Services)
                         {
-                            if context.pending.try_get_untracked().is_some()
-                                && context.session_epoch.try_get_untracked() == Some(session_epoch)
-                                && context.server_epoch.try_get_untracked() == Some(server_epoch)
-                                && context.area_revocation_epoch_untracked(PeerArea::Services)
-                                    == services_grant
-                                && context.is_admin_untracked()
-                                && context.can_read_area_untracked(PeerArea::Services)
-                            {
-                                if let Some(total) = page.total {
-                                    context.pending.set(total as usize);
-                                }
+                            match page.and_then(|page| pending_total(&page)) {
+                                Ok(total) => context.pending.set(total),
+                                Err(error) => context.report_mismatch(&error),
                             }
                         }
                     }

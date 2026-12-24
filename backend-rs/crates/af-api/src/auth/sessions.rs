@@ -12,6 +12,9 @@ use super::tokens::{
     SubjectStatusError, SESSION_COOKIE_MAX_AGE,
 };
 use crate::ws::{build_set_cookie, extract_client_ip, extract_cookie};
+use af_models::api_session::{
+    ActiveSession, ActiveSessionList, ApiErrorBody, MessageResponse, SessionRefresh, SessionSubject,
+};
 use af_models::secret_zeroize::SecretString;
 use axum::extract::{Path, Request};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -80,7 +83,7 @@ fn logout_blocking(req: Request) -> Response {
         evict_rotation_grace_for_family(&family_id, &session_jti);
         drop(conn);
     }
-    attach_clear_cookie(Json(serde_json::json!({ "message": "Logged out" })).into_response())
+    attach_clear_cookie(Json(MessageResponse::new("Logged out")).into_response())
 }
 
 pub async fn refresh_session_with_peer(
@@ -322,12 +325,16 @@ fn refresh_session_for_peer_blocking(
                         secure_cookie_enabled(),
                         true,
                     );
-                    let mut resp = Json(serde_json::json!({
-                        "status": "success",
-                        "token": latest_token.expose_secret(),
-                        "expires_at": latest_exp,
-                        "user": { "id": subj.user_id, "username": subj.username, "role": subj.role }
-                    }))
+                    let mut resp = Json(SessionRefresh {
+                        status: "success".into(),
+                        token: latest_token.expose_secret().into(),
+                        expires_at: latest_exp,
+                        user: SessionSubject {
+                            id: subj.user_id,
+                            username: subj.username,
+                            role: subj.role,
+                        },
+                    })
                     .into_response();
                     if let Ok(hv) = HeaderValue::from_str(&cookie) {
                         resp.headers_mut().insert(header::SET_COOKIE, hv);
@@ -555,12 +562,16 @@ fn refresh_session_for_peer_blocking(
         secure_cookie_enabled(),
         true,
     );
-    let mut resp = Json(serde_json::json!({
-        "status": "success",
-        "token": new_token.expose_secret(),
-        "expires_at": new_claims.exp,
-        "user": { "id": subj.user_id, "username": subj.username, "role": subj.role }
-    }))
+    let mut resp = Json(SessionRefresh {
+        status: "success".into(),
+        token: new_token.expose_secret().into(),
+        expires_at: new_claims.exp,
+        user: SessionSubject {
+            id: subj.user_id,
+            username: subj.username,
+            role: subj.role,
+        },
+    })
     .into_response();
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, hv);
@@ -576,14 +587,14 @@ fn verify_proxy_auth_blocking(headers: HeaderMap) -> Response {
     let Some(token) = resolve_raw_token(&headers) else {
         return (
             StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "Unauthorized session" })),
+            Json(ApiErrorBody::error("Unauthorized session")),
         )
             .into_response();
     };
     let Ok(claims) = decode_session_claims(&token, false) else {
         return (
             StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "Invalid session token claims" })),
+            Json(ApiErrorBody::error("Invalid session token claims")),
         )
             .into_response();
     };
@@ -629,7 +640,7 @@ fn verify_proxy_auth_blocking(headers: HeaderMap) -> Response {
         Err(SessionValidationError::Suspended) => {
             return (
                 StatusCode::UNAUTHORIZED,
-                Json(serde_json::json!({ "error": "Account is not active" })),
+                Json(ApiErrorBody::error("Account is not active")),
             )
                 .into_response();
         }
@@ -704,14 +715,14 @@ fn list_active_sessions_blocking(req: Request) -> Response {
         } else {
             full_jti
         };
-        Ok(serde_json::json!({
-            "jti": masked,
-            "ip_address": r.get::<_, String>(1)?,
-            "user_agent": r.get::<_, String>(2)?,
-            "expires_at": r.get::<_, String>(3)?,
-            "last_active": r.get::<_, String>(4)?,
-            "is_current": is_current,
-        }))
+        Ok(ActiveSession {
+            jti: masked,
+            ip_address: r.get(1)?,
+            user_agent: r.get(2)?,
+            expires_at: r.get(3)?,
+            last_active: r.get(4)?,
+            is_current: Some(is_current),
+        })
     }) {
         Ok(rows) => rows,
         Err(_) => {
@@ -737,11 +748,10 @@ fn list_active_sessions_blocking(req: Request) -> Response {
         }
     }
 
-    let count = sessions.len();
-    Json(serde_json::json!({
-        "sessions": sessions,
-        "count": count,
-    }))
+    Json(ActiveSessionList {
+        count: sessions.len(),
+        sessions,
+    })
     .into_response()
 }
 
@@ -819,5 +829,5 @@ fn revoke_session_blocking(jti_param: String, req: Request) -> Response {
         evict_rotation_grace_for_family(&family_id, jti);
     }
     drop(conn);
-    Json(serde_json::json!({ "message": "Session revoked" })).into_response()
+    Json(MessageResponse::new("Session revoked")).into_response()
 }
