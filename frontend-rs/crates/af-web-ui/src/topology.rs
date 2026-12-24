@@ -229,8 +229,10 @@ pub fn AppTopologyMap(
         if !fit_content {
             return;
         }
+        // Also runs a frame later, when the map may already be gone.
         let next = wrap_ref
-            .get_untracked()
+            .try_get_untracked()
+            .flatten()
             .map(|wrap| {
                 canvas_hides_content_right(
                     f64::from(wrap.scroll_left()),
@@ -239,7 +241,10 @@ pub fn AppTopologyMap(
                 )
             })
             .unwrap_or(false);
-        if hidden_right.get_untracked() != next {
+        if hidden_right
+            .try_get_untracked()
+            .is_some_and(|hidden| hidden != next)
+        {
             hidden_right.set(next);
         }
     };

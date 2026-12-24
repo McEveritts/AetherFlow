@@ -12,5 +12,5 @@ wasm-bindgen.workspace = true
 js-sys.workspace = true
 # Not the workspace entry: its UI feature list would compile dozens of unused
 # bindings into the worker build. The exact pin must match the workspace.
-web-sys = { version = "=0.3.107", features = ["DedicatedWorkerGlobalScope", "MessageEvent"] }
+web-sys = { version = "=0.3.107", features = ["DedicatedWorkerGlobalScope", "MessageEvent", "console"] }
 serde-wasm-bindgen.workspace = true
