@@ -187,3 +187,48 @@ test.describe('signed-out visit', () => {
     expect(documents).toEqual(['/', '/login']);
   });
 });
+
+test.describe('a page that closes before its next animation frame', () => {
+  const closes: Record<string, (page: Page) => Promise<void>> = {
+    'the service map': async (page) => {
+      await page.goto('/');
+      await expect(page.locator('.af-topology-canvas-wrap')).toBeAttached();
+    },
+    'the file editor': async (page) => {
+      await page.route(/\/api\/v1\/auth\/mcbrowser\/policy/, answer({
+        user_id: 1, scope: 'private', rules: [], permissions: { read: true, modify: true },
+      }));
+      await page.route(/\/api\/v1\/auth\/mcbrowser\/entries(?:\?.*)?$/, answer({
+        path: '', entries: [{ name: 'notes.txt', path: 'notes.txt', kind: 'file', size: 5, modified: '2026-12-01T00:00:00Z' }],
+      }));
+      await page.route(/\/api\/v1\/auth\/mcbrowser\/content\?/, answer({ path: 'notes.txt', content: 'hello', etag: '1' }));
+      await page.goto('/?tab=mcbrowser');
+      await page.getByRole('button', { name: /notes\.txt/ }).dispatchEvent('click');
+      await expect(page.getByRole('dialog', { name: 'Code editor' }).getByText('notes.txt').first()).toBeAttached();
+    },
+  };
+  for (const [name, open] of Object.entries(closes)) {
+    test(`${name} does not crash`, async ({ page }) => {
+      const server = await sessionServer(page, answer(alice));
+      await page.addInitScript(() => {
+        const target = window as Window & { heldFrames?: FrameRequestCallback[] };
+        const held: FrameRequestCallback[] = target.heldFrames = [];
+        window.requestAnimationFrame = (callback) => held.push(callback);
+      });
+      const crashes: string[] = [];
+      page.on('pageerror', (error) => crashes.push(error.message));
+      await open(page);
+      server.set(badGateway);
+      await page.evaluate(() => dispatchEvent(new StorageEvent('storage', { key: 'af_login_sync' })));
+      await expect(page.locator('.af-shell')).toHaveCount(0);
+      const frames = await page.evaluate(() => {
+        const { heldFrames } = window as Window & { heldFrames?: FrameRequestCallback[] };
+        for (const frame of heldFrames!) setTimeout(() => frame(performance.now()));
+        return heldFrames!.length;
+      });
+      expect(frames).toBeGreaterThan(0);
+      await expect(unreachable(page)).toBeVisible();
+      expect(crashes).toEqual([]);
+    });
+  }
+});

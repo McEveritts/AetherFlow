@@ -43,7 +43,7 @@ pub(crate) fn OutlineManagerAccess() -> impl IntoView {
     let select_config = move || {
         // Wait a frame so a just-revealed textarea exists before selecting it.
         request_animation_frame(move || {
-            if let Some(element) = textarea.get_untracked() {
+            if let Some(element) = textarea.try_get_untracked().flatten() {
                 let _ = element.focus();
                 element.select();
             }
