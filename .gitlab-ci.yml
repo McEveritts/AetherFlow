@@ -149,9 +149,11 @@ backend-rs-build:
     - test -z "$(git ls-files '*.go' '*go.mod' '*go.sum')"
     - |
       set -euo pipefail
-      cd backend-rs
-      test -f Cargo.lock
-      cargo +1.99.1 build --release --locked --bin aetherflow-api --bin af --bin speedtest-backend
+      (
+        cd backend-rs
+        test -f Cargo.lock
+        cargo +1.99.1 build --release --locked --bin aetherflow-api --bin af --bin speedtest-backend
+      )
     - /usr/bin/python3 -m unittest discover -s tests -p 'test_zero_go_cutover.py' -v
   artifacts:
     name: "aetherflow-rs-binaries-${CI_COMMIT_SHORT_SHA}"
@@ -186,7 +188,15 @@ embedded-e2e:
         --binary "${PWD}/backend-rs/target/release/aetherflow-api" \
         --static-dir "${PWD}/web/dist" \
         --port "${E2E_PORT}" \
+        --log-dir "${CI_PROJECT_DIR}/e2e-logs" \
         --playwright
+  artifacts:
+    when: on_failure
+    expire_in: 7 days
+    paths:
+      - e2e-logs/
+      - e2e/test-results/
+      - e2e/playwright-report/
 
 embedded-contracts:
   stage: e2e
@@ -253,3 +263,9 @@ embedded-contracts:
       curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 1 --max-time 2 --retry-max-time 60 "${PLAYWRIGHT_BASE_URL}/health/ready"
       cd e2e
       npx playwright test 'tests/e2e/(?!.*[.]live[.]spec[.]ts$).*[.]spec[.]ts$' --project=chromium --shard=1/1 --workers=2
+  artifacts:
+    when: on_failure
+    expire_in: 7 days
+    paths:
+      - e2e/test-results/
+      - e2e/playwright-report/
