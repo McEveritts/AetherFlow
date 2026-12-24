@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { expect, test as base, type BrowserContext, type Page } from '@playwright/test';
-import { trackPageHealth, type PageHealth } from './support/mockAetherFlow';
+import { trackPageHealth } from './support/mockAetherFlow';
 
 const ADMIN_USER = process.env.E2E_ADMIN_USER || 'admin';
 const ADMIN_PASS = process.env.E2E_ADMIN_PASS || 'AetherFlowE2E!2026';
@@ -40,17 +40,17 @@ interface TrafficReport {
  * page error, CSP violation or HTTP error. Package writes take host-wide locks and
  * change the machine, so this suite must never send one; the contract suite covers them.
  */
-const test = base.extend<{ health: PageHealth }>({
-  health: [async ({ page }, use) => {
+const test = base.extend<{ health: void }>({
+  health: [async ({ context, page }, use) => {
     const packageWrites: string[] = [];
-    page.on('request', (request) => {
+    context.on('request', (request) => {
       const { pathname } = new URL(request.url());
       if (request.method() !== 'GET' && pathname.startsWith('/api/v1/admin/packages/')) {
         packageWrites.push(`${request.method()} ${pathname}`);
       }
     });
     const health = await trackPageHealth(page);
-    await use(health);
+    await use();
     await health.assertClean();
     expect(packageWrites, 'package writes sent to the live API').toEqual([]);
   }, { auto: true }],
@@ -59,11 +59,18 @@ const test = base.extend<{ health: PageHealth }>({
 // The live suites share one login budget (10 per minute), so each worker signs in once.
 let session: Awaited<ReturnType<BrowserContext['cookies']>> | undefined;
 
-async function signIn(page: Page, health: PageHealth): Promise<void> {
+/**
+ * Signs in on a page of its own. Leaving a dashboard that is still loading makes it start its
+ * next request too late, and WebKit reports that as a page error. The checked page must
+ * therefore never navigate away from a dashboard.
+ */
+async function signIn(context: BrowserContext): Promise<void> {
   if (session) {
-    await page.context().addCookies(session);
+    await context.addCookies(session);
     return;
   }
+  const page = await context.newPage();
+  const health = await trackPageHealth(page);
   await page.goto('/login');
   await page.locator('#username').fill(ADMIN_USER);
   await page.locator('#password').fill(ADMIN_PASS);
@@ -86,7 +93,9 @@ async function signIn(page: Page, health: PageHealth): Promise<void> {
     await page.getByRole('button', { name: /Enter dashboard/i }).click();
     await expect(onboarding).toHaveCount(0);
   }
-  session = await page.context().cookies();
+  session = await context.cookies();
+  await health.assertClean();
+  await page.close();
 }
 
 /** Opens the Marketplace and returns the catalog that the page itself received. */
@@ -124,8 +133,8 @@ test.describe('Marketplace on the real API and WASM bundle', () => {
     test.setTimeout(180_000); // Room for one exhausted login budget.
   });
 
-  test('lists every catalog package', async ({ page, request, health }) => {
-    await signIn(page, health);
+  test('lists every catalog package', async ({ context, page, request }) => {
+    await signIn(context);
     const source = JSON.parse(readFileSync(
       join(dirname(test.info().file), '../../../config/packages.json'), 'utf8',
     )) as Array<{ name: string }>;
@@ -155,8 +164,8 @@ test.describe('Marketplace on the real API and WASM bundle', () => {
     });
   });
 
-  test('searches and filters the real catalog', async ({ page, health }) => {
-    await signIn(page, health);
+  test('searches and filters the real catalog', async ({ context, page }) => {
+    await signIn(context);
     const packages = await openMarketplace(page);
 
     await test.step('search ranks the named application first', async () => {
@@ -207,8 +216,8 @@ test.describe('Marketplace on the real API and WASM bundle', () => {
     });
   });
 
-  test('offers Nightly exactly where the catalog declares it', async ({ page, health }) => {
-    await signIn(page, health);
+  test('offers Nightly exactly where the catalog declares it', async ({ context, page }) => {
+    await signIn(context);
     const packages = await openMarketplace(page);
     const nightly = packages.filter(offersNightly);
     expect(nightly.map(({ id }) => id)).toEqual(expect.arrayContaining(['homebox', 'jellyfin', 'sonarr']));
@@ -242,8 +251,8 @@ test.describe('Marketplace on the real API and WASM bundle', () => {
     });
   });
 
-  test('describes GitLab and serves every application icon', async ({ page, health }) => {
-    await signIn(page, health);
+  test('describes GitLab and serves every application icon', async ({ context, page }) => {
+    await signIn(context);
     const packages = await openMarketplace(page);
     const gitlab = packageById(packages, 'gitlab');
     expect(gitlab).toMatchObject({
@@ -286,8 +295,8 @@ test.describe('Marketplace on the real API and WASM bundle', () => {
     });
   });
 
-  test('reports per-app traffic on Overview', async ({ page, request, health }) => {
-    await signIn(page, health);
+  test('reports per-app traffic on Overview', async ({ context, page, request }) => {
+    await signIn(context);
     const trafficResponse = (days: number) => page.waitForResponse((response) => {
       const url = new URL(response.url());
       return url.pathname === TRAFFIC_PATH && url.searchParams.get('days') === String(days);
