@@ -1,6 +1,7 @@
+use crate::route::{redirect_to_login, Route};
 use crate::state::{
-    app, clamp_tab_for_role, current_path, navigate, query_param, stroke_icon, try_json_rows_ref,
-    ActivePeerHealth, AppContext, PeerArea, TabId,
+    app, clamp_tab_for_role, query_param, stroke_icon, try_json_rows_ref, ActivePeerHealth,
+    AppContext, PeerArea, TabId,
 };
 use crate::tabs::contracts::{try_decode, PendingCount};
 use crate::unreachable::ServerUnreachable;
@@ -62,12 +63,10 @@ pub fn PublicRouteToolbar() -> impl IntoView {
 #[component]
 pub fn AuthGuard(children: ChildrenFn) -> impl IntoView {
     let context = app();
+    let route = expect_context::<RwSignal<Route>>();
     Effect::new(move |_| {
         if !context.auth_loading.get() && context.user.with(Option::is_none) {
-            navigate(&format!(
-                "/login?returnTo={}",
-                js_sys::encode_uri_component(&current_path())
-            ));
+            redirect_to_login(context, route);
         }
     });
     view! {

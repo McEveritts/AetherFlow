@@ -153,3 +153,37 @@ test.describe('session check without an answer', () => {
     await expect(page.getByRole('button', { name: 'Deny' })).toBeEnabled();
   });
 });
+
+test.describe('signed-out visit', () => {
+  test('opens sign-in without loading the app twice', async ({ page }) => {
+    const documents = trackDocuments(page);
+    let modules = 0;
+    page.on('request', (request) => {
+      if (/\/af-web-app_bg-[a-f0-9]+\.wasm$/.test(new URL(request.url()).pathname)) modules += 1;
+    });
+    await installAetherFlowMocks(page, { authenticated: false });
+    await page.goto('/?tab=services');
+    await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
+    await expect(page).toHaveURL('/login?returnTo=%2F%3Ftab%3Dservices');
+    await expect(page).toHaveTitle('Sign in · AetherFlow');
+    expect(documents).toEqual(['/']);
+    expect(modules).toBe(1);
+
+    await page.locator('#username').fill('admin');
+    await page.locator('#password').fill('fixture-password');
+    await page.locator('button[type="submit"]').click();
+    await expect(badge(page)).toHaveText('admin');
+    await expect(page).toHaveURL('/?tab=services');
+  });
+
+  test('a session that ends still reloads, so nothing of the account stays in memory', async ({ page }) => {
+    const documents = trackDocuments(page);
+    const server = await sessionServer(page, answer(alice));
+    await page.goto('/');
+    await expect(badge(page)).toHaveText('alice');
+    server.set(answer({ code: 'UNAUTHORIZED', message: 'Unauthorized' }, 401));
+    await page.evaluate(() => dispatchEvent(new StorageEvent('storage', { key: 'af_logout_sync' })));
+    await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
+    expect(documents).toEqual(['/', '/login']);
+  });
+});
