@@ -5,6 +5,9 @@
 *   **Date:** 2026-12-08
 *   **Reference:** [AetherFlow Design System](../design-system.md), [Flat Design System](./flat-design-system.md)
 
+> [!NOTE]
+> **The tests named in this record no longer exist.** `design_contract.rs`, `wasm.one-surface.spec.ts`, and `wasm.a11y.spec.ts` were deleted on December 8, 2026, so CI no longer enforces these rules. See [Design System: Enforcement](../design-system.md#enforcement) for what to check by hand.
+
 ---
 
 ## 1. Rationale

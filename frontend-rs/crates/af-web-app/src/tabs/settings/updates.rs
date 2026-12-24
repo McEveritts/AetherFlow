@@ -295,7 +295,7 @@ pub(super) fn SystemUpdates(
         });
     });
     let runner_available = Signal::derive(move || {
-        crate::tabs::contracts::decode::<crate::tabs::contracts::NetworkStatus>(
+        crate::tabs::contracts::decode::<af_models::api_network::NetworkStatus>(
             &runner_probe_data.get(),
         )
         .runner_available

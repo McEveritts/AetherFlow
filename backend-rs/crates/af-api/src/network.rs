@@ -1,21 +1,28 @@
 //! Admin VPN HTTP contracts. All host operations cross the privileged runner.
 use crate::auth::{api_error, AuthUser};
+use af_models::api_network::{
+    NetworkDiagnostics, NetworkMessage, NetworkServiceRequest, NetworkServiceResponse,
+    NetworkStatus, TailscaleConnectRequest, TailscaleConnectResponse, TailscalePeerList,
+    TailscaleRoutesRequest, TailscaleRoutesResponse, TailscaleSettingsRequest, TailscaleState,
+    TailscaleStatus, WireGuardKeyPair, WireGuardPeerChange, WireGuardPeerList,
+    WireGuardPeerRequest, WireGuardState, WireGuardStatus,
+};
 use af_models::NetworkRunnerRequest;
 use axum::extract::{Extension, Path, Query};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use once_cell::sync::Lazy;
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::json;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
-type CachedStatus = Option<(String, Instant, Value)>;
+type CachedStatus = Option<(String, Instant, NetworkStatus)>;
 static STATUS: Lazy<Mutex<CachedStatus>> = Lazy::new(|| Mutex::new(None));
 #[cfg(test)]
 mod tests;
 
-fn response(status: StatusCode, body: Value) -> Response {
+fn response(status: StatusCode, body: impl Serialize) -> Response {
     let mut response = (status, Json(body)).into_response();
     response
         .headers_mut()
@@ -84,30 +91,54 @@ fn failure(error: impl std::fmt::Display) -> Response {
     result
 }
 
-async fn runner(req: &NetworkRunnerRequest) -> anyhow::Result<Value> {
+async fn runner<T: DeserializeOwned>(req: &NetworkRunnerRequest) -> anyhow::Result<T> {
     let result = af_runner::dispatch_network_control(req).await?;
-    let value: Value = serde_json::from_str(&result.output)?;
-    if !value.is_object() {
-        anyhow::bail!("Invalid network runner response");
-    }
-    Ok(value)
+    parse_output(&req.action, &result.output)
 }
 
-fn unavailable(error: &str) -> Value {
+fn parse_output<T: DeserializeOwned>(action: &str, output: &str) -> anyhow::Result<T> {
+    serde_json::from_str(output).map_err(|error| {
+        // Do not pass the parser's message on. It can quote the output, and the
+        // output can hold a private key or a login link.
+        tracing::warn!(
+            action,
+            category = ?error.classify(),
+            column = error.column(),
+            "Could not read the network runner response"
+        );
+        anyhow::anyhow!("Invalid network runner response")
+    })
+}
+
+fn unavailable(error: &str) -> NetworkStatus {
     let message = format!(
         "Privileged VPN runner is unavailable: {error}. Check aetherflow-runner in Services."
     );
-    json!({"platform":std::env::consts::OS,"runner_available":false,
-        "checked_at":chrono::Utc::now().to_rfc3339(),"wireguard_available":false,"tailscale_available":false,
-        "wireguard":{"installed":false,"state":"error","error":message,"interface":"wg0","public_key":"",
-            "listen_port":"","address":[],"peers":[],"service_state":"unknown","config_available":false},
-        "tailscale":{"installed":false,"state":"error","error":message,"backend_state":"Unknown",
-            "self":null,"peers":[],"health":[],"advertised_routes":[],"accept_routes":false,
-            "advertise_exit_node":false,"exit_node":"","exit_node_allow_lan_access":false,
-            "magic_dns":false,"route_approval":"managed_in_admin_console","service_state":"unknown"}})
+    NetworkStatus {
+        platform: std::env::consts::OS.into(),
+        runner_available: Some(false),
+        checked_at: chrono::Utc::now().to_rfc3339(),
+        wireguard_available: Some(false),
+        tailscale_available: Some(false),
+        wireguard: WireGuardStatus {
+            state: WireGuardState::Error,
+            error: Some(message.clone()),
+            interface: "wg0".into(),
+            service_state: "unknown".into(),
+            ..Default::default()
+        },
+        tailscale: TailscaleStatus {
+            state: TailscaleState::Error,
+            error: Some(message),
+            backend_state: "Unknown".into(),
+            route_approval: "managed_in_admin_console".into(),
+            service_state: "unknown".into(),
+            ..Default::default()
+        },
+    }
 }
 
-async fn status() -> Value {
+async fn status() -> NetworkStatus {
     let socket = af_runner::runner_socket_path();
     let mut cache = STATUS.lock().await;
     if let Some((key, at, value)) = &*cache {
@@ -123,14 +154,18 @@ async fn status() -> Value {
     value
 }
 
-async fn mutate(req: NetworkRunnerRequest, user: AuthUser, created: bool) -> Response {
+async fn mutate<T: DeserializeOwned + Serialize>(
+    req: NetworkRunnerRequest,
+    user: AuthUser,
+    created: bool,
+) -> Response {
     let action = req.action.clone();
     let target = if req.public_key.is_empty() {
         req.subsystem.clone()
     } else {
         req.public_key.clone()
     };
-    let result = runner(&req).await;
+    let result = runner::<T>(&req).await;
     // Invalidate on failures too: host-side recovery may have changed observed state.
     if action != "wg_keygen" {
         *STATUS.lock().await = None;
@@ -165,58 +200,50 @@ pub async fn get_network_status() -> Response {
     response(StatusCode::OK, status().await)
 }
 
-async fn provider_status(provider: &str, peers_only: bool) -> Response {
-    let all = status().await;
-    let provider = &all[provider];
-    if provider["state"] == "error" {
-        return failure(
-            provider["error"]
-                .as_str()
-                .unwrap_or("VPN status unavailable"),
-        );
-    }
-    response(
-        StatusCode::OK,
-        if peers_only {
-            json!({"peers":provider["peers"]})
-        } else {
-            provider.clone()
-        },
-    )
+fn provider_failure(error: Option<&str>) -> Response {
+    failure(error.unwrap_or("VPN status unavailable"))
 }
 
 pub async fn get_wireguard_peers() -> Response {
-    provider_status("wireguard", true).await
+    let WireGuardStatus {
+        state,
+        error,
+        peers,
+        ..
+    } = status().await.wireguard;
+    if state == WireGuardState::Error {
+        return provider_failure(error.as_deref());
+    }
+    response(StatusCode::OK, WireGuardPeerList { peers })
 }
 pub async fn get_tailscale_peers() -> Response {
-    provider_status("tailscale", true).await
+    let TailscaleStatus {
+        state,
+        error,
+        peers,
+        ..
+    } = status().await.tailscale;
+    if state == TailscaleState::Error {
+        return provider_failure(error.as_deref());
+    }
+    response(StatusCode::OK, TailscalePeerList { peers })
 }
 pub async fn get_tailscale_status() -> Response {
-    provider_status("tailscale", false).await
+    let tailscale = status().await.tailscale;
+    if tailscale.state == TailscaleState::Error {
+        return provider_failure(tailscale.error.as_deref());
+    }
+    response(StatusCode::OK, tailscale)
 }
 pub async fn tailscale_routes() -> Response {
-    provider_status("tailscale", false).await
+    get_tailscale_status().await
 }
 
 pub async fn generate_wireguard_keys(Extension(user): Extension<AuthUser>) -> Response {
-    mutate(request("wg_keygen"), user, false).await
+    mutate::<WireGuardKeyPair>(request("wg_keygen"), user, false).await
 }
 
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PeerRequest {
-    #[serde(default)]
-    public_key: String,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    allowed_ips: String,
-    #[serde(default)]
-    endpoint: String,
-    persistent_keepalive: Option<u16>,
-}
-
-fn peer_request(action: &str, payload: PeerRequest) -> NetworkRunnerRequest {
+fn peer_request(action: &str, payload: WireGuardPeerRequest) -> NetworkRunnerRequest {
     NetworkRunnerRequest {
         action: action.into(),
         public_key: payload.public_key,
@@ -229,21 +256,21 @@ fn peer_request(action: &str, payload: PeerRequest) -> NetworkRunnerRequest {
 
 pub async fn add_wireguard_peer(
     Extension(user): Extension<AuthUser>,
-    Json(payload): Json<PeerRequest>,
+    Json(payload): Json<WireGuardPeerRequest>,
 ) -> Response {
-    mutate(peer_request("wg_add_peer", payload), user, true).await
+    mutate::<WireGuardPeerChange>(peer_request("wg_add_peer", payload), user, true).await
 }
 
 pub async fn update_wireguard_peer(
     Path(key): Path<String>,
     Extension(user): Extension<AuthUser>,
-    Json(mut payload): Json<PeerRequest>,
+    Json(mut payload): Json<WireGuardPeerRequest>,
 ) -> Response {
     if !payload.public_key.is_empty() && payload.public_key != key {
         return failure("Invalid request: a peer public key cannot be changed");
     }
     payload.public_key = key;
-    mutate(peer_request("wg_update_peer", payload), user, false).await
+    mutate::<WireGuardPeerChange>(peer_request("wg_update_peer", payload), user, false).await
 }
 
 pub async fn remove_wireguard_peer(
@@ -252,86 +279,50 @@ pub async fn remove_wireguard_peer(
 ) -> Response {
     let mut req = request("wg_remove_peer");
     req.public_key = key;
-    mutate(req, user, false).await
+    mutate::<WireGuardPeerChange>(req, user, false).await
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RoutesRequest {
-    routes: Vec<String>,
-}
 pub async fn advertise_tailscale_routes(
     Extension(user): Extension<AuthUser>,
-    Json(payload): Json<RoutesRequest>,
+    Json(payload): Json<TailscaleRoutesRequest>,
 ) -> Response {
     let mut req = request("tailscale_set_routes");
     req.routes = payload.routes;
-    mutate(req, user, false).await
+    mutate::<TailscaleRoutesResponse>(req, user, false).await
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ConnectRequest {
-    #[serde(default)]
-    reauth: bool,
-}
 pub async fn tailscale_connect(
     Extension(user): Extension<AuthUser>,
-    Json(payload): Json<ConnectRequest>,
+    Json(payload): Json<TailscaleConnectRequest>,
 ) -> Response {
     let mut req = request("tailscale_connect");
     req.options = json!({"reauth":payload.reauth});
-    mutate(req, user, false).await
+    mutate::<TailscaleConnectResponse>(req, user, false).await
 }
 pub async fn tailscale_disconnect(Extension(user): Extension<AuthUser>) -> Response {
-    mutate(request("tailscale_disconnect"), user, false).await
+    mutate::<NetworkMessage>(request("tailscale_disconnect"), user, false).await
 }
 pub async fn tailscale_logout(Extension(user): Extension<AuthUser>) -> Response {
-    mutate(request("tailscale_logout"), user, false).await
+    mutate::<NetworkMessage>(request("tailscale_logout"), user, false).await
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SettingsRequest {
-    accept_routes: Option<bool>,
-    advertise_exit_node: Option<bool>,
-    exit_node: Option<String>,
-    exit_node_allow_lan_access: Option<bool>,
-}
 pub async fn tailscale_settings(
     Extension(user): Extension<AuthUser>,
-    Json(payload): Json<SettingsRequest>,
+    Json(payload): Json<TailscaleSettingsRequest>,
 ) -> Response {
-    let mut options = serde_json::Map::new();
-    if let Some(value) = payload.accept_routes {
-        options.insert("accept_routes".into(), json!(value));
-    }
-    if let Some(value) = payload.advertise_exit_node {
-        options.insert("advertise_exit_node".into(), json!(value));
-    }
-    if let Some(value) = payload.exit_node {
-        options.insert("exit_node".into(), json!(value));
-    }
-    if let Some(value) = payload.exit_node_allow_lan_access {
-        options.insert("exit_node_allow_lan_access".into(), json!(value));
-    }
-    if options.is_empty() {
+    if payload == TailscaleSettingsRequest::default() {
         return failure("Invalid request: no Tailscale settings supplied");
     }
     let mut req = request("tailscale_settings");
-    req.options = Value::Object(options);
-    mutate(req, user, false).await
+    // Leaves out the settings that were not supplied.
+    req.options = json!(payload);
+    mutate::<NetworkMessage>(req, user, false).await
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ServiceRequest {
-    action: String,
-}
 pub async fn network_service(
     Path(provider): Path<String>,
     Extension(user): Extension<AuthUser>,
-    Json(payload): Json<ServiceRequest>,
+    Json(payload): Json<NetworkServiceRequest>,
 ) -> Response {
     if !matches!(provider.as_str(), "wireguard" | "tailscale")
         || !matches!(payload.action.as_str(), "start" | "stop" | "restart")
@@ -341,7 +332,7 @@ pub async fn network_service(
     let mut req = request("network_service");
     req.subsystem = provider;
     req.options = json!({"service_action":payload.action});
-    mutate(req, user, false).await
+    mutate::<NetworkServiceResponse>(req, user, false).await
 }
 
 #[derive(Deserialize)]
@@ -354,7 +345,7 @@ pub async fn network_diagnostics(Query(query): Query<DiagnosticsQuery>) -> Respo
     }
     let mut req = request("network_diagnostics");
     req.subsystem = query.provider;
-    match runner(&req).await {
+    match runner::<NetworkDiagnostics>(&req).await {
         Ok(value) => response(StatusCode::OK, value),
         Err(error) => failure(error),
     }

@@ -1,8 +1,14 @@
-//! Shared FlowAI catalog: provider ids, model presets and the one canonical
-//! provider/model matcher.
+//! Shared FlowAI catalog: provider ids, model presets, the one canonical
+//! provider/model matcher, and the JSON bodies of the catalog, provider status
+//! and connection test.
 //!
 //! This module is used by both the Rust backend and the WASM frontend, so it
-//! stays dependency-free and pure.
+//! stays pure.
+
+use crate::api_assistant::string_or_none;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fmt;
 
 pub const DEFAULT_GEMINI: &str = "gemini-4-neon";
 pub const DEFAULT_OPENAI: &str = "gpt-6.2-sol";
@@ -302,9 +308,398 @@ pub fn is_provider_alias(value: &str) -> bool {
     PROVIDER_ALIASES.contains(&lower.as_str())
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// JSON bodies
+//
+// The catalog and the provider status exist since 4.0.4; an older managed peer
+// answers those paths with an error.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A [`ProviderKind`] in JSON, with a fallback for kinds a newer server adds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AiProviderKind {
+    Cloud,
+    Local,
+    Cli,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl From<ProviderKind> for AiProviderKind {
+    fn from(kind: ProviderKind) -> Self {
+        match kind {
+            ProviderKind::Cloud => Self::Cloud,
+            ProviderKind::Local => Self::Local,
+            ProviderKind::Cli => Self::Cli,
+        }
+    }
+}
+
+/// Where a provider's configuration comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AiProviderSource {
+    /// A key saved in the settings.
+    Key,
+    /// An environment variable of the server.
+    Env,
+    Endpoint,
+    /// An installed CLI.
+    Cli,
+    /// Not configured.
+    None,
+    /// A source this build does not know.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// `GET /auth/ai/catalog`: the providers and models the caller may use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiCatalog {
+    /// Blank when the caller can use no provider.
+    #[serde(default)]
+    pub default_provider: String,
+    #[serde(default)]
+    pub default_model: String,
+    pub providers: Vec<AiCatalogProvider>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiCatalogProvider {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub kind: AiProviderKind,
+    #[serde(default)]
+    pub configured: Option<bool>,
+    #[serde(default)]
+    pub source: AiProviderSource,
+    /// Only CLI providers can be switched off.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Whether a chat can use it now. Required: a provider must not be offered,
+    /// or quietly left out, because the answer was missing.
+    pub selectable: bool,
+    #[serde(default)]
+    pub models: Vec<AiCatalogModel>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiCatalogModel {
+    pub id: String,
+    /// Blank when the server sent none; show the id instead.
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub default: bool,
+    #[serde(default)]
+    pub legacy: bool,
+    /// Whether the provider itself reported the model.
+    #[serde(default)]
+    pub discovered: bool,
+}
+
+/// `GET /admin/ai/providers/status`
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiProvidersStatus {
+    #[serde(default)]
+    pub run_as: AiRunAs,
+    pub providers: Vec<AiProviderStatus>,
+}
+
+/// The system account CLI providers run as.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiRunAs {
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub home: String,
+}
+
+/// The state of one provider. A switch that may be missing is an `Option`, so
+/// it is never shown as "no".
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum AiProviderStatus {
+    Cli(CliProviderStatus),
+    Local(LocalProviderStatus),
+    Cloud(CloudProviderStatus),
+    /// A kind this build does not know. It is skipped.
+    #[serde(other)]
+    Unknown,
+}
+
+impl AiProviderStatus {
+    /// `None` for an unknown kind.
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            Self::Cli(status) => Some(&status.id),
+            Self::Local(status) => Some(&status.id),
+            Self::Cloud(status) => Some(&status.id),
+            Self::Unknown => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliProviderStatus {
+    pub id: String,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub installed: Option<bool>,
+    /// `null` when not installed.
+    #[serde(default)]
+    pub binary: Option<String>,
+    /// `null` when the CLI did not report one.
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub auth: CliSignIn,
+    #[serde(default)]
+    pub login_command: String,
+    /// Model ids, the default first.
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// `null` when the check succeeded.
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub sandbox: CliSandboxState,
+    #[serde(default)]
+    pub checked_at: String,
+    /// Sent only when the check was skipped, and says why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliSignIn {
+    #[serde(default)]
+    pub state: CliAuthState,
+    /// `null` when signed out or when the CLI does not say.
+    #[serde(default)]
+    pub method: Option<CliSignInMethod>,
+    /// Always `null`: account identifiers are never reported.
+    #[serde(default)]
+    pub account: Option<String>,
+}
+
+/// Sign-in state reported by a CLI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliAuthState {
+    LoggedIn,
+    LoggedOut,
+    /// The CLI did not say, or the state is new to this build.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// How a signed-in CLI is billed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliSignInMethod {
+    Subscription,
+    ApiKey,
+    /// A method this build does not know. Never sent.
+    #[serde(other)]
+    Unknown,
+}
+
+/// How much of the sandbox applies to CLI processes on the server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliSandboxState {
+    Enforced,
+    Partial,
+    Unavailable,
+    Off,
+    /// A state this build does not know. Never sent.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl CliSandboxState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Enforced => "enforced",
+            Self::Partial => "partial",
+            Self::Unavailable => "unavailable",
+            Self::Off => "off",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalProviderStatus {
+    pub id: String,
+    #[serde(default)]
+    pub configured: Option<bool>,
+    #[serde(default)]
+    pub source: AiProviderSource,
+    /// Absent for an unconfigured runtime, which was only tried at its default
+    /// address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub reachable: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudProviderStatus {
+    pub id: String,
+    #[serde(default)]
+    pub configured: Option<bool>,
+    #[serde(default)]
+    pub source: AiProviderSource,
+}
+
+/// `POST /admin/settings/test-ai`: the unsaved settings to test one provider
+/// with. An absent field uses the saved setting.
+///
+/// The CLI switches are read under their camelCase settings names too. `Debug`
+/// prints no key and no endpoint, which may carry a password.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "TestAiConnectionBody")]
+pub struct TestAiConnectionRequest {
+    /// Absent tests `gemini`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The runtime behind a local provider.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_provider: Option<String>,
+    /// The endpoint of the tested provider. Blank means the field was cleared,
+    /// which is not the same as absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anthropic_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lm_studio_endpoint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ollama_endpoint: Option<String>,
+    /// A masked `****` key uses the saved one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gemini_api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub openai_api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anthropic_api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_cli_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_cli_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gemini_acp_enabled: Option<bool>,
+    /// `gemini` or `antigravity`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gemini_acp_agent: Option<String>,
+}
+
+impl fmt::Debug for TestAiConnectionRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestAiConnectionRequest")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("local_provider", &self.local_provider)
+            .finish_non_exhaustive()
+    }
+}
+
+/// [`TestAiConnectionRequest`] as clients may write it. A field of the wrong
+/// type counts as absent.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct TestAiConnectionBody {
+    #[serde(deserialize_with = "string_or_none")]
+    provider: Option<String>,
+    #[serde(deserialize_with = "string_or_none")]
+    model: Option<String>,
+    #[serde(deserialize_with = "string_or_none")]
+    local_provider: Option<String>,
+    #[serde(deserialize_with = "string_or_none")]
+    endpoint: Option<String>,
+    #[serde(deserialize_with = "string_or_none")]
+    anthropic_endpoint: Option<String>,
+    #[serde(deserialize_with = "string_or_none")]
+    lm_studio_endpoint: Option<String>,
+    #[serde(deserialize_with = "string_or_none")]
+    ollama_endpoint: Option<String>,
+    #[serde(deserialize_with = "string_or_none")]
+    gemini_api_key: Option<String>,
+    #[serde(deserialize_with = "string_or_none")]
+    openai_api_key: Option<String>,
+    #[serde(deserialize_with = "string_or_none")]
+    anthropic_api_key: Option<String>,
+    claude_cli_enabled: Value,
+    #[serde(rename = "claudeCliEnabled")]
+    claude_cli_enabled_camel: Value,
+    codex_cli_enabled: Value,
+    #[serde(rename = "codexCliEnabled")]
+    codex_cli_enabled_camel: Value,
+    gemini_acp_enabled: Value,
+    #[serde(rename = "geminiAcpEnabled")]
+    gemini_acp_enabled_camel: Value,
+    #[serde(deserialize_with = "string_or_none")]
+    gemini_acp_agent: Option<String>,
+    #[serde(rename = "geminiAcpAgent", deserialize_with = "string_or_none")]
+    gemini_acp_agent_camel: Option<String>,
+}
+
+impl From<TestAiConnectionBody> for TestAiConnectionRequest {
+    fn from(body: TestAiConnectionBody) -> Self {
+        // On when either spelling says so.
+        let flag = |snake: Value, camel: Value| match (snake.as_bool(), camel.as_bool()) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (snake, camel) => snake.or(camel),
+        };
+        Self {
+            provider: body.provider,
+            model: body.model,
+            local_provider: body.local_provider,
+            endpoint: body.endpoint,
+            anthropic_endpoint: body.anthropic_endpoint,
+            lm_studio_endpoint: body.lm_studio_endpoint,
+            ollama_endpoint: body.ollama_endpoint,
+            gemini_api_key: body.gemini_api_key,
+            openai_api_key: body.openai_api_key,
+            anthropic_api_key: body.anthropic_api_key,
+            claude_cli_enabled: flag(body.claude_cli_enabled, body.claude_cli_enabled_camel),
+            codex_cli_enabled: flag(body.codex_cli_enabled, body.codex_cli_enabled_camel),
+            gemini_acp_enabled: flag(body.gemini_acp_enabled, body.gemini_acp_enabled_camel),
+            gemini_acp_agent: body.gemini_acp_agent.or(body.gemini_acp_agent_camel),
+        }
+    }
+}
+
+/// The answer to a successful connection test.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestAiConnectionResponse {
+    #[serde(default)]
+    pub message: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn matcher_per_provider() {
@@ -324,5 +719,294 @@ mod tests {
         assert!(model_matches_provider("lm-studio", "org/model@q4"));
         assert!(!model_matches_provider("ollama", "bad model"));
         assert!(!model_matches_provider("nope", "gemini-4-argon"));
+    }
+
+    /// The type must write exactly the JSON the handlers wrote before it
+    /// existed, and read it back unchanged.
+    #[track_caller]
+    fn assert_wire<T>(value: T, before: Value)
+    where
+        T: Serialize + serde::de::DeserializeOwned + PartialEq + fmt::Debug,
+    {
+        assert_eq!(serde_json::to_value(&value).unwrap(), before);
+        assert_eq!(serde_json::from_value::<T>(before).unwrap(), value);
+    }
+
+    #[test]
+    fn catalog_keeps_its_wire_format() {
+        assert_wire(
+            AiCatalog {
+                default_provider: "ollama".into(),
+                default_model: "qwen3:14b".into(),
+                providers: vec![AiCatalogProvider {
+                    id: "ollama".into(),
+                    label: "Ollama".into(),
+                    kind: ProviderKind::Local.into(),
+                    configured: Some(true),
+                    source: AiProviderSource::Endpoint,
+                    enabled: Some(true),
+                    selectable: true,
+                    models: vec![AiCatalogModel {
+                        id: "qwen3:14b".into(),
+                        label: "qwen3:14b".into(),
+                        default: true,
+                        legacy: false,
+                        discovered: true,
+                    }],
+                }],
+            },
+            json!({
+                "defaultProvider": "ollama",
+                "defaultModel": "qwen3:14b",
+                "providers": [{
+                    "id": "ollama",
+                    "label": "Ollama",
+                    "kind": "local",
+                    "configured": true,
+                    "source": "endpoint",
+                    "enabled": true,
+                    "selectable": true,
+                    "models": [{
+                        "id": "qwen3:14b",
+                        "label": "qwen3:14b",
+                        "default": true,
+                        "legacy": false,
+                        "discovered": true,
+                    }],
+                }],
+            }),
+        );
+        for kind in [ProviderKind::Cloud, ProviderKind::Local, ProviderKind::Cli] {
+            assert_eq!(json!(AiProviderKind::from(kind)), kind.as_str());
+        }
+        for (source, name) in [
+            (AiProviderSource::Key, "key"),
+            (AiProviderSource::Env, "env"),
+            (AiProviderSource::Endpoint, "endpoint"),
+            (AiProviderSource::Cli, "cli"),
+            (AiProviderSource::None, "none"),
+        ] {
+            assert_wire(source, json!(name));
+        }
+
+        // A newer server's kinds, sources and fields do not break the list.
+        let newer: AiCatalog = serde_json::from_value(json!({
+            "providers": [
+                { "id": "x", "kind": "remote", "source": "vault", "selectable": true, "tier": 2 },
+            ],
+        }))
+        .unwrap();
+        assert_eq!(newer.providers[0].kind, AiProviderKind::Unknown);
+        assert_eq!(newer.providers[0].source, AiProviderSource::Unknown);
+        assert_eq!(newer.providers[0].configured, None);
+        assert!(serde_json::from_value::<AiCatalog>(json!({ "items": [] })).is_err());
+        assert!(
+            serde_json::from_value::<AiCatalog>(json!({ "providers": [{ "id": "x" }] })).is_err()
+        );
+    }
+
+    #[test]
+    fn provider_status_keeps_its_wire_format() {
+        let ready = CliProviderStatus {
+            id: "claude-cli".into(),
+            enabled: Some(true),
+            installed: Some(true),
+            binary: Some("/usr/bin/claude".into()),
+            version: Some("2.1.0".into()),
+            auth: CliSignIn {
+                state: CliAuthState::LoggedIn,
+                method: Some(CliSignInMethod::ApiKey),
+                account: None,
+            },
+            login_command: "claude login".into(),
+            models: vec!["opus".into()],
+            error: None,
+            sandbox: CliSandboxState::Enforced,
+            checked_at: "2026-12-24T08:00:00Z".into(),
+            detail: None,
+        };
+        let missing = CliProviderStatus {
+            id: "codex-cli".into(),
+            enabled: Some(false),
+            installed: Some(false),
+            binary: None,
+            version: None,
+            auth: CliSignIn::default(),
+            error: Some("Not installed".into()),
+            sandbox: CliSandboxState::Off,
+            detail: Some("Check skipped".into()),
+            ..ready.clone()
+        };
+        assert_wire(
+            AiProvidersStatus {
+                run_as: AiRunAs {
+                    user: "aetherflow".into(),
+                    home: "/var/lib/aetherflow/ai-cli".into(),
+                },
+                providers: vec![
+                    AiProviderStatus::Cloud(CloudProviderStatus {
+                        id: "gemini".into(),
+                        configured: Some(false),
+                        source: AiProviderSource::None,
+                    }),
+                    AiProviderStatus::Local(LocalProviderStatus {
+                        id: "ollama".into(),
+                        configured: Some(true),
+                        source: AiProviderSource::Endpoint,
+                        endpoint: Some("http://localhost:11434".into()),
+                        reachable: Some(true),
+                    }),
+                    AiProviderStatus::Local(LocalProviderStatus {
+                        id: "lm-studio".into(),
+                        configured: Some(false),
+                        source: AiProviderSource::None,
+                        endpoint: None,
+                        reachable: Some(false),
+                    }),
+                    AiProviderStatus::Cli(ready),
+                    AiProviderStatus::Cli(missing),
+                ],
+            },
+            json!({
+                "runAs": { "user": "aetherflow", "home": "/var/lib/aetherflow/ai-cli" },
+                "providers": [
+                    { "id": "gemini", "kind": "cloud", "configured": false, "source": "none" },
+                    {
+                        "id": "ollama", "kind": "local", "configured": true,
+                        "source": "endpoint", "endpoint": "http://localhost:11434",
+                        "reachable": true,
+                    },
+                    {
+                        "id": "lm-studio", "kind": "local", "configured": false,
+                        "source": "none", "reachable": false,
+                    },
+                    {
+                        "id": "claude-cli", "kind": "cli", "enabled": true, "installed": true,
+                        "binary": "/usr/bin/claude", "version": "2.1.0",
+                        "auth": { "state": "logged_in", "method": "api_key", "account": null },
+                        "loginCommand": "claude login", "models": ["opus"], "error": null,
+                        "sandbox": "enforced", "checkedAt": "2026-12-24T08:00:00Z",
+                    },
+                    {
+                        "id": "codex-cli", "kind": "cli", "enabled": false, "installed": false,
+                        "binary": null, "version": null,
+                        "auth": { "state": "unknown", "method": null, "account": null },
+                        "loginCommand": "claude login", "models": ["opus"],
+                        "error": "Not installed", "sandbox": "off",
+                        "checkedAt": "2026-12-24T08:00:00Z", "detail": "Check skipped",
+                    },
+                ],
+            }),
+        );
+        for (state, name) in [
+            (CliSandboxState::Enforced, "enforced"),
+            (CliSandboxState::Partial, "partial"),
+            (CliSandboxState::Unavailable, "unavailable"),
+            (CliSandboxState::Off, "off"),
+        ] {
+            assert_wire(state, json!(name));
+            assert_eq!(state.as_str(), name);
+        }
+        assert_wire(CliAuthState::LoggedOut, json!("logged_out"));
+        assert_wire(CliSignInMethod::Subscription, json!("subscription"));
+    }
+
+    #[test]
+    fn unknown_provider_states_are_skipped_safely() {
+        let status: AiProvidersStatus = serde_json::from_value(json!({
+            "providers": [
+                { "id": "x", "kind": "remote", "region": "eu" },
+                {
+                    "id": "claude-cli", "kind": "cli", "installed": true, "sandbox": "vm",
+                    "auth": { "state": "expired", "method": "sso" },
+                },
+            ],
+        }))
+        .unwrap();
+        assert_eq!(status.providers[0], AiProviderStatus::Unknown);
+        assert_eq!(status.providers[0].id(), None);
+        assert_eq!(status.providers[1].id(), Some("claude-cli"));
+        let AiProviderStatus::Cli(cli) = &status.providers[1] else {
+            panic!("expected a CLI provider");
+        };
+        assert_eq!(cli.auth.state, CliAuthState::Unknown);
+        assert_eq!(cli.auth.method, Some(CliSignInMethod::Unknown));
+        assert_eq!(cli.sandbox, CliSandboxState::Unknown);
+        assert_eq!(cli.enabled, None);
+        assert!(serde_json::from_value::<AiProvidersStatus>(json!({ "runAs": {} })).is_err());
+    }
+
+    #[test]
+    fn test_requests_read_as_before_and_print_no_key() {
+        assert_wire(
+            TestAiConnectionRequest {
+                provider: Some("ollama".into()),
+                local_provider: Some("ollama".into()),
+                endpoint: Some(String::new()),
+                ollama_endpoint: Some(String::new()),
+                ..Default::default()
+            },
+            json!({
+                "provider": "ollama",
+                "local_provider": "ollama",
+                "endpoint": "",
+                "ollama_endpoint": "",
+            }),
+        );
+        assert_wire(
+            TestAiConnectionRequest {
+                provider: Some("gemini-acp".into()),
+                gemini_acp_enabled: Some(false),
+                gemini_acp_agent: Some("gemini".into()),
+                ..Default::default()
+            },
+            json!({
+                "provider": "gemini-acp",
+                "gemini_acp_enabled": false,
+                "gemini_acp_agent": "gemini",
+            }),
+        );
+
+        let read = |body: Value| serde_json::from_value::<TestAiConnectionRequest>(body).unwrap();
+        // Either spelling switches a CLI on, also when a body carries both.
+        let both = read(json!({
+            "claude_cli_enabled": false,
+            "claudeCliEnabled": true,
+            "codexCliEnabled": true,
+            "gemini_acp_enabled": true,
+            "geminiAcpEnabled": "yes",
+            "geminiAcpAgent": "antigravity",
+        }));
+        assert_eq!(both.claude_cli_enabled, Some(true));
+        assert_eq!(both.codex_cli_enabled, Some(true));
+        assert_eq!(both.gemini_acp_enabled, Some(true));
+        assert_eq!(both.gemini_acp_agent.as_deref(), Some("antigravity"));
+        assert_eq!(
+            read(json!({
+                "provider": 1, "model": null, "endpoint": null, "gemini_api_key": false,
+                "claude_cli_enabled": "yes", "unknown": {},
+            })),
+            TestAiConnectionRequest::default()
+        );
+
+        let printed = format!(
+            "{:?}",
+            TestAiConnectionRequest {
+                provider: Some("openai".into()),
+                endpoint: Some("http://user:fixture-secret@localhost".into()),
+                gemini_api_key: Some("fixture-secret".into()),
+                openai_api_key: Some("fixture-secret".into()),
+                anthropic_api_key: Some("fixture-secret".into()),
+                ..Default::default()
+            }
+        );
+        assert!(printed.contains("openai"));
+        assert!(!printed.contains("fixture-secret"), "{printed}");
+        assert_wire(
+            TestAiConnectionResponse {
+                message: "ollama connection successful".into(),
+            },
+            json!({ "message": "ollama connection successful" }),
+        );
     }
 }

@@ -3,22 +3,20 @@
 //! The config grants full control of the Outline server, so it is fetched only
 //! on an explicit click (the API audits each reveal), never for remote/peer
 //! servers, and forgotten whenever the session, server, or admin role changes.
-use super::helpers::copy_text;
+use super::helpers::{copy_text, ServiceRow};
 use crate::state::app;
 use crate::tabs::l10n::tt;
 use af_web_core::api::ApiClient;
+use af_web_core::models::api_services::OutlineManagerConfig;
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
-use serde_json::Value;
 use wasm_bindgen_futures::spawn_local;
 
 const OUTLINE_MANAGER_CONFIG_PATH: &str = "/api/v1/admin/services/outlinevpn/manager-config";
 const OUTLINE_MANAGER_DOWNLOAD_URL: &str = "https://getoutline.org/get-started/";
 
-pub(super) fn is_outline_service(service: &Value) -> bool {
-    ["id", "slug"]
-        .into_iter()
-        .any(|key| service[key] == "outlinevpn")
+pub(super) fn is_outline_service(row: &ServiceRow) -> bool {
+    row.service.id == "outlinevpn" || row.key == "outlinevpn"
 }
 
 /// Body of the Services card's "Outline Manager access" dialog (also reused on Network → Outline).
@@ -89,26 +87,25 @@ pub(crate) fn OutlineManagerAccess() -> impl IntoView {
         let issued = ticket.get_untracked();
         loading.set(true);
         spawn_local(async move {
-            let result = ApiClient.post(OUTLINE_MANAGER_CONFIG_PATH, None).await;
+            let result = ApiClient
+                .post_typed::<OutlineManagerConfig>(OUTLINE_MANAGER_CONFIG_PATH, None)
+                .await;
             if ticket.try_get_untracked() != Some(issued) {
                 return;
             }
             loading.set(false);
             match result {
-                Ok(payload) => match payload["manager_config"]
-                    .as_str()
-                    .filter(|value| !value.is_empty())
-                {
-                    Some(value) => {
-                        config.set(Some(value.to_string()));
-                        if copy_after {
-                            copy(value.to_string());
-                        } else {
-                            shown.set(true);
-                        }
+                Ok(OutlineManagerConfig { manager_config }) if manager_config.is_empty() => {
+                    context.toast(tt(context, "Outline Manager config unavailable"), true)
+                }
+                Ok(OutlineManagerConfig { manager_config }) => {
+                    config.set(Some(manager_config.clone()));
+                    if copy_after {
+                        copy(manager_config);
+                    } else {
+                        shown.set(true);
                     }
-                    None => context.toast(tt(context, "Outline Manager config unavailable"), true),
-                },
+                }
                 Err(error) => context.toast(tt(context, &error.message), true),
             }
         });

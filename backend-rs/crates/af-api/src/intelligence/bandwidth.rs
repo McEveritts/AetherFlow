@@ -1,7 +1,11 @@
 use super::ai_providers::{call_configured_ai, clean_json_fence, resolve_provider_settings};
-use super::telemetry::get_system_metrics_context;
+use super::telemetry::{get_system_metrics_context, system_metrics_unavailable};
 use crate::auth::api_error;
 use crate::metrics_rollup::Throughput;
+use af_models::api_assistant::{
+    ApplyBandwidthRequest, BandwidthApplied, BandwidthApplyError, BandwidthRecommendation,
+    BandwidthUnavailable,
+};
 use af_services::network_usage::AppRate;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
@@ -91,10 +95,8 @@ impl LimitPlan {
 
     /// Whether a limit from the AI provider is inside the measured bounds. Zero
     /// means "unlimited" to the torrent clients, so it never is.
-    fn allows(&self, value: Option<&serde_json::Value>) -> bool {
-        value
-            .and_then(serde_json::Value::as_i64)
-            .is_some_and(|kib| (self.minimum..=self.maximum).contains(&(kib as f64)))
+    fn allows(&self, kib: i64) -> bool {
+        (self.minimum..=self.maximum).contains(&(kib as f64))
     }
 }
 
@@ -170,7 +172,10 @@ fn measured_traffic() -> (Option<Throughput>, Option<AppRate>) {
 
 pub async fn bandwidth_analyze() -> Response {
     let ps = resolve_provider_settings();
-    let m = af_hardware::get_system_metrics_core();
+    let Ok(Some(m)) = tokio::task::spawn_blocking(af_hardware::get_system_metrics_core).await
+    else {
+        return system_metrics_unavailable();
+    };
     let active_services = match tokio::task::spawn_blocking(af_services::get_active_services)
         .await
         .map_err(anyhow::Error::from)
@@ -181,9 +186,9 @@ pub async fn bandwidth_analyze() -> Response {
             tracing::warn!(%error, "Bandwidth analysis service state unavailable");
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({
-                    "error": "Service state is temporarily unavailable. Retry shortly."
-                })),
+                Json(BandwidthUnavailable {
+                    error: "Service state is temporarily unavailable. Retry shortly.".into(),
+                }),
             )
                 .into_response();
         }
@@ -199,16 +204,8 @@ pub async fn bandwidth_analyze() -> Response {
         .await
         .unwrap_or_default();
 
-    let mem_used = m.memory.get("used").copied().unwrap_or(0.0);
-    let mem_total = m.memory.get("total").copied().unwrap_or(0.0);
-    let mem_pct = if mem_total > 0.0 {
-        (mem_used / mem_total) * 100.0
-    } else {
-        0.0
-    };
-    let disk_read_bps = m.disk_io.get("read_bytes_sec").copied().unwrap_or(0.0);
-    let disk_write_bps = m.disk_io.get("write_bytes_sec").copied().unwrap_or(0.0);
-    let disk_io_mb_s = (disk_read_bps + disk_write_bps) / (1024.0 * 1024.0);
+    let mem_pct = m.memory.used_pct().unwrap_or(0.0);
+    let disk_io_mb_s = (m.disk_io.read_bytes_sec + m.disk_io.write_bytes_sec) / (1024.0 * 1024.0);
 
     let inputs = AdvisorInputs {
         cpu_pct: m.cpu_usage,
@@ -270,9 +267,10 @@ pub async fn bandwidth_analyze() -> Response {
             plan.limit
         )
     };
+    let metrics_context = get_system_metrics_context().await;
     let prompt = format!(
         "Analyze the current server state and recommend optimal torrent bandwidth limits.\n\n{}\n\nActive Streams: {} (Transcodes: {}), total stream bitrate {:.1} Mbit/s\nDisk I/O: {:.2} MB/s\n{}\n{}\n\nAll limits are KiB/s (1 KiB/s = 8.192 kbit/s). Stay inside the allowed range of each direction.\n\nReturn a JSON object with these exact fields:\n- \"recommended_upload_kbps\": integer (in KiB/s)\n- \"recommended_download_kbps\": integer (in KiB/s)\n- \"reasoning\": string (1-2 sentences explaining why)\n- \"confidence\": float (0.0-1.0)\n- \"swarm_health\": string (\"healthy\", \"congested\", or \"underutilized\")\n- \"suggestions\": array of strings (2-3 actionable tips)\n\nOnly return valid JSON, no markdown fences.",
-        get_system_metrics_context(),
+        metrics_context,
         inputs.active_streams,
         inputs.active_transcodes,
         inputs.stream_mbps,
@@ -298,14 +296,9 @@ pub async fn bandwidth_analyze() -> Response {
     )
     .await
     {
-        let cleaned = clean_json_fence(&ai_text);
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&cleaned) {
-            if up.allows(parsed.get("recommended_upload_kbps"))
-                && down.allows(parsed.get("recommended_download_kbps"))
-            {
-                return Json(parsed).into_response();
-            }
-            tracing::warn!("AI bandwidth recommendation was outside the measured bounds");
+        match parse_ai_recommendation(&ai_text, &down, &up) {
+            Ok(recommendation) => return Json(recommendation).into_response(),
+            Err(reason) => tracing::warn!(reason, "Ignored the AI bandwidth recommendation"),
         }
     }
 
@@ -314,10 +307,10 @@ pub async fn bandwidth_analyze() -> Response {
         ("default", _) | (_, "default") => 0.65,
         _ => 0.85,
     };
-    Json(serde_json::json!({
-        "recommended_upload_kbps": up.limit as i64,
-        "recommended_download_kbps": down.limit as i64,
-        "reasoning": format!(
+    Json(BandwidthRecommendation {
+        recommended_upload_kbps: up.limit as i64,
+        recommended_download_kbps: down.limit as i64,
+        reasoning: format!(
             "Assumes {:.0} MiB/s down ({}) and {:.0} MiB/s up ({}). Keeps {:.1} MiB/s down and {:.1} MiB/s up free for {} active stream(s) and other apps. Uses {:.0}% of the line at {:.1}% CPU, {:.1}% memory and {:.1} MB/s disk I/O with {} active service(s).",
             kib_to_mib(down.capacity),
             down.basis,
@@ -332,11 +325,29 @@ pub async fn bandwidth_analyze() -> Response {
             disk_io_mb_s,
             active_services.len(),
         ),
-        "confidence": confidence,
-        "swarm_health": swarm_health,
-        "suggestions": suggestions,
-    }))
+        confidence: Some(confidence),
+        swarm_health: swarm_health.to_string(),
+        suggestions,
+    })
     .into_response()
+}
+
+/// Read an AI provider's recommendation. It is used only when it has the shape
+/// the dashboard reads and both limits are inside the measured bounds.
+pub(super) fn parse_ai_recommendation(
+    text: &str,
+    down: &LimitPlan,
+    up: &LimitPlan,
+) -> Result<BandwidthRecommendation, &'static str> {
+    let recommendation: BandwidthRecommendation =
+        serde_json::from_str(&clean_json_fence(text)).map_err(|_| "unexpected answer format")?;
+    if up.allows(recommendation.recommended_upload_kbps)
+        && down.allows(recommendation.recommended_download_kbps)
+    {
+        Ok(recommendation)
+    } else {
+        Err("limits outside the measured bounds")
+    }
 }
 
 fn resolve_torrent_runtime_path(raw: &str) -> PathBuf {
@@ -476,13 +487,13 @@ impl TorrentRpcApplyError {
         }
         (
             self.status,
-            Json(serde_json::json!({
-                "code": self.code,
-                "message": self.message,
-                "outcome_unknown": self.outcome_unknown,
-                "partial_apply": self.partial_apply,
-                "rollback_verified": self.rollback_verified,
-            })),
+            Json(BandwidthApplyError {
+                code: self.code.to_string(),
+                message: self.message,
+                outcome_unknown: self.outcome_unknown,
+                partial_apply: self.partial_apply,
+                rollback_verified: self.rollback_verified,
+            }),
         )
             .into_response()
     }
@@ -1034,12 +1045,12 @@ pub(super) async fn apply_deluge_bandwidth_to_url(
     Ok(text)
 }
 
-pub async fn bandwidth_apply(Json(req): Json<serde_json::Value>) -> Response {
-    let upload_kbps = req.get("upload_kbps").and_then(|v| v.as_i64()).unwrap_or(0);
-    let download_kbps = req
-        .get("download_kbps")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+pub async fn bandwidth_apply(Json(req): Json<ApplyBandwidthRequest>) -> Response {
+    let ApplyBandwidthRequest {
+        upload_kbps,
+        download_kbps,
+        client,
+    } = req;
     if upload_kbps < 0 || download_kbps < 0 {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -1048,9 +1059,8 @@ pub async fn bandwidth_apply(Json(req): Json<serde_json::Value>) -> Response {
         );
     }
 
-    let raw_client = req
-        .get("client")
-        .and_then(|v| v.as_str())
+    let raw_client = client
+        .as_deref()
         .map(str::trim)
         .unwrap_or("auto")
         .to_ascii_lowercase();
@@ -1141,16 +1151,16 @@ pub async fn bandwidth_apply(Json(req): Json<serde_json::Value>) -> Response {
 
         match outcome {
             Ok(rpc_text) => {
-                return Json(serde_json::json!({
-                    "message": format!("Limits applied successfully to {} via RPC", client_name),
-                    "client": client_name,
-                    "applied_client": client_name,
-                    "upload_kbps": upload_kbps,
-                    "download_kbps": download_kbps,
-                    "upload_limit_kbps": upload_kbps,
-                    "download_limit_kbps": download_kbps,
-                    "rpc_response": rpc_text,
-                }))
+                return Json(BandwidthApplied {
+                    message: format!("Limits applied successfully to {} via RPC", client_name),
+                    client: client_name.to_string(),
+                    applied_client: client_name.to_string(),
+                    upload_kbps: Some(upload_kbps),
+                    download_kbps: Some(download_kbps),
+                    upload_limit_kbps: Some(upload_kbps),
+                    download_limit_kbps: Some(download_kbps),
+                    rpc_response: rpc_text,
+                })
                 .into_response();
             }
             Err(err) => {

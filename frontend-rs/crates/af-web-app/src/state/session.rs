@@ -7,11 +7,12 @@ use super::preferences::{
 use super::AppContext;
 use af_web_core::{
     api::{storage_get, ApiClient},
+    models::User,
     ws::ConnectionState,
 };
 use gloo_events::EventListener;
 use leptos::prelude::*;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -61,94 +62,29 @@ pub(super) fn suspend_shell_interaction() {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct SessionUser {
-    #[serde(alias = "ID", alias = "user_id", alias = "userId")]
-    id: i64,
-    #[serde(alias = "Username", alias = "userName", alias = "name")]
-    username: String,
-    email: String,
-    #[serde(alias = "avatarUrl")]
-    avatar_url: String,
-    role: String,
-    #[serde(alias = "isOAuth", alias = "isOauth")]
-    is_oauth: bool,
-    #[serde(alias = "totpEnabled")]
-    totp_enabled: bool,
+/// Whether a session reply names an account at all.
+pub(super) fn confirmed_session_identity(user: &User) -> bool {
+    user.id > 0 || !user.username.trim().is_empty()
 }
 
-pub(super) fn confirmed_session_identity(value: &Value) -> bool {
-    serde_json::from_value::<SessionUser>(value.clone())
-        .is_ok_and(|user| user.id > 0 || !user.username.trim().is_empty())
-}
-
-pub(super) fn deserialize_user(value: &Value) -> Option<af_web_core::models::User> {
-    let user: SessionUser = serde_json::from_value(value.clone()).ok()?;
-    Some(af_web_core::models::User {
-        id: user.id,
-        username: if user.username.is_empty() {
-            "Operator".into()
-        } else {
-            user.username
-        },
-        email: user.email,
-        avatar_url: user.avatar_url,
-        role: if user.role.is_empty() {
-            "user".into()
-        } else {
-            user.role
-        },
-        is_oauth: user.is_oauth,
-        totp_enabled: user.totp_enabled,
-        ..Default::default()
-    })
-}
-
-pub(super) fn same_authenticated_identity(prev: Option<&Value>, next: Option<&Value>) -> bool {
-    let (Some(prev), Some(next)) = (prev, next) else {
-        return false;
-    };
-    match (
-        prev.get("id").filter(|id| !id.is_null()),
-        next.get("id").filter(|id| !id.is_null()),
-    ) {
-        (Some(prev), Some(next)) => prev == next,
-        (None, None) => {
-            let username = prev["username"]
-                .as_str()
-                .filter(|name| !name.trim().is_empty());
-            username.is_some() && username == next["username"].as_str()
-        }
-        _ => false,
+/// The account held in [`AppContext::user`], with the name and role the shell shows
+/// when the server left them blank.
+pub(super) fn stored_user(value: &Value) -> Option<User> {
+    let mut user = User::deserialize(value).ok()?;
+    if user.username.is_empty() {
+        user.username = "Operator".into();
     }
+    if user.role.is_empty() {
+        user.role = "user".into();
+    }
+    Some(user)
 }
 
-fn defaulted_payload<T: Default + Serialize>(value: &Value) -> Value {
-    let mut defaults = serde_json::to_value(T::default()).expect("serializable model defaults");
-    if let (Some(defaults), Some(fields)) = (defaults.as_object_mut(), value.as_object()) {
-        for (key, value) in fields.iter().filter(|(_, value)| !value.is_null()) {
-            defaults.insert(key.clone(), value.clone());
-        }
+pub(super) fn same_authenticated_identity(prev: &User, next: &User) -> bool {
+    if prev.id != 0 || next.id != 0 {
+        return prev.id == next.id;
     }
-    defaults
-}
-
-pub(super) fn deserialize_metrics(value: &Value) -> af_web_core::models::SystemMetrics {
-    use af_web_core::models::{DiskPartition, GpuMetric, ProcessInfo, SystemMetrics};
-    let mut payload = defaulted_payload::<SystemMetrics>(value);
-    for key in ["disks", "gpus", "processes"] {
-        if let Some(records) = payload.get_mut(key).and_then(Value::as_array_mut) {
-            for record in records {
-                *record = match key {
-                    "disks" => defaulted_payload::<DiskPartition>(record),
-                    "gpus" => defaulted_payload::<GpuMetric>(record),
-                    _ => defaulted_payload::<ProcessInfo>(record),
-                };
-            }
-        }
-    }
-    serde_json::from_value(payload).unwrap_or_default()
+    !next.username.trim().is_empty() && prev.username == next.username
 }
 
 pub fn app() -> AppContext {

@@ -1,5 +1,6 @@
 use af_models::{
-    CpuInfo, DiskPartition, GpuInfo, GpuMetric, HardwareReport, MemoryInfo, NetworkInfo,
+    CpuInfo, DiskIoRates, DiskPartition, DiskSpace, GpuInfo, GpuMetric, HardwareReport, MemoryInfo,
+    MemoryUsage, NetworkByteTotals, NetworkInfo, NetworkInterfaceMetric, NetworkMetrics,
     ProcessInfo, StorageInfo, SystemMetrics,
 };
 use libloading::{Library, Symbol};
@@ -9,7 +10,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_uint, c_ulonglong, c_void, CStr};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System};
 
@@ -353,8 +354,6 @@ struct TelemetryState {
     sys: System,
     disks: Disks,
     networks: Networks,
-    last_metrics_sample: SystemMetrics,
-    last_metrics_time: Option<Instant>,
     last_cpu_jiffies: Vec<CpuJiffies>,
     last_valid_per_core_cpu: Vec<f64>,
     last_valid_cpu_usage: f64,
@@ -394,8 +393,6 @@ impl TelemetryState {
             sys,
             disks,
             networks,
-            last_metrics_sample: SystemMetrics::default(),
-            last_metrics_time: None,
             last_cpu_jiffies: initial_jiffies,
             last_valid_per_core_cpu: Vec::new(),
             last_valid_cpu_usage: 0.0,
@@ -418,7 +415,30 @@ impl TelemetryState {
 
 static TELEMETRY: Lazy<Mutex<TelemetryState>> = Lazy::new(|| Mutex::new(TelemetryState::new()));
 
+#[derive(Clone)]
+struct Sample {
+    /// Paces collections, so a slow one does not delay the next.
+    started: Instant,
+    /// Gives the age. Counted from the start, the previous sample of a caller that
+    /// asks once a minute would always look older than a minute on a slow host.
+    finished: Instant,
+    metrics: SystemMetrics,
+}
+
+/// The last finished sample. It has its own lock because a collection can hold
+/// `TELEMETRY` for as long as a mount stays unreachable.
+#[derive(Default)]
+struct LatestSample {
+    sample: Option<Sample>,
+    collecting_since: Option<Instant>,
+    warned: bool,
+}
+
+static LATEST: Lazy<(Mutex<LatestSample>, Condvar)> = Lazy::new(Default::default);
+
 const MIN_METRICS_INTERVAL: Duration = Duration::from_millis(800);
+const MAX_METRICS_WAIT: Duration = Duration::from_secs(1);
+const STUCK_COLLECTION_WARNING: Duration = Duration::from_secs(10);
 const PROCESS_CACHE_INTERVAL: Duration = Duration::from_secs(5);
 
 #[inline]
@@ -454,19 +474,76 @@ pub fn format_bytes(bytes: f64) -> String {
     format!("{:.1} {}B", bytes / div, units[exp])
 }
 
-/// Samples host CPU, Memory, Disk, Network, Process, and GPU metrics with an
-/// 800ms minimum interval guard matching `GetSystemMetricsCore()` in Go.
-pub fn get_system_metrics_core() -> SystemMetrics {
+/// Host CPU, Memory, Disk, Network, Process, and GPU metrics, sampled at most every
+/// 800ms. A collection that takes longer than a second leaves callers with the last
+/// finished sample. The first collection has none to fall back on, so callers wait for
+/// it up to ten seconds and then get `None`. Do not call this on an async thread.
+pub fn get_system_metrics_core() -> Option<SystemMetrics> {
+    latest_sample(&LATEST, collect_system_metrics, STUCK_COLLECTION_WARNING)
+        .map(|sample| sample.metrics)
+}
+
+/// Like [`get_system_metrics_core`], but `None` when the sample is older than `max_age`.
+/// An old sample repeats its byte counters, which reads as an idle network.
+pub fn get_system_metrics_within(max_age: Duration) -> Option<SystemMetrics> {
+    latest_sample(&LATEST, collect_system_metrics, STUCK_COLLECTION_WARNING)
+        .filter(|sample| sample.finished.elapsed() < max_age)
+        .map(|sample| sample.metrics)
+}
+
+/// Collects on a thread of its own, one at a time, so a mount that never answers
+/// holds that thread and no caller. `first_wait` applies while there is no sample yet.
+fn latest_sample(
+    latest: &'static (Mutex<LatestSample>, Condvar),
+    collect: fn() -> SystemMetrics,
+    first_wait: Duration,
+) -> Option<Sample> {
+    let (lock, finished) = latest;
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let fresh = |sample: &Sample| sample.started.elapsed() < MIN_METRICS_INTERVAL;
+    if state.collecting_since.is_none() && !state.sample.as_ref().is_some_and(fresh) {
+        let run = move || {
+            let started = Instant::now();
+            let collected = std::panic::catch_unwind(collect);
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            (state.collecting_since, state.warned) = (None, false);
+            if let Ok(metrics) = collected {
+                state.sample = Some(Sample {
+                    started,
+                    finished: Instant::now(),
+                    metrics,
+                });
+            }
+            finished.notify_all();
+        };
+        let thread = std::thread::Builder::new().name("system-metrics".into());
+        state.collecting_since = thread.spawn(run).ok().map(|_| Instant::now());
+    }
+    if let Some(since) = state.collecting_since {
+        let limit = match state.sample {
+            Some(_) => MAX_METRICS_WAIT,
+            None => first_wait,
+        };
+        let wait = limit.saturating_sub(since.elapsed());
+        state = finished
+            .wait_timeout_while(state, wait, |s| s.collecting_since == Some(since))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+        if state.collecting_since == Some(since)
+            && since.elapsed() >= STUCK_COLLECTION_WARNING
+            && !std::mem::replace(&mut state.warned, true)
+        {
+            tracing::warn!("System metrics are stuck, probably on a mount that does not answer; showing the last sample");
+        }
+    }
+    state.sample.clone()
+}
+
+fn collect_system_metrics() -> SystemMetrics {
     let mut state = match TELEMETRY.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-
-    if let Some(last_time) = state.last_metrics_time {
-        if last_time.elapsed() < MIN_METRICS_INTERVAL {
-            return state.last_metrics_sample.clone();
-        }
-    }
 
     let now = Instant::now();
     let cpu_elapsed = now.duration_since(state.last_cpu_sample_time);
@@ -577,15 +654,15 @@ pub fn get_system_metrics_core() -> SystemMetrics {
         .iter()
         .filter(|(name, _)| name.as_str() != "lo")
     {
-        interfaces.push(serde_json::json!({
-            "name": name,
-            "kind": net::interface_kind(name).as_str(),
-            "counted": net_counters.counted.contains_key(name),
-            "rx_bps": elapsed.map(|dt| data.received() as f64 / dt),
-            "tx_bps": elapsed.map(|dt| data.transmitted() as f64 / dt),
-        }));
+        interfaces.push(NetworkInterfaceMetric {
+            name: name.clone(),
+            kind: Some(net::interface_kind(name).as_str().to_string()),
+            counted: Some(net_counters.counted.contains_key(name)),
+            rx_bps: elapsed.map(|dt| data.received() as f64 / dt),
+            tx_bps: elapsed.map(|dt| data.transmitted() as f64 / dt),
+        });
     }
-    interfaces.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    interfaces.sort_by(|a, b| a.name.cmp(&b.name));
     let (rx_diff, tx_diff) = net_counters.delta_since(&state.last_net_counters);
     let rate = |bytes: u64| elapsed.map_or(0.0, |dt| sanitize_f64(bytes as f64 / dt));
     let (down_rate, up_rate) = (rate(rx_diff), rate(tx_diff));
@@ -634,64 +711,45 @@ pub fn get_system_metrics_core() -> SystemMetrics {
         update_gpu_metrics(&mut state);
     }
 
-    let mut disk_space = HashMap::new();
-    disk_space.insert("total".to_string(), total_disk);
-    disk_space.insert("used".to_string(), used_disk);
-    disk_space.insert("free".to_string(), free_disk);
-
-    let mut disk_io = HashMap::new();
-    disk_io.insert("read_bytes_sec".to_string(), read_bytes_sec);
-    disk_io.insert("write_bytes_sec".to_string(), write_bytes_sec);
-
-    let mut memory = HashMap::new();
-    memory.insert("total".to_string(), total_mem);
-    memory.insert("used".to_string(), used_mem);
-
-    let mut swap = HashMap::new();
-    swap.insert("total".to_string(), swap_total);
-    swap.insert("used".to_string(), swap_used);
-
-    let mut network = HashMap::new();
-    network.insert("interfaces".into(), serde_json::Value::Array(interfaces));
-    network.insert(
-        "down".to_string(),
-        serde_json::Value::String(format!("{}/s", format_bytes(down_rate))),
-    );
-    network.insert(
-        "up".to_string(),
-        serde_json::Value::String(format!("{}/s", format_bytes(up_rate))),
-    );
-    network.insert("counter_source".to_string(), net_source.into());
-    network.insert(
-        "active_connections".to_string(),
-        serde_json::Value::Number(serde_json::Number::from(active_connections)),
-    );
-
-    let mut total_net_bytes = HashMap::new();
-    total_net_bytes.insert("rx".to_string(), total_rx);
-    total_net_bytes.insert("tx".to_string(), total_tx);
-
-    let sample = SystemMetrics {
+    SystemMetrics {
         cpu_usage,
         per_core_cpu,
         cpu_freq_mhz,
-        disk_space,
+        disk_space: DiskSpace {
+            total: total_disk,
+            used: used_disk,
+            free: free_disk,
+        },
         disks: disk_partitions,
-        disk_io,
+        disk_io: DiskIoRates {
+            read_bytes_sec,
+            write_bytes_sec,
+        },
         services: HashMap::new(),
-        memory,
-        swap,
-        network,
-        total_net_bytes,
+        memory: MemoryUsage {
+            total: total_mem,
+            used: used_mem,
+        },
+        swap: MemoryUsage {
+            total: swap_total,
+            used: swap_used,
+        },
+        network: NetworkMetrics {
+            interfaces,
+            down: format!("{}/s", format_bytes(down_rate)),
+            up: format!("{}/s", format_bytes(up_rate)),
+            counter_source: net_source,
+            active_connections: active_connections as u64,
+        },
+        total_net_bytes: NetworkByteTotals {
+            rx: total_rx,
+            tx: total_tx,
+        },
         uptime: uptime_str,
         load_average: load_avg,
         processes: state.cached_processes.clone(),
         gpus: state.cached_gpus.clone(),
-    };
-
-    state.last_metrics_sample = sample.clone();
-    state.last_metrics_time = Some(now);
-    sample
+    }
 }
 
 /// Zero-allocation style `/proc/stat` per-core jiffy reader on Linux.
@@ -1410,6 +1468,77 @@ fn collect_detailed_hardware() -> HardwareReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn never_answers() -> SystemMetrics {
+        loop {
+            std::thread::park();
+        }
+    }
+
+    fn ask_at_once(
+        latest: &'static (Mutex<LatestSample>, Condvar),
+        collect: fn() -> SystemMetrics,
+    ) -> Vec<Option<f64>> {
+        let callers: Vec<_> = (0..100)
+            .map(|_| std::thread::spawn(move || latest_sample(latest, collect, MAX_METRICS_WAIT)))
+            .collect();
+        let samples = callers.into_iter().map(|caller| caller.join().unwrap());
+        samples.map(|s| s.map(|s| s.metrics.cpu_usage)).collect()
+    }
+
+    #[test]
+    fn stuck_collection_holds_one_thread_and_no_caller() {
+        static COLLECTIONS: AtomicUsize = AtomicUsize::new(0);
+        fn stuck() -> SystemMetrics {
+            COLLECTIONS.fetch_add(1, Ordering::SeqCst);
+            never_answers()
+        }
+        fn healthy() -> SystemMetrics {
+            std::thread::sleep(MIN_METRICS_INTERVAL / 2);
+            SystemMetrics {
+                cpu_usage: 42.0,
+                ..Default::default()
+            }
+        }
+        let latest: &'static _ = Box::leak(Box::default());
+        assert_eq!(ask_at_once(latest, healthy), vec![Some(42.0); 100]);
+        std::thread::sleep(MIN_METRICS_INTERVAL / 2);
+
+        let asked = Instant::now();
+        assert_eq!(ask_at_once(latest, stuck), vec![Some(42.0); 100]);
+        assert!(asked.elapsed() < Duration::from_secs(3));
+        assert_eq!(
+            COLLECTIONS.load(Ordering::SeqCst),
+            1,
+            "the interval counts from the start of a collection"
+        );
+        let asked = Instant::now();
+        assert_eq!(ask_at_once(latest, stuck), vec![Some(42.0); 100]);
+        assert!(asked.elapsed() < MAX_METRICS_WAIT);
+        assert_eq!(COLLECTIONS.load(Ordering::SeqCst), 1);
+
+        let never_sampled: &'static _ = Box::leak(Box::default());
+        assert_eq!(ask_at_once(never_sampled, never_answers), vec![None; 100]);
+    }
+
+    #[test]
+    fn crashed_collection_does_not_stop_the_next_one() {
+        let latest: &'static _ = Box::leak(Box::default());
+        let ask = |collect| latest_sample(latest, collect, MAX_METRICS_WAIT);
+        assert!(ask(|| panic!("collector crash")).is_none());
+        assert!(ask(SystemMetrics::default).is_some());
+    }
+
+    #[test]
+    fn slow_first_collection_is_waited_for() {
+        fn slow() -> SystemMetrics {
+            std::thread::sleep(MAX_METRICS_WAIT * 3 / 2);
+            SystemMetrics::default()
+        }
+        let latest: &'static _ = Box::leak(Box::default());
+        assert!(latest_sample(latest, slow, MAX_METRICS_WAIT * 10).is_some());
+    }
 
     #[test]
     fn test_parse_proc_diskstats_avoids_partition_and_virtual_double_counting() {

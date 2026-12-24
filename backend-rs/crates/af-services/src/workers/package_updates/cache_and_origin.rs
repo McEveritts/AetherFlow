@@ -4,26 +4,18 @@ use super::*;
 // 4. Package Update Watcher & On-Demand Checkers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Represents the cached update status for an individual marketplace package,
-/// supporting both Rust field names and Go wire aliases (`package_name`, `update_url`, `last_error`).
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+/// The cached update status of one marketplace package. `error` is the raw reason:
+/// send it only through [`public_update_error`].
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PackageUpdateRecord {
-    #[serde(alias = "package_name")]
     pub package_id: String,
     pub installed: bool,
     pub installed_version: String,
     pub latest_version: String,
     pub update_available: bool,
     pub checked_at: String,
-    #[serde(alias = "update_url")]
     pub release_url: String,
-    #[serde(
-        alias = "last_error",
-        default,
-        serialize_with = "serialize_update_error"
-    )]
     pub error: String,
-    #[serde(default)]
     pub source_key: String,
 }
 

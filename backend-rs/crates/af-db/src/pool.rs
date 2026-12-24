@@ -96,7 +96,9 @@ pub fn get_read_conn() -> anyhow::Result<DbConn> {
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     match pool {
-        Some(pool) => pool.get().map_err(Into::into),
+        Some(pool) => pool
+            .get()
+            .map_err(|e| anyhow::anyhow!("Failed to acquire SQLite connection: {}", e)),
         None => get_conn(),
     }
 }

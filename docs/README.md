@@ -37,7 +37,7 @@ Documentation index for **AetherFlow v4.1.0** — a 12-crate Rust bare-metal con
 | Document | Description |
 | :--- | :--- |
 | [System Architecture](./architecture.md) | Full 12-crate `backend-rs` and 4-crate `frontend-rs` architecture, FHS state boundaries, and pull-based release pipeline. |
-| [Design System](./design-system.md) | UI v2 "Softened A" fill-first flat design system and one-surface baseline, 1:1 dark/light `--af-*` / `--af-v2-*` tokens, WCAG 2.1 AA contrast checks, and 63 `design_contract` tests. |
+| [Design System](./design-system.md) | UI v2 "Softened A" fill-first flat design system and one-surface baseline, 1:1 dark/light `--af-*` / `--af-v2-*` tokens, WCAG 2.1 AA contrast targets, and which rules need checking by hand. |
 | [Peer Clustering](./peer-clustering.md) | Operator guide for `afpeer0` WireGuard pairing, 8-area delegated grants, remote dashboard switching, NFSv4.2 media sharing, Jellyfin transcode offload, and `af cluster diagnose` ([diagram](./assets/peer-clustering.svg)). |
 | [API Reference](./API.md) | Versioned `/api/v1/*` REST, SSE, WebSocket, and peer proxy endpoints backed by `config/openapi-v1.yaml`. |
 | [Native McBrowser](./mcbrowser.md) | Capability-scoped per-user file manager (`af-files` + `af-api::mcbrowser`), 64 GiB TUS uploads, UTF-8 editor, 9-format archives, and public shares. |
@@ -95,9 +95,9 @@ Documentation index for **AetherFlow v4.1.0** — a 12-crate Rust bare-metal con
 | [Lifecycle & Self-Update Guest Drills](./v4-lifecycle-testing.md) | Disposable-VM verification of transient-unit self-update cgroup survival and SQLite corruption rollback (`scripts/v4_lifecycle_guest_drills.py`). |
 | [Privileged Guest Drills](./v4-privileged-testing.md) | Disposable-VM verification of `runner.sock` `SO_PEERCRED`, live WAL backups, quiesced restores, and `af-host` provenance contracts. |
 | [Native Package Guest Drills](./v4-native-package-testing.md) | Clean-guest lifecycle verification for opt-in declarative Rust recipes and preinstalled family checks (`scripts/v4_native_package_guest_drills.py`). |
-| [End-to-End Browser Test Suite](../e2e/tests/e2e/README.md) | Playwright WASM UI specification inventory (41 specs), CI sharding layout, and screenshot baselines. |
-| [Test Infrastructure Matrix](../tests/TEST_INFRA.md) | Automated regression catalog across Rust (`cargo test`), Python suites, Playwright specs, and 37 platform feature contracts (`F01`–`F37`, including One-Surface design contracts `F13`–`F18`). |
-| [Test Readiness & Certification Gate](../tests/TEST_READY.md) | Verification ledger across backend, frontend, API, contract tests, and pending KVM hardware matrices. |
+| [End-to-End Browser Test Suite](../e2e/tests/e2e/README.md) | Playwright WASM UI specification inventory, browser matrix in CI, and how to run the suite. |
+| [Test Infrastructure Matrix](../tests/TEST_INFRA.md) | Live API checks (`tests/run_e2e.py`) and a reference table of expected behavior for platform features `F01`–`F37`. |
+| [Test Readiness & Certification Gate](../tests/TEST_READY.md) | Historical `v4.0.3` static contract results and pending KVM hardware matrices. |
 | [Documentation Screenshot Tooling](../scripts/docs/README.md) | Deterministic Chromium dark/light full-page and step-by-step guide image capture pipeline (`scripts/docs/`). |
 
 ---

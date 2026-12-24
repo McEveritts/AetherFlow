@@ -7,27 +7,15 @@ use super::tickets::{
 };
 use crate::auth::{AuthUser, PeerPrincipal};
 use crate::peers::{PeerListenerRuntime, PeerRuntime, PeerWsPermit};
+use af_models::api_services::{LiveFrame, LogStreamEntry, LogStreamFilter, LOG_ENTRY_EVENT};
 use axum::extract::ws::{Message, WebSocketUpgrade};
 use axum::extract::{Extension, Query};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
-use serde::Deserialize;
 use std::time::{Duration, Instant};
 use tokio::time::MissedTickBehavior;
 
-#[derive(Deserialize, Default, Clone)]
-struct WsLogFilter {
-    #[serde(default)]
-    source: String,
-    #[serde(default)]
-    unit: String,
-    #[serde(default)]
-    priority: String,
-    #[serde(default)]
-    keyword: String,
-}
-
-fn parse_live_log_line(line: &str, default_source: &str) -> serde_json::Value {
+fn parse_live_log_line(line: &str, default_source: &str) -> LogStreamEntry {
     let trimmed = line.trim();
     // Format from `journalctl -o short-iso`: `<ISO-timestamp> <host> <unit>[pid]: <message>`
     let mut parts = trimmed.splitn(3, ' ');
@@ -62,52 +50,35 @@ fn parse_live_log_line(line: &str, default_source: &str) -> serde_json::Value {
     };
 
     let safe_message = af_services::redact_secrets(&message);
-    serde_json::json!({
-        "timestamp": timestamp,
-        "source": default_source,
-        "unit": unit,
-        "priority": priority,
-        "message": safe_message,
-        "hostname": host,
-    })
+    LogStreamEntry {
+        timestamp,
+        source: default_source.to_string(),
+        unit,
+        priority: priority.to_string(),
+        message: safe_message,
+        hostname: Some(host),
+    }
 }
 
-fn log_entry_matches_filter(entry: &serde_json::Value, filter: &WsLogFilter) -> bool {
-    if !filter.source.is_empty() {
-        let src = entry.get("source").and_then(|v| v.as_str()).unwrap_or("");
-        if !src.eq_ignore_ascii_case(filter.source.trim()) {
-            return false;
-        }
+fn log_entry_matches_filter(entry: &LogStreamEntry, filter: &LogStreamFilter) -> bool {
+    if !filter.source.is_empty() && !entry.source.eq_ignore_ascii_case(filter.source.trim()) {
+        return false;
     }
     if !filter.unit.is_empty() {
-        let unit = entry
-            .get("unit")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .trim_end_matches(".service");
+        let unit = entry.unit.trim().trim_end_matches(".service");
         let f_unit = filter.unit.trim().trim_end_matches(".service");
         if !unit.eq_ignore_ascii_case(f_unit) {
             return false;
         }
     }
-    if !filter.priority.is_empty() {
-        let prio = entry.get("priority").and_then(|v| v.as_str()).unwrap_or("");
-        if !prio.eq_ignore_ascii_case(filter.priority.trim()) {
-            return false;
-        }
+    if !filter.priority.is_empty() && !entry.priority.eq_ignore_ascii_case(filter.priority.trim()) {
+        return false;
     }
-    if !filter.keyword.is_empty() {
-        let msg = entry
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_lowercase();
-        if !msg.contains(&filter.keyword.trim().to_lowercase()) {
-            return false;
-        }
-    }
-    true
+    filter.keyword.is_empty()
+        || entry
+            .message
+            .to_lowercase()
+            .contains(&filter.keyword.trim().to_lowercase())
 }
 
 fn is_valid_ws_host_authority(raw_host: &str) -> bool {
@@ -479,23 +450,24 @@ pub async fn handle_log_websocket(
                 let _ = socket.send(Message::Close(None)).await;
                 return;
             }
-            let welcome = serde_json::json!({
-                "type": "LOG_ENTRY",
-                "data": {
-                    "timestamp": chrono::Utc::now().to_rfc3339(),
-                    "source": "aetherflow-api",
-                    "unit": "aetherflow-api.service",
-                    "priority": "info",
-                    "message": "Connected to AetherFlow Rust log stream"
-                }
-            });
+            let welcome = LiveFrame::new(
+                LOG_ENTRY_EVENT,
+                LogStreamEntry {
+                    timestamp: chrono::Utc::now().to_rfc3339(),
+                    source: "aetherflow-api".to_string(),
+                    unit: "aetherflow-api.service".to_string(),
+                    priority: "info".to_string(),
+                    message: "Connected to AetherFlow Rust log stream".to_string(),
+                    hostname: None,
+                },
+            );
             if let Ok(txt) = serde_json::to_string(&welcome) {
                 if socket.send(Message::Text(txt)).await.is_err() {
                     return;
                 }
             }
 
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<serde_json::Value>(128);
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<LogStreamEntry>(128);
             let reader_task = tokio::spawn(async move {
                 use std::process::Stdio;
                 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -554,7 +526,7 @@ pub async fn handle_log_websocket(
                 }
             });
 
-            let mut filter = WsLogFilter::default();
+            let mut filter = LogStreamFilter::default();
             let mut ping_interval = tokio::time::interval(Duration::from_secs(54));
             ping_interval.tick().await;
             let mut auth_interval = tokio::time::interval(if is_peer {
@@ -595,7 +567,7 @@ pub async fn handle_log_websocket(
                     msg_opt = socket.recv() => {
                         match msg_opt {
                             Some(Ok(Message::Text(text))) => {
-                                if let Ok(new_filter) = serde_json::from_str::<WsLogFilter>(&text) {
+                                if let Ok(new_filter) = serde_json::from_str::<LogStreamFilter>(&text) {
                                     filter = new_filter;
                                 }
                             }
@@ -638,10 +610,7 @@ pub async fn handle_log_websocket(
                         if !log_entry_matches_filter(&entry, &filter) {
                             continue;
                         }
-                        let payload = serde_json::json!({
-                            "type": "LOG_ENTRY",
-                            "data": entry,
-                        });
+                        let payload = LiveFrame::new(LOG_ENTRY_EVENT, entry);
                         if let Ok(txt) = serde_json::to_string(&payload) {
                             if socket.send(Message::Text(txt)).await.is_err() {
                                 break;
@@ -716,7 +685,7 @@ pub(super) fn open_confined_live_log_file(path: &std::path::Path) -> Option<std:
 async fn tail_open_log_file_to_channel(
     std_file: std::fs::File,
     source_name: &'static str,
-    tx: &tokio::sync::mpsc::Sender<serde_json::Value>,
+    tx: &tokio::sync::mpsc::Sender<LogStreamEntry>,
 ) {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
     let mut file = tokio::fs::File::from_std(std_file);
@@ -776,5 +745,53 @@ async fn tail_open_log_file_to_channel(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn streamed_lines_keep_their_wire_format_and_filters() {
+        let entry = parse_live_log_line(
+            "2026-12-01T10:00:00+0000 media sonarr[812]: login failed password=SYNTHETIC_SECRET",
+            "journald",
+        );
+        let sent = serde_json::to_value(LiveFrame::new(LOG_ENTRY_EVENT, &entry)).unwrap();
+        assert!(!sent.to_string().contains("SYNTHETIC_SECRET"));
+        assert_eq!(
+            sent,
+            json!({"type": "LOG_ENTRY", "data": {
+                "timestamp": "2026-12-01T10:00:00+0000", "source": "journald",
+                "unit": "sonarr", "priority": "err", "message": entry.message,
+                "hostname": "media",
+            }})
+        );
+
+        let filter = |field: &str, value: &str| -> LogStreamFilter {
+            serde_json::from_value(json!({field: value})).unwrap()
+        };
+        for (field, value, matches) in [
+            ("source", "Journald", true),
+            ("source", "syslog", false),
+            ("unit", "sonarr.service", true),
+            ("unit", "radarr", false),
+            ("priority", "ERR", true),
+            ("priority", "info", false),
+            ("keyword", "Login", true),
+            ("keyword", "logout", false),
+        ] {
+            assert_eq!(
+                log_entry_matches_filter(&entry, &filter(field, value)),
+                matches,
+                "{field}={value}"
+            );
+        }
+        assert!(log_entry_matches_filter(
+            &entry,
+            &LogStreamFilter::default()
+        ));
     }
 }

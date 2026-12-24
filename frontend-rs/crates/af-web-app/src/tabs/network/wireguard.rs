@@ -1,5 +1,9 @@
 use super::*;
 use crate::tabs::l10n::{fmt_bytes, ActionMenu};
+use af_models::api_network::{
+    NetworkServiceRequest, NetworkServiceResponse, WireGuardKeyPair, WireGuardPeer,
+    WireGuardPeerChange, WireGuardPeerRequest, WireGuardState,
+};
 use af_web_ui::{Icon, IconName};
 
 pub(super) fn daemon_actions(service_state: &str) -> &'static [&'static str] {
@@ -11,13 +15,16 @@ pub(super) fn daemon_actions(service_state: &str) -> &'static [&'static str] {
     }
 }
 
-pub(super) fn wireguard_state_v2_meta(state: &str) -> (&'static str, Option<&'static str>) {
-    match state.trim() {
-        "running" => ("Running", Some("ok")),
-        "stopped" => ("Stopped", None),
-        "error" => ("Error", Some("bad")),
-        "not_installed" => ("Not installed", None),
-        _ => ("Unknown", None),
+pub(super) fn wireguard_state_v2_meta(
+    state: &WireGuardState,
+) -> (&'static str, Option<&'static str>) {
+    match state {
+        WireGuardState::Running => ("Running", Some("ok")),
+        WireGuardState::Stopped => ("Stopped", None),
+        WireGuardState::Error => ("Error", Some("bad")),
+        WireGuardState::NotInstalled => ("Not installed", None),
+        WireGuardState::Unconfigured => ("Not configured", None),
+        WireGuardState::Other(_) => ("Unknown", None),
     }
 }
 
@@ -28,55 +35,137 @@ pub(super) fn wg_status_tone(state: LinkState) -> &'static str {
     }
 }
 
-pub(super) fn wg_peer_sort_key(peer: &Value, now_ms: f64) -> (u8, bool, String, String) {
+/// A peer with the texts that its table row shows, searches and sorts by.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PeerRow {
+    pub peer: WireGuardPeer,
+    /// The name, or "Unnamed peer".
+    pub label: String,
+    pub link_state: LinkState,
+    pub status_label: String,
+    /// Seconds since the last handshake.
+    pub handshake_secs: Option<f64>,
+    pub handshake_age: String,
+}
+
+impl PeerRow {
+    fn new(context: crate::state::AppContext, peer: WireGuardPeer, now_ms: f64) -> Self {
+        let link_state = wg_link_state(&peer, now_ms);
+        let handshake_secs = age_secs(&peer.latest_handshake, now_ms);
+        Self {
+            label: if peer.name.trim().is_empty() {
+                tt(context, "Unnamed peer")
+            } else {
+                peer.name.clone()
+            },
+            link_state,
+            status_label: match link_state {
+                LinkState::Connected => tt(context, "Connected"),
+                LinkState::Idle => tt(context, "Idle"),
+                LinkState::Never => tt(context, "Never connected"),
+            },
+            handshake_secs,
+            handshake_age: match handshake_secs {
+                Some(secs) => relative_age(context, secs),
+                None => tt(context, "Never"),
+            },
+            peer,
+        }
+    }
+
+    pub(super) fn unnamed(&self) -> bool {
+        self.peer.name.trim().is_empty()
+    }
+
+    /// On the interface, but not in the saved configuration.
+    pub(super) fn live_only(&self) -> bool {
+        !self.peer.persistent
+    }
+
+    pub(super) fn compare(&self, other: &Self, column: PeerColumn) -> std::cmp::Ordering {
+        let texts =
+            |read: fn(&Self) -> &str| read(self).to_lowercase().cmp(&read(other).to_lowercase());
+        let counters = |read: fn(&Self) -> &str| {
+            let count = |row| wg_counter(read(row)).unwrap_or(-1.0);
+            count(self).total_cmp(&count(other))
+        };
+        match column {
+            PeerColumn::Name => texts(|row| &row.label),
+            PeerColumn::Status => texts(|row| &row.status_label),
+            PeerColumn::AllowedIps => texts(|row| &row.peer.allowed_ips),
+            PeerColumn::Endpoint => texts(|row| &row.peer.endpoint),
+            PeerColumn::Handshake => self
+                .handshake_secs
+                .unwrap_or(f64::INFINITY)
+                .total_cmp(&other.handshake_secs.unwrap_or(f64::INFINITY)),
+            PeerColumn::Received => counters(|row| &row.peer.transfer_rx),
+            PeerColumn::Sent => counters(|row| &row.peer.transfer_tx),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PeerColumn {
+    Name,
+    Status,
+    AllowedIps,
+    Endpoint,
+    Handshake,
+    Received,
+    Sent,
+}
+
+pub(super) fn wg_peer_sort_key(peer: &WireGuardPeer, now_ms: f64) -> (u8, bool, String, String) {
     let rank = match wg_link_state(peer, now_ms) {
         LinkState::Connected => 0,
         LinkState::Idle => 1,
         LinkState::Never => 2,
     };
-    let name = text(peer, "name").trim().to_lowercase();
+    let name = peer.name.trim().to_lowercase();
     let unnamed = name.is_empty();
-    (rank, unnamed, name, text(peer, "public_key"))
+    (rank, unnamed, name, peer.public_key.clone())
 }
 
-pub(super) fn wg_peer_matches_query(peer: &Value, query: &str, live_only_label: &str) -> bool {
+pub(super) fn wg_peer_matches_query(row: &PeerRow, query: &str, live_only_label: &str) -> bool {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return true;
     }
-    let live_hit = peer["live_only"].as_bool() == Some(true)
-        && live_only_label.to_lowercase().contains(&needle);
+    let live_hit = row.live_only() && live_only_label.to_lowercase().contains(&needle);
     live_hit
         || [
-            "peer_label",
-            "status_label",
-            "allowed_ips",
-            "endpoint",
-            "handshake_age",
-            "public_key",
+            &row.label,
+            &row.status_label,
+            &row.peer.allowed_ips,
+            &row.peer.endpoint,
+            &row.handshake_age,
+            &row.peer.public_key,
         ]
         .iter()
-        .any(|field| text(peer, field).to_lowercase().contains(&needle))
+        .any(|field| field.to_lowercase().contains(&needle))
+}
+
+/// A byte counter as the table shows it.
+fn fmt_wg_counter(context: crate::state::AppContext, raw: &str) -> String {
+    match wg_counter(raw) {
+        Some(count) => fmt_bytes(context, count),
+        None => fmt_or_dash(raw),
+    }
 }
 
 /// Stable row keys for peers, computed from `rows` in source (server) order so
 /// that filtering and sorting never change a row's identity. A peer without a
 /// public key is keyed by its name and allowed IPs; duplicates are numbered by
 /// their order of appearance among equal keys.
-pub(super) fn wg_peer_row_keys(rows: &[Value]) -> Vec<String> {
+pub(super) fn wg_peer_row_keys(rows: &[WireGuardPeer]) -> Vec<String> {
     let mut seen = std::collections::HashSet::with_capacity(rows.len());
     rows.iter()
         .map(|peer| {
-            let pk = text(peer, "public_key");
-            let trimmed = pk.trim();
+            let trimmed = peer.public_key.trim();
             let base = if !trimmed.is_empty() {
                 format!("pk:{trimmed}")
             } else {
-                format!(
-                    "anon:{}|{}",
-                    text(peer, "name").trim(),
-                    text(peer, "allowed_ips").trim()
-                )
+                format!("anon:{}|{}", peer.name.trim(), peer.allowed_ips.trim())
             };
             let mut key = base.clone();
             let mut nth = 1usize;
@@ -89,32 +178,25 @@ pub(super) fn wg_peer_row_keys(rows: &[Value]) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn wg_revoke_peer_label(peer: &Value) -> Option<String> {
-    let name = text(peer, "name");
-    let trimmed = name.trim();
-    if !trimmed.is_empty() {
-        return Some(trimmed.to_string());
-    }
-    let pk = text(peer, "public_key");
-    let trimmed_pk = pk.trim();
-    if !trimmed_pk.is_empty() {
-        return Some(trimmed_pk.to_string());
-    }
-    None
+/// What to call a peer when asking whether to revoke it.
+pub(super) fn wg_revoke_peer_label(peer: &WireGuardPeer) -> Option<String> {
+    [&peer.name, &peer.public_key]
+        .into_iter()
+        .map(|label| label.trim())
+        .find(|label| !label.is_empty())
+        .map(str::to_string)
 }
 
-pub(super) fn wg_sort_glyph(current: &str, descending: bool, column: &str) -> &'static str {
-    if current != column {
-        "↕"
-    } else if descending {
-        "↓"
-    } else {
-        "↑"
+pub(super) fn wg_sort_glyph(sort: Option<(PeerColumn, bool)>, column: PeerColumn) -> &'static str {
+    match sort {
+        Some((current, true)) if current == column => "↓",
+        Some((current, false)) if current == column => "↑",
+        _ => "↕",
     }
 }
 
 #[component]
-pub(super) fn ProviderControl(provider: &'static str, status: ApiResource) -> impl IntoView {
+pub(super) fn ProviderControl(provider: &'static str, status: StatusResource) -> impl IntoView {
     let context = app();
     let busy = RwSignal::new(false);
     let action_ticket = RwSignal::new(0u64);
@@ -159,9 +241,9 @@ pub(super) fn ProviderControl(provider: &'static str, status: ApiResource) -> im
         let mut busy_guard =
             crate::tabs::busy::BusyGuard::for_generation(busy, action_ticket, ticket);
         spawn_local(async move {
-            let payload = json!({"action":command});
+            let payload = json!(NetworkServiceRequest { action: command });
             let result = ApiClient
-                .post(
+                .post_typed::<NetworkServiceResponse>(
                     &format!("/api/v1/admin/network/{provider}/service"),
                     Some(&payload),
                 )
@@ -171,16 +253,13 @@ pub(super) fn ProviderControl(provider: &'static str, status: ApiResource) -> im
             }
             busy_guard.release();
             match result {
-                Ok(value) => {
+                Ok(changed) => {
                     if confirm.try_get_untracked().is_some() {
                         confirm.set(false);
                         status.refresh();
                     }
                     context.toast(
-                        tt(
-                            context,
-                            value["message"].as_str().unwrap_or("VPN service updated"),
-                        ),
+                        tt(context, or_text(&changed.message, "VPN service updated")),
                         false,
                     );
                 }
@@ -192,8 +271,12 @@ pub(super) fn ProviderControl(provider: &'static str, status: ApiResource) -> im
         if runner_down.get() {
             return &[][..];
         }
-        let service_state = status.data.with(|v| text(&v[provider], "service_state"));
-        daemon_actions(&service_state)
+        status.data.with(|status| {
+            daemon_actions(status.as_ref().map_or("", |status| match provider {
+                "wireguard" => &status.wireguard.service_state,
+                _ => &status.tailscale.service_state,
+            }))
+        })
     });
     view! {
         <Show when=move || !actions.with(|list| list.is_empty())>
@@ -278,12 +361,12 @@ pub(super) fn ProviderControl(provider: &'static str, status: ApiResource) -> im
     }
 }
 #[component]
-pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
+pub(super) fn WireGuardSettings(status: StatusResource) -> impl IntoView {
     let context = app();
-    let form = RwSignal::new(FormDraft::new(peer_form(&Value::Null)));
+    let form = RwSignal::new(FormDraft::new(peer_form(&WireGuardStatus::default())));
     let create = RwSignal::new(false);
     let editing = RwSignal::new(false);
-    let selected = RwSignal::new(Value::Null);
+    let selected = RwSignal::new(WireGuardPeer::default());
     let revoke = RwSignal::new(false);
     let busy = RwSignal::new(false);
     let action_ticket = RwSignal::new(0u64);
@@ -294,7 +377,7 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
     let export_open = RwSignal::new(false);
     let filename = RwSignal::new("wg-peer.conf".to_string());
     let enrolled_key = RwSignal::new(String::new());
-    let enrolled_peer = RwSignal::new(Value::Null);
+    let enrolled_peer = RwSignal::new(WireGuardPeer::default());
     Effect::new(move |_| {
         context.session_epoch.track();
         context.server_epoch.track();
@@ -306,7 +389,7 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
         editing.set(false);
         revoke.set(false);
         export_open.set(false);
-        selected.set(Value::Null);
+        selected.set(WireGuardPeer::default());
     });
     Effect::new(move |_| {
         if !context.can_write_area(crate::state::PeerArea::Network) {
@@ -323,7 +406,7 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
             private_key.set(String::new());
             generated_public.set(String::new());
             enrolled_key.set(String::new());
-            enrolled_peer.set(Value::Null);
+            enrolled_peer.set(WireGuardPeer::default());
         }
         if !export_open.get() {
             exported.set(String::new());
@@ -332,45 +415,44 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
     Effect::new(move |_| {
         let key = enrolled_key.get();
         if !key.is_empty() {
-            if let Some(peer) = status.data.get()["wireguard"]["peers"]
-                .as_array()
-                .and_then(|peers| peers.iter().find(|peer| text(peer, "public_key") == key))
-                .cloned()
-            {
+            let peer = with_wireguard(status, |wg| {
+                wg.peers.iter().find(|peer| peer.public_key == key).cloned()
+            });
+            if let Some(peer) = peer {
                 enrolled_peer.set(peer);
             }
         }
     });
     let prepare_export =
-        move |sent: &Value, peer: &Value, private: &str, server: &Value| match client_config(
-            sent, peer, private, server,
-        ) {
-            Ok(config) => {
-                let name = text(sent, "name")
-                    .to_lowercase()
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                            c
+        move |sent: &Value, peer: &WireGuardPeer, private: &str, server: &WireGuardStatus| {
+            match client_config(sent, peer, private, server) {
+                Ok(config) => {
+                    let name = text(sent, "name")
+                        .to_lowercase()
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                                c
+                            } else {
+                                '-'
+                            }
+                        })
+                        .take(48)
+                        .collect::<String>();
+                    filename.set(format!(
+                        "{}.conf",
+                        if name.trim_matches('-').is_empty() {
+                            "wg-peer"
                         } else {
-                            '-'
+                            &name
                         }
-                    })
-                    .take(48)
-                    .collect::<String>();
-                filename.set(format!(
-                    "{}.conf",
-                    if name.trim_matches('-').is_empty() {
-                        "wg-peer"
-                    } else {
-                        &name
-                    }
-                ));
-                exported.set(config);
-                export_open.set(true);
-                create.set(false);
+                    ));
+                    exported.set(config);
+                    export_open.set(true);
+                    create.set(false);
+                }
+                Err(error) => context.toast(tt(context, &error), true),
             }
-            Err(error) => context.toast(tt(context, &error), true),
         };
     Effect::new(move |_| {
         let current = text(&draft_value(form), "public_key");
@@ -406,30 +488,28 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
             crate::tabs::busy::BusyGuard::for_generation(busy, action_ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .post("/api/v1/admin/network/wireguard/keygen", None)
+                .post_typed::<WireGuardKeyPair>("/api/v1/admin/network/wireguard/keygen", None)
                 .await;
             if busy.try_get_untracked().is_none() || !fence.is_valid() {
                 return;
             }
             busy_guard.release();
             match result {
-                Ok(value) => {
+                Ok(pair) => {
                     if generation.try_get_untracked() != Some(draft_gen)
                         || create.try_get_untracked() != Some(true)
                     {
                         return;
                     }
-                    let public = text(&value, "public_key");
-                    let private = text(&value, "private_key");
-                    if public.is_empty() || private.is_empty() {
+                    if pair.public_key.is_empty() || pair.private_key.is_empty() {
                         context.toast(
                             tt(context, "The key generator returned incomplete credentials"),
                             true,
                         );
                     } else {
-                        edit(form, "public_key", json!(public));
-                        generated_public.set(public);
-                        private_key.set(private);
+                        edit(form, "public_key", json!(pair.public_key));
+                        generated_public.set(pair.public_key);
+                        private_key.set(pair.private_key.expose_secret().to_string());
                     }
                 }
                 Err(error) => context.toast(tt(context, &error.message), true),
@@ -487,7 +567,7 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                 &sent,
                 &enrolled_peer.get_untracked(),
                 &client_private,
-                &status.data.get_untracked(),
+                &untrack(|| with_wireguard(status, Clone::clone)),
             );
             return;
         }
@@ -502,8 +582,15 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
             action_ticket,
             ticket,
         );
-        let server = status.data.get_untracked();
-        let payload = json!({"public_key":key,"name":text(&sent,"name").trim(),"allowed_ips":text(&sent,"allowed_ips").trim(),"endpoint":text(&sent,"endpoint").trim(),"persistent_keepalive":keepalive});
+        let server = untrack(|| with_wireguard(status, Clone::clone));
+        let field = |name| text(&sent, name).trim().to_string();
+        let payload = json!(WireGuardPeerRequest {
+            public_key: key.clone(),
+            name: field("name"),
+            allowed_ips: field("allowed_ips"),
+            endpoint: field("endpoint"),
+            persistent_keepalive: Some(keepalive),
+        });
         busy.set(true);
         let mut busy_guard =
             crate::tabs::busy::BusyGuard::for_generation(busy, action_ticket, ticket);
@@ -514,20 +601,21 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                 "/api/v1/admin/network/wireguard/peers".into()
             };
             let result = ApiClient
-                .request(&path, if is_edit { "PUT" } else { "POST" }, Some(&payload))
+                .request_typed::<WireGuardPeerChange>(
+                    &path,
+                    if is_edit { "PUT" } else { "POST" },
+                    Some(&payload),
+                )
                 .await;
             if busy.try_get_untracked().is_none() || !fence.is_valid() {
                 return;
             }
             busy_guard.release();
             match result {
-                Ok(value) => {
+                Ok(change) => {
                     status.refresh();
                     context.toast(
-                        tt(
-                            context,
-                            value["message"].as_str().unwrap_or("WireGuard peer saved"),
-                        ),
+                        tt(context, or_text(&change.message, "WireGuard peer saved")),
                         false,
                     );
                     if generation.try_get_untracked() != Some(draft_gen) {
@@ -535,11 +623,11 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                     }
                     if !is_edit && create.get_untracked() && !client_private.is_empty() {
                         enrolled_key.set(key.clone());
-                        if text(&value["peer"], "public_key") != key {
-                            context.toast(tt(context, "Peer saved, but the returned peer identity could not be verified. Keep this view open and refresh before retrying."),true);
+                        if let Some(peer) = change.peer.filter(|peer| peer.public_key == key) {
+                            prepare_export(&sent, &peer, &client_private, &server);
+                            enrolled_peer.set(peer);
                         } else {
-                            enrolled_peer.set(value["peer"].clone());
-                            prepare_export(&sent, &value["peer"], &client_private, &server);
+                            context.toast(tt(context, "Peer saved, but the returned peer identity could not be verified. Keep this view open and refresh before retrying."),true);
                         }
                     } else {
                         editing.set(false);
@@ -560,7 +648,7 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
         {
             return;
         }
-        let key = selected.with_untracked(|v| text(v, "public_key"));
+        let key = selected.with_untracked(|peer| peer.public_key.clone());
         if key.is_empty() {
             return;
         }
@@ -579,7 +667,7 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
             crate::tabs::busy::BusyGuard::for_generation(busy, action_ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .delete(
+                .delete_typed::<WireGuardPeerChange>(
                     &format!("/api/v1/admin/network/wireguard/peers/{}", encode(&key)),
                     None,
                 )
@@ -602,8 +690,9 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
         });
     });
     let peer_query = RwSignal::new(String::new());
-    let peer_status_filter = RwSignal::new("all");
-    let peer_sort = RwSignal::new((String::new(), false));
+    let peer_status_filter = RwSignal::new(None::<LinkState>);
+    // The column and whether it is descending. `None` is the default order.
+    let peer_sort = RwSignal::new(None::<(PeerColumn, bool)>);
     let peer_focused_key = RwSignal::new(None::<String>);
     let peer_table = NodeRef::<leptos::html::Table>::new();
     let peer_tbody = NodeRef::<leptos::html::Tbody>::new();
@@ -612,68 +701,21 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
     Effect::new(move |_| {
         context.server_epoch.track();
         peer_query.set(String::new());
-        peer_status_filter.set("all");
-        peer_sort.set((String::new(), false));
+        peer_status_filter.set(None);
+        peer_sort.set(None);
         peer_focused_key.set(None);
         table_engagement.reset();
     });
 
     let all_peer_rows = Memo::new(move |_| {
         let now = now_ms();
-        let source = status.data.get()["wireguard"]["peers"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let mut peers: Vec<(String, Value)> =
+        let source = with_wireguard(status, |wg| wg.peers.clone());
+        let mut peers: Vec<(String, WireGuardPeer)> =
             wg_peer_row_keys(&source).into_iter().zip(source).collect();
         peers.sort_by_key(|(_, peer)| wg_peer_sort_key(peer, now));
         peers
             .into_iter()
-            .map(|(row_key, mut peer)| {
-                let raw_name = text(&peer, "name");
-                let unnamed = raw_name.trim().is_empty();
-                peer["unnamed"] = json!(unnamed);
-                peer["peer_label"] = json!(if unnamed {
-                    tt(context, "Unnamed peer")
-                } else {
-                    raw_name
-                });
-                let link_state = wg_link_state(&peer, now);
-                let base_status = match link_state {
-                    LinkState::Connected => tt(context, "Connected"),
-                    LinkState::Idle => tt(context, "Idle"),
-                    LinkState::Never => tt(context, "Never connected"),
-                };
-                let link_key = match link_state {
-                    LinkState::Connected => "connected",
-                    LinkState::Idle => "idle",
-                    LinkState::Never => "never",
-                };
-                let live_only = peer.get("persistent").and_then(Value::as_bool) == Some(false);
-                peer["link_state"] = json!(link_key);
-                peer["live_only"] = json!(live_only);
-                peer["status_label"] = json!(base_status);
-                peer["status_tone"] = json!(wg_status_tone(link_state));
-                let handshake_secs = age_secs(&peer["latest_handshake"], now);
-                peer["handshake_secs"] = match handshake_secs {
-                    Some(secs) => json!(secs),
-                    None => Value::Null,
-                };
-                peer["handshake_age"] = json!(match handshake_secs {
-                    Some(secs) => relative_age(context, secs),
-                    None => tt(context, "Never"),
-                });
-                // Counters arrive as numbers or digit strings; keep numeric values for sorting.
-                for (field, display) in [("transfer_rx", "rx"), ("transfer_tx", "tx")] {
-                    let raw = text(&peer, field);
-                    peer[display] = match raw.trim().parse::<f64>() {
-                        Ok(count) if count.is_finite() && count >= 0.0 => json!(count),
-                        _ if raw.trim().is_empty() => Value::Null,
-                        _ => json!(raw),
-                    };
-                }
-                (row_key, peer)
-            })
+            .map(|(row_key, peer)| (row_key, PeerRow::new(context, peer, now)))
             .collect::<Vec<_>>()
     });
 
@@ -684,10 +726,10 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
             let mut idle = 0usize;
             let mut never = 0usize;
             for (_, row) in rows {
-                match row["link_state"].as_str() {
-                    Some("connected") => connected += 1,
-                    Some("idle") => idle += 1,
-                    _ => never += 1,
+                match row.link_state {
+                    LinkState::Connected => connected += 1,
+                    LinkState::Idle => idle += 1,
+                    LinkState::Never => never += 1,
                 }
             }
             (total, connected, idle, never)
@@ -697,35 +739,19 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
     let filtered_peer_rows = Memo::new(move |_| {
         let query = peer_query.get();
         let status_filter = peer_status_filter.get();
-        let (sort_key, descending) = peer_sort.get();
         let live_only_label = tt(context, "Live only");
-        let mut rows: Vec<(String, Value)> = all_peer_rows.with(|all| {
+        let mut rows: Vec<(String, PeerRow)> = all_peer_rows.with(|all| {
             all.iter()
-                .filter(|(_, peer)| {
-                    if status_filter != "all" && peer["link_state"].as_str() != Some(status_filter)
-                    {
-                        return false;
-                    }
-                    wg_peer_matches_query(peer, &query, &live_only_label)
+                .filter(|(_, row)| {
+                    status_filter.is_none_or(|wanted| row.link_state == wanted)
+                        && wg_peer_matches_query(row, &query, &live_only_label)
                 })
                 .cloned()
                 .collect()
         });
-        if !sort_key.is_empty() {
+        if let Some((column, descending)) = peer_sort.get() {
             rows.sort_by(|(_, a), (_, b)| {
-                let order = match sort_key.as_str() {
-                    "rx" | "tx" => a[&sort_key]
-                        .as_f64()
-                        .unwrap_or(-1.0)
-                        .total_cmp(&b[&sort_key].as_f64().unwrap_or(-1.0)),
-                    "handshake_age" => a["handshake_secs"]
-                        .as_f64()
-                        .unwrap_or(f64::INFINITY)
-                        .total_cmp(&b["handshake_secs"].as_f64().unwrap_or(f64::INFINITY)),
-                    _ => text(a, &sort_key)
-                        .to_lowercase()
-                        .cmp(&text(b, &sort_key).to_lowercase()),
-                };
+                let order = a.compare(b, column);
                 if descending {
                     order.reverse()
                 } else {
@@ -768,7 +794,7 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
         all_peer_rows.with(|rows| {
             rows.iter()
                 .map(|(key, peer)| (key.clone(), peer.clone()))
-                .collect::<std::collections::HashMap<String, Value>>()
+                .collect::<std::collections::HashMap<String, PeerRow>>()
         })
     });
 
@@ -802,24 +828,22 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
         }
     });
 
-    let open_edit = move |peer: Value| {
+    let open_edit = move |peer: WireGuardPeer| {
         if busy.get_untracked() {
             return;
         }
-        let mut value = peer_form(&status.data.get_untracked());
-        for field in ["name", "public_key", "allowed_ips", "endpoint"] {
-            value[field] = json!(text(&peer, field));
-        }
-        value["keepalive"] = json!(peer["persistent_keepalive"]
-            .as_u64()
-            .unwrap_or(25)
-            .to_string());
+        let mut value = untrack(|| with_wireguard(status, peer_form));
+        value["name"] = json!(peer.name);
+        value["public_key"] = json!(peer.public_key);
+        value["allowed_ips"] = json!(peer.allowed_ips);
+        value["endpoint"] = json!(peer.endpoint);
+        value["keepalive"] = json!(peer.persistent_keepalive.to_string());
         form.update(|d| d.mark_saved(value));
         selected.set(peer);
         editing.set(true);
     };
 
-    let open_revoke = move |peer: Value| {
+    let open_revoke = move |peer: WireGuardPeer| {
         if busy.get_untracked()
             || !context.is_admin_untracked()
             || !context.can_write_area_untracked(crate::state::PeerArea::Network)
@@ -831,40 +855,23 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
     };
 
     let runner_down = Memo::new(move |_| status.data.with(is_runner_unavailable));
-    let wg_total_traffic = Memo::new(move |_| {
-        status.data.with(|v| {
-            v["wireguard"]["peers"]
-                .as_array()
-                .and_then(|peers| wg_total_traffic_bytes(peers))
-        })
-    });
+    let wg_total_traffic =
+        Memo::new(move |_| with_wireguard(status, |wg| wg_total_traffic_bytes(&wg.peers)));
 
-    let toggle_sort = move |column: &'static str| {
-        peer_sort.update(|(current, descending)| {
-            if current == column {
-                *descending = !*descending;
-            } else {
-                *current = column.to_string();
-                *descending = false;
-            }
+    let toggle_sort = move |column: PeerColumn| {
+        peer_sort.update(|sort| {
+            let descending = matches!(sort, Some((current, false)) if *current == column);
+            *sort = Some((column, descending));
         });
     };
 
-    let sort_aria = move |column: &'static str| {
-        let (current, descending) = peer_sort.get();
-        if current != column {
-            "none"
-        } else if descending {
-            "descending"
-        } else {
-            "ascending"
-        }
+    let sort_aria = move |column: PeerColumn| match peer_sort.get() {
+        Some((current, true)) if current == column => "descending",
+        Some((current, false)) if current == column => "ascending",
+        _ => "none",
     };
 
-    let sort_glyph = move |column: &'static str| {
-        let (current, descending) = peer_sort.get();
-        wg_sort_glyph(&current, descending, column)
-    };
+    let sort_glyph = move |column: PeerColumn| wg_sort_glyph(peer_sort.get(), column);
 
     view! {
         <div class="min-w-0 max-w-full">
@@ -880,8 +887,8 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                         }
                         .into_any()
                     } else {
-                        let state = status.data.with(|v| text(&v["wireguard"], "state"));
-                        let (label, tone) = wireguard_state_v2_meta(&state);
+                        let (label, tone) =
+                            with_wireguard(status, |wg| wireguard_state_v2_meta(&wg.state));
                         view! {
                             <span class="af-v2-chip af-net-status-chip" data-tone=tone>
                                 <span
@@ -903,7 +910,7 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                         disabled=move || {
                             busy.get()
                                 || runner_down.get()
-                                || status.data.with(|v| text(&v["wireguard"], "state") != "running")
+                                || with_wireguard(status, |wg| wg.state != WireGuardState::Running)
                                 || !context.can_write_area(crate::state::PeerArea::Network)
                         }
                         title=move || {
@@ -922,7 +929,7 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                                 return;
                             }
                             editing.set(false);
-                            form.update(|d| d.mark_saved(peer_form(&status.data.get_untracked())));
+                            form.update(|d| d.mark_saved(untrack(|| with_wireguard(status, peer_form))));
                             private_key.set(String::new());
                             generated_public.set(String::new());
                             generation.update(|g| *g += 1);
@@ -935,17 +942,16 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                 </div>
             </div>
             <Show when=move || {
-                status.data.with(|v| {
-                    let err = text(&v["wireguard"], "error");
-                    let runner_down = is_runner_unavailable(v);
-                    let runner_err = runner_unavailable_message(v);
-                    !err.trim().is_empty() && (!runner_down || err.trim() != runner_err.trim())
+                status.data.with(|status| {
+                    status
+                        .as_ref()
+                        .is_some_and(|status| has_own_error(status, &status.wireguard.error))
                 })
             }>
                 <div role="alert" class="af-v2-callout" data-tone="bad">
                     <Icon name=IconName::CircleAlert />
                     <div class="af-v2-callout-body">
-                        {move || status.data.with(|v| text(&v["wireguard"], "error"))}
+                        {move || with_wireguard(status, |wg| wg.error.clone())}
                     </div>
                 </div>
             </Show>
@@ -958,7 +964,7 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                                 if runner_down.get() {
                                     return view! { <span>{fmt_or_dash("")}</span> }.into_any();
                                 }
-                                let iface = status.data.with(|v| text(&v["wireguard"], "interface"));
+                                let iface = with_wireguard(status, |wg| wg.interface.clone());
                                 if iface.trim().is_empty() {
                                     view! { <span>{fmt_or_dash("")}</span> }.into_any()
                                 } else {
@@ -975,7 +981,7 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                                 if runner_down.get() {
                                     fmt_or_dash("")
                                 } else {
-                                    status.data.with(|v| tt(context, &wireguard_listen(&v["wireguard"])))
+                                    tt(context, &with_wireguard(status, wireguard_listen))
                                 }
                             }}
                         </dd>
@@ -987,11 +993,10 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                                 if runner_down.get() {
                                     return view! { <span>{fmt_or_dash("")}</span> }.into_any();
                                 }
-                                let addrs = status.data.with(|v| wireguard_address_items(&v["wireguard"]));
-                                if addrs.is_empty() {
+                                let joined = with_wireguard(status, |wg| wg.address.join(", "));
+                                if joined.is_empty() {
                                     return view! { <span>{tt(context, "None assigned")}</span> }.into_any();
                                 }
-                                let joined = addrs.join(", ");
                                 let joined_title = joined.clone();
                                 view! {
                                     <span class="af-v2-mono af-net-wg-addresses" title=joined_title>
@@ -1009,7 +1014,9 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                                 if runner_down.get() {
                                     return view! { <span>{fmt_or_dash("")}</span> }.into_any();
                                 }
-                                let next_ip = status.data.with(|v| text(&v["wireguard"], "next_ip"));
+                                let next_ip = with_wireguard(status, |wg| wg.next_ip.clone())
+                                    .flatten()
+                                    .unwrap_or_default();
                                 if next_ip.trim().is_empty() {
                                     view! { <span>{fmt_or_dash("")}</span> }.into_any()
                                 } else {
@@ -1037,10 +1044,10 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                                 if runner_down.get() {
                                     return view! { <span>{fmt_or_dash("")}</span> }.into_any();
                                 }
-                                let key = status.data.with(|v| text(&v["wireguard"], "public_key"));
+                                let key = with_wireguard(status, |wg| wg.public_key.clone());
                                 if key.trim().is_empty() {
                                     view! {
-                                        <span>{tt(context, &wireguard_public_key(&Value::Null))}</span>
+                                        <span>{tt(context, "Not generated")}</span>
                                     }
                                     .into_any()
                                 } else {
@@ -1053,9 +1060,7 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                             }}
                             <Show when=move || {
                                 !runner_down.get()
-                                    && status
-                                        .data
-                                        .with(|v| !text(&v["wireguard"], "public_key").trim().is_empty())
+                                    && with_wireguard(status, |wg| !wg.public_key.trim().is_empty())
                             }>
                                 <button
                                     type="button"
@@ -1063,9 +1068,9 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                                     aria-label=move || tt(context, "Copy")
                                     title=move || tt(context, "Copy")
                                     on:click=move |_| {
-                                        let key = status
-                                            .data
-                                            .with_untracked(|v| text(&v["wireguard"], "public_key"));
+                                        let key = untrack(|| {
+                                            with_wireguard(status, |wg| wg.public_key.clone())
+                                        });
                                         copy_to_clipboard(context, key);
                                     }
                                 >
@@ -1081,8 +1086,8 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                                 if runner_down.get() {
                                     view! { <span>{fmt_or_dash("")}</span> }.into_any()
                                 } else {
-                                    let (label, tone) = status.data.with(|v| {
-                                        service_state_v2_meta(&text(&v["wireguard"], "service_state"))
+                                    let (label, tone) = with_wireguard(status, |wg| {
+                                        service_state_v2_meta(&wg.service_state)
                                     });
                                     view! {
                                         <span class="af-v2-status" data-tone=tone>
@@ -1181,8 +1186,8 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                             >
                                 <button
                                     type="button"
-                                    aria-pressed=move || (peer_status_filter.get() == "all").to_string()
-                                    on:click=move |_| peer_status_filter.set("all")
+                                    aria-pressed=move || peer_status_filter.get().is_none().to_string()
+                                    on:click=move |_| peer_status_filter.set(None)
                                 >
                                     <span>{move || tt(context, "All")}</span>
                                     <span class="tabular-nums af-net-seg-count">
@@ -1191,8 +1196,8 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                                 </button>
                                 <button
                                     type="button"
-                                    aria-pressed=move || (peer_status_filter.get() == "connected").to_string()
-                                    on:click=move |_| peer_status_filter.set("connected")
+                                    aria-pressed=move || (peer_status_filter.get() == Some(LinkState::Connected)).to_string()
+                                    on:click=move |_| peer_status_filter.set(Some(LinkState::Connected))
                                 >
                                     <span>{move || tt(context, "Connected")}</span>
                                     <span class="tabular-nums af-net-seg-count">
@@ -1201,8 +1206,8 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                                 </button>
                                 <button
                                     type="button"
-                                    aria-pressed=move || (peer_status_filter.get() == "idle").to_string()
-                                    on:click=move |_| peer_status_filter.set("idle")
+                                    aria-pressed=move || (peer_status_filter.get() == Some(LinkState::Idle)).to_string()
+                                    on:click=move |_| peer_status_filter.set(Some(LinkState::Idle))
                                 >
                                     <span>{move || tt(context, "Idle")}</span>
                                     <span class="tabular-nums af-net-seg-count">
@@ -1211,8 +1216,8 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                                 </button>
                                 <button
                                     type="button"
-                                    aria-pressed=move || (peer_status_filter.get() == "never").to_string()
-                                    on:click=move |_| peer_status_filter.set("never")
+                                    aria-pressed=move || (peer_status_filter.get() == Some(LinkState::Never)).to_string()
+                                    on:click=move |_| peer_status_filter.set(Some(LinkState::Never))
                                 >
                                     <span>{move || tt(context, "Never")}</span>
                                     <span class="tabular-nums af-net-seg-count">
@@ -1277,7 +1282,8 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                                         let chosen = active_key
                                             .or_else(|| keys.get(current).cloned());
                                         if let Some(peer) = chosen.and_then(|key| {
-                                            peer_rows_map.with_untracked(|map| map.get(&key).cloned())
+                                            peer_rows_map
+                                                .with_untracked(|map| map.get(&key).map(|row| row.peer.clone()))
                                         }) {
                                             open_edit(peer);
                                         }
@@ -1295,59 +1301,59 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                         >
                             <thead>
                                 <tr role="row">
-                                    <th role="columnheader" scope="col" aria-sort=move || sort_aria("peer_label")>
-                                        <button type="button" class="af-net-sort-btn" on:click=move |_| toggle_sort("peer_label")>
+                                    <th role="columnheader" scope="col" aria-sort=move || sort_aria(PeerColumn::Name)>
+                                        <button type="button" class="af-net-sort-btn" on:click=move |_| toggle_sort(PeerColumn::Name)>
                                             <span>{move || tt(context, "Peer")}</span>
                                             <span class="af-net-sort-glyph" aria-hidden="true">
-                                                {move || sort_glyph("peer_label")}
+                                                {move || sort_glyph(PeerColumn::Name)}
                                             </span>
                                         </button>
                                     </th>
-                                    <th role="columnheader" scope="col" aria-sort=move || sort_aria("status_label")>
-                                        <button type="button" class="af-net-sort-btn" on:click=move |_| toggle_sort("status_label")>
+                                    <th role="columnheader" scope="col" aria-sort=move || sort_aria(PeerColumn::Status)>
+                                        <button type="button" class="af-net-sort-btn" on:click=move |_| toggle_sort(PeerColumn::Status)>
                                             <span>{move || tt(context, "Status")}</span>
                                             <span class="af-net-sort-glyph" aria-hidden="true">
-                                                {move || sort_glyph("status_label")}
+                                                {move || sort_glyph(PeerColumn::Status)}
                                             </span>
                                         </button>
                                     </th>
-                                    <th role="columnheader" scope="col" class="af-net-hide-sm af-net-wg-col-ips" aria-sort=move || sort_aria("allowed_ips")>
-                                        <button type="button" class="af-net-sort-btn" on:click=move |_| toggle_sort("allowed_ips")>
+                                    <th role="columnheader" scope="col" class="af-net-hide-sm af-net-wg-col-ips" aria-sort=move || sort_aria(PeerColumn::AllowedIps)>
+                                        <button type="button" class="af-net-sort-btn" on:click=move |_| toggle_sort(PeerColumn::AllowedIps)>
                                             <span>{move || tt(context, "Client IPs")}</span>
                                             <span class="af-net-sort-glyph" aria-hidden="true">
-                                                {move || sort_glyph("allowed_ips")}
+                                                {move || sort_glyph(PeerColumn::AllowedIps)}
                                             </span>
                                         </button>
                                     </th>
-                                    <th role="columnheader" scope="col" class="af-net-hide-sm af-net-wg-col-endpoint" aria-sort=move || sort_aria("endpoint")>
-                                        <button type="button" class="af-net-sort-btn" on:click=move |_| toggle_sort("endpoint")>
+                                    <th role="columnheader" scope="col" class="af-net-hide-sm af-net-wg-col-endpoint" aria-sort=move || sort_aria(PeerColumn::Endpoint)>
+                                        <button type="button" class="af-net-sort-btn" on:click=move |_| toggle_sort(PeerColumn::Endpoint)>
                                             <span>{move || tt(context, "Cluster.colEndpoint")}</span>
                                             <span class="af-net-sort-glyph" aria-hidden="true">
-                                                {move || sort_glyph("endpoint")}
+                                                {move || sort_glyph(PeerColumn::Endpoint)}
                                             </span>
                                         </button>
                                     </th>
-                                    <th role="columnheader" scope="col" class="af-net-hide-sm" aria-sort=move || sort_aria("handshake_age")>
-                                        <button type="button" class="af-net-sort-btn" on:click=move |_| toggle_sort("handshake_age")>
+                                    <th role="columnheader" scope="col" class="af-net-hide-sm" aria-sort=move || sort_aria(PeerColumn::Handshake)>
+                                        <button type="button" class="af-net-sort-btn" on:click=move |_| toggle_sort(PeerColumn::Handshake)>
                                             <span>{move || tt(context, "Last handshake")}</span>
                                             <span class="af-net-sort-glyph" aria-hidden="true">
-                                                {move || sort_glyph("handshake_age")}
+                                                {move || sort_glyph(PeerColumn::Handshake)}
                                             </span>
                                         </button>
                                     </th>
-                                    <th role="columnheader" scope="col" class="af-v2-num af-net-hide-sm af-net-wg-col-rx" data-align="right" aria-sort=move || sort_aria("rx")>
-                                        <button type="button" class="af-net-sort-btn af-net-sort-btn-num" on:click=move |_| toggle_sort("rx")>
+                                    <th role="columnheader" scope="col" class="af-v2-num af-net-hide-sm af-net-wg-col-rx" data-align="right" aria-sort=move || sort_aria(PeerColumn::Received)>
+                                        <button type="button" class="af-net-sort-btn af-net-sort-btn-num" on:click=move |_| toggle_sort(PeerColumn::Received)>
                                             <span>{move || tt(context, "Received")}</span>
                                             <span class="af-net-sort-glyph" aria-hidden="true">
-                                                {move || sort_glyph("rx")}
+                                                {move || sort_glyph(PeerColumn::Received)}
                                             </span>
                                         </button>
                                     </th>
-                                    <th role="columnheader" scope="col" class="af-v2-num af-net-hide-sm af-net-wg-col-tx" data-align="right" aria-sort=move || sort_aria("tx")>
-                                        <button type="button" class="af-net-sort-btn af-net-sort-btn-num" on:click=move |_| toggle_sort("tx")>
+                                    <th role="columnheader" scope="col" class="af-v2-num af-net-hide-sm af-net-wg-col-tx" data-align="right" aria-sort=move || sort_aria(PeerColumn::Sent)>
+                                        <button type="button" class="af-net-sort-btn af-net-sort-btn-num" on:click=move |_| toggle_sort(PeerColumn::Sent)>
                                             <span>{move || tt(context, "Sent")}</span>
                                             <span class="af-net-sort-glyph" aria-hidden="true">
-                                                {move || sort_glyph("tx")}
+                                                {move || sort_glyph(PeerColumn::Sent)}
                                             </span>
                                         </button>
                                     </th>
@@ -1377,19 +1383,11 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                                             }
                                         });
                                         let row_identity = Memo::new(move |_| {
-                                            row_peer.with(|peer| {
-                                                peer.as_ref()
-                                                    .map(|peer| {
-                                                        let label = text(peer, "peer_label");
-                                                        let unnamed = peer["unnamed"].as_bool() == Some(true);
-                                                        let live_only =
-                                                            peer["live_only"].as_bool() == Some(true);
-                                                        let icon = wg_peer_device_icon(if unnamed {
-                                                            ""
-                                                        } else {
-                                                            &label
-                                                        });
-                                                        (label, unnamed, live_only, icon)
+                                            row_peer.with(|row| {
+                                                row.as_ref()
+                                                    .map(|row| {
+                                                        let icon = wg_peer_device_icon(&row.peer.name);
+                                                        (row.label.clone(), row.unnamed(), row.live_only(), icon)
                                                     })
                                                     .unwrap_or_else(|| {
                                                         (String::new(), true, false, IconName::Laptop)
@@ -1399,74 +1397,47 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                                         let row_icon =
                                             Memo::new(move |_| row_identity.with(|(_, _, _, icon)| *icon));
                                         let row_status = Memo::new(move |_| {
-                                            row_peer.with(|peer| {
-                                                peer.as_ref()
-                                                    .map(|peer| {
-                                                        let label = text(peer, "status_label");
-                                                        let tone = peer["status_tone"]
-                                                            .as_str()
-                                                            .unwrap_or("idle")
-                                                            .to_string();
-                                                        (label, tone)
+                                            row_peer.with(|row| {
+                                                row.as_ref()
+                                                    .map(|row| {
+                                                        (row.status_label.clone(), wg_status_tone(row.link_state))
                                                     })
-                                                    .unwrap_or_else(|| {
-                                                        (String::new(), "idle".to_string())
-                                                    })
+                                                    .unwrap_or_else(|| (String::new(), "idle"))
                                             })
                                         });
-                                        let row_allowed_ips = Memo::new(move |_| {
-                                            row_peer.with(|peer| {
-                                                peer.as_ref()
-                                                    .map(|peer| text(peer, "allowed_ips"))
-                                                    .unwrap_or_default()
+                                        let row_text = move |read: fn(&PeerRow) -> &str| {
+                                            Memo::new(move |_| {
+                                                row_peer.with(|row| {
+                                                    row.as_ref()
+                                                        .map(|row| read(row).to_string())
+                                                        .unwrap_or_default()
+                                                })
                                             })
-                                        });
-                                        let row_endpoint = Memo::new(move |_| {
-                                            row_peer.with(|peer| {
-                                                peer.as_ref()
-                                                    .map(|peer| text(peer, "endpoint"))
-                                                    .unwrap_or_default()
-                                            })
-                                        });
+                                        };
+                                        let row_allowed_ips = row_text(|row| &row.peer.allowed_ips);
+                                        let row_endpoint = row_text(|row| &row.peer.endpoint);
+                                        let row_copy_key = row_text(|row| &row.peer.public_key);
                                         let row_handshake = Memo::new(move |_| {
-                                            row_peer.with(|peer| {
-                                                peer.as_ref()
-                                                    .map(|peer| {
+                                            row_peer.with(|row| {
+                                                row.as_ref()
+                                                    .map(|row| {
                                                         (
-                                                            peer["handshake_secs"].is_null(),
-                                                            text(peer, "handshake_age"),
+                                                            row.handshake_secs.is_none(),
+                                                            row.handshake_age.clone(),
                                                         )
                                                     })
                                                     .unwrap_or((true, String::new()))
                                             })
                                         });
-                                        let row_rx = Memo::new(move |_| {
-                                            row_peer.with(|peer| {
-                                                peer.as_ref()
-                                                    .map(|peer| match peer["rx"].as_f64() {
-                                                        Some(bytes) => fmt_bytes(context, bytes),
-                                                        None => fmt_or_dash(&text(peer, "rx")),
-                                                    })
-                                                    .unwrap_or_else(|| fmt_or_dash(""))
+                                        let row_counter = move |read: fn(&PeerRow) -> &str| {
+                                            Memo::new(move |_| {
+                                                row_peer.with(|row| {
+                                                    fmt_wg_counter(context, row.as_ref().map_or("", read))
+                                                })
                                             })
-                                        });
-                                        let row_tx = Memo::new(move |_| {
-                                            row_peer.with(|peer| {
-                                                peer.as_ref()
-                                                    .map(|peer| match peer["tx"].as_f64() {
-                                                        Some(bytes) => fmt_bytes(context, bytes),
-                                                        None => fmt_or_dash(&text(peer, "tx")),
-                                                    })
-                                                    .unwrap_or_else(|| fmt_or_dash(""))
-                                            })
-                                        });
-                                        let row_copy_key = Memo::new(move |_| {
-                                            row_peer.with(|peer| {
-                                                peer.as_ref()
-                                                    .map(|peer| text(peer, "public_key"))
-                                                    .unwrap_or_default()
-                                            })
-                                        });
+                                        };
+                                        let row_rx = row_counter(|row| &row.peer.transfer_rx);
+                                        let row_tx = row_counter(|row| &row.peer.transfer_tx);
                                         let row_actions_label = Signal::derive(move || {
                                             format!(
                                                 "{} · {}",
@@ -1488,10 +1459,10 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                                                 }
                                                 class="af-net-wg-row"
                                                 on:click=move |_| {
-                                                    if let Some(peer) = row_peer.get_untracked() {
+                                                    if let Some(row) = row_peer.get_untracked() {
                                                         peer_focused_key
                                                             .set(Some(row_key_click.clone()));
-                                                        open_edit(peer);
+                                                        open_edit(row.peer);
                                                     }
                                                 }
                                             >
@@ -1522,13 +1493,13 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                                                     <span
                                                         class="af-v2-status"
                                                         data-tone=move || {
-                                                            row_status.with(|(_, tone)| tone.clone())
+                                                            row_status.with(|(_, tone)| *tone)
                                                         }
                                                     >
                                                         <span
                                                             class="af-v2-dot"
                                                             data-tone=move || {
-                                                                row_status.with(|(_, tone)| tone.clone())
+                                                                row_status.with(|(_, tone)| *tone)
                                                             }
                                                             aria-hidden="true"
                                                         ></span>
@@ -1622,10 +1593,10 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                                                             type="button"
                                                             class="af-btn"
                                                             on:click=move |_| {
-                                                                if let Some(peer) =
+                                                                if let Some(row) =
                                                                     row_peer.get_untracked()
                                                                 {
-                                                                    open_edit(peer);
+                                                                    open_edit(row.peer);
                                                                 }
                                                             }
                                                         >
@@ -1683,10 +1654,10 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                                                                 }
                                                             }
                                                             on:click=move |_| {
-                                                                if let Some(peer) =
+                                                                if let Some(row) =
                                                                     row_peer.get_untracked()
                                                                 {
-                                                                    open_revoke(peer);
+                                                                    open_revoke(row.peer);
                                                                 }
                                                             }
                                                         >
@@ -1846,10 +1817,10 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                 <p class="af-v2-fact-label">{move || tt(context, "Public key")}</p>
                 <div class="af-v2-keyfield">
                     <code class="af-v2-mono af-v2-pubkey-code">
-                        {move || selected.with(|v| text(v, "public_key"))}
+                        {move || selected.with(|peer| peer.public_key.clone())}
                     </code>
                     <Show when=move || {
-                        !selected.with(|v| text(v, "public_key").trim().is_empty())
+                        !selected.with(|peer| peer.public_key.trim().is_empty())
                     }>
                         <button
                             type="button"
@@ -1857,7 +1828,7 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                             aria-label=move || tt(context, "Cluster.copyPubkey")
                             title=move || tt(context, "Cluster.copyPubkey")
                             on:click=move |_| {
-                                let key = selected.with_untracked(|v| text(v, "public_key"));
+                                let key = selected.with_untracked(|peer| peer.public_key.clone());
                                 copy_to_clipboard(context, key);
                             }
                         >
@@ -1977,7 +1948,7 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
         <ConfirmDialog
             open=revoke
             title=Signal::derive(move || {
-                selected.with(|v| match wg_revoke_peer_label(v) {
+                selected.with(|peer| match wg_revoke_peer_label(peer) {
                     Some(peer) => {
                         tt_with(context, "Revoke WireGuard peer {peer}?", &[("peer", &peer)])
                     }
@@ -1985,7 +1956,7 @@ pub(super) fn WireGuardSettings(status: ApiResource) -> impl IntoView {
                 })
             })
             message=Signal::derive(move || {
-                selected.with(|v| match wg_revoke_peer_label(v) {
+                selected.with(|peer| match wg_revoke_peer_label(peer) {
                     Some(peer) => tt_with(
                         context,
                         "{peer} will immediately lose VPN access and its persistent configuration will be removed.",

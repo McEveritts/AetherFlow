@@ -420,13 +420,23 @@ async fn marketplace_failed_reinstall_recovery_gate_preserves_failure_and_blocks
         outcome.recovery_state.as_deref(),
         Some(af_runner::af_release::lifecycle::RECOVERY_STATE_PRIOR_VERIFIED)
     );
-    let admin_payload = package_progress_payload("syncthing", None, Some(outcome.clone()), true);
+    let admin_payload = serde_json::json!(package_progress_payload(
+        "syncthing",
+        None,
+        Some(outcome.clone()),
+        true
+    ));
     assert_eq!(admin_payload["status"], "failed");
     assert_eq!(
         admin_payload["last_job"]["recovery_state"],
         af_runner::af_release::lifecycle::RECOVERY_STATE_PRIOR_VERIFIED
     );
-    let viewer_payload = package_progress_payload("syncthing", None, Some(outcome), false);
+    let viewer_payload = serde_json::json!(package_progress_payload(
+        "syncthing",
+        None,
+        Some(outcome),
+        false
+    ));
     assert!(viewer_payload["last_job"].get("recovery_state").is_none());
 
     assert_eq!(

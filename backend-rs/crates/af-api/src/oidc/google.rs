@@ -4,6 +4,7 @@ use crate::auth::{
 };
 use crate::ws::{build_set_cookie, extract_client_ip_for_peer, extract_cookie};
 use af_db::{SaveGoogleOAuthError, StoredGoogleOAuth};
+use af_models::api_session::GoogleLoginStart;
 use af_models::api_settings::{
     GoogleLoginResponse, GoogleLoginSource, GoogleLoginSummary, UpdateGoogleOAuthRequest,
 };
@@ -237,7 +238,10 @@ pub async fn google_login(Query(q): Query<HashMap<String, String>>) -> Response 
     );
 
     let mut resp = if as_json {
-        Json(serde_json::json!({ "authorizationUrl": auth_url })).into_response()
+        Json(GoogleLoginStart {
+            authorization_url: auth_url,
+        })
+        .into_response()
     } else {
         Redirect::temporary(&auth_url).into_response()
     };

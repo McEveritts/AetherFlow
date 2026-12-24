@@ -1,7 +1,12 @@
 //! FlowAI operations console. Proposals are reviewed exclusively in the inbox.
-use crate::state::{app, use_api_when, PeerArea, TabId};
-use af_models::ai_models::{self as ai, ProviderKind};
-use af_web_core::api::{ApiClient, ApiError};
+use crate::shell::pending_total;
+use crate::state::{app, use_api_typed_when, use_api_when, PeerArea, TabId};
+use crate::tabs::typed_feedback::DecodeFeedback;
+use af_models::ai_models::{self as ai, AiCatalog, ProviderKind};
+use af_models::api_assistant::{AiChatReply, AiChatRequest, ChatMessage};
+use af_models::api_notifications::PendingActionsPage;
+use af_models::SystemMetrics;
+use af_web_core::api::{json_body, ApiClient, ApiError};
 use leptos::prelude::*;
 use serde_json::{json, Value};
 use wasm_bindgen_futures::spawn_local;
@@ -227,6 +232,47 @@ fn resolve_ai_chat_endpoint(attach_telemetry: bool, is_admin: bool) -> (&'static
     }
 }
 
+/// The earlier turns as the server reads them. A stored turn also keeps display
+/// data (its model, time and proposal), which stays in the browser.
+fn chat_history(messages: &[Value]) -> Vec<ChatMessage> {
+    messages
+        .iter()
+        .map(|message| ChatMessage {
+            role: text(message, "role"),
+            text: text(message, "text"),
+        })
+        .collect()
+}
+
+/// What an attached snapshot tells the model. Before the first sample arrives
+/// every reading is zero, which must not be passed on as an idle server.
+fn metrics_snapshot(metrics: &SystemMetrics, service_health: Value) -> Value {
+    let mut snapshot = if *metrics == SystemMetrics::default() {
+        json!({"telemetry": null})
+    } else {
+        json!(metrics)
+    };
+    snapshot["service_health"] = service_health;
+    snapshot
+}
+
+/// The stored assistant turn for one answer.
+fn assistant_turn(reply: &AiChatReply, at: &str, model: &str, provider: &str) -> Value {
+    let body = if reply.reply.trim().is_empty() {
+        "The provider returned no response text."
+    } else {
+        &reply.reply
+    };
+    json!({
+        "role": "assistant",
+        "text": body,
+        "payload": reply.proposed_action,
+        "at": at,
+        "model": model,
+        "provider": provider,
+    })
+}
+
 /// Only one send can be pending. Its origin and append position identify the
 /// optimistic turn even if the operator selects a different conversation or
 /// starts a newer composer draft while the request is in flight.
@@ -330,7 +376,7 @@ pub fn AiChatTab() -> impl IntoView {
         Signal::derive(move || context.can_read_area(PeerArea::Settings)),
         Signal::derive(|| "/api/v1/auth/settings".to_string()),
     );
-    let catalog_resource = use_api_when(
+    let catalog_resource = use_api_typed_when::<Option<AiCatalog>>(
         Signal::derive(move || context.can_read_area(PeerArea::Settings)),
         Signal::derive(|| "/api/v1/auth/ai/catalog".to_string()),
     );
@@ -342,9 +388,12 @@ pub fn AiChatTab() -> impl IntoView {
             if !data.is_object() {
                 return None;
             }
-            catalog_resource.data.with(Catalog::parse).or_else(|| {
-                (!catalog_resource.loading.get()).then(|| Catalog::fallback(data, admin))
-            })
+            catalog_resource
+                .data
+                .with(|catalog| catalog.as_ref().map(Catalog::from_api))
+                .or_else(|| {
+                    (!catalog_resource.loading.get()).then(|| Catalog::fallback(data, admin))
+                })
         })
     });
     let user_id = context.user.with_untracked(|u| {
@@ -623,28 +672,29 @@ pub fn AiChatTab() -> impl IntoView {
             ticket,
         );
         let thread_id = active.get_untracked();
-        let history = messages.get_untracked();
+        let history = messages.with_untracked(|messages| chat_history(messages));
         let selected_provider = provider.get_untracked();
-        let mut body = json!({"message":message,"history":history,"model":selected_model,"provider":selected_provider});
         let (endpoint, attach_telemetry) =
             resolve_ai_chat_endpoint(attach.get_untracked(), context.is_admin_untracked());
+        let mut request = AiChatRequest {
+            message: message.clone(),
+            history,
+            model: selected_model.clone(),
+            provider: selected_provider.clone(),
+            ..Default::default()
+        };
         if attach_telemetry {
             let mode = context_mode.get_untracked();
-            body["context_mode"] = json!(mode);
             if mode == "full" || mode == "metrics" {
-                let metrics = context.metrics.get_untracked();
-                let health = service_health(&context.services.get_untracked());
-                let mut snapshot = if metrics.is_object() {
-                    metrics
-                } else {
-                    json!({"telemetry":metrics})
-                };
-                snapshot["service_health"] = health;
-                body["metrics_snapshot"] = snapshot;
+                request.metrics_snapshot = Some(metrics_snapshot(
+                    &untrack(|| context.typed_metrics()),
+                    service_health(&json!(context.services.get_untracked())),
+                ));
             }
             if mode == "full" || mode == "logs" {
-                body["system_logs"] = json!([]);
+                request.system_logs = Some(json!([]));
             }
+            request.context_mode = Some(mode);
         }
         let user_at = now_iso();
         let pending = threads
@@ -660,7 +710,9 @@ pub fn AiChatTab() -> impl IntoView {
         let mut busy_guard =
             crate::tabs::busy::BusyGuard::for_generation(busy, send_ticket, ticket);
         spawn_local(async move {
-            let result = ApiClient.post(endpoint, Some(&body)).await;
+            let result = ApiClient
+                .post_typed::<AiChatReply>(endpoint, Some(&json_body(&request)))
+                .await;
             if busy.try_get_untracked().is_none() || !fence.is_valid() {
                 return;
             }
@@ -672,73 +724,41 @@ pub fn AiChatTab() -> impl IntoView {
             }
             busy_guard.release();
             match result {
-                Ok(data) => {
-                    let reply = data["reply"]
-                        .as_str()
-                        .or_else(|| data["response"].as_str())
-                        .or_else(|| data["content"].as_str())
-                        .unwrap_or("The provider returned no response text.");
-                    let proposed = data
-                        .get("proposed_action")
-                        .filter(|v| v.is_object())
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    let pending = data
-                        .get("pending_actions")
-                        .filter(|v| !v.is_null())
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    let assistant_at = now_iso();
+                Ok(reply) => {
+                    let turn =
+                        assistant_turn(&reply, &now_iso(), &selected_model, &selected_provider);
                     threads.update(|threads| {
                         if let Some(messages) = threads
                             .iter_mut()
                             .find(|t| t["id"] == thread_id)
                             .and_then(|t| t["messages"].as_array_mut())
                         {
-                            messages.push(json!({
-                                "role": "assistant",
-                                "text": reply,
-                                "payload": proposed,
-                                "pending_actions": pending,
-                                "at": assistant_at,
-                                "model": selected_model,
-                                "provider": selected_provider,
-                            }));
+                            messages.push(turn);
                         }
                     });
-                    if proposed.is_object()
-                        || pending.as_array().is_some_and(|p| !p.is_empty())
-                        || pending.as_u64().is_some_and(|n| n > 0)
+                    if reply.proposed_action.is_some()
+                        && context.is_admin_untracked()
+                        && context.can_read_area_untracked(PeerArea::Services)
                     {
-                        let count = pending
-                            .as_array()
-                            .map(Vec::len)
-                            .or_else(|| pending.as_u64().map(|n| n as usize))
-                            .unwrap_or(1);
-                        if context.is_admin_untracked()
+                        let services_grant =
+                            context.area_revocation_epoch_untracked(PeerArea::Services);
+                        context.pending.update(|n| *n = (*n).max(1));
+                        let page = ApiClient
+                            .get_typed::<PendingActionsPage>(
+                                "/api/v1/admin/actions/pending?status=pending&limit=1",
+                            )
+                            .await;
+                        if context.pending.try_get_untracked().is_some()
+                            && context.session_epoch.try_get_untracked() == Some(session_epoch)
+                            && context.server_epoch.try_get_untracked() == Some(server_epoch)
+                            && context.area_revocation_epoch_untracked(PeerArea::Services)
+                                == services_grant
+                            && context.is_admin_untracked()
                             && context.can_read_area_untracked(PeerArea::Services)
                         {
-                            let services_grant =
-                                context.area_revocation_epoch_untracked(PeerArea::Services);
-                            context.pending.update(|n| *n = (*n).max(count));
-                            if let Ok(data) = ApiClient
-                                .get("/api/v1/admin/actions/pending?status=pending&limit=1")
-                                .await
-                            {
-                                if context.pending.try_get_untracked().is_some()
-                                    && context.session_epoch.try_get_untracked()
-                                        == Some(session_epoch)
-                                    && context.server_epoch.try_get_untracked()
-                                        == Some(server_epoch)
-                                    && context.area_revocation_epoch_untracked(PeerArea::Services)
-                                        == services_grant
-                                    && context.is_admin_untracked()
-                                    && context.can_read_area_untracked(PeerArea::Services)
-                                {
-                                    if let Some(total) = data["total"].as_u64() {
-                                        context.pending.set(total as usize);
-                                    }
-                                }
+                            match page.and_then(|page| pending_total(&page)) {
+                                Ok(total) => context.pending.set(total),
+                                Err(error) => context.report_mismatch(&error),
                             }
                         }
                     }
@@ -807,6 +827,7 @@ pub fn AiChatTab() -> impl IntoView {
         <section class="af-page af-flowai" data-ui="v2">
             <div class="af-v2-flowai-banners">
                 <crate::tabs::settings::ResourceFeedback resource=settings />
+                <DecodeFeedback resource=catalog_resource />
                 <Show when=move || !context.can_write_area(PeerArea::Settings)>
                     <p class="af-notice af-notice-warn af-v2-flowai-notice" role="status">
                         {move || context.area_block_reason(PeerArea::Settings, true).unwrap_or_default()}

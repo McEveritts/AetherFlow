@@ -99,6 +99,7 @@ frontend-rs-build:
       flock -w 300 "${WASM_TOOL_DIR}.lock" env WASM_TOOL_DIR="${WASM_TOOL_DIR}" RUSTUP_TOOLCHAIN=1.99.1 bash scripts/install_wasm_build_tools.sh --ensure
       export PATH="${WASM_TOOL_DIR}/bin:${PATH}"
       bash scripts/build_wasm_frontend.sh --stage
+      python3 scripts/check_wasm_size.py --report-only web/dist
   artifacts:
     name: "frontend-wasm-dist-${CI_COMMIT_SHORT_SHA}"
     paths:
