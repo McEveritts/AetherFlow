@@ -2,89 +2,156 @@
 use super::common::*;
 use super::history::HistoryQuery;
 use super::types::*;
-use crate::state::{app, use_api_when, worker_pool, PeerArea};
+use crate::state::{app, use_api_typed_when, worker_pool, ApiResource, PeerArea};
 use crate::tabs::l10n::{fmt_label, tt, tt_with};
+use af_models::api_streaming::patterns::{
+    ConcurrencyBucketStatus, DrilldownReport, PatternsSummaryReport,
+};
 use af_web_core::charts::{ChartTimeFormat, ChartValueFormat, Point};
 use af_web_core::worker::{StreamingSample, WorkerRequest, WorkerResponse};
 use af_web_ui::{AreaChart, Icon, IconName};
 use leptos::prelude::*;
-use serde_json::Value;
 use std::collections::BTreeMap;
 use wasm_bindgen_futures::spawn_local;
 
-// A display name is never a user, item or library identity. If the backend
-// cannot supply the full scoped identity, present the totals without a link.
-fn cohort_patch(kind: &str, row: &Value) -> Option<BTreeMap<String, String>> {
-    let mut patch = BTreeMap::new();
-    match kind {
-        "users" | "items" | "libraries" => {
-            for (source, target) in [
-                ("provider", "provider"),
-                ("serverId", "serverId"),
-                (
-                    match kind {
-                        "users" => "userId",
-                        "items" => "itemId",
-                        _ => "libraryId",
-                    },
-                    match kind {
-                        "users" => "userId",
-                        "items" => "itemId",
-                        _ => "libraryId",
-                    },
-                ),
-            ] {
-                let value = row[source].as_str()?.trim();
-                if value.is_empty() || value == "all" {
-                    return None;
-                }
-                patch.insert(target.to_string(), value.to_string());
-            }
-        }
-        "clients" => {
-            // The API groups client/device names together, including the
-            // explicit Unknown bucket, and filters both names case-insensitively.
-            for (source, target) in [("clientName", "client"), ("deviceName", "device")] {
-                let value = row[source]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("Unknown");
-                patch.insert(target.into(), value.trim().into());
-            }
-        }
-        "genres" => {
-            let value = row["genre"].as_str()?.trim();
-            if value.is_empty() {
-                return None;
-            }
-            patch.insert("genre".into(), value.into());
-        }
-        _ => return None,
-    }
-    // Some servers report a scope for client/genre rows. Retain the current
-    // scope when they are aggregated across servers, as in the Rust API.
-    if matches!(kind, "clients" | "genres") {
-        if let (Some(provider), Some(server)) = (row["provider"].as_str(), row["serverId"].as_str())
-        {
-            if !provider.trim().is_empty() && provider != "all" && !server.trim().is_empty() {
-                patch.insert("provider".into(), provider.trim().into());
-                patch.insert("serverId".into(), server.trim().into());
-            }
-        }
-    }
-    Some(patch)
+/// The breakdowns shown under "Cohort drilldowns".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CohortKind {
+    Users,
+    Clients,
+    Items,
+    Libraries,
+    Genres,
 }
 
-fn client_filter_key(row: &Value) -> (String, String) {
-    let part = |key: &str| {
-        row[key]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Unknown")
-            .to_ascii_lowercase()
-    };
-    (part("clientName"), part("deviceName"))
+/// One cohort row, whichever breakdown it comes from.
+struct CohortRow {
+    /// Parts of the name, joined with " · ".
+    name: Vec<String>,
+    /// Scoped identity shown under the name: provider, server and upstream ID.
+    identity: String,
+    plays: i64,
+    watch_time_secs: i64,
+    /// The history filters this row selects. `None` when they could match other rows too.
+    filter: Option<BTreeMap<String, String>>,
+}
+
+/// The filter for a user, item or library. A display name is never an identity: if the server
+/// did not send the full scoped identity, the row shows its totals without a link.
+fn scoped_filter(
+    provider: &str,
+    server_id: &str,
+    id_field: &str,
+    id: &str,
+) -> Option<BTreeMap<String, String>> {
+    [
+        ("provider", provider),
+        ("serverId", server_id),
+        (id_field, id),
+    ]
+    .into_iter()
+    .map(|(field, value)| {
+        let value = value.trim();
+        (!value.is_empty() && value != "all").then(|| (field.to_string(), value.to_string()))
+    })
+    .collect()
+}
+
+/// The API groups client and device names together, including an explicit Unknown bucket.
+fn known_name(name: &str) -> &str {
+    let name = name.trim();
+    if name.is_empty() {
+        "Unknown"
+    } else {
+        name
+    }
+}
+
+fn cohort_rows(kind: CohortKind, report: &DrilldownReport) -> Vec<CohortRow> {
+    match kind {
+        CohortKind::Users => report
+            .users
+            .iter()
+            .map(|row| CohortRow {
+                name: vec![row.user_name.clone()],
+                identity: cohort_identity(&row.provider, &row.server_id, &row.user_id),
+                plays: row.play_count,
+                watch_time_secs: row.watch_time_secs,
+                filter: scoped_filter(&row.provider, &row.server_id, "userId", &row.user_id),
+            })
+            .collect(),
+        CohortKind::Clients => {
+            // The client filters ignore case even when the grouping kept it apart. Never offer a
+            // row whose filter would silently include another group.
+            let key = |client: &str, device: &str| {
+                (
+                    known_name(client).to_ascii_lowercase(),
+                    known_name(device).to_ascii_lowercase(),
+                )
+            };
+            let mut groups = BTreeMap::new();
+            for row in &report.clients {
+                *groups
+                    .entry(key(&row.client_name, &row.device_name))
+                    .or_insert(0usize) += 1;
+            }
+            report
+                .clients
+                .iter()
+                .map(|row| {
+                    let client = known_name(&row.client_name).to_string();
+                    let device = known_name(&row.device_name).to_string();
+                    let unique = groups[&key(&client, &device)] == 1;
+                    CohortRow {
+                        name: vec![client.clone(), device.clone()],
+                        identity: String::new(),
+                        plays: row.play_count,
+                        watch_time_secs: row.watch_time_secs,
+                        filter: unique.then(|| {
+                            BTreeMap::from([("client".into(), client), ("device".into(), device)])
+                        }),
+                    }
+                })
+                .collect()
+        }
+        CohortKind::Items => report
+            .items
+            .iter()
+            .map(|row| CohortRow {
+                name: vec![row.item_name.clone()],
+                identity: cohort_identity(&row.provider, &row.server_id, &row.item_id),
+                plays: row.play_count,
+                watch_time_secs: row.watch_time_secs,
+                filter: scoped_filter(&row.provider, &row.server_id, "itemId", &row.item_id),
+            })
+            .collect(),
+        CohortKind::Libraries => report
+            .libraries
+            .iter()
+            .map(|row| CohortRow {
+                name: vec![row.library_name.clone()],
+                identity: cohort_identity(&row.provider, &row.server_id, &row.library_id),
+                plays: row.play_count,
+                watch_time_secs: row.watch_time_secs,
+                filter: scoped_filter(&row.provider, &row.server_id, "libraryId", &row.library_id),
+            })
+            .collect(),
+        CohortKind::Genres => report
+            .genres
+            .iter()
+            .map(|row| {
+                let genre = row.genre.trim();
+                CohortRow {
+                    name: vec![row.genre.clone()],
+                    identity: String::new(),
+                    plays: row.play_count,
+                    watch_time_secs: row.watch_time_secs,
+                    filter: (!genre.is_empty())
+                        .then(|| BTreeMap::from([("genre".into(), genre.into())])),
+                }
+            })
+            .collect(),
+    }
 }
 
 /// Icon for a top title's tiny poster tile (replaces tiny illegible initials).
@@ -125,12 +192,8 @@ pub(super) fn granularity_label_key(token: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) fn format_locale_count_str(raw: &str, locale: &str) -> String {
-    let trimmed = raw.trim();
-    match trimmed.parse::<u64>() {
-        Ok(value) => format_library_count(value, locale),
-        Err(_) => trimmed.to_string(),
-    }
+fn format_count(value: i64, locale: &str) -> String {
+    format_library_count(u64::try_from(value).unwrap_or(0), locale)
 }
 
 pub(super) fn imported_provenance_label(context: crate::state::AppContext, raw: &str) -> String {
@@ -211,9 +274,9 @@ pub(super) fn cohort_identity(provider: &str, server_id: &str, id: &str) -> Stri
 
 #[component]
 fn CohortGroup(
-    kind: &'static str,
+    kind: CohortKind,
     title: &'static str,
-    report: crate::state::ApiResource,
+    report: ApiResource<Option<DrilldownReport>>,
     query: RwSignal<HistoryQuery>,
 ) -> impl IntoView {
     let context = app();
@@ -227,31 +290,17 @@ fn CohortGroup(
             </div>
             <div class="af-v2-scroll af-st-cohort-scroll">
                 {move || {
-                    let rows = report.data.with(|data| data[kind].as_array().cloned().unwrap_or_default());
-                    let mut client_counts = BTreeMap::new();
-                    if kind == "clients" {
-                        for row in &rows { *client_counts.entry(client_filter_key(row)).or_insert(0usize) += 1; }
-                    }
+                    let rows = report
+                        .data
+                        .with(|data| data.as_ref().map(|data| cohort_rows(kind, data)))
+                        .unwrap_or_default();
                     rows.into_iter().map(|row| {
-                    let label = match kind {
-                        "users" => text(&row, "userName"), "items" => text(&row, "itemName"),
-                        "libraries" => text(&row, "libraryName"), "genres" => text(&row, "genre"),
-                        _ => {
-                            let client = row["clientName"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("Unknown");
-                            let device = row["deviceName"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or("Unknown");
-                            format!("{} · {}", tt(context, client), tt(context, device))
-                        },
+                    let CohortRow { name, identity, plays, watch_time_secs, filter: patch } = row;
+                    let label = if kind == CohortKind::Clients {
+                        name.iter().map(|part| tt(context, part)).collect::<Vec<_>>().join(" · ")
+                    } else {
+                        name.concat()
                     };
-                    let id = match kind { "users" => text(&row, "userId"), "items" => text(&row, "itemId"), "libraries" => text(&row, "libraryId"), _ => String::new() };
-                    let identity = cohort_identity(&text(&row, "provider"), &text(&row, "serverId"), &id);
-                    let count = text(&row, "playCount");
-                    let seconds = row["watchTimeSecs"].as_f64();
-                    // Client filters are case-insensitive even when source
-                    // grouping distinguished case. Never select a row if
-                    // that filter would silently include a different group.
-                    let patch = if kind == "clients" && client_counts.get(&client_filter_key(&row)).copied().unwrap_or(0) > 1 {
-                        None
-                    } else { cohort_patch(kind, &row) };
                     let disabled = patch.is_none();
                     view! {
                         <button
@@ -274,13 +323,13 @@ fn CohortGroup(
                             <span class="af-st-cohort-meta tabular-nums">
                                 {move || {
                                     let locale = crate::tabs::l10n::locale(context);
-                                    let count_fmt = format_locale_count_str(&count, &locale);
+                                    let count_fmt = format_count(plays, &locale);
                                     tt_with(
                                         context,
                                         "{count} plays · {duration}",
                                         &[
                                             ("count", &count_fmt),
-                                            ("duration", &duration(&locale, seconds)),
+                                            ("duration", &duration(&locale, Some(watch_time_secs as f64))),
                                         ],
                                     )
                                 }}
@@ -317,11 +366,11 @@ pub(super) fn HistoryAnalytics(
     let patterns_path = format!("/api/v1/auth/streaming/patterns?{params}");
     let drilldown_path = format!("/api/v1/auth/streaming/drilldown?{params}");
     let can_read_services = Signal::derive(move || context.can_read_area(PeerArea::Services));
-    let patterns = use_api_when(
+    let patterns = use_api_typed_when::<Option<PatternsSummaryReport>>(
         can_read_services,
         Signal::derive(move || patterns_path.clone()),
     );
-    let drilldown = use_api_when(
+    let drilldown = use_api_typed_when::<Option<DrilldownReport>>(
         can_read_services,
         Signal::derive(move || drilldown_path.clone()),
     );
@@ -350,49 +399,36 @@ pub(super) fn HistoryAnalytics(
         let bucket_ms = bucket_ms.get();
         generation.update(|n| *n += 1);
         let ticket = generation.get_untracked();
-        if report.is_null() {
+        let Some(report) = report else {
             plays.set(vec![]);
             hours.set(vec![]);
             peaks.set(vec![]);
             busy.set(false);
             error.set(None);
             return;
-        }
-        let mut samples = vec![];
-        if let Some(rows) = report["activity"]["timeseries"].as_array() {
-            for row in rows {
-                let Some(timestamp_ms) = timestamp(&text(row, "bucketStart")) else {
-                    continue;
-                };
-                let mut values = BTreeMap::new();
-                if let Some(value) = row["playCount"].as_f64() {
-                    values.insert("plays".into(), value);
-                }
-                if let Some(value) = row["watchTimeSecs"].as_f64() {
-                    values.insert("hours".into(), value / 3600.0);
-                }
-                samples.push(StreamingSample {
-                    timestamp_ms,
-                    values,
-                });
+        };
+        let activity = report.activity.timeseries.iter().filter_map(|row| {
+            Some(StreamingSample {
+                timestamp_ms: timestamp(&row.bucket_start)?,
+                values: BTreeMap::from([
+                    ("plays".into(), row.play_count as f64),
+                    ("hours".into(), row.watch_time_secs as f64 / 3600.0),
+                ]),
+            })
+        });
+        let concurrency = report.concurrency.buckets.iter().filter_map(|row| {
+            if !matches!(
+                row.status,
+                ConcurrencyBucketStatus::Available | ConcurrencyBucketStatus::NoActivity
+            ) {
+                return None;
             }
-        }
-        if let Some(rows) = report["concurrency"]["buckets"].as_array() {
-            for row in rows {
-                if !matches!(row["status"].as_str(), Some("available" | "no_activity")) {
-                    continue;
-                }
-                if let (Some(timestamp_ms), Some(peak)) = (
-                    timestamp(&text(row, "bucketStart")),
-                    row["peakConcurrency"].as_f64(),
-                ) {
-                    samples.push(StreamingSample {
-                        timestamp_ms,
-                        values: BTreeMap::from([("peak".into(), peak)]),
-                    });
-                }
-            }
-        }
+            Some(StreamingSample {
+                timestamp_ms: timestamp(&row.bucket_start)?,
+                values: BTreeMap::from([("peak".into(), row.peak_concurrency? as f64)]),
+            })
+        });
+        let samples = activity.chain(concurrency).collect::<Vec<_>>();
         busy.set(true);
         error.set(None);
         spawn_local(async move {
@@ -601,9 +637,7 @@ pub(super) fn HistoryAnalytics(
                         {move || {
                             patterns
                                 .data
-                                .with(|d| {
-                                    serde_json::to_string_pretty(&d["concurrency"]).unwrap_or_default()
-                                })
+                                .with(|d| d.as_ref().map(|d| pretty_json(&d.concurrency)))
                         }}
                     </pre>
                 </details>
@@ -614,23 +648,24 @@ pub(super) fn HistoryAnalytics(
             >
                 <div class="af-v2-section-head">
                     <h3>{move || tt(context, "Cohort drilldowns")}</h3>
-                    <Show when=move || !drilldown.loading.get() && drilldown.error.with(Option::is_none) && drilldown.data.with(|d| d.is_object())>
+                    <Show when=move || !drilldown.loading.get() && drilldown.error.with(Option::is_none) && drilldown.data.with(Option::is_some)>
                         <span class="af-v2-meta tabular-nums">
                             {move || {
                                 let locale = crate::tabs::l10n::locale(context);
                                 drilldown.data.with(|d| {
-                                    let plays = format_locale_count_str(
-                                        &text(d, "cohortDistinctPlays"),
-                                        &locale,
-                                    );
-                                    let users = format_locale_count_str(
-                                        &text(d, "cohortDistinctUsers"),
-                                        &locale,
-                                    );
-                                    let items = format_locale_count_str(
-                                        &text(d, "cohortDistinctItems"),
-                                        &locale,
-                                    );
+                                    let (plays, users, items) = d
+                                        .as_ref()
+                                        .map(|d| {
+                                            (
+                                                d.cohort_distinct_plays,
+                                                d.cohort_distinct_users,
+                                                d.cohort_distinct_items,
+                                            )
+                                        })
+                                        .unwrap_or_default();
+                                    let plays = format_count(plays, &locale);
+                                    let users = format_count(users, &locale);
+                                    let items = format_count(items, &locale);
                                     tt_with(
                                         context,
                                         "{plays} distinct plays · {users} users · {items} items",
@@ -652,7 +687,7 @@ pub(super) fn HistoryAnalytics(
                     </div>
                 })}
                 // R3.3: the overlap caveat appears once, under the section head.
-                <Show when=move || !drilldown.loading.get() && drilldown.error.with(Option::is_none) && drilldown.data.with(|d| d.is_object())>
+                <Show when=move || !drilldown.loading.get() && drilldown.error.with(Option::is_none) && drilldown.data.with(Option::is_some)>
                     <p class="af-v2-hint af-st-cohorts-hint">
                         {move || tt(context, COHORT_OVERLAP_HINT)}
                     </p>
@@ -662,13 +697,13 @@ pub(super) fn HistoryAnalytics(
                         {move || tt(context, "Loading cohort report…")}
                     </p>
                 </Show>
-                <Show when=move || !drilldown.loading.get() && drilldown.error.with(Option::is_none) && drilldown.data.with(|d| d.is_object())>
+                <Show when=move || !drilldown.loading.get() && drilldown.error.with(Option::is_none) && drilldown.data.with(Option::is_some)>
                     <div class="af-st-grid-3 af-st-cohorts-grid">
-                        <CohortGroup kind="users" title="Viewers" report=drilldown query />
-                        <CohortGroup kind="clients" title="Clients and devices" report=drilldown query />
-                        <CohortGroup kind="items" title="Media items" report=drilldown query />
-                        <CohortGroup kind="libraries" title="Libraries" report=drilldown query />
-                        <CohortGroup kind="genres" title="Genres" report=drilldown query />
+                        <CohortGroup kind=CohortKind::Users title="Viewers" report=drilldown query />
+                        <CohortGroup kind=CohortKind::Clients title="Clients and devices" report=drilldown query />
+                        <CohortGroup kind=CohortKind::Items title="Media items" report=drilldown query />
+                        <CohortGroup kind=CohortKind::Libraries title="Libraries" report=drilldown query />
+                        <CohortGroup kind=CohortKind::Genres title="Genres" report=drilldown query />
                     </div>
                 </Show>
             </section>
@@ -732,7 +767,7 @@ pub(super) fn video_codec_breakdown_subtitle_total(raw_rows: &[BreakdownEntry]) 
         if is_audio_only_codec(&row.label) {
             excluded_audio = true;
         } else {
-            video_total = video_total.saturating_add(row.count.max(0));
+            video_total = video_total.saturating_add(i64::from(row.count.max(0)));
         }
     }
     (excluded_audio && video_total > 0).then_some(video_total)
@@ -806,7 +841,7 @@ pub(super) fn prepare_breakdown_rows(
     }
     let mut out: Vec<BreakdownEntry> = merged.into_values().collect();
     if excluded_any {
-        let total_count: i64 = out.iter().map(|entry| entry.count.max(0)).sum();
+        let total_count: i64 = out.iter().map(|entry| i64::from(entry.count.max(0))).sum();
         if total_count > 0 {
             for entry in &mut out {
                 entry.pct = (entry.count.max(0) as f64 / total_count as f64) * 100.0;
@@ -826,13 +861,13 @@ pub(super) fn prepare_breakdown_rows(
 }
 
 pub(super) fn transcode_acceleration_total(
-    transcode_count: i64,
+    transcode_count: i32,
     hw_rows: &[BreakdownEntry],
 ) -> i64 {
     if transcode_count > 0 {
-        transcode_count
+        i64::from(transcode_count)
     } else {
-        hw_rows.iter().map(|row| row.count.max(0)).sum()
+        hw_rows.iter().map(|row| i64::from(row.count.max(0))).sum()
     }
 }
 
@@ -986,8 +1021,8 @@ pub(super) fn format_top_title_tokens(
 
 pub(super) fn playback_method_meta_tokens(
     context: crate::state::AppContext,
-    unique_users: i64,
-    unique_titles: i64,
+    unique_users: i32,
+    unique_titles: i32,
     avg_completion_pct: f64,
 ) -> Vec<String> {
     let locale = crate::tabs::l10n::locale(context);
@@ -1116,7 +1151,7 @@ pub(super) fn DashboardDistributions(
                             a.unique_users,
                             a.unique_titles,
                             a.avg_completion_pct,
-                            a.stream_types.rows(a.total_plays),
+                            stream_type_rows(&a.stream_types, a.total_plays),
                         )
                     });
                     let plays_text = format_library_count(total_plays.max(0) as u64, &locale);
@@ -1619,7 +1654,7 @@ pub(super) fn ImportedEstimates(
                             .map(|estimate| {
                                 let points = estimate.time_series.iter().filter_map(|row| Some(Point {
                                     x: timestamp(&row.date)? as f64,
-                                    y: row.watch_time_secs? / 3600.0,
+                                    y: row.watch_time_secs as f64 / 3600.0,
                                 })).collect::<Vec<_>>();
                                 view! {
                                     <section class="af-st-imported-chart af-st-chart-panel">
@@ -1633,20 +1668,15 @@ pub(super) fn ImportedEstimates(
                                             <span class="af-v2-meta tabular-nums">
                                                 {move || {
                                                     let locale = crate::tabs::l10n::locale(context);
-                                                    let records = format_locale_count_str(
-                                                        &display(context, &estimate.records),
-                                                        &locale,
-                                                    );
-                                                    let undated = format_locale_count_str(
-                                                        &display(context, &estimate.undated_records),
-                                                        &locale,
-                                                    );
+                                                    let records = format_count(estimate.records, &locale);
+                                                    let undated =
+                                                        format_count(estimate.undated_records, &locale);
                                                     let meta = tt_with(
                                                         context,
                                                         "{records} records · {estimated} estimated · {undated} undated",
                                                         &[
                                                             ("records", &records),
-                                                            ("estimated", &duration(&locale, estimate.reported_watch_time_secs)),
+                                                            ("estimated", &duration(&locale, Some(estimate.reported_watch_time_secs as f64))),
                                                             ("undated", &undated),
                                                         ],
                                                     );
@@ -1682,5 +1712,86 @@ pub(super) fn ImportedEstimates(
                 </div>
             </div>
         </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cohort_rows_link_only_when_the_filter_selects_that_row_alone() {
+        let report: DrilldownReport = serde_json::from_value(serde_json::json!({
+            "users": [
+                { "provider": "jellyfin", "serverId": "jf-1", "userId": "u1", "userName": "Ada", "playCount": 3, "watchTimeSecs": 60 },
+                { "provider": "jellyfin", "serverId": "", "userId": "u2", "userName": "Bob" },
+            ],
+            "clients": [
+                { "clientName": "Web", "deviceName": "" },
+                { "clientName": "Roku", "deviceName": "Den" },
+                { "clientName": "roku", "deviceName": "den" },
+            ],
+            "items": [{ "provider": "plex", "serverId": "px-1", "itemId": "i1", "itemName": "Pilot" }],
+            "libraries": [{ "provider": "plex", "serverId": "px-1", "libraryId": "l1", "libraryName": "Shows" }],
+            "genres": [{ "genre": "Drama" }, { "genre": " " }],
+        }))
+        .unwrap();
+        let filters = |kind| -> Vec<Option<BTreeMap<String, String>>> {
+            cohort_rows(kind, &report)
+                .into_iter()
+                .map(|row| row.filter)
+                .collect()
+        };
+        let filter = |fields: &[(&str, &str)]| {
+            Some(
+                fields
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect(),
+            )
+        };
+        assert_eq!(
+            filters(CohortKind::Users),
+            [
+                filter(&[
+                    ("provider", "jellyfin"),
+                    ("serverId", "jf-1"),
+                    ("userId", "u1")
+                ]),
+                None,
+            ]
+        );
+        assert_eq!(
+            filters(CohortKind::Clients),
+            [
+                filter(&[("client", "Web"), ("device", "Unknown")]),
+                None,
+                None
+            ]
+        );
+        assert_eq!(
+            filters(CohortKind::Items),
+            [filter(&[
+                ("provider", "plex"),
+                ("serverId", "px-1"),
+                ("itemId", "i1")
+            ])]
+        );
+        assert_eq!(
+            filters(CohortKind::Libraries),
+            [filter(&[
+                ("provider", "plex"),
+                ("serverId", "px-1"),
+                ("libraryId", "l1")
+            ])]
+        );
+        assert_eq!(
+            filters(CohortKind::Genres),
+            [filter(&[("genre", "Drama")]), None]
+        );
+
+        let user = &cohort_rows(CohortKind::Users, &report)[0];
+        assert_eq!((user.plays, user.watch_time_secs), (3, 60));
+        assert_eq!(user.name, ["Ada"]);
     }
 }

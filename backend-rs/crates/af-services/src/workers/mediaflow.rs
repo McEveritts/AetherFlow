@@ -1,4 +1,5 @@
 use super::*;
+use af_models::api_mediaflow::MediaflowProgressEvent;
 use std::collections::VecDeque;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -18,6 +19,21 @@ pub fn subscribe_mediaflow_progress() -> tokio::sync::broadcast::Receiver<String
 /// Broadcasts a structured JSON MediaFlow progress event to active subscribers.
 pub fn publish_mediaflow_progress(event: &serde_json::Value) {
     let _ = MEDIAFLOW_PROGRESS_TX.send(event.to_string());
+}
+
+/// Broadcasts a progress event about one media file.
+fn publish_file_progress(status: &str, file: &str, progress: i32, message: impl Into<String>) {
+    let event = MediaflowProgressEvent {
+        status: status.to_string(),
+        file: Some(file.to_string()),
+        progress,
+        message: message.into(),
+        truncated: None,
+    };
+    match serde_json::to_value(&event) {
+        Ok(event) => publish_mediaflow_progress(&event),
+        Err(error) => tracing::error!(%error, "Failed to encode MediaFlow progress event"),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

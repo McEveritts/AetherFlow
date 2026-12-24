@@ -1,6 +1,6 @@
 use super::init_isolated_streaming_db;
 use crate::streaming_ext::monitor::record_live_sessions_snapshot_for_source_inner;
-use af_services::ActiveStreamSession;
+use af_models::api_streaming::ActiveStreamSession;
 
 #[test]
 fn test_live_snapshot_rolls_back_atomically_when_sqlite_write_fails() {

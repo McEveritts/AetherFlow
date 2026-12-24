@@ -35,10 +35,7 @@ pub use jellyfin::{
     fetch_jellyfin_live_sessions, send_jellyfin_session_command, test_jellyfin_connection,
     trigger_jellyfin_scheduled_task,
 };
-pub use models::{
-    JellyfinSummarySyncOutcome, PlexServerConfig, ScheduledTaskCommandReq, SessionCommandReq,
-    TestStreamingServerReq,
-};
+pub use models::{JellyfinSummarySyncOutcome, PlexServerConfig};
 pub(crate) use monitor::enrich_sessions_with_observed_metrics;
 pub use monitor::{
     close_disabled_provider, format_observed_session_key, record_live_sessions_snapshot,

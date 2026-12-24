@@ -310,7 +310,7 @@ async function mountPeerDefaults(page: Page, peerId: string, overrides?: {
       return;
     }
     if (pathname === `${prefix}/admin/mediaflow/queue`) {
-      await json(route, { items: [], jobs: [] });
+      await json(route, []);
       return;
     }
     if (pathname === `${prefix}/admin/mediaflow/config`) {
