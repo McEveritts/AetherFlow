@@ -428,6 +428,24 @@ test.describe('WASM operator parity workflows', () => {
     await expect(card).toBeVisible();
   });
 
+  test('drops the transcode progress when the MediaFlow stream is lost', async ({ page }) => {
+    await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+    await page.route('**/api/v1/admin/mediaflow/queue', route => json(route, []));
+    // One progress event, then the connection ends without a final event.
+    await page.route('**/api/v1/auth/deploy/stream?*', route =>
+      route.fulfill({
+        contentType: 'text/event-stream',
+        body: `data: ${JSON.stringify({ status: 'running', file: '/media/Pilot.mkv', progress: 40, message: 'Transcoding (40%)' })}\n\n`,
+      }),
+    );
+
+    await page.goto('/?tab=mediaflow');
+    await page.getByText('Scan and live telemetry').click();
+    await page.getByRole('button', { name: 'Connect Live Stream' }).click();
+    await expect(page.getByText('No active deployment stream. Connect again after starting work.')).toBeVisible();
+    await expect(page.getByText('/media/Pilot.mkv')).toHaveCount(0);
+  });
+
   test('hides Device ID and IP address in Playback details drawer for non-admins while keeping device name visible', async ({ page }) => {
     await installAetherFlowMocks(page, { authenticated: true, setupRequired: false, userRole: 'user' });
 

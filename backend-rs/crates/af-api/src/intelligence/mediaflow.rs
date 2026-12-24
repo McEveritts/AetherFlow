@@ -902,17 +902,9 @@ pub async fn approve_mediaflow_item(Path(id): Path<String>, body: axum::body::By
                 ..Default::default()
             },
         );
+        // The job is only queued here. A final event would close the stream for everyone
+        // watching, so that is left to the worker, which sends one when the job ends.
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-            publish_engine_event(
-                &tx,
-                &MediaflowProgressEvent {
-                    status: "completed".to_string(),
-                    progress: 100,
-                    message: format!("Transcode job #{job_id} queued for MediaFlow Engine."),
-                    ..Default::default()
-                },
-            );
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             crate::storage::release_deploy_stream_if_matching("mediaflow_engine", &tx);
         });

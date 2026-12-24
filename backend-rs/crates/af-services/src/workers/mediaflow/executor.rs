@@ -203,6 +203,7 @@ pub async fn process_next_mediaflow_job() -> bool {
             Ok(c) => c,
             Err(msg) => {
                 record_mediaflow_failure(job_id, &msg);
+                publish_file_progress("failed", &file_path, 0, msg);
                 return true;
             }
         };
@@ -231,6 +232,7 @@ pub async fn process_next_mediaflow_job() -> bool {
                 unlinkat_entry(pinned.parent_dir.as_raw_fd(), &temp_fname);
                 let msg = format!("Failed to inspect temporary output file: {err}");
                 record_mediaflow_failure(job_id, &msg);
+                publish_file_progress("failed", &file_path, 0, msg);
                 return true;
             }
         }
@@ -244,6 +246,7 @@ pub async fn process_next_mediaflow_job() -> bool {
     {
         let msg = format!("Failed to create exclusive temporary output file: {err}");
         record_mediaflow_failure(job_id, &msg);
+        publish_file_progress("failed", &file_path, 0, msg);
         return true;
     }
 
@@ -579,6 +582,7 @@ pub async fn process_next_mediaflow_job() -> bool {
                         Err(error) => {
                             temp_guard.cleanup_now();
                             record_mediaflow_failure(job_id, &error);
+                            publish_file_progress("failed", &file_path, 0, error);
                             return true;
                         }
                     }
@@ -645,6 +649,7 @@ pub async fn process_next_mediaflow_job() -> bool {
                         temp_guard.cleanup_now();
                         let msg = format!("Failed serializing publish intent: {err}");
                         record_mediaflow_failure(job_id, &msg);
+                        publish_file_progress("failed", &file_path, 0, msg);
                         return true;
                     }
                 };
@@ -738,6 +743,12 @@ pub async fn process_next_mediaflow_job() -> bool {
                         output = %out_str,
                         error = %db_err,
                         "mediaflow: filesystem publication succeeded but SQLite completion update failed after retries; retaining publish intent for startup reconciliation"
+                    );
+                    publish_file_progress(
+                        "failed",
+                        &file_path,
+                        0,
+                        "Transcode finished, but the queue could not be updated",
                     );
                 }
             }

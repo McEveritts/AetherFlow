@@ -676,6 +676,7 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
             }
             connected.set(false);
             stream_requested.set(false);
+            progress.set(None);
             stream_error.set(Some(
                 "No active deployment stream. Connect again after starting work.".into(),
             ));
