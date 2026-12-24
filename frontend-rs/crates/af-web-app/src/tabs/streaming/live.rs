@@ -2,14 +2,16 @@
 use super::common::*;
 use super::types::*;
 use crate::state::app;
-use crate::tabs::contracts;
 use crate::tabs::l10n::{
     fmt_label, fmt_time, fmt_time_smart, tt, tt_with, ConfirmDialog, Drawer, Modal,
+};
+use af_models::api_streaming::{
+    ScheduledTaskCommandRequest, ScheduledTaskCommandResponse, SessionCommandRequest,
+    SessionCommandResponse, StreamingDemoRequest, StreamingDemoResponse,
 };
 use af_web_core::api::{api_url, percent_encode_header_component, ApiClient};
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -21,18 +23,20 @@ pub(super) use details::*;
 pub(super) use library::*;
 pub(super) use session::*;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct StreamingDemoRequest<'a> {
-    action: &'a str,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct StreamingDemoResponse {
-    message: String,
-    demo_mode: bool,
-    history_seeded: Option<u64>,
-    predictions_seeded: Option<u64>,
+/// The configured server a live session plays from. Sessions carry no server ID; the server has
+/// one connection per provider, so the provider identifies it unless two share the name.
+pub(super) fn session_server<'a>(
+    session: &PlaybackSession,
+    servers: &'a [ProviderStatus],
+) -> Option<&'a ProviderStatus> {
+    let mut matching = servers.iter().filter(|server| {
+        server
+            .provider
+            .trim()
+            .eq_ignore_ascii_case(session.provider.trim())
+    });
+    let server = matching.next()?;
+    (matching.next().is_none() && !server.server_id.trim().is_empty()).then_some(server)
 }
 
 pub(super) fn session_artwork_url(
@@ -55,25 +59,10 @@ pub(super) fn session_artwork_url(
     if !matches!(provider.as_str(), "jellyfin" | "emby" | "plex") {
         return None;
     }
-    let resolved_server_id = if !session.server_id.trim().is_empty() {
-        session.server_id.trim().to_string()
-    } else {
-        let matching: Vec<&ProviderStatus> = servers
-            .iter()
-            .filter(|server| server.provider.eq_ignore_ascii_case(&provider))
-            .collect();
-        if matching.len() != 1 {
-            return None;
-        }
-        let inferred = matching[0].server_id.trim();
-        if inferred.is_empty() {
-            return None;
-        }
-        inferred.to_string()
-    };
+    let server = session_server(session, servers)?;
     let encoded_item = percent_encode_header_component(item_id);
     let encoded_provider = percent_encode_header_component(&provider);
-    let encoded_server = percent_encode_header_component(&resolved_server_id);
+    let encoded_server = percent_encode_header_component(server.server_id.trim());
     Some(api_url(&format!(
         "/api/v1/auth/streaming/artwork/{encoded_item}?provider={encoded_provider}&serverId={encoded_server}"
     )))
@@ -159,13 +148,12 @@ pub(super) fn demo_action_confirmed(action: &str, typed: &str) -> bool {
 pub(super) fn session_media_context_parts(locale: &str, session: &PlaybackSession) -> Vec<String> {
     let mut parts = Vec::new();
     let series = session.series_name.trim();
-    let season = session.season_number.trim();
-    let episode = session.episode_number.trim();
     if !series.is_empty() {
         parts.push(series.to_string());
     }
-    let has_season = !season.is_empty() && season != "0";
-    let has_episode = !episode.is_empty() && episode != "0";
+    let (season, episode) = (session.season_number, session.episode_number);
+    let has_season = season != 0;
+    let has_episode = episode != 0;
     if has_season && has_episode {
         parts.push(format!("S{season} E{episode}"));
     } else if has_season {
@@ -302,8 +290,8 @@ pub(super) fn provider_status_v2_tone(status_tone: &str) -> &'static str {
     }
 }
 
-/// Stable row key for a projected provider row in keyed `<For>` lists (A2.2).
-pub(super) fn provider_view_row_key(server: &ProviderStatusView) -> String {
+/// Stable row key for a provider row in keyed `<For>` lists (A2.2).
+pub(super) fn provider_row_key(server: &ProviderStatus) -> String {
     let sid = server.server_id.trim();
     if !sid.is_empty() {
         format!("{}:{}", server.provider.trim().to_ascii_lowercase(), sid)
@@ -330,13 +318,12 @@ pub(super) fn provider_issue_callout_tone_for_status(status: &str) -> &'static s
 /// for the always-mounted `role="status"` live region (A2.2).
 pub(super) fn provider_issue_status_summary(
     context: crate::state::AppContext,
-    issues: &[ProviderStatusView],
+    issues: &[ProviderStatus],
 ) -> String {
     issues
         .iter()
         .filter_map(|server| {
-            let issue_key =
-                provider_connection_issue(&server.status, server.error_message.as_deref())?;
+            let issue_key = provider_connection_issue(&server.status, &server.error_message)?;
             let name = if server.name.trim().is_empty() {
                 fmt_label(&server.provider)
             } else {
@@ -654,38 +641,37 @@ pub(super) fn format_playback_clock(seconds: f64) -> String {
 
 /// Computes seconds buffered ahead of the playhead for transcode/direct-stream
 /// sessions. Never invents a buffer for Direct Play, unknown methods, or missing telemetry.
-pub(super) fn effective_buffered_secs(session: &PlaybackSession) -> Option<f64> {
-    if !supports_server_buffer_method(&session.play_method) {
+pub(super) fn buffered_ahead_secs(
+    play_method: &str,
+    position_secs: f64,
+    duration_secs: f64,
+    buffered_secs: Option<f64>,
+    transcode_progress_pct: f64,
+) -> Option<f64> {
+    if !supports_server_buffer_method(play_method) {
         return None;
     }
-    let pos = session.position_secs.filter(|v| v.is_finite() && *v >= 0.0);
-    let dur = session.duration_secs.filter(|v| v.is_finite() && *v > 0.0);
-    let remaining = match (pos, dur) {
-        (Some(p), Some(d)) => Some((d - p.clamp(0.0, d)).max(0.0)),
-        _ => None,
-    };
-    if let Some(secs) = session.buffered_secs.filter(|v| v.is_finite() && *v >= 0.0) {
-        return Some(match remaining {
-            Some(rem) => secs.min(rem),
-            None => secs,
-        });
+    let playhead = (duration_secs > 0.0).then(|| position_secs.clamp(0.0, duration_secs));
+    let remaining = playhead.map(|playhead| duration_secs - playhead);
+    if let Some(secs) = buffered_secs.filter(|secs| *secs >= 0.0) {
+        return Some(remaining.map_or(secs, |remaining| secs.min(remaining)));
     }
-    // Backward-compatible fallback for older peers that send transcodeProgressPct
-    // without bufferedSecs.
-    if let (Some(pct), Some(p), Some(d)) = (
-        session
-            .transcode_progress_pct
-            .filter(|v| v.is_finite() && *v > 0.0),
-        pos,
-        dur,
-    ) {
-        let clamped_pct = pct.clamp(0.0, 100.0);
-        let clamped_pos = p.clamp(0.0, d);
-        let rem = (d - clamped_pos).max(0.0);
-        let buffered_pos = (clamped_pct / 100.0) * d;
-        return Some((buffered_pos - clamped_pos).clamp(0.0, rem));
+    // Older peers send transcodeProgressPct without bufferedSecs.
+    if transcode_progress_pct <= 0.0 {
+        return None;
     }
-    None
+    let encoded_until = transcode_progress_pct.min(100.0) / 100.0 * duration_secs;
+    Some((encoded_until - playhead?).clamp(0.0, remaining?))
+}
+
+pub(super) fn effective_buffered_secs(session: &PlaybackSession) -> Option<f64> {
+    buffered_ahead_secs(
+        &session.play_method,
+        session.position_secs as f64,
+        session.duration_secs as f64,
+        session.buffered_secs.map(|secs| secs as f64),
+        session.transcode_progress_pct,
+    )
 }
 
 /// Minimum visible buffer segment width (in 0..100 SVG units, >= ~6px even on mobile)
@@ -694,33 +680,16 @@ const MIN_BUFFER_SEGMENT_PCT: f64 = 2.0;
 
 /// Returns `(playhead_pct, Option<(buffer_start_pct, buffer_width_pct)>)`.
 pub(super) fn session_buffer_geometry(session: &PlaybackSession) -> (f64, Option<(f64, f64)>) {
-    let playhead = session
-        .progress_pct
-        .filter(|v| v.is_finite())
-        .or_else(|| {
-            let p = session
-                .position_secs
-                .filter(|v| v.is_finite() && *v >= 0.0)?;
-            let d = session
-                .duration_secs
-                .filter(|v| v.is_finite() && *v > 0.0)?;
-            Some((p / d) * 100.0)
-        })
-        .unwrap_or(0.0)
-        .clamp(0.0, 100.0);
-
+    let playhead = session.progress_pct.clamp(0.0, 100.0);
     let buffer_seg = effective_buffered_secs(session).and_then(|ahead| {
-        let dur = session
-            .duration_secs
-            .filter(|v| v.is_finite() && *v > 0.0)?;
-        if ahead <= 0.0 {
+        if ahead <= 0.0 || session.duration_secs <= 0 {
             return None;
         }
         let max_width = (100.0 - playhead).max(0.0);
         if max_width <= 0.0 {
             return None;
         }
-        let raw_width = (ahead / dur) * 100.0;
+        let raw_width = (ahead / session.duration_secs as f64) * 100.0;
         let width = raw_width.max(MIN_BUFFER_SEGMENT_PCT).min(max_width);
         (width > 0.0).then_some((playhead, width))
     });
@@ -760,7 +729,7 @@ pub(super) fn has_subtitle_burn_in_for(
 pub(super) fn has_subtitle_burn_in(session: &PlaybackSession) -> bool {
     has_subtitle_burn_in_for(
         &session.play_method,
-        session.is_video_direct,
+        Some(session.is_video_direct),
         &session.transcode_reasons,
     )
 }
@@ -862,9 +831,7 @@ pub(super) fn format_transcode_speed(
             if session.provider.trim().eq_ignore_ascii_case("plex") {
                 return None;
             }
-            session
-                .transcode_fps
-                .and_then(|fps| format_transcode_fps(context, fps))
+            format_transcode_fps(context, session.transcode_fps)
                 .map(|fps| ("Transcode FPS", TranscodeRateDisplay::Fps(fps)))
         })
 }
@@ -928,86 +895,64 @@ pub(super) fn format_tooltip_raw_value(stored: &Value) -> String {
     }
 }
 
-pub(super) fn find_raw_live_session(
-    raw_dashboard: &Value,
-    provider: &str,
-    session_id: &str,
-) -> Option<Value> {
-    if session_id.trim().is_empty() {
-        return None;
+/// What the details drawer shows: a session that may still be playing, or a stored record.
+#[derive(Clone, Debug, PartialEq)]
+pub(in crate::tabs::streaming) enum DrawerSubject {
+    Live(Box<PlaybackSession>),
+    /// A history row as the grid holds it, with the dashboard's sampled fields merged in.
+    Record(Value),
+}
+
+impl Default for DrawerSubject {
+    fn default() -> Self {
+        Self::Record(Value::Null)
     }
-    raw_dashboard["activeSessions"]
-        .as_array()?
-        .iter()
-        .find(|item| text(item, "sessionId") == session_id && text(item, "provider") == provider)
-        .cloned()
+}
+
+pub(super) fn is_same_session(a: &PlaybackSession, b: &PlaybackSession) -> bool {
+    a.session_id == b.session_id && a.provider == b.provider
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ResolvedDrawerSession {
-    pub raw_row: Value,
+    /// The row the drawer reads its facts from, under the names of the API's keys.
+    pub row: Value,
     pub session: PlaybackSession,
     pub is_ended: bool,
 }
 
-/// Resolves the live raw JSON row, decoded `PlaybackSession`, and ended flag for
-/// an open details drawer (NR4/FC2/OR15/NC3-5). When a live session disappears
-/// from `active_sessions`, preserves the last-seen live row instead of reverting
-/// to the click-time snapshot, and marks `is_ended = true` so controls disable.
+/// Resolves the row, session and ended flag for an open details drawer
+/// (NR4/FC2/OR15/NC3-5). When a live session disappears from `active_sessions`, keeps
+/// the last-seen live state instead of reverting to the click-time snapshot, and marks
+/// `is_ended = true` so controls disable.
 pub(super) fn resolve_drawer_state(
-    snapshot: &Value,
-    raw_dashboard: &Value,
-    active_sessions: &[PlaybackSession],
-    last_seen_raw: Option<&(String, String, Value)>,
-    last_seen_live: Option<&(String, String, PlaybackSession)>,
+    subject: &DrawerSubject,
+    dashboard: Option<&Dashboard>,
+    last_seen: Option<&PlaybackSession>,
 ) -> ResolvedDrawerSession {
-    let provider = text(snapshot, "provider");
-    let sid = text(snapshot, "sessionId");
-    if sid.trim().is_empty() {
-        return ResolvedDrawerSession {
-            raw_row: snapshot.clone(),
-            session: contracts::decode::<PlaybackSession>(snapshot),
-            is_ended: false,
-        };
-    }
-    let cached_raw = last_seen_raw
-        .filter(|(p, id, _)| *p == provider && *id == sid)
-        .map(|(_, _, v)| v.clone());
-    let cached_live = last_seen_live
-        .filter(|(p, id, _)| *p == provider && *id == sid)
-        .map(|(_, _, s)| s.clone());
-
-    let raw_live = find_raw_live_session(raw_dashboard, &provider, &sid);
-    let decoded_live = active_sessions
-        .iter()
-        .find(|s| s.session_id == sid && s.provider == provider)
-        .cloned();
-
-    if let Some(live) = decoded_live {
-        let raw_row = raw_live.or(cached_raw).unwrap_or_else(|| snapshot.clone());
-        return ResolvedDrawerSession {
-            raw_row,
-            session: live,
-            is_ended: false,
-        };
-    }
-
-    if let Some(raw_row) = raw_live {
-        let session = contracts::decode::<PlaybackSession>(&raw_row);
-        return ResolvedDrawerSession {
-            raw_row,
-            session,
-            is_ended: false,
-        };
-    }
-
-    let raw_row = cached_raw.unwrap_or_else(|| snapshot.clone());
-    let session = cached_live.unwrap_or_else(|| contracts::decode::<PlaybackSession>(&raw_row));
-    let is_ended = !raw_dashboard.is_null();
+    let opened = match subject {
+        DrawerSubject::Live(session) => session.as_ref(),
+        DrawerSubject::Record(row) => {
+            return ResolvedDrawerSession {
+                row: row.clone(),
+                session: PlaybackSession::default(),
+                is_ended: false,
+            }
+        }
+    };
+    let live = dashboard.and_then(|dashboard| {
+        dashboard
+            .active_sessions
+            .iter()
+            .find(|session| is_same_session(session, opened))
+    });
+    let session = live
+        .or_else(|| last_seen.filter(|session| is_same_session(session, opened)))
+        .unwrap_or(opened);
     ResolvedDrawerSession {
-        raw_row,
-        session,
-        is_ended,
+        row: json!(session),
+        session: session.clone(),
+        is_ended: live.is_none() && dashboard.is_some(),
     }
 }
 
@@ -1016,22 +961,13 @@ pub(super) fn session_card_rate(
     context: crate::state::AppContext,
     session: &PlaybackSession,
 ) -> Option<String> {
-    session
-        .bandwidth_mbps
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .map(|v| format_live_mbps(context, v))
-        .or_else(|| {
-            session
-                .bitrate_bps
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .map(|bps| format_live_bitrate(context, bps))
-        })
+    if session.bandwidth_mbps > 0.0 {
+        Some(format_live_mbps(context, session.bandwidth_mbps))
+    } else if session.bitrate_bps > 0 {
+        Some(format_live_bitrate(context, session.bitrate_bps as f64))
+    } else {
+        None
+    }
 }
 
 /// Combines audio layout and channel count into one readable value (`Stereo (2ch)`, `7.1 Atmos`, `6ch`).
@@ -1084,10 +1020,10 @@ pub(super) struct LiveSummaryStats {
     pub direct_play: i64,
     pub direct_stream: i64,
     pub transcode: i64,
-    pub total_bandwidth_mbps: Option<f64>,
-    pub active_session_bytes: Option<f64>,
-    pub lan_streams: Option<i64>,
-    pub wan_streams: Option<i64>,
+    pub total_bandwidth_mbps: f64,
+    pub active_session_bytes: i64,
+    pub lan_streams: i64,
+    pub wan_streams: i64,
     pub hw_transcodes: i64,
     pub sw_transcodes: i64,
     pub audio_only_transcodes: i64,
@@ -1103,18 +1039,10 @@ pub(super) fn compute_live_summary_stats(dashboard: &Dashboard) -> LiveSummarySt
     let mut playing_count = 0usize;
     let mut paused_count = 0usize;
     let mut buffering_count = 0usize;
-    let mut dp_fallback = 0i64;
-    let mut ds_fallback = 0i64;
     let mut tc_fallback = 0i64;
-    let mut lan_fallback = 0i64;
-    let mut wan_fallback = 0i64;
-    let mut any_lan_known = false;
     let mut hw_fallback = 0i64;
     let mut sw_fallback = 0i64;
     let mut audio_only_transcodes = 0i64;
-    let mut bytes_fallback = 0.0f64;
-    let mut bw_fallback = 0.0f64;
-    let mut any_bw_known = false;
     let mut hw_engines: Vec<String> = Vec::new();
     let mut hw_named_count = 0i64;
     let mut hw_generic_count = 0i64;
@@ -1126,78 +1054,41 @@ pub(super) fn compute_live_summary_stats(dashboard: &Dashboard) -> LiveSummarySt
             "buffering" => buffering_count += 1,
             _ => {}
         }
-        match sess.play_method.trim().to_ascii_lowercase().as_str() {
-            "transcode" | "transcoding" => {
-                tc_fallback += 1;
-                match hw_accel_display(&sess.play_method, &sess.hw_accel, sess.is_video_direct) {
-                    HwDisplay::Hardware(engine) => {
-                        hw_fallback += 1;
-                        if engine.eq_ignore_ascii_case("HW") {
-                            hw_generic_count += 1;
-                        } else {
-                            hw_named_count += 1;
-                            if !hw_engines.contains(&engine) {
-                                hw_engines.push(engine);
-                            }
-                        }
+        if !is_transcode_method(&sess.play_method) {
+            continue;
+        }
+        tc_fallback += 1;
+        match hw_accel_display(
+            &sess.play_method,
+            &sess.hw_accel,
+            Some(sess.is_video_direct),
+        ) {
+            HwDisplay::Hardware(engine) => {
+                hw_fallback += 1;
+                if engine.eq_ignore_ascii_case("HW") {
+                    hw_generic_count += 1;
+                } else {
+                    hw_named_count += 1;
+                    if !hw_engines.contains(&engine) {
+                        hw_engines.push(engine);
                     }
-                    HwDisplay::Software => {
-                        sw_fallback += 1;
-                    }
-                    HwDisplay::AudioOnly => {
-                        audio_only_transcodes += 1;
-                    }
-                    HwDisplay::None => {}
                 }
             }
-            "directstream" | "direct_stream" | "direct stream" => ds_fallback += 1,
-            _ => dp_fallback += 1,
-        }
-        if let Some(is_lan) = sess.is_lan {
-            any_lan_known = true;
-            if is_lan {
-                lan_fallback += 1;
-            } else {
-                wan_fallback += 1;
-            }
-        }
-        if let Some(b) = sess
-            .session_data_bytes
-            .filter(|v| v.is_finite() && *v > 0.0)
-        {
-            bytes_fallback += b;
-        }
-        if let Ok(bw) = sess.bandwidth_mbps.trim().parse::<f64>() {
-            if bw.is_finite() && bw >= 0.0 {
-                any_bw_known = true;
-                bw_fallback += bw;
-            }
+            HwDisplay::Software => sw_fallback += 1,
+            HwDisplay::AudioOnly => audio_only_transcodes += 1,
+            HwDisplay::None => {}
         }
     }
 
-    let direct_play = s
-        .direct_play
-        .map(|v| v.round() as i64)
-        .unwrap_or(dp_fallback);
-    let direct_stream = s
-        .direct_stream
-        .map(|v| v.round() as i64)
-        .unwrap_or(ds_fallback);
-    let transcode = s.transcode.map(|v| v.round() as i64).unwrap_or(tc_fallback);
-
-    let (lan_streams, wan_streams) = match (s.lan_streams, s.wan_streams) {
-        (Some(l), Some(w)) => (Some(l.round() as i64), Some(w.round() as i64)),
-        _ if any_lan_known => (Some(lan_fallback), Some(wan_fallback)),
-        _ => (None, None),
-    };
+    let transcode = i64::from(s.transcode_count);
 
     // NC4-6 + NC5-4: prefer frontend fallback counts when an older peer omits counts,
     // over-counts audio-only transcodes inside hw/sw (hw + sw + audio_only > transcode),
     // or under-counts hw/sw while the visible sessions account for all transcodes.
     let (hw_transcodes, sw_transcodes) = match (s.hw_transcode_count, s.sw_transcode_count) {
         (Some(hw), Some(sw)) => {
-            let srv_hw = hw.round().max(0.0) as i64;
-            let srv_sw = sw.round().max(0.0) as i64;
+            let srv_hw = i64::from(hw.max(0));
+            let srv_sw = i64::from(sw.max(0));
             let server_total = srv_hw.saturating_add(srv_sw);
             let reconciled_total = server_total.saturating_add(audio_only_transcodes);
             let exceeds_transcode = reconciled_total > transcode;
@@ -1214,28 +1105,18 @@ pub(super) fn compute_live_summary_stats(dashboard: &Dashboard) -> LiveSummarySt
         _ => (hw_fallback, sw_fallback),
     };
 
-    let active_session_bytes = s
-        .active_session_bytes
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .or_else(|| (bytes_fallback > 0.0).then_some(bytes_fallback));
-
-    let total_bandwidth_mbps = s
-        .total_bandwidth_mbps
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .or_else(|| any_bw_known.then_some(bw_fallback));
-
     LiveSummaryStats {
         active_count: sessions.len(),
         playing_count,
         paused_count,
         buffering_count,
-        direct_play,
-        direct_stream,
+        direct_play: i64::from(s.direct_play_count),
+        direct_stream: i64::from(s.direct_stream_count),
         transcode,
-        total_bandwidth_mbps,
-        active_session_bytes,
-        lan_streams,
-        wan_streams,
+        total_bandwidth_mbps: s.total_bandwidth_mbps,
+        active_session_bytes: s.active_session_bytes,
+        lan_streams: i64::from(s.lan_streams),
+        wan_streams: i64::from(s.wan_streams),
         hw_transcodes,
         sw_transcodes,
         audio_only_transcodes,
@@ -1480,7 +1361,7 @@ pub(super) fn session_has_video(session: &PlaybackSession) -> bool {
         &session.video_codec,
         &session.target_video_codec,
         &session.video_resolution,
-        session.video_framerate,
+        Some(session.video_framerate),
     )
 }
 
@@ -1521,13 +1402,16 @@ pub(super) fn session_card_media_tokens(
     let has_video = session_has_video(s);
     let container_pipe = format_container_pipeline(&s.container, &s.target_container);
     let video_tokens: Vec<(String, bool)> = if has_video {
-        let video_codec =
-            format_codec_pipeline(&s.video_codec, &s.target_video_codec, s.is_video_direct);
-        let fps_str = s
-            .video_framerate
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .map(|v| format_live_fps(context, v, 2))
-            .unwrap_or_default();
+        let video_codec = format_codec_pipeline(
+            &s.video_codec,
+            &s.target_video_codec,
+            Some(s.is_video_direct),
+        );
+        let fps_str = if s.video_framerate > 0.0 {
+            format_live_fps(context, s.video_framerate, 2)
+        } else {
+            String::new()
+        };
         let video_res = resolution_label(&s.video_resolution);
         [
             (video_res, true),
@@ -1542,9 +1426,12 @@ pub(super) fn session_card_media_tokens(
         Vec::new()
     };
 
-    let audio_codec =
-        format_codec_pipeline(&s.audio_codec, &s.target_audio_codec, s.is_audio_direct);
-    let audio_layout = format_audio_layout(&s.audio_layout, &s.audio_channels);
+    let audio_codec = format_codec_pipeline(
+        &s.audio_codec,
+        &s.target_audio_codec,
+        Some(s.is_audio_direct),
+    );
+    let audio_layout = format_audio_layout(&s.audio_layout, &s.audio_channels.to_string());
     let audio_container = (!has_video
         && !container_pipe.is_empty()
         && !container_pipe.eq_ignore_ascii_case(&audio_codec))
@@ -1571,9 +1458,10 @@ pub(super) fn session_card_media_tokens(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use af_models::api_streaming::history::HistoryItem;
 
     #[test]
-    fn scoped_artwork_url_uses_session_or_unambiguous_server_and_rejects_ambiguous_or_unsafe() {
+    fn scoped_artwork_url_uses_the_unambiguous_server_and_rejects_ambiguous_or_unsafe() {
         let servers = vec![ProviderStatus {
             provider: "jellyfin".into(),
             server_id: "srv-jf-1".into(),
@@ -1605,20 +1493,10 @@ mod tests {
                 ..Default::default()
             },
         ];
-        // Multiple servers for the same provider without session.server_id -> ambiguous.
+        // Two servers for the same provider -> ambiguous.
         assert_eq!(session_artwork_url(&session, &ambiguous_servers), None);
 
-        // Explicit session.server_id resolves ambiguity cleanly.
-        session.server_id = "explicit-srv".into();
-        assert_eq!(
-            session_artwork_url(&session, &ambiguous_servers).as_deref(),
-            Some(
-                "/api/v1/auth/streaming/artwork/item%20123?provider=jellyfin&serverId=explicit-srv"
-            )
-        );
-
-        // Missing server_id with no matching server or empty server_id cannot infer unambiguously.
-        session.server_id.clear();
+        // No matching server, or one without an ID, cannot be inferred.
         assert_eq!(session_artwork_url(&session, &[]), None);
         assert_eq!(
             session_artwork_url(
@@ -1657,6 +1535,152 @@ mod tests {
 
         session.provider = "demo".into();
         assert_eq!(session_artwork_url(&session, &servers), None);
+    }
+
+    fn live_session(id: &str) -> PlaybackSession {
+        PlaybackSession {
+            session_id: id.into(),
+            provider: "jellyfin".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_live_session_belongs_to_the_only_server_of_its_provider() {
+        let server = |provider: &str, id: &str| ProviderStatus {
+            provider: provider.into(),
+            server_id: id.into(),
+            ..Default::default()
+        };
+        let session = live_session("s-1");
+        let servers = [server("plex", "plex-1"), server("Jellyfin", "jf-1")];
+        assert_eq!(
+            session_server(&session, &servers).map(|server| server.server_id.as_str()),
+            Some("jf-1")
+        );
+        let two = [server("jellyfin", "jf-1"), server("jellyfin", "jf-2")];
+        assert_eq!(session_server(&session, &two), None);
+        assert_eq!(session_server(&session, &[server("jellyfin", " ")]), None);
+    }
+
+    #[test]
+    fn drawer_follows_the_poll_and_keeps_the_last_state_of_an_ended_session() {
+        let at = |position_secs| PlaybackSession {
+            position_secs,
+            ..live_session("s-1")
+        };
+        let subject = DrawerSubject::Live(Box::new(at(10)));
+        let playing = Dashboard {
+            active_sessions: vec![live_session("s-2"), at(20)],
+            ..Default::default()
+        };
+        let live = resolve_drawer_state(&subject, Some(&playing), None);
+        assert!(!live.is_ended);
+        assert_eq!(live.session, at(20));
+        assert_eq!(live.row["positionSecs"], 20);
+
+        let ended = resolve_drawer_state(&subject, Some(&Dashboard::default()), Some(&at(20)));
+        assert!(ended.is_ended);
+        assert_eq!(ended.row["positionSecs"], 20);
+
+        // Without a dashboard nothing says the session ended.
+        let unknown = resolve_drawer_state(&subject, None, Some(&live_session("s-2")));
+        assert!(!unknown.is_ended);
+        assert_eq!(unknown.session, at(10));
+
+        let record = json!({ "id": 7, "itemName": "Pilot" });
+        let stored = resolve_drawer_state(
+            &DrawerSubject::Record(record.clone()),
+            Some(&Dashboard::default()),
+            None,
+        );
+        assert!(!stored.is_ended);
+        assert_eq!(stored.row, record);
+    }
+
+    /// The drawer looks its facts up by JSON key, so the compiler cannot see a renamed field.
+    #[test]
+    fn every_drawer_key_is_a_field_the_api_sends() {
+        // Fields the API leaves out while they are empty.
+        let session = json!(PlaybackSession {
+            series_name: "Show".into(),
+            season_number: 1,
+            episode_number: 2,
+            target_container: "ts".into(),
+            target_video_codec: "h264".into(),
+            video_framerate: 24.0,
+            target_audio_codec: "aac".into(),
+            audio_language: "eng".into(),
+            subtitle_codec: "srt".into(),
+            subtitle_language: "eng".into(),
+            hw_accel: "vaapi".into(),
+            transcode_progress_pct: 50.0,
+            transcode_fps: 60.0,
+            transcode_speed: Some(2.0),
+            transcode_throttled: Some(false),
+            buffered_secs: Some(30),
+            ..Default::default()
+        });
+        let record = json!(HistoryItem {
+            device_id: Some("d1".into()),
+            ip_address: Some("192.0.2.10".into()),
+            ..Default::default()
+        });
+        let sources = |key: &'static str| -> Vec<&'static str> {
+            match key {
+                "videoCodecPipeline" => vec!["videoCodec", "targetVideoCodec", "isVideoDirect"],
+                "audioCodecPipeline" => vec!["audioCodec", "targetAudioCodec", "isAudioDirect"],
+                "containerPipeline" => vec!["container", "targetContainer"],
+                "audioLayout" => vec!["audioLayout", "audioChannels"],
+                "subtitleDelivery" => vec!["transcodeReasons"],
+                key if is_composite_detail_key(key) => composite_part_keys(key).to_vec(),
+                key => vec![key],
+            }
+        };
+        for key in DETAIL_GROUPS.iter().flat_map(|(_, keys)| *keys) {
+            for source in sources(key) {
+                assert!(session.get(source).is_some(), "live session: {source}");
+            }
+        }
+        for key in ["sessionId", "itemName", "itemType", "startedAtObserved"] {
+            assert!(session.get(key).is_some(), "live session: {key}");
+        }
+        for key in HISTORY_RECORD_GROUP.1 {
+            assert!(record.get(*key).is_some(), "history record: {key}");
+        }
+        for key in DRAWER_METADATA_KEYS {
+            assert!(
+                session.get(key).is_some() || record.get(key).is_some(),
+                "metadata: {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_summary_counts_sessions_when_an_older_server_omits_the_hardware_split() {
+        let transcode = |hw_accel: &str, is_video_direct| PlaybackSession {
+            play_method: "Transcode".into(),
+            state: "playing".into(),
+            hw_accel: hw_accel.into(),
+            is_video_direct,
+            ..Default::default()
+        };
+        let mut dashboard = Dashboard {
+            active_sessions: vec![
+                transcode("vaapi", false),
+                transcode("", false),
+                transcode("", true),
+            ],
+            ..Default::default()
+        };
+        dashboard.live_summary.transcode_count = 3;
+        dashboard.live_summary.total_bandwidth_mbps = 12.5;
+        let stats = compute_live_summary_stats(&dashboard);
+        assert_eq!((stats.hw_transcodes, stats.sw_transcodes), (1, 1));
+        assert_eq!(stats.audio_only_transcodes, 1);
+        assert_eq!(stats.transcode, 3);
+        assert_eq!(stats.playing_count, 3);
+        assert_eq!(stats.total_bandwidth_mbps, 12.5);
     }
 
     #[test]

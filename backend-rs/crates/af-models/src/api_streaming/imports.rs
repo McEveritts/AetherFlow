@@ -69,72 +69,74 @@ pub struct ImportLabelInput {
     pub name: String,
 }
 
+/// One playback event of an import batch. Fields without a value are left out, so the browser sends
+/// and previews only what the source file recorded.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ImportedEventInput {
     /// Stable event ID from the upstream event source (`source_event_id`).
     pub source_event_id: String,
     pub user_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub user_name: String,
     pub item_id: String,
     pub item_name: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_type: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub series_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub series_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub season_number: Option<i64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episode_number: Option<i64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub production_year: Option<i64>,
     /// RFC3339 or SQL UTC (`YYYY-MM-DD HH:MM:SS`) playback start timestamp.
     pub started_at: String,
     /// Optional RFC3339 or SQL UTC playback end timestamp.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<String>,
     /// Confirmed watched duration in seconds (`>= 0`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watched_secs: Option<i64>,
     /// Media runtime duration in seconds (`> 0`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_secs: Option<i64>,
     /// Delivery method (`DirectPlay`, `DirectStream`, `Transcode`), or `None` if unrecorded.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub play_method: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_name: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip_address: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_codec: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_resolution: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_codec: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_channels: Option<i64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle_codec: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hw_accel: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bitrate_bps: Option<i64>,
     /// Optional estimated bytes. If omitted, `byte_accuracy` is stored as `'unrecorded'`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_bytes: Option<i64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub libraries: Vec<ImportLabelInput>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub genres: Vec<String>,
 }
 
@@ -348,19 +350,28 @@ pub struct ReconciliationRowChange {
     pub changes: Vec<ReconciliationFieldChange>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+/// Applying a preview needs its hash and token, so a preview without them fails to decode.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReconciliationPreviewResponse {
     pub preview_hash: String,
     #[serde(serialize_with = "expose_secret")]
     pub approval_token: SecretString,
+    #[serde(default)]
     pub actor_id: i64,
+    #[serde(default)]
     pub history_revision: i64,
+    #[serde(default)]
     pub issued_at: String,
+    #[serde(default)]
     pub expires_at: String,
+    #[serde(default)]
     pub total_affected_rows: usize,
+    #[serde(default)]
     pub counts_before: HistoryCounts,
+    #[serde(default)]
     pub counts_after: HistoryCounts,
+    #[serde(default)]
     pub affected_rows: Vec<ReconciliationRowChange>,
 }
 

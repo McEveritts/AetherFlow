@@ -1,9 +1,10 @@
 //! Native archive export, typed summaries, and reviewed restore.
 use super::common::*;
-use super::types::*;
 use crate::state::{app, AppContext};
-use crate::tabs::contracts;
 use crate::tabs::l10n::{tt, tt_with, ConfirmDialog};
+use af_models::api_streaming::portability::{
+    OmittedSamples, PreviewRequest, PreviewResponse, RestoreMode, RestoreRequest, RestoreResponse,
+};
 use af_web_core::api::{current_auth_epoch, ApiClient};
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
@@ -62,24 +63,23 @@ fn parse_omitted_headers(
     if !status.eq_ignore_ascii_case("partial") {
         return None;
     }
-    let session_samples = session?.trim().parse::<u64>().ok()?;
-    let bandwidth_samples = bandwidth?.trim().parse::<u64>().ok()?;
+    let session_samples = session?.trim().parse::<usize>().ok()?;
+    let bandwidth_samples = bandwidth?.trim().parse::<usize>().ok()?;
     let omitted = OmittedSamples {
         session_samples,
         bandwidth_samples,
-        extra: Default::default(),
     };
-    omitted.has_omissions().then_some(Some(omitted))
+    (!omitted.is_empty()).then_some(Some(omitted))
 }
 
 fn extract_omitted_samples_from_json(raw: &str) -> Option<OmittedSamples> {
     serde_json::from_str::<ExportArchiveOmitted>(raw)
         .ok()
         .and_then(|archive| archive.manifest.omitted_samples)
-        .filter(OmittedSamples::has_omissions)
+        .filter(|omitted| !omitted.is_empty())
 }
 
-fn preview_summary_json(summary: &ArchivePreview) -> Value {
+fn preview_summary_json(summary: &PreviewResponse) -> Value {
     let mut object = json!({
         "mode": summary.mode,
         "archiveCounts": summary.archive_counts,
@@ -94,7 +94,7 @@ fn preview_summary_json(summary: &ArchivePreview) -> Value {
         if let Some(omitted) = summary
             .omitted_samples
             .as_ref()
-            .filter(|omitted| omitted.has_omissions())
+            .filter(|omitted| !omitted.is_empty())
         {
             map.insert("omittedSamples".into(), json!(omitted));
         }
@@ -105,15 +105,19 @@ fn preview_summary_json(summary: &ArchivePreview) -> Value {
     object
 }
 
-fn partial_preview_warning(context: AppContext, summary: &ArchivePreview) -> Option<String> {
+fn partial_preview_warning(
+    context: AppContext,
+    mode: RestoreMode,
+    summary: &PreviewResponse,
+) -> Option<String> {
     if let Some(omitted) = summary
         .omitted_samples
         .as_ref()
-        .filter(|omitted| omitted.has_omissions())
+        .filter(|omitted| !omitted.is_empty())
     {
         let session = omitted.session_samples.to_string();
         let bandwidth = omitted.bandwidth_samples.to_string();
-        Some(if summary.mode == "replace" {
+        Some(if mode == RestoreMode::Replace {
             tt_with(
                 context,
                 "Partial telemetry archive: {session} earlier session samples and {bandwidth} earlier bandwidth samples were omitted during export. Replacing history will delete destination samples and restore only the retained subset.",
@@ -131,12 +135,16 @@ fn partial_preview_warning(context: AppContext, summary: &ArchivePreview) -> Opt
     }
 }
 
-fn confirm_restore_message(context: AppContext, summary: &ArchivePreview) -> String {
-    if summary.mode == "replace" {
+fn confirm_restore_message(
+    context: AppContext,
+    mode: RestoreMode,
+    summary: &PreviewResponse,
+) -> String {
+    if mode == RestoreMode::Replace {
         if let Some(omitted) = summary
             .omitted_samples
             .as_ref()
-            .filter(|omitted| omitted.has_omissions())
+            .filter(|omitted| !omitted.is_empty())
         {
             let session = omitted.session_samples.to_string();
             let bandwidth = omitted.bandwidth_samples.to_string();
@@ -153,29 +161,32 @@ fn confirm_restore_message(context: AppContext, summary: &ArchivePreview) -> Str
     )
 }
 
-fn prepare_preview_request(mode: &str, content: &str) -> Result<Value, &'static str> {
+/// The archive goes back to the server exactly as it was read: its digest covers every key, so the
+/// browser checks only that the file is a native archive.
+fn prepare_preview_request(
+    mode: RestoreMode,
+    content: &str,
+) -> Result<PreviewRequest<Value>, &'static str> {
     validate_raw_archive_len(content.len())?;
-    let archive = match serde_json::from_str::<Value>(content) {
-        Ok(value)
-            if serde_json::from_value::<PortableArchive>(value.clone())
-                .is_ok_and(|archive| archive.manifest.format == "aetherflow.streaming-history") =>
-        {
-            value
-        }
-        _ => return Err(ERR_ARCHIVE_FORMAT),
-    };
-    let body = json!({"mode": mode, "archive": archive});
-    validate_request_envelope(&body)?;
-    Ok(body)
+    let archive = serde_json::from_str::<Value>(content)
+        .ok()
+        .filter(|archive| {
+            archive["manifest"]["format"] == "aetherflow.streaming-history"
+                && archive["data"].is_object()
+        })
+        .ok_or(ERR_ARCHIVE_FORMAT)?;
+    let request = PreviewRequest { mode, archive };
+    validate_request_envelope(&json!(request))?;
+    Ok(request)
 }
 
 #[component]
 pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
     let context = app();
     let raw = RwSignal::new(String::new());
-    let mode = RwSignal::new("merge".to_string());
-    let frozen = RwSignal::new(Value::Null);
-    let preview = RwSignal::new(Value::Null);
+    let mode = RwSignal::new(RestoreMode::Merge);
+    let frozen = RwSignal::new(None::<RestoreRequest<Value>>);
+    let preview = RwSignal::new(None::<PreviewResponse>);
     let busy = RwSignal::new(false);
     let op_ticket = RwSignal::new(0u64);
     let approved = RwSignal::new(false);
@@ -201,8 +212,8 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
         });
     };
     let invalidate = Callback::new(move |(): ()| {
-        preview.set(Value::Null);
-        frozen.set(Value::Null);
+        preview.set(None);
+        frozen.set(None);
         approved.set(false);
         confirm.set(false);
         generation.update(|n| *n = n.wrapping_add(1));
@@ -358,8 +369,8 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
         }
         invalidate.run(());
         let content = raw.get_untracked();
-        let body = match prepare_preview_request(&mode.get_untracked(), &content) {
-            Ok(body) => body,
+        let request = match prepare_preview_request(mode.get_untracked(), &content) {
+            Ok(request) => request,
             Err(message) => {
                 result.set(Some(message.into()));
                 return;
@@ -380,7 +391,10 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
         let mut busy_guard = crate::tabs::busy::BusyGuard::for_generation(busy, op_ticket, ticket);
         spawn_local(async move {
             let response = ApiClient
-                .post("/api/v1/admin/streaming/portability/preview", Some(&body))
+                .post_typed::<PreviewResponse>(
+                    "/api/v1/admin/streaming/portability/preview",
+                    Some(&json!(request)),
+                )
                 .await;
             if busy.try_get_untracked().is_none()
                 || generation.try_get_untracked() != Some(draft_ticket)
@@ -391,17 +405,18 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
             busy_guard.release();
             match response {
                 Ok(data) => {
-                    let mut body = body;
-                    let summary = contracts::decode::<ArchivePreview>(&data);
-                    if summary.approval_token.is_empty() {
+                    if data.approval_token.is_empty() {
                         result.set(Some(
                             "Archive preview is missing its approval token.".into(),
                         ));
                         return;
                     }
-                    body["approvalToken"] = json!(summary.approval_token);
-                    frozen.set(body);
-                    preview.set(data);
+                    frozen.set(Some(RestoreRequest {
+                        mode: request.mode,
+                        archive: request.archive,
+                        approval_token: data.approval_token.clone(),
+                    }));
+                    preview.set(Some(data));
                     result.set(None);
                 }
                 Err(e) => result.set(Some(e.message)),
@@ -416,11 +431,11 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
         {
             return;
         }
-        let body = frozen.get_untracked();
-        if !body["approvalToken"].is_string() {
+        let Some(request) = frozen.get_untracked() else {
             return;
-        }
-        if timestamp(&preview.with_untracked(|v| contracts::decode::<ArchivePreview>(v).expires_at))
+        };
+        if preview
+            .with_untracked(|preview| timestamp(&preview.as_ref()?.expires_at))
             .is_none_or(|expires| expires as f64 <= js_sys::Date::now())
         {
             invalidate.run(());
@@ -444,7 +459,10 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
         let mut busy_guard = crate::tabs::busy::BusyGuard::for_generation(busy, op_ticket, ticket);
         spawn_local(async move {
             let response = ApiClient
-                .post("/api/v1/admin/streaming/portability/restore", Some(&body))
+                .post_typed::<RestoreResponse>(
+                    "/api/v1/admin/streaming/portability/restore",
+                    Some(&json!(request)),
+                )
                 .await;
             if busy.try_get_untracked().is_none()
                 || generation.try_get_untracked() != Some(draft_ticket)
@@ -455,9 +473,7 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
             busy_guard.release();
             match response {
                 Ok(data) => {
-                    result.set(Some(
-                        serde_json::to_string_pretty(&data).unwrap_or_default(),
-                    ));
+                    result.set(Some(pretty_json(&data)));
                     on_changed.run(());
                     context.toast(tt(context, "Reviewed archive restore applied; inspect the backup verification receipt."),false);
                 }
@@ -528,9 +544,16 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
                     <select
                         class="af-v2-input af-v2-select"
                         disabled=move || busy.get()
-                        prop:value=move || mode.get()
+                        prop:value=move || match mode.get() {
+                            RestoreMode::Merge => "merge",
+                            RestoreMode::Replace => "replace",
+                        }
                         on:change=move |e| {
-                            mode.set(event_target_value(&e));
+                            mode.set(if event_target_value(&e) == "replace" {
+                                RestoreMode::Replace
+                            } else {
+                                RestoreMode::Merge
+                            });
                             invalidate.run(());
                         }
                     >
@@ -602,15 +625,11 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
                     {move || tt(context, "Preview restore diff")}
                 </button>
             </div>
-            <Show when=move || {
-                preview.with(|p| !contracts::decode::<ArchivePreview>(p).approval_token.is_empty())
-            }>
+            <Show when=move || preview.with(Option::is_some)>
                 <div class="af-st-preview-block">
                     {move || {
-                        let warning = preview.with(|p| {
-                            let summary = contracts::decode::<ArchivePreview>(p);
-                            partial_preview_warning(context, &summary)
-                        });
+                        let warning = preview
+                            .with(|p| partial_preview_warning(context, mode.get(), p.as_ref()?));
                         warning.map(|text| {
                             view! {
                                 <div role="alert" class="af-v2-callout" data-tone="warn">
@@ -624,11 +643,7 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
                     }}
                     <pre class="af-v2-code af-code af-st-code-preview">
                         {move || {
-                            preview.with(|p| {
-                                let summary = contracts::decode::<ArchivePreview>(p);
-                                serde_json::to_string_pretty(&preview_summary_json(&summary))
-                                    .unwrap_or_default()
-                            })
+                            preview.with(|p| p.as_ref().map(|p| pretty_json(&preview_summary_json(p))))
                         }}
                     </pre>
                     <label class="af-st-check-row">
@@ -686,10 +701,12 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
                 open=confirm
                 title="Restore the reviewed streaming archive?"
                 message=Signal::derive(move || {
-                    preview.with(|p| {
-                        let summary = contracts::decode::<ArchivePreview>(p);
-                        confirm_restore_message(context, &summary)
-                    })
+                    preview
+                        .with(|p| {
+                            p.as_ref()
+                                .map(|p| confirm_restore_message(context, mode.get(), p))
+                        })
+                        .unwrap_or_default()
                 })
                 busy=Signal::derive(move || busy.get())
                 on_confirm=restore
@@ -701,10 +718,11 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use af_models::api_streaming::portability::StreamingArchive;
 
     fn parse_portability_contract_fixture(
         raw: &str,
-    ) -> Result<(super::super::types::PortableArchive, ArchivePreview, Value), String> {
+    ) -> Result<(StreamingArchive, PreviewResponse, RestoreResponse), String> {
         let root: Value = serde_json::from_str(raw)
             .map_err(|e| format!("malformed portability fixture JSON: {e}"))?;
         let obj = root
@@ -719,15 +737,13 @@ mod tests {
         let restored_val = obj
             .get("restored")
             .ok_or_else(|| "portability fixture missing 'restored'".to_string())?;
-        if !restored_val.is_object() {
-            return Err("portability fixture 'restored' must be a JSON object".to_string());
-        }
-        let archive: super::super::types::PortableArchive =
-            serde_json::from_value(archive_val.clone())
-                .map_err(|e| format!("failed to decode portability fixture archive: {e}"))?;
-        let preview: ArchivePreview = serde_json::from_value(preview_val.clone())
+        let archive: StreamingArchive = serde_json::from_value(archive_val.clone())
+            .map_err(|e| format!("failed to decode portability fixture archive: {e}"))?;
+        let preview: PreviewResponse = serde_json::from_value(preview_val.clone())
             .map_err(|e| format!("failed to decode portability fixture preview: {e}"))?;
-        Ok((archive, preview, restored_val.clone()))
+        let restored: RestoreResponse = serde_json::from_value(restored_val.clone())
+            .map_err(|e| format!("failed to decode portability fixture restored: {e}"))?;
+        Ok((archive, preview, restored))
     }
 
     #[test]
@@ -741,14 +757,38 @@ mod tests {
                 )
             })
         } else {
+            let counts = json!({
+                "history": 0,
+                "labels": 0,
+                "sessionSamples": 0,
+                "bandwidthSamples": 0,
+                "trackingPolicies": 1
+            });
             json!({
                 "archive": {
                     "manifest": {
                         "format": "aetherflow.streaming-history",
                         "formatVersion": 1,
-                        "recordCounts": { "history": 1 }
+                        "schemaVersion": 1,
+                        "provenanceVersion": 1,
+                        "exportedAt": "2026-11-30T00:00:00Z",
+                        "recordCounts": counts,
+                        "redactedFields": [],
+                        "omittedTables": [],
+                        "sha256": "digest"
                     },
-                    "data": { "history": [] }
+                    "data": {
+                        "history": [],
+                        "labels": [],
+                        "sessionSamples": [],
+                        "bandwidthSamples": [],
+                        "trackingPolicy": {
+                            "minimumWatchSecs": 0,
+                            "excludedUsers": "[]",
+                            "excludedLibraries": "[]",
+                            "reconnectWindowSecs": 0
+                        }
+                    }
                 },
                 "preview": {
                     "mode": "merge",
@@ -759,7 +799,7 @@ mod tests {
                     "conflicts": [],
                     "expiresAt": "2026-12-01T00:00:00Z"
                 },
-                "restored": { "status": "ok" }
+                "restored": { "mode": "merge", "backupVerified": true }
             })
             .to_string()
         };
@@ -768,7 +808,7 @@ mod tests {
             .expect("AF_STREAMING_PORTABILITY_FIXTURE must decode cleanly");
         assert_eq!(archive.manifest.format, "aetherflow.streaming-history");
         assert!(!preview.approval_token.is_empty());
-        assert!(restored.is_object());
+        assert!(restored.backup_verified);
 
         // Verify fail-closed rejection on malformed/missing-slot JSON.
         assert!(parse_portability_contract_fixture("{bad").is_err());

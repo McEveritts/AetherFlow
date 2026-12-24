@@ -2,13 +2,15 @@
 use super::common::*;
 use super::types::*;
 use crate::state::app;
-use crate::tabs::contracts;
 use crate::tabs::l10n::{tt, tt_with, ConfirmDialog};
+use af_models::api_streaming::imports::{
+    ImportEventsBatchRequest, ImportEventsBatchResponse, ImportStatusResponse, ImportedEventInput,
+};
+use af_models::api_streaming::StreamingSyncResponse;
 use af_web_core::api::ApiClient;
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
 use wasm_bindgen::JsValue;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 fn import_scalar(row: &Value, paths: &[&str]) -> Option<String> {
@@ -33,7 +35,11 @@ fn import_date(row: &Value, paths: &[&str]) -> Option<String> {
     timestamp(&raw).map(|_| raw)
 }
 /// Normalize known exporter fields only. Missing identities/timestamps fail closed.
-fn normalize_import_event(locale: &str, row: &Value, format: &str) -> Result<ImportEvent, String> {
+fn normalize_import_event(
+    locale: &str,
+    row: &Value,
+    format: &str,
+) -> Result<ImportedEventInput, String> {
     if format == "canonical" {
         for field in ["sourceEventId", "userId", "itemId", "itemName", "startedAt"] {
             if row[field]
@@ -46,8 +52,7 @@ fn normalize_import_event(locale: &str, row: &Value, format: &str) -> Result<Imp
         if timestamp(&text(row, "startedAt")).is_none() {
             return Err("Canonical startedAt must contain a valid upstream timestamp.".into());
         }
-        let event: ImportEvent = serde_json::from_value(row.clone()).map_err(|e| e.to_string())?;
-        return Ok(event);
+        return serde_json::from_value(row.clone()).map_err(|e| e.to_string());
     }
     let mut event = json!({});
     for (key, paths) in [
@@ -169,27 +174,20 @@ fn normalize_import_event(locale: &str, row: &Value, format: &str) -> Result<Imp
     serde_json::from_value(event).map_err(|e| e.to_string())
 }
 
-pub(super) fn format_summary_sync_feedback(locale: &str, data: &Value) -> String {
-    let count = recorded(locale, data, "imported");
-    let is_partial = data["has_more"] == Value::Bool(true)
-        || data["hasMore"] == Value::Bool(true)
-        || data["complete"] == Value::Bool(false);
-    if is_partial {
+pub(super) fn format_summary_sync_feedback(locale: &str, data: &StreamingSyncResponse) -> String {
+    let count = data.imported.to_string();
+    if data.has_more || !data.complete {
         let mut message = af_web_core::i18n::translate_with(
             locale,
             "Synchronized {count} item summaries in this bounded batch. Additional items remain; click synchronize again to resume from the saved checkpoint. These are not confirmed playback events.",
             &[("count", &count)],
         );
-        if let Some(remaining) = data["remaining_sources"]
-            .as_u64()
-            .or_else(|| data["remainingSources"].as_u64())
-            .filter(|&n| n > 0)
-        {
+        if data.remaining_sources > 0 {
             message.push(' ');
             message.push_str(&af_web_core::i18n::translate_with(
                 locale,
                 "({remaining} remaining sources)",
-                &[("remaining", &remaining.to_string())],
+                &[("remaining", &data.remaining_sources.to_string())],
             ));
         }
         message
@@ -205,7 +203,7 @@ pub(super) fn format_summary_sync_feedback(locale: &str, data: &Value) -> String
 #[component]
 pub(super) fn HistoryEventImport(
     servers: Signal<Vec<ProviderStatus>>,
-    status: Signal<Value>,
+    status: Signal<Option<ImportStatusResponse>>,
     on_changed: Callback<()>,
 ) -> impl IntoView {
     let context = app();
@@ -214,7 +212,7 @@ pub(super) fn HistoryEventImport(
     let binding = RwSignal::new(String::new());
     let source = RwSignal::new("json".to_string());
     let checkpoint = RwSignal::new(String::new());
-    let prepared = RwSignal::new(None::<ImportBatch>);
+    let prepared = RwSignal::new(None::<ImportEventsBatchRequest>);
     let busy = RwSignal::new(false);
     let op_ticket = RwSignal::new(0u64);
     let confirm = RwSignal::new(false);
@@ -230,7 +228,7 @@ pub(super) fn HistoryEventImport(
         invalidate.run(());
         let selection = binding.get_untracked();
         let content = raw.get_untracked();
-        let result_value: Result<ImportBatch, String> = (|| {
+        let result_value: Result<ImportEventsBatchRequest, String> = (|| {
             if content.is_empty() || content.len() > 1024 * 1024 {
                 return Err("Event input must contain 1 byte to 1 MiB of JSON.".into());
             }
@@ -248,7 +246,7 @@ pub(super) fn HistoryEventImport(
             if format == "tautulli" && provider != "plex" {
                 return Err("Tautulli records belong to Plex. They cannot be rebound to Jellyfin or Emby. Plex import requires server-side support advertised in import capabilities.".into());
             }
-            let status = contracts::decode::<ImportStatus>(&status.get_untracked());
+            let status = status.get_untracked().unwrap_or_default();
             let capability = status
                 .capabilities
                 .iter()
@@ -272,7 +270,7 @@ pub(super) fn HistoryEventImport(
                 .or_else(|| parsed["data"].as_array())
                 .or_else(|| parsed["response"]["data"]["data"].as_array())
                 .ok_or("Expected an array, an events batch, or a source export data array.")?;
-            let maximum = status.max_batch_events.unwrap_or(500).min(500);
+            let maximum = status.max_batch_events.min(500);
             if input.is_empty() || input.len() > maximum {
                 return Err(tt_with(
                     context,
@@ -320,24 +318,21 @@ pub(super) fn HistoryEventImport(
                 .checkpoints
                 .iter()
                 .find(|r| r.provider == provider && r.server_id == server_id && r.source == source)
-                .and_then(|r| r.checkpoint.as_ref())
-                .map(|value| json!(value))
-                .unwrap_or(Value::Null);
+                .map(|r| r.checkpoint.clone());
             if parsed
                 .get("expectedCheckpoint")
-                .is_some_and(|value| value != &expected)
+                .is_some_and(|value| value.as_str() != expected.as_deref())
             {
                 return Err("The batch expectedCheckpoint does not match the current source checkpoint. Refresh status and review.".into());
             }
-            Ok(ImportBatch {
+            Ok(ImportEventsBatchRequest {
                 provider,
                 server_id,
                 server_name: Some(server.name),
                 source,
                 checkpoint,
-                expected_checkpoint: expected.as_str().map(str::to_owned),
+                expected_checkpoint: expected,
                 events,
-                extra: BTreeMap::new(),
             })
         })();
         match result_value {
@@ -375,7 +370,7 @@ pub(super) fn HistoryEventImport(
         let Some(body) = prepared.get_untracked() else {
             return;
         };
-        let body = serde_json::to_value(body).unwrap_or_default();
+        let body = json!(body);
         let draft_ticket = revision.get_untracked();
         op_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         let ticket = op_ticket.get_untracked();
@@ -391,7 +386,10 @@ pub(super) fn HistoryEventImport(
         let mut busy_guard = crate::tabs::busy::BusyGuard::for_generation(busy, op_ticket, ticket);
         spawn_local(async move {
             let response = ApiClient
-                .post("/api/v1/admin/streaming/imports/events", Some(&body))
+                .post_typed::<ImportEventsBatchResponse>(
+                    "/api/v1/admin/streaming/imports/events",
+                    Some(&body),
+                )
                 .await;
             if busy.try_get_untracked().is_none()
                 || revision.try_get_untracked() != Some(draft_ticket)
@@ -402,9 +400,7 @@ pub(super) fn HistoryEventImport(
             busy_guard.release();
             match response {
                 Ok(data) => {
-                    result.set(Some(
-                        serde_json::to_string_pretty(&data).unwrap_or_default(),
-                    ));
+                    result.set(Some(pretty_json(&data)));
                     prepared.set(None);
                     on_changed.run(());
                     context.toast(tt(context, "Canonical source events imported; inspect duplicate and overlap outcomes."),false);
@@ -439,7 +435,10 @@ pub(super) fn HistoryEventImport(
         let mut busy_guard = crate::tabs::busy::BusyGuard::for_generation(busy, op_ticket, ticket);
         spawn_local(async move {
             let response = ApiClient
-                .post("/api/v1/admin/streaming/servers/jellyfin/sync", None)
+                .post_typed::<StreamingSyncResponse>(
+                    "/api/v1/admin/streaming/servers/jellyfin/sync",
+                    None,
+                )
                 .await;
             if busy.try_get_untracked().is_none() || !fence.is_valid() {
                 return;
@@ -674,7 +673,7 @@ pub(super) fn HistoryEventImport(
                     <span>{move || tt(context, "Current import capabilities and checkpoints")}</span>
                 </summary>
                 <pre class="af-v2-code af-code af-st-code-preview">
-                    {move || serde_json::to_string_pretty(&status.get()).unwrap_or_default()}
+                    {move || status.with(pretty_json)}
                 </pre>
             </details>
             <div class="af-st-form-actions">

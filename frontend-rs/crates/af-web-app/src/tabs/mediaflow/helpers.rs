@@ -1,6 +1,12 @@
 use super::*;
+use af_models::api_mediaflow::MediaflowApproveRequest;
 
 pub(super) const DEFAULT_SCAN_DIRECTORY: &str = "/mnt";
+
+/// A media file is being transcoded; scan and idle events carry no file.
+pub(super) fn is_running_mediaflow_event(event: &MediaflowProgressEvent) -> bool {
+    event.status == "running" && event.file.is_some()
+}
 
 pub(super) fn is_terminal_mediaflow_event(status: &str) -> bool {
     matches!(
@@ -29,18 +35,12 @@ pub(super) fn queue_status_tone(status: &str) -> &'static str {
     }
 }
 
-pub(super) fn source_fingerprint(value: &Value) -> Option<String> {
-    value["sourceFingerprint"]
-        .as_str()
-        .or_else(|| value["source_fingerprint"].as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-pub(super) fn short_source_fingerprint(value: &Value) -> Option<String> {
-    let raw = source_fingerprint(value)?;
-    let trimmed = raw.strip_prefix("v1:").unwrap_or(&raw);
+pub(super) fn short_source_fingerprint(fingerprint: &str) -> Option<String> {
+    let raw = fingerprint.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let trimmed = raw.strip_prefix("v1:").unwrap_or(raw);
     if let Some(hex_part) = trimmed.strip_prefix("sha256:") {
         let short: String = hex_part.chars().take(12).collect();
         return Some(format!("sha256:{short}"));
@@ -48,37 +48,50 @@ pub(super) fn short_source_fingerprint(value: &Value) -> Option<String> {
     Some(trimmed.chars().take(16).collect())
 }
 
-pub(super) fn approve_payload_for_row(row: &Value) -> Option<Value> {
-    source_fingerprint(row).map(|fp| json!({ "sourceFingerprint": fp }))
-}
-
+/// Approvals name the source the operator reviewed, so a file replaced since then is refused.
+/// Rows from before source identity checks have no fingerprint and send no body.
 pub(super) fn decision_endpoint_and_payload(
-    id: i64,
     verb: &str,
-    row: &Value,
+    row: &MediaflowQueueItem,
 ) -> (String, Option<Value>) {
+    let id = row.id;
     if verb == "approve" {
+        let fingerprint = row.source_fingerprint.trim();
         (
             format!("/api/v1/admin/mediaflow/approve/{id}"),
-            approve_payload_for_row(row),
+            (!fingerprint.is_empty()).then(|| {
+                json!(MediaflowApproveRequest {
+                    source_fingerprint: Some(fingerprint.to_string()),
+                })
+            }),
         )
     } else {
         (format!("/api/v1/admin/mediaflow/decline/{id}"), None)
     }
 }
 
-pub(super) fn format_live_transcode_metrics(locale: &str, item: &MediaFlowLiveProgress) -> String {
-    af_web_core::i18n::translate_with(
-        locale,
-        "Frame {frame} · {fps} fps · {speed} · {time} · {size}",
-        &[
-            ("frame", &item.frame),
-            ("fps", &item.fps),
-            ("speed", &item.speed),
-            ("time", &item.time),
-            ("size", &item.size),
-        ],
-    )
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct QueueSummary {
+    pub queued: usize,
+    pub pending: usize,
+    pub processing: usize,
+    pub saved_bytes: f64,
+}
+
+impl QueueSummary {
+    pub fn from_jobs(jobs: &[MediaflowQueueItem]) -> Self {
+        let with_status = |status: &str| jobs.iter().filter(|job| job.status == status).count();
+        Self {
+            queued: jobs.len(),
+            pending: with_status("PENDING_APPROVAL"),
+            processing: with_status("PROCESSING"),
+            saved_bytes: jobs
+                .iter()
+                .filter(|job| job.status == "COMPLETED")
+                .map(|job| (job.original_size as f64 - job.new_size as f64).max(0.0))
+                .sum(),
+        }
+    }
 }
 
 pub(super) const STAGES: [(&str, &[&str]); 5] = [
@@ -94,6 +107,30 @@ pub(super) const STAGES: [(&str, &[&str]); 5] = [
     ),
     ("5 · Media Server", &["jellyfin", "plex", "emby"]),
 ];
+/// What this page needs from a `/auth/services` row, whose full type belongs to Services.
+struct ServiceFacts<'a> {
+    id: &'a str,
+    status: &'a str,
+    installed: Option<bool>,
+    wired: Option<bool>,
+    has_key: bool,
+}
+
+impl<'a> ServiceFacts<'a> {
+    fn read(service: &'a Value) -> Self {
+        let text = |key: &str| service[key].as_str().unwrap_or_default();
+        Self {
+            id: text("id"),
+            status: text("status"),
+            installed: service["installed"].as_bool(),
+            wired: service["wired"]
+                .as_bool()
+                .or_else(|| service["auto_configured"].as_bool()),
+            has_key: !text("api_key").is_empty(),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub(super) struct StageService {
     pub service: Value,
@@ -106,20 +143,17 @@ pub(super) struct StageService {
 
 impl StageService {
     pub fn new(service: &Value, blueprints: &Value) -> Self {
-        let contract = crate::tabs::contracts::decode::<
-            crate::tabs::contracts::MediaFlowServiceContract,
-        >(service);
+        let facts = ServiceFacts::read(service);
         let blueprint = blueprints["blueprints"].as_array().and_then(|all| {
             all.iter().find(|entry| {
                 let spec = entry.get("blueprint").unwrap_or(entry);
-                spec["app_name"] == contract.id || spec["appName"] == contract.id
+                spec["app_name"] == facts.id || spec["appName"] == facts.id
             })
         });
-        let wired = contract
+        let wired = facts
             .wired
-            .or(contract.auto_configured)
             .or_else(|| blueprint.and_then(|b| b["config_applied"].as_bool()));
-        let status = contract.status.to_ascii_lowercase();
+        let status = facts.status.to_ascii_lowercase();
         let running = matches!(status.as_str(), "running" | "active");
         let health = service["health"]
             .as_str()
@@ -138,7 +172,7 @@ impl StageService {
         {
             Some("Needs attention")
         } else if !running && !status.is_empty() && status != "installed" {
-            Some(contract.status.as_str())
+            Some(facts.status)
         } else if wired == Some(false) {
             Some("API wiring requires configuration")
         } else {
@@ -147,10 +181,7 @@ impl StageService {
         Self {
             service: service.clone(),
             has_blueprint: blueprint.is_some(),
-            has_key: contract
-                .api_key
-                .as_deref()
-                .is_some_and(|key| !key.is_empty()),
+            has_key: facts.has_key,
             wired,
             running,
             issue: issue.map(str::to_owned),
@@ -184,11 +215,10 @@ pub(super) fn services(value: &Value) -> Vec<Value> {
     json_rows(value)
 }
 pub(super) fn installed(service: &Value) -> bool {
-    let service =
-        crate::tabs::contracts::decode::<crate::tabs::contracts::MediaFlowServiceContract>(service);
-    service.installed.unwrap_or({
+    let facts = ServiceFacts::read(service);
+    facts.installed.unwrap_or({
         !matches!(
-            service.status.as_str(),
+            facts.status,
             "" | "not_installed" | "not-installed" | "uninstalled" | "available"
         )
     })
@@ -221,11 +251,11 @@ pub(super) fn pipeline_service_counts(rows: &[Value], ids: &[&str]) -> (usize, u
             continue;
         }
         installed_count += 1;
-        let contract = crate::tabs::contracts::decode::<
-            crate::tabs::contracts::MediaFlowServiceContract,
-        >(service);
         if matches!(
-            contract.status.to_ascii_lowercase().as_str(),
+            ServiceFacts::read(service)
+                .status
+                .to_ascii_lowercase()
+                .as_str(),
             "running" | "active"
         ) {
             active += 1;

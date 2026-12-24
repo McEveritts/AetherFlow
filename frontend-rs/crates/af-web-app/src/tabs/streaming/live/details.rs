@@ -521,12 +521,18 @@ pub(super) fn detail_value(context: crate::state::AppContext, row: &Value, key: 
             tt(context, "Software")
         };
     }
-    // NR3: reuse effective_buffered_secs (transcodeProgressPct fallback + remaining-duration clamp).
+    // NR3: same rule as the session card (transcodeProgressPct fallback + remaining-duration clamp).
     if key == "bufferedSecs" {
-        let decoded_session = contracts::decode::<PlaybackSession>(row);
-        return effective_buffered_secs(&decoded_session)
-            .map(format_buffer_ahead)
-            .unwrap_or_default();
+        let number = |key: &str| row[key].as_f64();
+        return buffered_ahead_secs(
+            &text(row, "playMethod"),
+            number("positionSecs").unwrap_or_default(),
+            number("durationSecs").unwrap_or_default(),
+            number("bufferedSecs"),
+            number("transcodeProgressPct").unwrap_or_default(),
+        )
+        .map(format_buffer_ahead)
+        .unwrap_or_default();
     }
     // OR6: ignore transcodeFps on Plex (older peers reported speed there), and hide when speed exists.
     if key == "transcodeFps" {
@@ -769,9 +775,8 @@ pub(super) fn render_drawer_facts(facts: Vec<DrawerFact>) -> AnyView {
 #[component]
 pub(in crate::tabs::streaming) fn StreamingDetails(
     open: RwSignal<bool>,
-    session: RwSignal<Value>,
-    raw_dashboard: RwSignal<Value>,
-    decoded: Memo<Dashboard>,
+    subject: RwSignal<DrawerSubject>,
+    dashboard: RwSignal<Option<Dashboard>>,
     servers: Signal<Vec<ProviderStatus>>,
     on_changed: Callback<()>,
 ) -> impl IntoView {
@@ -780,8 +785,7 @@ pub(in crate::tabs::streaming) fn StreamingDetails(
     let command_ticket = RwSignal::new(0u64);
     let stop_confirm = RwSignal::new(false);
     let message = RwSignal::new(String::new());
-    let last_seen_raw = RwSignal::new(None::<(String, String, Value)>);
-    let last_seen_live = RwSignal::new(None::<(String, String, PlaybackSession)>);
+    let last_seen = RwSignal::new(None::<PlaybackSession>);
     Effect::new(move |_| {
         context.session_epoch.track();
         context.server_epoch.track();
@@ -791,8 +795,7 @@ pub(in crate::tabs::streaming) fn StreamingDetails(
         stop_confirm.set(false);
         busy.set(false);
         message.set(String::new());
-        last_seen_raw.set(None);
-        last_seen_live.set(None);
+        last_seen.set(None);
     });
     Effect::new(move |_| {
         if !context.can_write_area(crate::state::PeerArea::Services) {
@@ -804,49 +807,35 @@ pub(in crate::tabs::streaming) fn StreamingDetails(
     // NC3-5: keep the last-seen live row while the drawer is open so an ended
     // session never reverts to the click-time snapshot.
     Effect::new(move |_| {
-        if !open.get() {
-            last_seen_raw.set(None);
-            last_seen_live.set(None);
-            return;
-        }
-        let snapshot = session.get();
-        let provider = text(&snapshot, "provider");
-        let sid = text(&snapshot, "sessionId");
-        if sid.trim().is_empty() {
-            last_seen_raw.set(None);
-            last_seen_live.set(None);
-            return;
-        }
-        if let Some(raw) = raw_dashboard.with(|data| find_raw_live_session(data, &provider, &sid)) {
-            last_seen_raw.set(Some((provider.clone(), sid.clone(), raw)));
-        }
-        if let Some(live) = decoded.with(|d| {
-            d.active_sessions
-                .iter()
-                .find(|s| s.session_id == sid && s.provider == provider)
-                .cloned()
-        }) {
-            last_seen_live.set(Some((provider, sid, live)));
+        let live = match subject.get() {
+            DrawerSubject::Live(opened) if open.get() => dashboard.with(|dashboard| {
+                dashboard
+                    .as_ref()?
+                    .active_sessions
+                    .iter()
+                    .find(|session| is_same_session(session, &opened))
+                    .cloned()
+            }),
+            _ => {
+                last_seen.set(None);
+                None
+            }
+        };
+        if live.is_some() {
+            last_seen.set(live);
         }
     });
     // NR4/FC2/OR15/NC3-5: refresh displayed fields, controls, and ended state from live data.
     let drawer_state = Memo::new(move |_| {
-        let snapshot = session.get();
-        let cached_raw = last_seen_raw.get();
-        let cached_live = last_seen_live.get();
-        raw_dashboard.with(|raw_data| {
-            decoded.with(|d| {
-                resolve_drawer_state(
-                    &snapshot,
-                    raw_data,
-                    &d.active_sessions,
-                    cached_raw.as_ref(),
-                    cached_live.as_ref(),
-                )
+        subject.with(|subject| {
+            dashboard.with(|dashboard| {
+                last_seen.with(|last_seen| {
+                    resolve_drawer_state(subject, dashboard.as_ref(), last_seen.as_ref())
+                })
             })
         })
     });
-    let active_row = Memo::new(move |_| drawer_state.with(|state| state.raw_row.clone()));
+    let active_row = Memo::new(move |_| drawer_state.with(|state| state.row.clone()));
     let live_session = Memo::new(move |_| drawer_state.with(|state| state.session.clone()));
     let formatted_metadata = formatted_metadata_memo(context, active_row);
     let is_ended = move || drawer_state.with(|state| state.is_ended);
@@ -883,7 +872,7 @@ pub(in crate::tabs::streaming) fn StreamingDetails(
     let controllable = move || {
         context.is_admin()
             && context.can_write_area(crate::state::PeerArea::Services)
-            && live_session.with(PlaybackSession::controllable)
+            && live_session.with(session_is_controllable)
     };
     let command = Callback::new(move |command: String| {
         let state = drawer_state.get_untracked();
@@ -898,7 +887,7 @@ pub(in crate::tabs::streaming) fn StreamingDetails(
         if busy.get_untracked()
             || !context.is_admin_untracked()
             || !context.can_write_area_untracked(crate::state::PeerArea::Services)
-            || !current.controllable()
+            || !session_is_controllable(&current)
         {
             return;
         }
@@ -907,8 +896,13 @@ pub(in crate::tabs::streaming) fn StreamingDetails(
         {
             return;
         }
-        let id = current.session_id.clone();
-        let body = json!({"command":command,"provider":current.provider,"header":"AetherFlow Notice","message":message.get_untracked()});
+        let id = current.session_id;
+        let body = json!(SessionCommandRequest {
+            command: command.clone(),
+            header: "AetherFlow Notice".into(),
+            message: message.get_untracked(),
+            provider: current.provider,
+        });
         command_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         let ticket = command_ticket.get_untracked();
         let fence = crate::tabs::busy::AreaFence::capture(
@@ -924,7 +918,7 @@ pub(in crate::tabs::streaming) fn StreamingDetails(
             crate::tabs::busy::BusyGuard::for_generation(busy, command_ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .post(
+                .post_typed::<SessionCommandResponse>(
                     &format!(
                         "/api/v1/admin/streaming/sessions/{}/command",
                         js_sys::encode_uri_component(&id)
@@ -1162,8 +1156,16 @@ pub(in crate::tabs::streaming) fn StreamingDetails(
 
                     <div class="af-drawer-body af-v2-scroll min-w-0">
                         {move || {
-                            let (id, provider) =
-                                active_row.with(|row| (text(row, "serverId"), text(row, "provider")));
+                            // A live session comes from the provider's one connection; only
+                            // stored records carry a server ID of their own.
+                            let live_server = live_session.with(|session| {
+                                servers.with(|list| session_server(session, list).cloned())
+                            });
+                            let (id, provider) = match &live_server {
+                                Some(server) => (server.server_id.clone(), server.provider.clone()),
+                                None => active_row
+                                    .with(|row| (text(row, "serverId"), text(row, "provider"))),
+                            };
                             if id.is_empty() {
                                 return view! {
                                     <div class="af-v2-callout af-st-callout af-st-drawer-callout" data-tone="warn">

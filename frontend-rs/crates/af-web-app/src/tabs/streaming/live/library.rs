@@ -4,11 +4,11 @@ use af_web_ui::{Icon, IconName};
 
 pub(in crate::tabs::streaming) fn library_servers(
     servers: &[ProviderStatus],
-) -> Vec<ProviderStatusView> {
+) -> Vec<ProviderStatus> {
     servers
         .iter()
-        .filter(|server| is_library_status(&server.status) && server.library_counts.is_some())
-        .map(ProviderStatus::ui_projection)
+        .filter(|server| is_library_status(&server.status))
+        .cloned()
         .collect()
 }
 
@@ -34,15 +34,10 @@ pub(super) fn library_metric_icon(key: &str) -> IconName {
     }
 }
 
-pub(super) fn library_grid_columns(servers: &[ProviderStatusView]) -> &'static str {
+pub(super) fn library_grid_columns(servers: &[ProviderStatus]) -> &'static str {
     let max_entries = servers
         .iter()
-        .filter_map(|server| {
-            server
-                .library_counts
-                .as_ref()
-                .map(|c| c.metric_entries().len())
-        })
+        .map(|server| library_metric_entries(&server.library_counts).len())
         .max()
         .unwrap_or(4);
     if max_entries >= 5 {
@@ -183,7 +178,7 @@ pub(in crate::tabs::streaming) fn LibraryOverview(
     let context = app();
     let connected_libraries = Memo::new(move |_| servers.with(|list| library_servers(list)));
     let server_keys = Memo::new(move |_| {
-        connected_libraries.with(|list| list.iter().map(provider_view_row_key).collect::<Vec<_>>())
+        connected_libraries.with(|list| list.iter().map(provider_row_key).collect::<Vec<_>>())
     });
     let grid_cols = Memo::new(move |_| connected_libraries.with(|list| library_grid_columns(list)));
     view! {
@@ -217,7 +212,7 @@ pub(in crate::tabs::streaming) fn LibraryOverview(
                             let server = Memo::new(move |_| {
                                 connected_libraries.with(|list| {
                                     list.iter()
-                                        .find(|s| provider_view_row_key(s) == lookup_key)
+                                        .find(|s| provider_row_key(s) == lookup_key)
                                         .cloned()
                                 })
                             });
@@ -278,7 +273,7 @@ pub(in crate::tabs::streaming) fn LibraryOverview(
                                 })
                             });
                             let counts = Memo::new(move |_| {
-                                server.with(|s| s.as_ref().and_then(|s| s.library_counts.clone()))
+                                server.with(|s| s.as_ref().map(|s| s.library_counts.clone()))
                             });
                             view! {
                                 <div class="af-st-lib-srv">
@@ -324,7 +319,7 @@ pub(in crate::tabs::streaming) fn LibraryOverview(
                                             let locale = crate::tabs::l10n::locale(context);
                                             let entries = counts.with(|c| {
                                                 c.as_ref()
-                                                    .map(LibraryCountsView::metric_entries)
+                                                    .map(library_metric_entries)
                                                     .unwrap_or_default()
                                             });
                                             entries
@@ -649,12 +644,14 @@ pub(in crate::tabs::streaming) fn ScheduledTasksSection(
             busy_task.set(Some(key));
             let encoded_id = percent_encode_header_component(&task_id);
             let path = format!("/api/v1/admin/streaming/tasks/{encoded_id}/command");
-            let body = json!({
-                "provider": provider,
-                "action": action,
+            let body = json!(ScheduledTaskCommandRequest {
+                provider,
+                action: action.to_string(),
             });
             spawn_local(async move {
-                let result = ApiClient.post(&path, Some(&body)).await;
+                let result = ApiClient
+                    .post_typed::<ScheduledTaskCommandResponse>(&path, Some(&body))
+                    .await;
                 let is_current = generation.try_get_untracked() == Some(ticket)
                     && context.session_epoch.try_get_untracked() == Some(session_epoch)
                     && context.server_epoch.try_get_untracked() == Some(server_epoch)
@@ -666,11 +663,13 @@ pub(in crate::tabs::streaming) fn ScheduledTasksSection(
                 busy_task.set(None);
                 match result {
                     Ok(data) => {
-                        let msg = data["message"].as_str().unwrap_or(if action == "stop" {
+                        let msg = if !data.message.is_empty() {
+                            data.message.as_str()
+                        } else if action == "stop" {
                             "Scheduled task stop requested."
                         } else {
                             "Scheduled task started."
-                        });
+                        };
                         context.toast(tt(context, msg), false);
                         on_changed.run(());
                     }
@@ -856,15 +855,8 @@ pub(in crate::tabs::streaming) fn ProviderCards(
     config_open: RwSignal<bool>,
 ) -> impl IntoView {
     let context = app();
-    let server_views = Memo::new(move |_| {
-        servers.with(|list| {
-            list.iter()
-                .map(ProviderStatus::ui_projection)
-                .collect::<Vec<_>>()
-        })
-    });
     let server_keys = Memo::new(move |_| {
-        server_views.with(|list| list.iter().map(provider_view_row_key).collect::<Vec<_>>())
+        servers.with(|list| list.iter().map(provider_row_key).collect::<Vec<_>>())
     });
     view! {
         <div class="af-v2-rows af-st-provider-rows empty:hidden">
@@ -876,9 +868,9 @@ pub(in crate::tabs::streaming) fn ProviderCards(
                 {
                     let lookup_key = row_key.clone();
                     let server = Memo::new(move |_| {
-                        server_views.with(|list| {
+                        servers.with(|list| {
                             list.iter()
-                                .find(|s| provider_view_row_key(s) == lookup_key)
+                                .find(|s| provider_row_key(s) == lookup_key)
                                 .cloned()
                         })
                     });
@@ -925,7 +917,7 @@ pub(in crate::tabs::streaming) fn ProviderCards(
                     let error_info = Memo::new(move |_| {
                         server.with(|s| {
                             let s = s.as_ref()?;
-                            let msg = s.error_message.as_deref().unwrap_or("").trim();
+                            let msg = s.error_message.trim();
                             if msg.is_empty() {
                                 return None;
                             }
@@ -985,18 +977,16 @@ pub(in crate::tabs::streaming) fn ProviderCards(
                                             items.push(sid.to_string());
                                         }
                                         if is_library_status(&server.status) {
-                                            if let Some(counts) = server.library_counts.as_ref() {
-                                                for (label, _, count) in counts
-                                                    .metric_entries()
+                                            for (label, _, count) in
+                                                library_metric_entries(&server.library_counts)
                                                     .into_iter()
                                                     .filter(|(_, _, count)| *count > 0)
-                                                {
-                                                    items.push(format!(
-                                                        "{}: {}",
-                                                        tt(context, label),
-                                                        format_library_count(count, &locale)
-                                                    ));
-                                                }
+                                            {
+                                                items.push(format!(
+                                                    "{}: {}",
+                                                    tt(context, label),
+                                                    format_library_count(count, &locale)
+                                                ));
                                             }
                                         }
                                         items
@@ -1080,7 +1070,7 @@ pub(in crate::tabs::streaming) fn ProviderCards(
                                                 return;
                                             }
                                             if let Some(selected) = server.get_untracked() {
-                                                config.set(selected.to_provider_status());
+                                                config.set(selected);
                                                 config_open.set(true);
                                             }
                                         }
@@ -1100,7 +1090,7 @@ pub(in crate::tabs::streaming) fn ProviderCards(
 
 #[component]
 pub(in crate::tabs::streaming) fn DemoTelemetryBanner(
-    dashboard: crate::state::ApiResource,
+    dashboard: crate::state::ApiResource<Option<Dashboard>>,
     decoded: Memo<Dashboard>,
     servers: Signal<Vec<ProviderStatus>>,
     on_changed: Callback<()>,
@@ -1108,7 +1098,7 @@ pub(in crate::tabs::streaming) fn DemoTelemetryBanner(
     let context = app();
     let is_demo_mode = Memo::new(move |_| decoded.with(|d| d.live_summary.is_demo_mode));
     let show_banner = Signal::derive(move || {
-        !dashboard.data.with(Value::is_null)
+        dashboard.data.with(Option::is_some)
             && servers
                 .with(|list| demo_controls_visible(context.is_admin(), list, is_demo_mode.get()))
     });
@@ -1124,7 +1114,7 @@ pub(in crate::tabs::streaming) fn DemoTelemetryBanner(
         if action.is_empty() {
             return None;
         }
-        let loaded = !dashboard.data.with(Value::is_null);
+        let loaded = dashboard.data.with(Option::is_some);
         let has_error = dashboard.error.with(Option::is_some);
         let demo = is_demo_mode.get();
         servers.with(|list| {
@@ -1165,7 +1155,7 @@ pub(in crate::tabs::streaming) fn DemoTelemetryBanner(
         if !context.is_admin_untracked()
             || !context.can_write_area_untracked(crate::state::PeerArea::Services)
             || busy.get_untracked()
-            || dashboard.data.with_untracked(Value::is_null)
+            || dashboard.data.with_untracked(Option::is_none)
             || dashboard.error.with_untracked(Option::is_some)
         {
             return;
@@ -1211,7 +1201,7 @@ pub(in crate::tabs::streaming) fn DemoTelemetryBanner(
         if !demo_action_confirmed(&action, &typed) {
             return;
         }
-        let loaded = !dashboard.data.with_untracked(Value::is_null);
+        let loaded = dashboard.data.with_untracked(Option::is_some);
         let has_error = dashboard.error.with_untracked(Option::is_some);
         let demo = is_demo_mode.get_untracked();
         let blocked = servers.with_untracked(|list| {
@@ -1244,18 +1234,18 @@ pub(in crate::tabs::streaming) fn DemoTelemetryBanner(
         let mut busy_guard =
             crate::tabs::busy::BusyGuard::for_generation(busy, demo_ticket, ticket);
         spawn_local(async move {
-            let body =
-                serde_json::to_value(StreamingDemoRequest { action: &action }).unwrap_or_default();
+            let body = json!(StreamingDemoRequest {
+                action: action.clone(),
+            });
             let result = ApiClient
-                .post("/api/v1/admin/streaming/demo", Some(&body))
+                .post_typed::<StreamingDemoResponse>("/api/v1/admin/streaming/demo", Some(&body))
                 .await;
             if busy.try_get_untracked().is_none() || !fence.is_valid() {
                 return;
             }
             busy_guard.release();
             match result {
-                Ok(value) => {
-                    let _response = contracts::decode::<StreamingDemoResponse>(&value);
+                Ok(_) => {
                     confirm_open.set(false);
                     typed_confirmation.set(String::new());
                     stale_error.set(None);

@@ -20,24 +20,25 @@ use af_web_core::charts::{format_duration_span, parse_utc_timestamp_str_ms};
 use af_web_core::i18n::{translate, translate_with};
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
-use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use wasm_bindgen_futures::spawn_local;
 
-pub const WORKER_WEIGHT_MIN: u32 = 1;
-pub const WORKER_WEIGHT_MAX: u32 = 100;
-pub const WORKER_MAX_JOBS_MIN: u32 = 1;
-pub const WORKER_MAX_JOBS_MAX: u32 = 64;
-pub const LOCAL_MAX_JOBS_MIN: u32 = 1;
-pub const LOCAL_MAX_JOBS_MAX: u32 = 64;
-pub const DEFAULT_LOCAL_MAX_JOBS: u32 = 2;
+pub use af_models::api_cluster::{
+    LocalTranscodeInfoView, ParityTestResultView, TranscodeAppView, TranscodeConfigResponse,
+    TranscodeJobView, TranscodeRenderNodeView, TranscodeWorkerView, UpdateTranscodeAppRequest,
+    UpdateTranscodeConfigRequest, UpdateTranscodeWorkerRequest,
+};
+
+pub const WORKER_WEIGHT_MIN: i64 = 1;
+pub const WORKER_WEIGHT_MAX: i64 = 100;
+pub const WORKER_MAX_JOBS_MIN: i64 = 1;
+pub const WORKER_MAX_JOBS_MAX: i64 = 64;
+pub const LOCAL_MAX_JOBS_MIN: i64 = 1;
+pub const LOCAL_MAX_JOBS_MAX: i64 = 64;
+pub const DEFAULT_LOCAL_MAX_JOBS: i64 = 2;
 pub const DEFAULT_DISPATCH_POLICY: &str = "remote_first";
 pub const VALID_DISPATCH_POLICIES: [&str; 3] = ["remote_first", "local_first", "balanced"];
-
-fn default_local_max_jobs() -> u32 {
-    DEFAULT_LOCAL_MAX_JOBS
-}
 
 pub fn normalize_dispatch_policy(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -61,10 +62,10 @@ pub struct TranscodeStripSummary {
     pub dispatch_enabled: bool,
     pub dispatcher_active: bool,
     pub policy_key: &'static str,
-    pub active_jobs: u32,
-    pub job_slots: u32,
-    pub eligible_workers: u32,
-    pub total_workers: u32,
+    pub active_jobs: usize,
+    pub job_slots: usize,
+    pub eligible_workers: usize,
+    pub total_workers: usize,
 }
 
 pub fn compute_strip_summary(cfg: &TranscodeConfigResponse) -> TranscodeStripSummary {
@@ -77,26 +78,28 @@ pub fn compute_strip_summary(cfg: &TranscodeConfigResponse) -> TranscodeStripSum
         _ => cfg.local_active_jobs,
     };
     let local_slots = if split_local_pools {
-        effective_local_max_jobs(cfg.local_max_jobs)
-            .saturating_add(effective_local_max_cpu_jobs(cfg))
+        job_slots(effective_local_max_jobs(cfg.local_max_jobs))
+            .saturating_add(job_slots(effective_local_max_cpu_jobs(cfg)))
     } else {
-        effective_local_max_jobs(cfg.local_max_jobs)
+        job_slots(effective_local_max_jobs(cfg.local_max_jobs))
     };
     let worker_active = cfg
         .workers
         .iter()
         .filter(|worker| worker.enabled)
-        .fold(0u32, |acc, worker| acc.saturating_add(worker.active_jobs));
+        .fold(0usize, |acc, worker| acc.saturating_add(worker.active_jobs));
     let worker_slots = cfg
         .workers
         .iter()
         .filter(|worker| worker.enabled)
-        .fold(0u32, |acc, worker| acc.saturating_add(worker.max_jobs));
+        .fold(0usize, |acc, worker| {
+            acc.saturating_add(job_slots(worker.max_jobs))
+        });
     let eligible_workers = cfg
         .workers
         .iter()
         .filter(|worker| worker.enabled && worker.eligible)
-        .count() as u32;
+        .count();
 
     let dispatch_enabled = cfg.enabled || cfg.apps.iter().any(|app| app.enabled);
 
@@ -107,11 +110,17 @@ pub fn compute_strip_summary(cfg: &TranscodeConfigResponse) -> TranscodeStripSum
         active_jobs: worker_active.saturating_add(local_active),
         job_slots: worker_slots.saturating_add(local_slots),
         eligible_workers,
-        total_workers: cfg.workers.len() as u32,
+        total_workers: cfg.workers.len(),
     }
 }
 
-pub fn effective_local_max_jobs(raw: u32) -> u32 {
+/// A stored job cap as a slot count; a negative cap offers no slots.
+fn job_slots(cap: i64) -> usize {
+    usize::try_from(cap).unwrap_or(0)
+}
+
+/// Effective controller GPU job cap. Servers that predate the setting omit it (`0`).
+pub fn effective_local_max_jobs(raw: i64) -> i64 {
     if raw == 0 {
         DEFAULT_LOCAL_MAX_JOBS
     } else {
@@ -121,253 +130,13 @@ pub fn effective_local_max_jobs(raw: u32) -> u32 {
 
 /// Effective controller CPU job cap. Servers that predate separate caps omit it (`0`), and the
 /// CPU cap then follows the GPU cap (`local_max_jobs`), matching the server's own fallback.
-pub fn effective_local_max_cpu_jobs(cfg: &TranscodeConfigResponse) -> u32 {
+pub fn effective_local_max_cpu_jobs(cfg: &TranscodeConfigResponse) -> i64 {
     if cfg.local_max_cpu_jobs == 0 {
         effective_local_max_jobs(cfg.local_max_jobs)
     } else {
         cfg.local_max_cpu_jobs
             .clamp(LOCAL_MAX_JOBS_MIN, LOCAL_MAX_JOBS_MAX)
     }
-}
-
-fn deserialize_opt_string_or_number<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let opt = Option::<Value>::deserialize(deserializer)?;
-    match opt {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) => {
-            let trimmed = text.trim();
-            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
-        }
-        Some(Value::Number(num)) => Ok(Some(num.to_string())),
-        Some(other) => Ok(Some(other.to_string())),
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TranscodeRenderNodeView {
-    pub path: String,
-    pub vendor_id: Option<String>,
-    pub vendor: Option<String>,
-    #[serde(default)]
-    pub vaapi_driver: Option<String>,
-    #[serde(default)]
-    pub vaapi_decode_codecs: Vec<String>,
-    #[serde(default)]
-    pub vaapi_encode_codecs: Vec<String>,
-    #[serde(default)]
-    pub supports_vpp: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LocalTranscodeInfoView {
-    pub server_name: String,
-    pub ffmpeg_version: Option<String>,
-    pub package_name: Option<String>,
-    pub package_version: Option<String>,
-    pub encoders: Vec<String>,
-    pub render_nodes: Vec<TranscodeRenderNodeView>,
-    pub primary_render_node: Option<String>,
-    pub transcoding_temp_path: Option<String>,
-    pub tmp_dir: Option<String>,
-    #[serde(default)]
-    pub hw_decoders: Vec<String>,
-    #[serde(default)]
-    pub hw_encoders_verified: bool,
-    #[serde(default)]
-    pub adapt_backend_mode: Option<String>,
-    #[serde(default)]
-    pub cpu_usage_pct: Option<f64>,
-    #[serde(default)]
-    pub gpu_usage_pct: Option<f64>,
-    #[serde(default)]
-    pub vulkan_compute: Option<bool>,
-    #[serde(default)]
-    pub vulkan_device: Option<String>,
-    #[serde(default)]
-    pub vulkan_video: Option<bool>,
-    #[serde(default)]
-    pub vulkan_video_decode_codecs: Vec<String>,
-    #[serde(default)]
-    pub vulkan_video_encode_codecs: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TranscodeWorkerView {
-    pub link_id: String,
-    pub peer_name: String,
-    pub link_state: String,
-    pub compatibility: String,
-    pub supports_transcode: bool,
-    pub has_transcode_write_grant: bool,
-    pub has_updates_write_grant: bool,
-    pub enabled: bool,
-    pub eligible: bool,
-    pub ineligible_reason: Option<String>,
-    pub weight: u32,
-    pub max_jobs: u32,
-    pub active_jobs: u32,
-    #[serde(default, deserialize_with = "deserialize_opt_string_or_number")]
-    pub unhealthy_until: Option<String>,
-    pub ffmpeg_version: Option<String>,
-    pub package_version: Option<String>,
-    pub ffmpeg_mismatch: bool,
-    pub ffmpeg_mismatch_message: Option<String>,
-    pub align_target: Option<String>,
-    pub encoders: Vec<String>,
-    pub render_node: Option<String>,
-    pub parity_ok: bool,
-    pub parity_error: Option<String>,
-    #[serde(default)]
-    pub hw_decoders: Vec<String>,
-    #[serde(default)]
-    pub hw_encoders_verified: bool,
-    #[serde(default)]
-    pub adapt_backend_mode: Option<String>,
-    #[serde(default)]
-    pub cpu_usage_pct: Option<f64>,
-    #[serde(default)]
-    pub gpu_usage_pct: Option<f64>,
-    #[serde(default)]
-    pub rtt_ms: Option<f64>,
-    #[serde(default)]
-    pub vulkan_compute: Option<bool>,
-    #[serde(default)]
-    pub vulkan_device: Option<String>,
-    #[serde(default)]
-    pub vulkan_video: Option<bool>,
-    #[serde(default)]
-    pub vulkan_video_decode_codecs: Vec<String>,
-    #[serde(default)]
-    pub vulkan_video_encode_codecs: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TranscodeAppStatusView {
-    pub app: String,
-    pub display_name: String,
-    pub installed: bool,
-    pub enabled: bool,
-    pub shim_active: bool,
-    pub transcode_dir: Option<String>,
-    pub restart_required: bool,
-    pub env_access_issue: Option<String>,
-    pub shim_access_issue: Option<String>,
-    pub running_ffmpeg: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TranscodeJobView {
-    pub id: String,
-    pub link_id: Option<String>,
-    pub peer_name: Option<String>,
-    pub started_at: String,
-    pub ended_at: Option<String>,
-    pub exit_code: Option<i32>,
-    pub request_id: Option<String>,
-    pub ran_locally: bool,
-    #[serde(default)]
-    pub source_app: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ParityTestResultView {
-    pub link_id: String,
-    pub ok: bool,
-    pub elapsed_ms: u64,
-    pub error: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TranscodeConfigResponse {
-    pub enabled: bool,
-    pub worker_service_enabled: bool,
-    pub worker_service_active: bool,
-    pub dispatcher_active: bool,
-    pub dispatcher_socket: String,
-    pub shim_installed: bool,
-    pub shim_path: String,
-    pub jellyfin_dropin_enabled: bool,
-    pub jellyfin_reported_ffmpeg: Option<String>,
-    /// ffmpeg path the running Jellyfin process was started with.
-    pub jellyfin_running_ffmpeg: Option<String>,
-    /// Why the `jellyfin` user cannot execute the shim, when it cannot.
-    pub shim_access_issue: Option<String>,
-    /// Transcode environment file path configured for the shim/worker, when configured.
-    #[serde(default)]
-    pub transcode_env_path: Option<String>,
-    /// Why the `jellyfin` user cannot read `transcode.env`, when it cannot.
-    #[serde(default)]
-    pub transcode_env_access_issue: Option<String>,
-    /// `true` when the updated drop-in is installed on disk, but Jellyfin has not been restarted yet.
-    #[serde(default)]
-    pub jellyfin_restart_required: bool,
-    #[serde(default)]
-    pub api_restart_scheduled: bool,
-    #[serde(default)]
-    pub dispatch_policy: String,
-    /// Cap on concurrent local GPU (hardware) jobs on this server.
-    #[serde(default = "default_local_max_jobs")]
-    pub local_max_jobs: u32,
-    /// Cap on concurrent local CPU jobs (software and Live TV); `0` from older servers.
-    #[serde(default)]
-    pub local_max_cpu_jobs: u32,
-    #[serde(default)]
-    pub local_active_jobs: u32,
-    /// Live local GPU / CPU job counts; `None` from older servers.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_active_gpu_jobs: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_active_cpu_jobs: Option<u32>,
-    #[serde(default)]
-    pub apps: Vec<TranscodeAppStatusView>,
-    pub local: LocalTranscodeInfoView,
-    pub workers: Vec<TranscodeWorkerView>,
-    pub recent_jobs: Vec<TranscodeJobView>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parity_result: Option<ParityTestResultView>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdateTranscodeAppRequest {
-    pub enabled: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdateTranscodeWorkerRequest {
-    pub link_id: String,
-    pub enabled: bool,
-    pub weight: u32,
-    pub max_jobs: u32,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UpdateTranscodeConfigRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub apps: Option<BTreeMap<String, UpdateTranscodeAppRequest>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worker_service_enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dispatch_policy: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_max_jobs: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_max_cpu_jobs: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workers: Option<Vec<UpdateTranscodeWorkerRequest>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run_parity_test_link_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -566,10 +335,10 @@ impl TranscodeSectionState {
     }
 }
 
-pub fn parse_worker_weight(raw: &str) -> Result<u32, &'static str> {
+pub fn parse_worker_weight(raw: &str) -> Result<i64, &'static str> {
     let trimmed = raw.trim();
     let value = trimmed
-        .parse::<u32>()
+        .parse::<i64>()
         .map_err(|_| "Cluster.transcodeValidationWeightRange")?;
     if (WORKER_WEIGHT_MIN..=WORKER_WEIGHT_MAX).contains(&value) {
         Ok(value)
@@ -578,10 +347,10 @@ pub fn parse_worker_weight(raw: &str) -> Result<u32, &'static str> {
     }
 }
 
-pub fn parse_worker_max_jobs(raw: &str) -> Result<u32, &'static str> {
+pub fn parse_worker_max_jobs(raw: &str) -> Result<i64, &'static str> {
     let trimmed = raw.trim();
     let value = trimmed
-        .parse::<u32>()
+        .parse::<i64>()
         .map_err(|_| "Cluster.transcodeValidationMaxJobsRange")?;
     if (WORKER_MAX_JOBS_MIN..=WORKER_MAX_JOBS_MAX).contains(&value) {
         Ok(value)
@@ -590,8 +359,8 @@ pub fn parse_worker_max_jobs(raw: &str) -> Result<u32, &'static str> {
     }
 }
 
-fn parse_local_job_cap(raw: &str, error_key: &'static str) -> Result<u32, &'static str> {
-    let value = raw.trim().parse::<u32>().map_err(|_| error_key)?;
+fn parse_local_job_cap(raw: &str, error_key: &'static str) -> Result<i64, &'static str> {
+    let value = raw.trim().parse::<i64>().map_err(|_| error_key)?;
     if (LOCAL_MAX_JOBS_MIN..=LOCAL_MAX_JOBS_MAX).contains(&value) {
         Ok(value)
     } else {
@@ -599,11 +368,11 @@ fn parse_local_job_cap(raw: &str, error_key: &'static str) -> Result<u32, &'stat
     }
 }
 
-pub fn parse_local_max_jobs(raw: &str) -> Result<u32, &'static str> {
+pub fn parse_local_max_jobs(raw: &str) -> Result<i64, &'static str> {
     parse_local_job_cap(raw, "Cluster.transcodeValidationLocalMaxJobsRange")
 }
 
-pub fn parse_local_max_cpu_jobs(raw: &str) -> Result<u32, &'static str> {
+pub fn parse_local_max_cpu_jobs(raw: &str) -> Result<i64, &'static str> {
     parse_local_job_cap(raw, "Cluster.transcodeValidationLocalMaxCpuJobsRange")
 }
 
@@ -722,7 +491,7 @@ pub fn format_job_source_app(source_app: Option<&str>) -> Option<String> {
 
 /// Returns per-app transcode status cards, synthesizing a legacy Jellyfin card when talking to
 /// older servers that omit the `apps` array.
-pub fn effective_transcode_apps(cfg: &TranscodeConfigResponse) -> Vec<TranscodeAppStatusView> {
+pub fn effective_transcode_apps(cfg: &TranscodeConfigResponse) -> Vec<TranscodeAppView> {
     if !cfg.apps.is_empty() {
         return cfg.apps.clone();
     }
@@ -732,7 +501,7 @@ pub fn effective_transcode_apps(cfg: &TranscodeConfigResponse) -> Vec<TranscodeA
         .as_deref()
         .map(str::trim)
         .is_some_and(|path| !path.is_empty() && !shim_path.is_empty() && path == shim_path);
-    vec![TranscodeAppStatusView {
+    vec![TranscodeAppView {
         app: TranscodeAppId::Jellyfin.as_str().to_string(),
         display_name: TranscodeAppId::Jellyfin
             .descriptor()
@@ -741,13 +510,7 @@ pub fn effective_transcode_apps(cfg: &TranscodeConfigResponse) -> Vec<TranscodeA
         installed: true,
         enabled: cfg.jellyfin_dropin_enabled || cfg.enabled,
         shim_active,
-        transcode_dir: cfg
-            .local
-            .transcoding_temp_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
+        transcode_dir: cfg.local.transcoding_temp_path.trim().to_string(),
         restart_required: cfg.jellyfin_restart_required,
         env_access_issue: cfg.transcode_env_access_issue.clone(),
         shim_access_issue: cfg.shim_access_issue.clone(),
@@ -757,12 +520,12 @@ pub fn effective_transcode_apps(cfg: &TranscodeConfigResponse) -> Vec<TranscodeA
 
 /// Returns `true` when the app's offload switch may be toggled (uninstalled apps cannot be enabled,
 /// though an already-enabled app may always be turned off).
-pub fn can_toggle_app(app: &TranscodeAppStatusView) -> bool {
+pub fn can_toggle_app(app: &TranscodeAppView) -> bool {
     app.installed || app.enabled
 }
 
 /// Returns `(translation_key, v2_tone)` for an app card's shim/offload status badge.
-pub fn app_shim_status_presentation(app: &TranscodeAppStatusView) -> (&'static str, &'static str) {
+pub fn app_shim_status_presentation(app: &TranscodeAppView) -> (&'static str, &'static str) {
     if !app.installed {
         ("Cluster.transcodeAppNotInstalled", "idle")
     } else if app.shim_active {
@@ -786,7 +549,7 @@ pub enum AppShimProblem {
 }
 
 /// Collects active shim, restart, and environment-file problems for a single app card.
-pub fn app_shim_problems(app: &TranscodeAppStatusView, shim_path: &str) -> Vec<AppShimProblem> {
+pub fn app_shim_problems(app: &TranscodeAppView, shim_path: &str) -> Vec<AppShimProblem> {
     let mut problems = Vec::new();
     let trimmed_shim = shim_path.trim();
     let running = app
@@ -832,7 +595,7 @@ pub fn app_shim_problems(app: &TranscodeAppStatusView, shim_path: &str) -> Vec<A
 /// Renders a localized warning message for a per-app [`AppShimProblem`].
 pub fn format_app_shim_problem(
     locale: &str,
-    app: &TranscodeAppStatusView,
+    app: &TranscodeAppView,
     problem: &AppShimProblem,
 ) -> String {
     let name = app_display_name(&app.app, Some(&app.display_name));
@@ -1563,7 +1326,8 @@ fn parenthetical_cell(value: &str) -> impl IntoView {
     }
 }
 
-fn active_jobs_meter_pct(active: u32, max: u32) -> u32 {
+fn active_jobs_meter_pct(active: usize, max_jobs: i64) -> usize {
+    let max = job_slots(max_jobs);
     if max == 0 {
         return 0;
     }
@@ -3558,10 +3322,7 @@ fn TranscodeAppCard(
 
                 {move || {
                     let app = app_entry.get()?;
-                    let transcode_dir = app
-                        .transcode_dir
-                        .as_deref()
-                        .map(str::trim)
+                    let transcode_dir = Some(app.transcode_dir.trim())
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
                     let running_ffmpeg = app
@@ -4065,7 +3826,7 @@ fn TranscodeWorkerCard(
                             data-tone=move || {
                                 worker.with(|w| {
                                     w.as_ref()
-                                        .filter(|cur| cur.max_jobs > 0 && cur.active_jobs >= cur.max_jobs)
+                                        .filter(|cur| cur.max_jobs > 0 && cur.active_jobs >= job_slots(cur.max_jobs))
                                         .map(|_| "warn")
                                 })
                             }

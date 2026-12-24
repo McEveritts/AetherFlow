@@ -30,7 +30,10 @@ use pairing::{
 use peers::{is_unlinked_empty_state, PeerLinkView, PeerListSection, PeersSnapshot};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use storage::{classify_mount_health, format_storage_export_count, format_storage_mount_count};
+use storage::{
+    classify_mount_health, format_storage_export_count, format_storage_mount_count,
+    PeerErrorEnvelope,
+};
 use transcode::{RemoteTranscodeLocalOnly, TranscodeSection, TranscodeStripSummary};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
@@ -202,16 +205,32 @@ impl PeerApiError {
         Self::from_parts(0, None, None, None, message.into(), None, None)
     }
 
+    /// Converts a decoded error body. Blank fields count as absent, so the banner never shows an
+    /// empty label.
     pub(super) fn from_envelope(
         status: u16,
-        code: Option<String>,
-        server: Option<String>,
-        step: Option<String>,
-        message: String,
-        action: Option<String>,
-        request_id: Option<String>,
+        envelope: &PeerErrorEnvelope,
+        fallback_message: &str,
+        fallback_request_id: Option<&str>,
     ) -> Self {
-        Self::from_parts(status, code, server, step, message, action, request_id)
+        let non_empty = |text: &str| {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let request_id = envelope
+            .request_id
+            .as_deref()
+            .and_then(sanitize_request_id)
+            .or_else(|| fallback_request_id.and_then(sanitize_request_id));
+        Self::from_parts(
+            status,
+            non_empty(&envelope.code),
+            non_empty(&envelope.server),
+            non_empty(&envelope.step),
+            non_empty(&envelope.message).unwrap_or_else(|| fallback_message.to_string()),
+            non_empty(&envelope.action),
+            request_id,
+        )
     }
 
     pub fn code(&self) -> Option<&str> {
@@ -341,21 +360,16 @@ pub fn parse_peer_api_response_with_request_id<T: DeserializeOwned>(
     let trimmed = body_text.trim();
     if !ok {
         if let Ok(json) = serde_json::from_str::<Value>(trimmed) {
-            let message = non_empty_field(&json, "message")
+            // Middleware in front of the peer routes answers `{"error": …}` instead.
+            let fallback_message = non_empty_field(&json, "message")
                 .or_else(|| non_empty_field(&json, "error"))
                 .unwrap_or_else(|| format!("Request failed (HTTP {status})"));
-            let request_id = non_empty_field(&json, "request_id")
-                .as_deref()
-                .and_then(sanitize_request_id)
-                .or(fallback_request_id);
-            return Err(PeerApiError::from_parts(
+            let envelope = serde_json::from_value(json).unwrap_or_default();
+            return Err(PeerApiError::from_envelope(
                 status,
-                non_empty_field(&json, "code"),
-                non_empty_field(&json, "server"),
-                non_empty_field(&json, "step"),
-                message,
-                non_empty_field(&json, "action"),
-                request_id,
+                &envelope,
+                &fallback_message,
+                fallback_request_id.as_deref(),
             ));
         }
         return Err(PeerApiError::from_parts(

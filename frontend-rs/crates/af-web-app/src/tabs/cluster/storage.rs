@@ -8,17 +8,22 @@ use super::peers::{
 };
 use super::{
     copy_text_to_clipboard, local_fs_browse_path, local_same_origin_get, peer_api_request,
-    peer_api_request_with_request_id, peer_exports_path, peer_mounts_path, sanitize_request_id,
-    CompletionScope, DialogGate, MutationToken, PeerApiError, PeerErrorAlert,
+    peer_api_request_with_request_id, peer_exports_path, peer_mounts_path, CompletionScope,
+    DialogGate, MutationToken, PeerApiError, PeerErrorAlert,
 };
 use crate::state::app;
 use crate::tabs::l10n::{tt, tt_with, Modal};
 use af_web_core::i18n::{translate, translate_with};
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use wasm_bindgen_futures::spawn_local;
+
+pub use af_models::api_cluster::{
+    CreatePeerExportRequest, CreatePeerExportResponse, CreatePeerMountRequest,
+    CreatePeerMountResponse, DeletePeerExportRequest, DeletePeerMountRequest, PeerErrorEnvelope,
+    PeerExportListResponse, PeerExportView, PeerMountListResponse, PeerMountView,
+};
 
 pub const LOCAL_FS_QUICK_ROOTS: [&str; 5] = ["/srv", "/mnt", "/media", "/data", "/home"];
 
@@ -75,121 +80,12 @@ pub(super) fn path_with_breaks(path: &str) -> impl IntoView {
         .collect_view()
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PeerExportView {
-    pub id: String,
-    pub link_id: String,
-    pub path: String,
-    pub writable: bool,
-    pub squash_uid: Option<u32>,
-    pub squash_gid: Option<u32>,
-    pub created_at: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PeerMountView {
-    pub id: String,
-    pub link_id: String,
-    pub remote_path: String,
-    pub mount_path: String,
-    pub unit_name: String,
-    pub writable: bool,
-    pub purpose: String,
-    pub state: String,
-    pub last_error: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PeerErrorEnvelope {
-    pub code: String,
-    pub server: String,
-    pub step: String,
-    pub message: String,
-    pub action: String,
-    pub request_id: Option<String>,
-}
-
-impl PeerErrorEnvelope {
-    pub fn to_peer_api_error(&self) -> PeerApiError {
-        self.to_peer_api_error_with_fallback(None)
-    }
-
-    pub fn to_peer_api_error_with_fallback(
-        &self,
-        fallback_request_id: Option<&str>,
-    ) -> PeerApiError {
-        let non_empty = |text: &str| {
-            let trimmed = text.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        };
-        let message = non_empty(&self.message).unwrap_or_else(|| "Peer request failed".to_string());
-        let request_id = self
-            .request_id
-            .as_deref()
-            .and_then(sanitize_request_id)
-            .or_else(|| fallback_request_id.and_then(sanitize_request_id));
-        PeerApiError::from_envelope(
-            0,
-            non_empty(&self.code),
-            non_empty(&self.server),
-            non_empty(&self.step),
-            message,
-            non_empty(&self.action),
-            request_id,
-        )
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PeerExportListResponse {
-    pub exports: Vec<PeerExportView>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreatePeerExportRequest {
-    pub path: String,
-    pub writable: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CreatePeerExportResponse {
-    pub export: PeerExportView,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeletePeerExportRequest {
-    pub export_id: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PeerMountListResponse {
-    pub mounts: Vec<PeerMountView>,
-    pub available_exports: Vec<PeerExportView>,
-    #[serde(default)]
-    pub exports_error: Option<PeerErrorEnvelope>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreatePeerMountRequest {
-    pub export_id: String,
-    pub writable: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CreatePeerMountResponse {
-    pub mount: PeerMountView,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeletePeerMountRequest {
-    pub mount_id: String,
+/// Builds the banner error for an error body embedded in a successful response.
+pub fn peer_error_from_envelope(
+    envelope: &PeerErrorEnvelope,
+    fallback_request_id: Option<&str>,
+) -> PeerApiError {
+    PeerApiError::from_envelope(0, envelope, "Peer request failed", fallback_request_id)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -503,7 +399,7 @@ impl StorageModalState {
         self.catalog_error = resp
             .exports_error
             .as_ref()
-            .map(|env| env.to_peer_api_error_with_fallback(header_request_id));
+            .map(|env| peer_error_from_envelope(env, header_request_id));
         if let Some(pending) = self.confirm_remove_mount_id.as_deref() {
             if !self.mounts.iter().any(|mount| mount.id == pending) {
                 self.confirm_remove_mount_id = None;

@@ -1386,7 +1386,6 @@
   "FlowAI: find PDFs modified this week…": "FlowAI：查找本周修改的 PDF...",
   "Folders": "文件夹",
   "Font {size}px": "字号 {size}px",
-  "Frame {frame} · {fps} fps · {speed} · {time} · {size}": "帧 {frame} · {fps} fps · {speed} · {time} · {size}",
   "Frame {} · {} fps · {} · {} · {}": "帧 {} · {} fps · {} · {} · {}",
   "From (inclusive)": "从（含）",
   "From (local time)": "从（当地时间）",

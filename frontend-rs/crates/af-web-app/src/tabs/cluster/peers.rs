@@ -1,9 +1,7 @@
 //! Peer list projection, direction/access formatting, endpoint editing, and revocation consent.
 
 use super::grants::GrantEditorModal;
-use super::storage::{
-    PeerDrawerStorage, PeerExportView, PeerMountView, PeerRowStorageSummary, StorageManagerModal,
-};
+use super::storage::{PeerDrawerStorage, PeerRowStorageSummary, StorageManagerModal};
 use super::{
     copy_text_to_clipboard, format_countdown, peer_api_request, peer_endpoint_path,
     peer_revoke_path, CompletionScope, DialogGate, PeerApiError, PeerErrorAlert,
@@ -13,187 +11,26 @@ use crate::tabs::l10n::{render_text_with_mono_tokens, tt, tt_with, ActionMenu, D
 use af_web_core::i18n::{translate, translate_with};
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
-use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AccessLevel {
-    #[default]
-    None,
-    Read,
-    Write,
-}
+pub use af_models::api_cluster::{
+    AccessLevel, AccessMap as AccessMapView, DetectedEndpointView, GrantSummaryView,
+    LinkGrantsView, PairingAttemptView, PairingWindowSummary, PeerIdentityView, PeerLinkView,
+    PeersSnapshot, RevokePeerResponse, UpdateEndpointRequest, UpdateEndpointResponse,
+};
 
-impl AccessLevel {
-    pub const fn allows_read(self) -> bool {
-        matches!(self, Self::Read | Self::Write)
-    }
-
-    pub const fn allows_write(self) -> bool {
-        matches!(self, Self::Write)
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AccessMapView {
-    pub services: AccessLevel,
-    pub marketplace: AccessLevel,
-    pub settings: AccessLevel,
-    pub files: AccessLevel,
-    pub users: AccessLevel,
-    pub network: AccessLevel,
-    pub updates: AccessLevel,
-    pub transcoding: AccessLevel,
-}
-
-impl AccessMapView {
-    pub const fn areas(&self) -> [(&'static str, AccessLevel); 8] {
-        [
-            ("Cluster.areaServices", self.services),
-            ("Cluster.areaMarketplace", self.marketplace),
-            ("Cluster.areaSettings", self.settings),
-            ("Cluster.areaFiles", self.files),
-            ("Cluster.areaUsers", self.users),
-            ("Cluster.areaNetwork", self.network),
-            ("Cluster.areaUpdates", self.updates),
-            ("Cluster.areaTranscoding", self.transcoding),
-        ]
-    }
-
-    pub const fn has_any_access(&self) -> bool {
-        self.services.allows_read()
-            || self.marketplace.allows_read()
-            || self.settings.allows_read()
-            || self.files.allows_read()
-            || self.users.allows_read()
-            || self.network.allows_read()
-            || self.updates.allows_read()
-            || self.transcoding.allows_read()
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct GrantSummaryView {
-    pub id: String,
-    pub run_as_user_id: i64,
-    pub access: AccessMapView,
-    pub created_by: String,
-    pub created_at: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct LinkGrantsView {
-    pub inbound: Option<GrantSummaryView>,
-    pub outbound: Option<GrantSummaryView>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PeerIdentityView {
-    pub wg_pubkey: String,
-    pub tunnel_ip: String,
-    pub wg_port: u16,
-    pub listen_port: u16,
-    pub created_at: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PairingWindowSummary {
-    pub id: String,
-    pub expires_at: i64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PairingAttemptView {
-    pub id: String,
-    pub window_id: Option<String>,
-    pub remote_name: Option<String>,
-    pub remote_pubkey: Option<String>,
-    pub remote_tunnel_ip: Option<String>,
-    pub remote_endpoint: Option<String>,
-    pub source_ip: Option<String>,
-    pub status: String,
-    pub comparison_code: Option<String>,
-    pub expires_at: i64,
-    pub created_at: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DetectedEndpointView {
-    pub interface: String,
-    pub address: String,
-    pub family: String,
-    pub recommended: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PeerLinkView {
-    pub id: String,
-    pub name: String,
-    pub wg_pubkey: String,
-    pub tunnel_ip: String,
-    pub endpoint: String,
-    pub wg_port: u16,
-    pub state: String,
-    pub peer_version: Option<String>,
-    pub peer_protocol: Option<i64>,
-    pub capabilities: Vec<String>,
-    pub compatibility: String,
-    pub missing_capabilities: Vec<String>,
-    pub rtt_ms: Option<f64>,
-    pub high_latency: bool,
-    pub last_ok_at: Option<String>,
-    pub last_error: Option<String>,
-    pub consecutive_failures: i64,
-    pub pending_attempt_id: Option<String>,
-    pub pending_expires_at: Option<i64>,
-    pub created_at: String,
-    pub updated_at: String,
-    pub grants: LinkGrantsView,
-    pub exports: Vec<PeerExportView>,
-    pub mounts: Vec<PeerMountView>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PeersSnapshot {
-    pub identity: Option<PeerIdentityView>,
-    pub peer_protocol: i64,
-    pub capabilities: Vec<String>,
-    pub rtt_warn_ms: f64,
-    pub peers: Vec<PeerLinkView>,
-    pub pairing_windows: Vec<PairingWindowSummary>,
-    pub pairing_attempts: Vec<PairingAttemptView>,
-    pub detected_endpoints: Vec<DetectedEndpointView>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct UpdateEndpointRequest {
-    pub endpoint: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wg_port: Option<u16>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct UpdateEndpointResponse {
-    pub peer: PeerLinkView,
-    pub updated: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RevokePeerResponse {
-    pub revoked: bool,
-    pub link_id: String,
-    pub name: String,
-    pub notice_delivered: bool,
+/// Every dashboard area with its label key and the level granted for it.
+pub const fn access_areas(access: &AccessMapView) -> [(&'static str, AccessLevel); 8] {
+    [
+        ("Cluster.areaServices", access.services),
+        ("Cluster.areaMarketplace", access.marketplace),
+        ("Cluster.areaSettings", access.settings),
+        ("Cluster.areaFiles", access.files),
+        ("Cluster.areaUsers", access.users),
+        ("Cluster.areaNetwork", access.network),
+        ("Cluster.areaUpdates", access.updates),
+        ("Cluster.areaTranscoding", access.transcoding),
+    ]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,7 +141,7 @@ pub fn format_version(locale: &str, version: Option<&str>, protocol: Option<i64>
 }
 
 pub fn summarize_access_map(locale: &str, access: &AccessMapView) -> String {
-    let areas = access.areas();
+    let areas = access_areas(access);
     if areas.iter().all(|(_, level)| level.allows_write()) {
         return translate(locale, "Cluster.accessReadWriteAll");
     }
@@ -590,7 +427,7 @@ pub fn compact_direction_summary(locale: &str, peer: &PeerLinkView) -> String {
 }
 
 fn summarize_access_compact(locale: &str, access: &AccessMapView) -> String {
-    let areas = access.areas();
+    let areas = access_areas(access);
     if areas.iter().all(|(_, level)| level.allows_write()) {
         return translate(locale, "Cluster.accessCompactReadWriteAll");
     }
@@ -654,7 +491,7 @@ pub fn structured_access_detail(
     if !access.has_any_access() {
         return None;
     }
-    let areas = access.areas();
+    let areas = access_areas(access);
     if areas.iter().all(|(_, level)| level.allows_write()) {
         return Some(StructuredAccessDetail::ReadWriteAll);
     }

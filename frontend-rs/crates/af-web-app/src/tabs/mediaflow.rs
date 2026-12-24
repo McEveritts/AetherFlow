@@ -1,9 +1,12 @@
 //! Installed media pipeline, configuration evidence and human-gated transcodes.
-use super::contracts::MediaFlowLiveProgress;
-use crate::state::{app, json_rows, use_api_when, PeerArea, TabId};
+use crate::state::{app, json_rows, use_api_typed_when, use_api_when, PeerArea, TabId};
 use crate::tabs::l10n::{tt, tt_with};
 use crate::tabs::l10n::{ActionMenu, Badge, ConfirmDialog, EmptyState, Section};
 use crate::tabs::GrantInvalidationBoundary;
+use af_models::api_mediaflow::{
+    MediaflowDecisionResponse, MediaflowProgressEvent, MediaflowQueueItem, MediaflowScanRequest,
+    MediaflowScanResponse,
+};
 use af_web_core::api::{api_url, ApiClient};
 use af_web_ui::SkeletonBox;
 use gloo_events::EventListener;
@@ -565,12 +568,13 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
     let context = app();
     let can_read_transcoding = Signal::derive(move || context.can_read_area(PeerArea::Transcoding));
     let can_open_stream = Signal::derive(move || context.can_all_areas(&MEDIAFLOW_STREAM_REQS));
-    let queue = use_api_when(
+    // `None` until the first answer arrives, so an empty queue is distinguishable from no data.
+    let queue = use_api_typed_when::<Option<Vec<MediaflowQueueItem>>>(
         can_read_transcoding,
         Signal::derive(|| "/api/v1/admin/mediaflow/queue".to_string()),
     );
     let directory = RwSignal::new(DEFAULT_SCAN_DIRECTORY.to_string());
-    let progress = RwSignal::new(Value::Null);
+    let progress = RwSignal::new(None::<MediaflowProgressEvent>);
     let connected = RwSignal::new(false);
     let stream_error = RwSignal::new(None::<String>);
     let source = StoredValue::new_local(
@@ -616,22 +620,28 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
                 completed_events.close();
                 return;
             }
-            if let Some(data) = event
+            let Some(data) = event
                 .dyn_ref::<web_sys::MessageEvent>()
                 .and_then(|e| e.data().as_string())
-                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            {
-                let terminal =
-                    is_terminal_mediaflow_event(data["status"].as_str().unwrap_or_default());
-                progress.set(data);
-                connected.set(!terminal);
-                stream_error.set(None);
-                if terminal {
-                    completed_events.close();
-                    stream_requested.set(false);
-                    if context.can_read_area_untracked(PeerArea::Transcoding) {
-                        queue.refresh();
-                    }
+            else {
+                return;
+            };
+            let event = match serde_json::from_str::<MediaflowProgressEvent>(&data) {
+                Ok(event) => event,
+                Err(error) => {
+                    stream_error.set(Some(format!("Invalid API response: {error}")));
+                    return;
+                }
+            };
+            let terminal = is_terminal_mediaflow_event(&event.status);
+            progress.set(Some(event));
+            connected.set(!terminal);
+            stream_error.set(None);
+            if terminal {
+                completed_events.close();
+                stream_requested.set(false);
+                if context.can_read_area_untracked(PeerArea::Transcoding) {
+                    queue.refresh();
                 }
             }
         });
@@ -685,7 +695,7 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
                 events.close();
             }
         });
-        progress.set(Value::Null);
+        progress.set(None);
         connected.set(false);
         stream_error.set(None);
     });
@@ -713,20 +723,18 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
     )));
     on_cleanup(move || refresh.set_value(None));
     let rows = Memo::new(move |_| {
-        let mut rows = super::contracts::grid_rows::<super::contracts::MediaFlowQueueRecord>(
-            &queue.data.get(),
-        );
+        let mut rows = queue.data.get().unwrap_or_default();
         // Preserve newest-first order within each state, with decisions before history.
-        rows.sort_by_key(|row| match row["status"].as_str() {
-            Some("PENDING_APPROVAL") => 0,
-            Some("FAILED" | "NEEDS_RESCAN" | "STALLED") => 1,
-            Some("PROCESSING" | "APPROVED") => 2,
+        rows.sort_by_key(|row| match row.status.as_str() {
+            "PENDING_APPROVAL" => 0,
+            "FAILED" | "NEEDS_RESCAN" | "STALLED" => 1,
+            "PROCESSING" | "APPROVED" => 2,
             _ => 3,
         });
         rows
     });
     let show_all_jobs = RwSignal::new(false);
-    let candidate = RwSignal::new(None::<(i64, String, Value)>);
+    let candidate = RwSignal::new(None::<(String, MediaflowQueueItem)>);
     let confirm = RwSignal::new(false);
     let action_ticket = RwSignal::new(0u64);
     Effect::new(move |_| {
@@ -746,7 +754,7 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
         {
             return;
         }
-        let Some((id, verb, row)) = candidate.get_untracked() else {
+        let Some((verb, row)) = candidate.get_untracked() else {
             return;
         };
         let session_epoch = context.session_epoch.get_untracked();
@@ -754,12 +762,14 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
         let transcode_grant = context.area_revocation_epoch_untracked(PeerArea::Transcoding);
         action_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         let ticket = action_ticket.get_untracked();
-        let (endpoint, payload) = decision_endpoint_and_payload(id, &verb, &row);
+        let (endpoint, payload) = decision_endpoint_and_payload(&verb, &row);
         busy.set(true);
         let mut busy_guard =
             crate::tabs::busy::BusyGuard::for_generation(busy, action_ticket, ticket);
         spawn_local(async move {
-            let result = ApiClient.post(&endpoint, payload.as_ref()).await;
+            let result = ApiClient
+                .post_typed::<MediaflowDecisionResponse>(&endpoint, payload.as_ref())
+                .await;
             if busy.try_get_untracked().is_none()
                 || action_ticket.try_get_untracked() != Some(ticket)
                 || context.session_epoch.try_get_untracked() != Some(session_epoch)
@@ -782,9 +792,8 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
                     } else {
                         "Transcode declined."
                     };
-                    let msg = data["message"]
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty())
+                    let msg = Some(data.message.trim())
+                        .filter(|message| !message.is_empty())
                         .unwrap_or(fallback);
                     context.toast(tt(context, msg), false);
                     if context.can_read_area_untracked(PeerArea::Transcoding) {
@@ -821,9 +830,12 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
             crate::tabs::busy::BusyGuard::for_generation(busy, action_ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .post(
+                .post_typed::<MediaflowScanResponse>(
                     "/api/v1/admin/mediaflow/scan",
-                    Some(&json!({"directory":path})),
+                    Some(&json!(MediaflowScanRequest {
+                        directory: path,
+                        ..Default::default()
+                    })),
                 )
                 .await;
             if busy.try_get_untracked().is_none()
@@ -865,10 +877,10 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
                         }}
                     </p>
                 </Show>
-                <Show when=move || can_read_transcoding.get() && !queue.data.with(Value::is_null) && queue.error.with(Option::is_none)>
+                <Show when=move || can_read_transcoding.get() && !queue.data.with(Option::is_none) && queue.error.with(Option::is_none)>
                     <p class="text-sm text-slate-400">
                         {move || {
-                            let summary = super::contracts::MediaFlowQueueSummary::from_jobs(&rows.get());
+                            let summary = rows.with(|rows| QueueSummary::from_jobs(rows));
                             tt_with(context, "{count} jobs · {pending} pending approval · {processing} processing · {saved} saved", &[
                                 ("count", &summary.queued.to_string()),
                                 ("pending", &summary.pending.to_string()),
@@ -889,17 +901,15 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
                             }
                         })
                 }}
-                <Show when=move || progress.with(|v| v["status"] == "PROCESSING")>
-                    <div class="af-notice af-notice-info text-sm">
-                        <p class="break-all">{move || text(&progress.get(), "filePath")}</p>
-                        <p>
-                            {move || {
-                                let item = super::contracts::decode::<MediaFlowLiveProgress>(&progress.get());
-                                format_live_transcode_metrics(&crate::tabs::l10n::locale(context), &item)
-                            }}
-                        </p>
-                    </div>
-                </Show>
+                {move || {
+                    let event = progress.get().filter(is_running_mediaflow_event)?;
+                    Some(view! {
+                        <div class="af-notice af-notice-info text-sm">
+                            <p class="break-all">{event.file.unwrap_or_default()}</p>
+                            <p>{tt(context, &event.message)}</p>
+                        </div>
+                    })
+                }}
                 {move || {
                     queue
                         .error
@@ -912,13 +922,13 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
                             }
                         })
                 }}
-                <Show when=move || queue.loading.get() && queue.data.with(Value::is_null)>
+                <Show when=move || queue.loading.get() && queue.data.with(Option::is_none)>
                     <SkeletonBox class="h-48" />
                 </Show>
                 // Keep the loaded empty state through background refetches instead of
                 // blinking it out on every poll.
                 <Show when=move || {
-                    can_read_transcoding.get() && !queue.data.with(Value::is_null)
+                    can_read_transcoding.get() && !queue.data.with(Option::is_none)
                         && queue.error.with(Option::is_none) && rows.with(Vec::is_empty)
                 }>
                     <EmptyState
@@ -933,17 +943,16 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
                             visible.truncate(3);
                         }
                         visible.into_iter().map(|row| {
-                                let id = row["id"].as_i64();
-                                let status = text(&row, "status");
-                                let fp_short = short_source_fingerprint(&row);
+                                let status = row.status.clone();
+                                let fp_short = short_source_fingerprint(&row.source_fingerprint);
                                 let approval = row.clone();
                                 let rejection = row.clone();
-                                let menu_name = text(&row, "filePath");
+                                let menu_name = row.file_path.clone();
                                 let cancellation = row.clone();
                                 view! {
                                     <article class="af-row space-y-2">
                                         <p class="text-sm font-semibold break-all">
-                                            {text(&row, "filePath")}
+                                            {row.file_path}
                                         </p>
                                         <Badge
                                             label=status.clone()
@@ -952,11 +961,11 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
                                         <p class="text-xs text-slate-400">
                                             {format!(
                                                 "{} ({}) → {} ({}) · {}",
-                                                text(&row, "originalCodec"),
-                                                bytes(row["originalSize"].as_f64().unwrap_or(0.0)),
-                                                text(&row, "newCodec"),
-                                                bytes(row["newSize"].as_f64().unwrap_or(0.0)),
-                                                crate::tabs::l10n::fmt_time(context, &text(&row, "createdAt")),
+                                                row.original_codec,
+                                                bytes(row.original_size as f64),
+                                                row.new_codec,
+                                                bytes(row.new_size as f64),
+                                                crate::tabs::l10n::fmt_time(context, &row.created_at),
                                             )}
                                         </p>
                                         {fp_short.map(|fp| {
@@ -967,7 +976,7 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
                                             }
                                         })}
                                         <p class="text-xs text-rose-300 break-words">
-                                            {text(&row, "errorLog")}
+                                            {row.error_log}
                                         </p>
                                         {(status == "PENDING_APPROVAL")
                                             .then(|| {
@@ -978,7 +987,6 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
                                                             data-tone="accent"
                                                             disabled=move || {
                                                                 busy.get()
-                                                                    || id.is_none()
                                                                     || !context.can_write_area(PeerArea::Transcoding)
                                                             }
                                                             title=move || {
@@ -987,8 +995,7 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
                                                                     .unwrap_or_default()
                                                             }
                                                             on:click=move |_| {
-                                                                candidate
-                                                                    .set(id.map(|id| (id, "approve".into(), approval.clone())));
+                                                                candidate.set(Some(("approve".into(), approval.clone())));
                                                                 confirm.set(true);
                                                             }
                                                         >
@@ -1002,7 +1009,6 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
                                                                 data-tone="danger"
                                                                 disabled=move || {
                                                                     busy.get()
-                                                                        || id.is_none()
                                                                         || !context.can_write_area(PeerArea::Transcoding)
                                                                 }
                                                                 title=move || {
@@ -1011,10 +1017,7 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
                                                                         .unwrap_or_default()
                                                                 }
                                                                 on:click=move |_| {
-                                                                    candidate
-                                                                        .set(
-                                                                            id.map(|id| (id, "decline".into(), rejection.clone())),
-                                                                        );
+                                                                    candidate.set(Some(("decline".into(), rejection.clone())));
                                                                     confirm.set(true);
                                                                 }
                                                             >
@@ -1033,7 +1036,6 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
                                                             data-tone="danger"
                                                             disabled=move || {
                                                                 busy.get()
-                                                                    || id.is_none()
                                                                     || !context.can_write_area(PeerArea::Transcoding)
                                                             }
                                                             title=move || {
@@ -1042,9 +1044,7 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
                                                                     .unwrap_or_default()
                                                             }
                                                             on:click=move |_| {
-                                                                candidate.set(id.map(|id| {
-                                                                    (id, "cancel".into(), cancellation.clone())
-                                                                }));
+                                                                candidate.set(Some(("cancel".into(), cancellation.clone())));
                                                                 confirm.set(true);
                                                             }
                                                         >
@@ -1135,11 +1135,12 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
                 {move || {
                     let selected = candidate.get();
                     let message = selected
-                        .map(|(id, verb, row)| {
+                        .map(|(verb, row)| {
+                            let id = row.id;
                             if verb == "cancel" {
                                 format!(
                                     "Cancel job #{id}: {}. In-flight transcodes stop without publishing or modifying the source file.",
-                                    text(&row, "filePath")
+                                    row.file_path
                                 )
                             } else {
                                 let base = tt_with(
@@ -1148,15 +1149,15 @@ fn MediaflowQueue(busy: RwSignal<bool>, stream_requested: RwSignal<bool>) -> imp
                                     &[
                                         ("verb", &(tt(context, &(verb).to_string())).to_string()),
                                         ("id", &(id).to_string()),
-                                        ("path", &(text(&row, "filePath")).to_string()),
+                                        ("path", &row.file_path),
                                         (
                                             "source",
-                                            &(tt(context, &(text(&row, "originalCodec")).to_string())).to_string(),
+                                            &tt(context, &row.original_codec),
                                         ),
-                                        ("target", &(text(&row, "newCodec")).to_string()),
+                                        ("target", &row.new_codec),
                                     ],
                                 );
-                                match short_source_fingerprint(&row) {
+                                match short_source_fingerprint(&row.source_fingerprint) {
                                     Some(fp) => format!("{base} ({fp})"),
                                     None => base,
                                 }

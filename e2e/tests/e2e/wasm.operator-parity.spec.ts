@@ -397,6 +397,37 @@ test.describe('WASM operator parity workflows', () => {
     await expect(page.getByText('Unable to open application')).toHaveCount(0);
   });
 
+  test('shows an error when live telemetry cannot be read and keeps the last good sessions', async ({ page }) => {
+    await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+    const good = {
+      servers: [{ provider: 'jellyfin', name: 'Atlas Jellyfin', status: 'connected', serverId: 'jf-1' }],
+      liveSummary: { activeStreams: 1, directPlayCount: 1 },
+      activeSessions: [
+        { provider: 'jellyfin', sessionId: 'sess-1', itemName: 'Signal Lost', playMethod: 'DirectPlay', state: 'playing' },
+      ],
+      updatedAt: '2026-11-19T05:00:00Z',
+    };
+    const unreadable = { ...good, liveSummary: { activeStreams: 'one' } };
+    let answer: unknown = unreadable;
+    await page.route('**/api/v1/auth/streaming/dashboard?*', route => json(route, answer));
+
+    await page.goto('/?tab=streaming');
+    const alert = page.getByRole('alert').filter({ hasText: 'Live telemetry: Invalid API response' });
+    const card = page.getByTestId('live-session-card').filter({ hasText: 'Signal Lost' });
+    await expect(alert).toBeVisible();
+
+    answer = good;
+    const refresh = page.getByRole('button', { name: 'Refresh live sessions', exact: true });
+    await refresh.click();
+    await expect(card).toBeVisible();
+    await expect(alert).toHaveCount(0);
+
+    answer = unreadable;
+    await refresh.click();
+    await expect(alert).toBeVisible();
+    await expect(card).toBeVisible();
+  });
+
   test('hides Device ID and IP address in Playback details drawer for non-admins while keeping device name visible', async ({ page }) => {
     await installAetherFlowMocks(page, { authenticated: true, setupRequired: false, userRole: 'user' });
 
@@ -412,13 +443,11 @@ test.describe('WASM operator parity workflows', () => {
           lanStreams: 1,
           wanStreams: 0,
           isDemoMode: false,
-          updatedAt: '2026-11-19T05:00:00Z',
         },
         activeSessions: [
           {
             provider: 'jellyfin',
             sessionId: 'sess-r5-nonadmin',
-            serverId: 'jf-1',
             serverName: 'Atlas Jellyfin',
             userName: 'viewer',
             clientName: 'Roku',
@@ -433,7 +462,7 @@ test.describe('WASM operator parity workflows', () => {
             progressPct: 35,
             positionSecs: 1050,
             durationSecs: 3000,
-            bandwidthMbps: '12.4',
+            bandwidthMbps: 12.4,
             startedAt: '2026-11-19T04:40:00Z',
             startedAtObserved: true,
             supportsMediaControl: true,

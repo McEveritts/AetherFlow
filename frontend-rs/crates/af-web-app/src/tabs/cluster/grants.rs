@@ -17,8 +17,9 @@ use crate::tabs::l10n::{tt, tt_with, Modal};
 use af_web_core::i18n::translate_with;
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
-use serde::{Deserialize, Serialize};
 use wasm_bindgen_futures::spawn_local;
+
+pub use af_models::api_cluster::{SaveGrantRequest, SendGrantOfferResponse};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GrantArea {
@@ -119,35 +120,9 @@ pub enum GrantPreset {
 impl GrantPreset {
     pub const fn access_map(self) -> AccessMapView {
         match self {
-            Self::ReadOnlyAll => AccessMapView {
-                services: AccessLevel::Read,
-                marketplace: AccessLevel::Read,
-                settings: AccessLevel::Read,
-                files: AccessLevel::Read,
-                users: AccessLevel::Read,
-                network: AccessLevel::Read,
-                updates: AccessLevel::Read,
-                transcoding: AccessLevel::Read,
-            },
-            Self::ReadWriteAll => AccessMapView {
-                services: AccessLevel::Write,
-                marketplace: AccessLevel::Write,
-                settings: AccessLevel::Write,
-                files: AccessLevel::Write,
-                users: AccessLevel::Write,
-                network: AccessLevel::Write,
-                updates: AccessLevel::Write,
-                transcoding: AccessLevel::Write,
-            },
+            Self::ReadOnlyAll => AccessMapView::read_only_all(),
+            Self::ReadWriteAll => AccessMapView::read_write_all(),
         }
-    }
-}
-
-pub const fn access_level_value(level: AccessLevel) -> &'static str {
-    match level {
-        AccessLevel::None => "none",
-        AccessLevel::Read => "read",
-        AccessLevel::Write => "write",
     }
 }
 
@@ -171,17 +146,6 @@ pub fn access_has_write(access: &AccessMapView) -> bool {
     GrantArea::ALL
         .iter()
         .any(|area| area.get(access).allows_write())
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SaveGrantRequest {
-    pub access: AccessMapView,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SendGrantOfferResponse {
-    pub sent: bool,
 }
 
 pub fn build_save_grant_request(
@@ -1072,7 +1036,7 @@ pub fn GrantEditorModal(
                                                             disabled=move || gate.is_busy() || !delivery_supported.get()
                                                             prop:value=move || {
                                                                 draft.with(|d| {
-                                                                    access_level_value(area.get(&d.draft))
+                                                                    area.get(&d.draft).as_str()
                                                                 })
                                                             }
                                                             on:change=move |event| {

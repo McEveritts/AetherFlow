@@ -866,6 +866,14 @@ fn import_bodies_keep_their_wire_format() {
     let mut misspelled = batch;
     misspelled["events"][0]["watchSecs"] = json!(600);
     assert!(rejects::<ImportEventsBatchRequest>(misspelled));
+    // Values a source did not record stay out of the request.
+    assert_wire::<ImportedEventInput>(json!({
+        "sourceEventId": "evt-1",
+        "userId": "u1",
+        "itemId": "i1",
+        "itemName": "Pilot",
+        "startedAt": "2026-12-01T00:00:00Z",
+    }));
     assert_wire::<NativeExportImportRequest>(json!({
         "provider": "plex",
         "serverId": "srv-1",
@@ -1015,6 +1023,12 @@ fn reconciliation_bodies_keep_their_wire_format() {
             }],
         }],
     }));
+    for incomplete in [
+        json!({ "previewHash": "h" }),
+        json!({ "approvalToken": "t" }),
+    ] {
+        assert!(rejects::<ReconciliationPreviewResponse>(incomplete));
+    }
     assert_wire::<ReconciliationApplyRequest>(json!({
         "previewHash": "hash",
         "approvalToken": "token-1",
@@ -1262,7 +1276,7 @@ fn debug_output_hides_keys_and_approval_tokens() {
             json!({ "apiKey": secret }),
         )),
         shown(decode::<ReconciliationPreviewResponse>(
-            json!({ "approvalToken": secret }),
+            json!({ "previewHash": "h", "approvalToken": secret }),
         )),
         shown(decode::<ReconciliationApplyRequest>(
             json!({ "previewHash": "h", "approvalToken": secret }),
