@@ -1,3 +1,18 @@
+## Nightly Patch Notes — December 24, 2026 — v4.1.0
+
+**Before you upgrade:** nothing to do first.
+
+- **Faster dashboard loading, service status checks, and update discovery:** AetherFlow now queries systemd service states and Debian package versions in batches, enables systemd IP accounting across apps in parallel, caches the Marketplace catalog in memory until files on disk change, checks app updates concurrently, and computes multi-day network transfer and throughput graphs in a single pass with indexed SQLite lookups. Pre-update snapshots also copy files faster and skip excluded directories directly during traversal.
+- **More Marketplace apps stay safely under the 2 GiB pre-update snapshot limit:** expanded pre-update snapshot exclusions across heavy runtime environments, caches, and regenerable data directories (such as media caches, Python/Node runtimes, models, and search indexes) while keeping app configuration and user data intact on rollback. Also fixed Mopidy scan-timer status handling and GoAccess checkpoint rollback targets.
+- **Clearer Marketplace errors, safer GitLab updates, and fixed Overview traffic errors:** Marketplace cards now display the real failure reason when an install, update, or removal stops instead of a generic error, leave healthy apps intact when a busy or temporary refusal happens, and clear stale retry banners once a job finishes. Updating GitLab from the Marketplace now asks for confirmation first because GitLab updates are forward-only. On the Overview tab, switching the per-app traffic time window now shows an error state cleanly instead of displaying stale numbers from the previous window, and clearly notes when live measurement is turned off. Kapowarr, Mylar3, and Houndarr are now grouped under Arr Stack.
+- **Interrupted Node-RED and Tuwunel rollbacks keep recovery folders safe:** if a previous restore was interrupted, Node-RED and Tuwunel now stop before changing anything and preserve the recovery directory so data is never overwritten.
+- **New Jellyfin installs bind only to localhost by default:** fresh installs and upgrades without custom bind addresses configure Jellyfin to listen on `127.0.0.1` behind Apache instead of all network interfaces, while preserving existing custom addresses on upgrade.
+- **Updated supported OS checks and license notices:** setup preflight, CLI checks, and documentation now consistently require Debian 13+ or Ubuntu 24.04+, and restored GPLv3 attribution headers and a top-level `NOTICE` file for inherited upstream shell scripts.
+- **Security and reliability fixes:** hardened command-line argument handling, file-descriptor path confinement, and lifecycle receipt parsing across self-update, peer transcoding, and quota paths, and ensured custom transcode shim paths are preserved through release lifecycle transitions.
+- **Leaner frontend stylesheet and faster builds:** consolidated redundant CSS rules across the dashboard with zero visual changes, cut unused dependencies from the backend and frontend builds, parallelized asset compression, and enabled build and browser caching in CI.
+
+---
+
 ## Nightly Patch Notes — December 23, 2026 — v4.1.0
 
 **Before you upgrade:** nothing to do first. Daily transfer totals will be lower from now on, because they were too high before.
