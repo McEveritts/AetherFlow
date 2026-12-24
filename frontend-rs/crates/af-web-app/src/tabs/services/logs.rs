@@ -1,15 +1,17 @@
 //! Administrator journal session and export controls.
-use super::helpers::{copy_text, field, LogTarget};
+use super::helpers::{copy_text, LogTarget};
 use crate::state::{app, use_api_typed_when, PeerArea};
 use crate::tabs::l10n::{tt, tt_with, Badge, Modal, SearchInput};
 use af_web_core::{
-    api::ApiClient,
-    models::api_services::{LogStreamEntry, ServiceLogEntry, ServiceLogs},
+    api::{json_body, ApiClient},
+    models::{
+        api_assistant::{AiChatReply, AiChatRequest},
+        api_services::{LogStreamEntry, ServiceLogEntry, ServiceLogs},
+    },
     ws::{LogStreamConnection, LogStreamEvent, LogStreamFilter, LogStreamState},
 };
 use af_web_ui::{use_worker_rows_indexed, Icon, IconName};
 use leptos::prelude::*;
-use serde_json::{json, Value};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
@@ -161,7 +163,7 @@ pub(crate) fn ServiceLogsModal(
     let query = RwSignal::new(String::new());
     let severity = RwSignal::new("ALL".to_string());
     let analyzing = RwSignal::new(false);
-    let ai_analysis = RwSignal::new(None::<Value>);
+    let ai_analysis = RwSignal::new(None::<AiChatReply>);
     let ai_ticket = RwSignal::new(0u64);
     let remediation_open = RwSignal::new(false);
     let stream_entries = RwSignal::new(Vec::<LogRow>::new());
@@ -569,12 +571,16 @@ pub(crate) fn ServiceLogsModal(
                                                 ticket,
                                             );
                                         spawn_local(async move {
-                                            let body = json!({
-                                                "message": prompt,
-                                                "context_mode": "logs",
-                                            });
+                                            let request = AiChatRequest {
+                                                message: prompt,
+                                                context_mode: Some("logs".into()),
+                                                ..Default::default()
+                                            };
                                             let result = ApiClient
-                                                .post("/api/v1/auth/ai/support", Some(&body))
+                                                .post_typed::<AiChatReply>(
+                                                    "/api/v1/auth/ai/support",
+                                                    Some(&json_body(&request)),
+                                                )
                                                 .await;
                                             if ai_ticket.try_get_untracked() != Some(ticket)
                                                 || context.session_epoch.try_get_untracked()
@@ -593,7 +599,7 @@ pub(crate) fn ServiceLogsModal(
                                             }
                                             analyzing_guard.release();
                                             match result {
-                                                Ok(data) => ai_analysis.set(Some(data)),
+                                                Ok(reply) => ai_analysis.set(Some(reply)),
                                                 Err(e) => {
                                                     context.toast(tt(context, &e.message), true)
                                                 }
@@ -616,18 +622,13 @@ pub(crate) fn ServiceLogsModal(
                         </div>
                         <Show when=move || ai_analysis.with(Option::is_some)>
                             {move || {
-                                ai_analysis.get().map(|data| {
-                                    let reply = field(&data, &["reply"]);
-                                    let proposed = data
-                                        .get("proposed_action")
-                                        .filter(|v| v.is_object())
-                                        .cloned();
-                                    let has_proposed = proposed.is_some();
+                                ai_analysis.get().map(|AiChatReply { reply, proposed_action }| {
+                                    let has_proposed = proposed_action.is_some();
                                     let healthy = reply.contains("No critical");
-                                    let recommendation = proposed
-                                        .as_ref()
-                                        .map(|p| field(p, &["description", "title"]))
-                                        .filter(|s| !s.is_empty())
+                                    let recommendation = proposed_action
+                                        .into_iter()
+                                        .flat_map(|action| [action.description, action.title])
+                                        .find(|text| !text.trim().is_empty())
                                         .unwrap_or_else(|| {
                                             tt(context, "No immediate remediation required.")
                                         });
@@ -833,10 +834,10 @@ pub(crate) fn ServiceLogsModal(
                 {move || {
                     let proposed = ai_analysis
                         .get()
-                        .and_then(|d| d.get("proposed_action").cloned())
-                        .unwrap_or(Value::Null);
-                    let title = field(&proposed, &["title", "action"]);
-                    let desc = field(&proposed, &["description"]);
+                        .and_then(|reply| reply.proposed_action)
+                        .unwrap_or_default();
+                    let title = proposed.title;
+                    let desc = proposed.description;
                     view! {
                         <div data-ui="v2" class="af-svc-remediation">
                             <p class="af-svc-dlg-copy">
@@ -845,11 +846,11 @@ pub(crate) fn ServiceLogsModal(
                                     "FlowAI forwarded this proposed remediation to your Approval Inbox. No autonomous action has occurred.",
                                 )}
                             </p>
-                            {(!title.is_empty()).then(|| view! {
+                            {(!title.trim().is_empty()).then(|| view! {
                                 <p class="af-svc-remediation-title">{title}</p>
                             })}
                             <p class="af-v2-code af-svc-remediation-desc">
-                                {if desc.is_empty() {
+                                {if desc.trim().is_empty() {
                                     tt(context, "Run orchestrated restart sequence.")
                                 } else {
                                     desc

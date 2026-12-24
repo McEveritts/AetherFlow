@@ -436,7 +436,7 @@ fn base_domain_url(settings: &Value, id: &str, path: &str, is_remote: bool) -> O
 }
 
 /// The first text in `value` under one of `keys`.
-pub(super) fn field(value: &Value, keys: &[&str]) -> String {
+fn field(value: &Value, keys: &[&str]) -> String {
     keys.iter()
         .find_map(|key| value[*key].as_str().filter(|text| !text.trim().is_empty()))
         .unwrap_or_default()

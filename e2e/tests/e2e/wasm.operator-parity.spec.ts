@@ -282,6 +282,49 @@ test.describe('WASM operator parity workflows', () => {
     await expect(page.locator('article').filter({ hasText: 'Sonarr' }).getByRole('link', { name: 'Open app' })).toHaveAttribute('href', 'https://sonarr.apps.example.com');
   });
 
+  test('a log analysis without text is an error, and a readable one names the queued action', async ({ page }) => {
+    await installAetherFlowMocks(page);
+    await page.route('**/api/v1/auth/services', route =>
+      json(route, { sonarr: { id: 'sonarr', name: 'Sonarr', status: 'running', managed_by: 'systemd', process: 'sonarr' } }));
+    await page.route('**/api/v1/admin/logs?*', route =>
+      json(route, {
+        count: 1,
+        logs: [{ timestamp: '2026-01-01T12:00:00Z', source: 'app', service: 'sonarr', level: 'ERROR', message: 'Database is locked' }],
+      }));
+    const requests: Array<Record<string, unknown>> = [];
+    const replies = [
+      { text: 'A field this dashboard does not know' },
+      {
+        reply: 'The database is locked.',
+        proposed_action: { type: 'restart_service', action_id: 7, title: 'Restart Sonarr', description: 'Restart Sonarr to release the lock.' },
+      },
+    ];
+    await page.route('**/api/v1/auth/ai/support', route => {
+      requests.push(route.request().postDataJSON());
+      return json(route, replies[requests.length - 1]);
+    });
+
+    await page.goto('/?tab=services');
+    const service = page.locator('article').filter({ has: page.getByRole('heading', { name: 'Sonarr', exact: true }) });
+    await service.getByRole('button', { name: /^Logs$/ }).click();
+    const dialog = page.getByRole('dialog', { name: /Service logs/i });
+    await expect(dialog.getByText('Database is locked')).toBeVisible();
+
+    const analyze = dialog.getByRole('button', { name: 'AI auto-debug', exact: true });
+    const result = dialog.getByRole('region', { name: 'FlowAI diagnostic result' });
+    await analyze.click();
+    await expect(page.getByRole('alert').filter({ hasText: 'missing field `reply`' })).toBeVisible();
+    await expect(result).toHaveCount(0);
+
+    await analyze.click();
+    await expect(result).toContainText('The database is locked.');
+    await expect(result).toContainText('Restart Sonarr to release the lock.');
+
+    expect(requests).toHaveLength(2);
+    expect(requests[0].context_mode).toBe('logs');
+    expect(requests[0].message).toContain('Database is locked');
+  });
+
   test('launches direct and ticket-protected public apps without cross-realm popup closure', async ({ page }) => {
     await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
 
