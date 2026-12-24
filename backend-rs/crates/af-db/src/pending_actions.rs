@@ -1,6 +1,6 @@
+use af_models::crash::Mutex;
 use chrono::Utc;
 use rusqlite::{params, CachedStatement, Connection};
-use std::sync::Mutex;
 
 use crate::pool::{get_conn, get_read_conn};
 pub use af_models::api_notifications::PendingAction;
