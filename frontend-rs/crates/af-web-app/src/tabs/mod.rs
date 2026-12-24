@@ -18,6 +18,7 @@ pub mod quotas;
 pub mod services;
 pub mod settings;
 pub mod streaming;
+mod typed_feedback;
 pub mod users;
 
 use crate::state::{app, PeerArea, TabId};
