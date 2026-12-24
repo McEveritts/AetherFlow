@@ -5,7 +5,8 @@ use axum::http::StatusCode;
 use chrono::Utc;
 use rusqlite::{params, Connection};
 
-use crate::streaming_history::{query_history, HistoryQuery};
+use crate::streaming_history::query_history;
+use af_models::api_streaming::history::HistoryQuery;
 
 const V19_STREAMING_DDL: &str = r#"
     PRAGMA foreign_keys = ON;
@@ -142,7 +143,7 @@ async fn http_handlers_deny_nonadmin_before_database_or_body_access() {
             Extension(user.clone()),
             Json(ReconciliationApplyRequest {
                 preview_hash: "not-approved".to_string(),
-                approval_token: "not-approved".to_string(),
+                approval_token: "not-approved".to_string().into(),
             }),
         )
         .await,

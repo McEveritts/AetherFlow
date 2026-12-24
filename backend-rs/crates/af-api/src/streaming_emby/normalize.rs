@@ -2,7 +2,7 @@ use super::models::{
     EmbyAdapterError, EmbySessionCapabilityEvidence, EmbySessionRaw, EmbyTranscodingInfoRaw,
 };
 use super::{EMBY_DEFAULT_NAME, EMBY_PROVIDER_ID, EMBY_TICKS_PER_SECOND};
-use af_services::ActiveStreamSession;
+use af_models::api_streaming::ActiveStreamSession;
 use chrono::Utc;
 use std::collections::HashMap;
 

@@ -4,9 +4,8 @@ use super::*;
 #[component]
 pub(super) fn LiveSession(
     session: Memo<PlaybackSession>,
-    raw_dashboard: RwSignal<Value>,
     servers: Signal<Vec<ProviderStatus>>,
-    on_inspect: Callback<Value>,
+    on_inspect: Callback<PlaybackSession>,
 ) -> impl IntoView {
     let context = app();
     let artwork_url = session_artwork_memo(context, session, servers);
@@ -86,16 +85,15 @@ pub(super) fn LiveSession(
                             {move || {
                                 session.with(|s| {
                                     let base = display(context, &s.item_name);
-                                    let year = s.production_year.trim();
-                                    let show_year = !year.is_empty()
-                                        && year != "0"
+                                    let year = s.production_year.to_string();
+                                    let show_year = s.production_year != 0
                                         && s.series_name.trim().is_empty()
-                                        && !base.contains(year);
+                                        && !base.contains(&year);
                                     view! {
                                         <span>{base}</span>
                                         {show_year.then(|| view! {
                                             <span class="af-st-sess-year tabular-nums">
-                                                {" "}{year.to_string()}
+                                                {" "}{year}
                                             </span>
                                         })}
                                     }
@@ -206,27 +204,21 @@ pub(super) fn LiveSession(
                             context,
                             &s.play_method,
                             &s.hw_accel,
-                            s.is_video_direct,
+                            Some(s.is_video_direct),
                             true,
                         );
-                        let net_chip = s.is_lan.map(|is_lan| {
-                            if is_lan {
-                                ("lan", false, tt(context, "LAN"))
-                            } else {
-                                ("wan", true, tt(context, "WAN"))
-                            }
-                        });
+                        let (net_token, is_wan, net_label) = if s.is_lan {
+                            ("lan", false, tt(context, "LAN"))
+                        } else {
+                            ("wan", true, tt(context, "WAN"))
+                        };
                         let is_paused = s.state.trim().eq_ignore_ascii_case("paused");
                         let rate_chip = session_card_rate(context, s).map(|rate| {
                             let tip = is_paused.then(|| tt(context, "Stream bitrate"));
                             ("af-v2-chip af-st-chip tabular-nums", tip, rate)
                         });
                         let burn_in = has_subtitle_burn_in(s);
-                        let has_chips = !method_text.is_empty()
-                            || net_chip.is_some()
-                            || rate_chip.is_some()
-                            || burn_in;
-                        has_chips.then(|| view! {
+                        view! {
                             <div class="af-session-chips af-st-chips">
                                 {(!method_text.is_empty()).then(|| view! {
                                     <span
@@ -237,14 +229,12 @@ pub(super) fn LiveSession(
                                         {method_text}
                                     </span>
                                 })}
-                                {net_chip.map(|(net_token, is_wan, net_label)| view! {
-                                    <span class="af-v2-chip af-st-chip af-net-pill" data-net=net_token>
-                                        {is_wan.then(|| view! {
-                                            <Icon name=IconName::Globe class="af-st-chip-icon" />
-                                        })}
-                                        {net_label}
-                                    </span>
-                                })}
+                                <span class="af-v2-chip af-st-chip af-net-pill" data-net=net_token>
+                                    {is_wan.then(|| view! {
+                                        <Icon name=IconName::Globe class="af-st-chip-icon" />
+                                    })}
+                                    {net_label}
+                                </span>
                                 {rate_chip.map(|(cls, tip, rate)| view! {
                                     <span class=cls title=tip>{rate}</span>
                                 })}
@@ -254,7 +244,7 @@ pub(super) fn LiveSession(
                                     </span>
                                 })}
                             </div>
-                        })
+                        }
                     })
                 }}
 
@@ -342,8 +332,8 @@ pub(super) fn LiveSession(
                     }}
                     {move || {
                         session.with(|s| {
-                            let pos = s.position_secs.filter(|v| v.is_finite() && *v >= 0.0);
-                            let dur = s.duration_secs.filter(|v| v.is_finite() && *v > 0.0);
+                            let pos = (s.position_secs >= 0).then_some(s.position_secs as f64);
+                            let dur = (s.duration_secs > 0).then_some(s.duration_secs as f64);
                             let (playhead, _) = session_buffer_geometry(s);
                             let started = if s.started_at_observed && !s.started_at.trim().is_empty() {
                                 let formatted = fmt_time_smart(context, s.started_at.trim());
@@ -427,15 +417,18 @@ pub(super) fn LiveSession(
                             .join(" ");
                             let burn_in = has_subtitle_burn_in(s);
 
-                            let transfer_bytes = s
-                                .session_data_bytes
-                                .filter(|v| v.is_finite() && *v > 0.0)
-                                .map(crate::tabs::settings::bytes)
-                                .unwrap_or_default();
+                            let transfer_bytes = if s.session_data_bytes > 0 {
+                                crate::tabs::settings::bytes(s.session_data_bytes as f64)
+                            } else {
+                                String::new()
+                            };
 
                             let is_transcode = is_transcode_method(&s.play_method);
-                            let hw_display =
-                                hw_accel_display(&s.play_method, &s.hw_accel, s.is_video_direct);
+                            let hw_display = hw_accel_display(
+                                &s.play_method,
+                                &s.hw_accel,
+                                Some(s.is_video_direct),
+                            );
                             let is_paused = s.state.trim().eq_ignore_ascii_case("paused");
                             let throttled = s.transcode_throttled == Some(true);
                             let speed_info = format_transcode_speed(context, s).and_then(|(title_key, display)| {
@@ -763,15 +756,7 @@ pub(super) fn LiveSession(
                         type="button"
                         class="af-v2-btn af-v2-btn--sm af-details-link"
                         data-variant="ghost"
-                        on:click=move |_| {
-                            let current = session.get_untracked();
-                            let raw = raw_dashboard
-                                .with_untracked(|data| {
-                                    find_raw_live_session(data, &current.provider, &current.session_id)
-                                })
-                                .unwrap_or_else(|| serde_json::to_value(current).unwrap_or_default());
-                            on_inspect.run(raw);
-                        }
+                        on:click=move |_| on_inspect.run(session.get_untracked())
                     >
                         <span>{move || tt(context, "Playback details")}</span>
                         <Icon name=IconName::ChevronRight class="af-st-btn-chev" />
@@ -784,14 +769,13 @@ pub(super) fn LiveSession(
 
 #[component]
 pub(in crate::tabs::streaming) fn ActiveSessions(
-    dashboard: crate::state::ApiResource,
+    dashboard: crate::state::ApiResource<Option<Dashboard>>,
     decoded: Memo<Dashboard>,
     servers: Signal<Vec<ProviderStatus>>,
-    on_inspect: Callback<Value>,
+    on_inspect: Callback<PlaybackSession>,
     #[prop(optional)] on_configure: Option<Callback<ProviderStatus>>,
 ) -> impl IntoView {
     let context = app();
-    let inspect = on_inspect;
     let summary_stats = Memo::new(move |_| {
         decoded.with(|record| {
             (!record.active_sessions.is_empty()).then(|| compute_live_summary_stats(record))
@@ -802,11 +786,7 @@ pub(in crate::tabs::streaming) fn ActiveSessions(
             if record.active_sessions.is_empty() {
                 return String::new();
             }
-            if record.live_summary.updated_at.trim().is_empty() {
-                record.updated_at.clone()
-            } else {
-                record.live_summary.updated_at.clone()
-            }
+            record.updated_at.clone()
         })
     });
     let session_keys = Memo::new(move |_| {
@@ -823,15 +803,15 @@ pub(in crate::tabs::streaming) fn ActiveSessions(
     let provider_issues = Memo::new(move |_| {
         servers.with(|list| {
             list.iter()
-                .map(ProviderStatus::ui_projection)
-                .filter(|view| {
-                    provider_connection_issue(&view.status, view.error_message.as_deref()).is_some()
+                .filter(|server| {
+                    provider_connection_issue(&server.status, &server.error_message).is_some()
                 })
+                .cloned()
                 .collect::<Vec<_>>()
         })
     });
     let provider_issue_keys = Memo::new(move |_| {
-        provider_issues.with(|list| list.iter().map(provider_view_row_key).collect::<Vec<_>>())
+        provider_issues.with(|list| list.iter().map(provider_row_key).collect::<Vec<_>>())
     });
     let provider_issue_announcement = Memo::new(move |_| {
         provider_issues.with(|list| provider_issue_status_summary(context, list))
@@ -880,31 +860,19 @@ pub(in crate::tabs::streaming) fn ActiveSessions(
                                     &[("buffering", &count)],
                                 ));
                             }
-                            let show_bw_tile = st.total_bandwidth_mbps.is_some()
-                                || st.active_session_bytes.is_some();
-                            let bw_text = st
-                                .total_bandwidth_mbps
-                                .map(|v| format_live_mbps(context, v))
-                                .unwrap_or_else(|| "—".to_string());
-                            let bytes_sub = st.active_session_bytes.map(|b| {
-                                tt_with(
-                                    context,
-                                    "{bytes} transferred",
-                                    &[("bytes", &crate::tabs::settings::bytes(b))],
-                                )
+                            let bw_text = format_live_mbps(context, st.total_bandwidth_mbps);
+                            let bytes_sub = (st.active_session_bytes > 0).then(|| {
+                                let bytes =
+                                    crate::tabs::settings::bytes(st.active_session_bytes as f64);
+                                tt_with(context, "{bytes} transferred", &[("bytes", &bytes)])
                             });
-                            let net_text = match (st.lan_streams, st.wan_streams) {
-                                (Some(lan), Some(wan)) => {
-                                    let lan_str = format_library_count(lan.max(0) as u64, &loc);
-                                    let wan_str = format_library_count(wan.max(0) as u64, &loc);
-                                    Some(tt_with(
-                                        context,
-                                        "{lan} LAN · {wan} WAN",
-                                        &[("lan", &lan_str), ("wan", &wan_str)],
-                                    ))
-                                }
-                                _ => None,
-                            };
+                            let lan_str = format_library_count(st.lan_streams.max(0) as u64, &loc);
+                            let wan_str = format_library_count(st.wan_streams.max(0) as u64, &loc);
+                            let net_text = tt_with(
+                                context,
+                                "{lan} LAN · {wan} WAN",
+                                &[("lan", &lan_str), ("wan", &wan_str)],
+                            );
                             let transcode_main = format_transcode_engine_headline(context, &st);
                             let transcode_sub_parts = format_transcode_engine_sub_parts(context, &st);
                             let dp = st.direct_play;
@@ -914,9 +882,6 @@ pub(in crate::tabs::streaming) fn ActiveSessions(
                             let ds_str = format_library_count(ds.max(0) as u64, &loc);
                             let tc_str = format_library_count(tc.max(0) as u64, &loc);
                             let method_total = dp.max(0) + ds.max(0) + tc.max(0);
-                            let tile_count = 3
-                                + usize::from(show_bw_tile)
-                                + usize::from(net_text.is_some());
                             let row_cls = |count: i64| {
                                 if count == 0 {
                                     "af-st-method-item af-method-row-zero"
@@ -927,7 +892,7 @@ pub(in crate::tabs::streaming) fn ActiveSessions(
                             view! {
                                 <section
                                     class="af-v2-stats af-live-summary-grid af-st-kpis"
-                                    data-tiles=tile_count.to_string()
+                                    data-tiles="5"
                                     role="region"
                                     aria-label=tt(context, "Live playback summary")
                                 >
@@ -1028,32 +993,28 @@ pub(in crate::tabs::streaming) fn ActiveSessions(
                                         </ul>
                                     </div>
 
-                                    {show_bw_tile.then(|| view! {
-                                        <div class="af-v2-panel af-v2-stat af-live-summary-tile af-st-kpi">
-                                            <div class="af-v2-stat-label">
-                                                <Icon name=IconName::Gauge class="af-st-kpi-icon" />
-                                                <span>{tt(context, "Total bandwidth")}</span>
-                                            </div>
-                                            <p class="af-v2-stat-value tabular-nums">
-                                                {render_stat_segments(&bw_text)}
-                                            </p>
-                                            {bytes_sub.map(|sub| view! {
-                                                <p class="af-v2-stat-sub tabular-nums">{sub}</p>
-                                            })}
+                                    <div class="af-v2-panel af-v2-stat af-live-summary-tile af-st-kpi">
+                                        <div class="af-v2-stat-label">
+                                            <Icon name=IconName::Gauge class="af-st-kpi-icon" />
+                                            <span>{tt(context, "Total bandwidth")}</span>
                                         </div>
-                                    })}
+                                        <p class="af-v2-stat-value tabular-nums">
+                                            {render_stat_segments(&bw_text)}
+                                        </p>
+                                        {bytes_sub.map(|sub| view! {
+                                            <p class="af-v2-stat-sub tabular-nums">{sub}</p>
+                                        })}
+                                    </div>
 
-                                    {net_text.map(|net| view! {
-                                        <div class="af-v2-panel af-v2-stat af-live-summary-tile af-st-kpi">
-                                            <div class="af-v2-stat-label">
-                                                <Icon name=IconName::Globe class="af-st-kpi-icon" />
-                                                <span>{tt(context, "Network")}</span>
-                                            </div>
-                                            <p class="af-v2-stat-value tabular-nums">
-                                                {render_stat_segments(&net)}
-                                            </p>
+                                    <div class="af-v2-panel af-v2-stat af-live-summary-tile af-st-kpi">
+                                        <div class="af-v2-stat-label">
+                                            <Icon name=IconName::Globe class="af-st-kpi-icon" />
+                                            <span>{tt(context, "Network")}</span>
                                         </div>
-                                    })}
+                                        <p class="af-v2-stat-value tabular-nums">
+                                            {render_stat_segments(&net_text)}
+                                        </p>
+                                    </div>
 
                                     <div class="af-v2-panel af-v2-stat af-live-summary-tile af-st-kpi">
                                         <div class="af-v2-stat-label">
@@ -1119,7 +1080,7 @@ pub(in crate::tabs::streaming) fn ActiveSessions(
                         let issue_row = Memo::new(move |_| {
                             provider_issues.with(|list| {
                                 list.iter()
-                                    .find(|s| provider_view_row_key(s) == lookup_key)
+                                    .find(|s| provider_row_key(s) == lookup_key)
                                     .cloned()
                             })
                         });
@@ -1137,7 +1098,7 @@ pub(in crate::tabs::streaming) fn ActiveSessions(
                                 };
                                 let issue_key = provider_connection_issue(
                                     &server.status,
-                                    server.error_message.as_deref(),
+                                    &server.error_message,
                                 )
                                 .unwrap_or_default();
                                 let name = if server.name.trim().is_empty() {
@@ -1153,15 +1114,11 @@ pub(in crate::tabs::streaming) fn ActiveSessions(
                                 let server = row.as_ref()?;
                                 let issue_key = provider_connection_issue(
                                     &server.status,
-                                    server.error_message.as_deref(),
+                                    &server.error_message,
                                 )
                                 .unwrap_or_default();
-                                server
-                                    .error_message
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|msg| !msg.is_empty() && *msg != issue_key)
-                                    .map(|msg| tt(context, msg))
+                                let msg = server.error_message.trim();
+                                (!msg.is_empty() && msg != issue_key).then(|| tt(context, msg))
                             })
                         });
                         view! {
@@ -1210,10 +1167,10 @@ pub(in crate::tabs::streaming) fn ActiveSessions(
                                             {
                                                 return;
                                             }
-                                            if let (Some(cb), Some(view)) =
+                                            if let (Some(cb), Some(server)) =
                                                 (on_configure, issue_row.get_untracked())
                                             {
-                                                cb.run(view.to_provider_status());
+                                                cb.run(server);
                                             }
                                         }
                                     >
@@ -1287,9 +1244,8 @@ pub(in crate::tabs::streaming) fn ActiveSessions(
                                 view! {
                                     <LiveSession
                                         session
-                                        raw_dashboard=dashboard.data
                                         servers
-                                        on_inspect=inspect
+                                        on_inspect
                                     />
                                 }
                             }
@@ -1298,7 +1254,7 @@ pub(in crate::tabs::streaming) fn ActiveSessions(
                     <Show when=move || {
                         !dashboard.loading.get()
                             && dashboard.error.with(Option::is_none)
-                            && !dashboard.data.with(Value::is_null)
+                            && dashboard.data.with(Option::is_some)
                             && decoded.with(|d| d.active_sessions.is_empty())
                     }>
                         // r4 B2.6: same `.af-empty` markup and text as the shared

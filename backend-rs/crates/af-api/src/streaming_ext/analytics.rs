@@ -1,5 +1,5 @@
 use super::models::{normalize_media_type, normalize_play_method};
-use af_services::{
+use af_models::api_streaming::{
     BreakdownEntry, StreamTypeDistribution, StreamingAnalytics, StreamingHistoryEstimate,
     StreamingHistoryItem, StreamingTimeSeriesPoint, StreamingTitleStat, StreamingUserStat,
 };

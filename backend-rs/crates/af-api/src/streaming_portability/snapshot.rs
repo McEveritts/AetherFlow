@@ -1,7 +1,7 @@
 use super::types::{
-    ArchiveData, ArchiveManifest, BandwidthSample, HistoryLabel, HistoryRecord, OmittedSamples,
-    PortabilityError, PortabilityResult, RecordCounts, SessionSample, StreamingArchive,
-    TrackingPolicy,
+    ArchiveData, ArchiveIntegrity, ArchiveManifest, BandwidthSample, HistoryLabel, HistoryRecord,
+    OmittedSamples, PortabilityError, PortabilityResult, RecordCounts, SessionSample,
+    StreamingArchive, TrackingPolicy,
 };
 use super::{
     ARCHIVE_FORMAT, ARCHIVE_FORMAT_VERSION, DATABASE_SCHEMA_VERSION, MAX_ARCHIVE_BYTES,

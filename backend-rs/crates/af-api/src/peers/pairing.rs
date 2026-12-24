@@ -16,6 +16,11 @@ use super::{
 use crate::auth::AuthUser;
 use crate::ws::{extract_client_ip_for_peer, PeerIp};
 use af_db::peers::{self as db_peers, PairingAttempt, PairingWindow, PeerIdentity, PeerLink};
+use af_models::api_cluster::{
+    CancelPairingResponse, CloseAllPairingWindowsResponse, ClosePairingWindowResponse,
+    ConfirmPairingRequest, ConfirmPairingResponse, OpenPairingWindowRequest,
+    OpenPairingWindowResponse, StartPairingRequest, StartPairingResponse,
+};
 use af_models::constant_time_eq;
 use af_runner::{PeerCredentialSecret, PeerCredentialSlot, PeerNetworkError, PeerNetworkRequest};
 use axum::body::Bytes;
@@ -961,55 +966,8 @@ impl PairingRateLimiter {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Request & Response DTOs
+// Public pairing protocol bodies (the admin API types live in `af_models::api_cluster`)
 // ─────────────────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OpenPairingWindowReq {
-    #[serde(default)]
-    pub endpoint: Option<String>,
-    #[serde(default)]
-    pub https_url: Option<String>,
-    #[serde(default)]
-    pub wg_port: Option<u16>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StartPairingReq {
-    pub pairing_string: String,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub endpoint: Option<String>,
-    #[serde(default)]
-    pub local_name: Option<String>,
-}
-
-impl Drop for StartPairingReq {
-    fn drop(&mut self) {
-        zeroize_string(&mut self.pairing_string);
-    }
-}
-
-impl fmt::Debug for StartPairingReq {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StartPairingReq")
-            .field("pairing_string", &"[REDACTED]")
-            .field("name", &self.name)
-            .field("endpoint", &self.endpoint)
-            .field("local_name", &self.local_name)
-            .finish()
-    }
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ConfirmPairingReq {
-    #[serde(default)]
-    pub name: Option<String>,
-}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2189,7 +2147,7 @@ pub async fn open_pairing_window(
         Ok(bytes) => bytes,
         Err(err) => return bytes_rejection_to_peer_error(err, &server, step).into_response(),
     };
-    let req: OpenPairingWindowReq =
+    let req: OpenPairingWindowRequest =
         match parse_optional_json_bytes(&headers, &raw_body, &server, step) {
             Ok(req) => req,
             Err(err) => return err.into_response(),
@@ -2210,8 +2168,8 @@ async fn open_pairing_window_inner(
     auth_user: &AuthUser,
     peer_ip: Option<IpAddr>,
     headers: &HeaderMap,
-    req: OpenPairingWindowReq,
-) -> Result<serde_json::Value, PeerError> {
+    req: OpenPairingWindowRequest,
+) -> Result<OpenPairingWindowResponse, PeerError> {
     let server = runtime.local_server_name();
     let step = "open_pairing_window";
 
@@ -2312,17 +2270,17 @@ async fn open_pairing_window_inner(
         )
         .await;
 
-    Ok(serde_json::json!({
-        "window_id": window_id,
-        "expires_at": expires_at,
-        "ttl_seconds": PAIRING_WINDOW_TTL_SECS,
-        "pairing_string": pairing_string,
-        "https_url": https_url,
-        "endpoint": endpoint,
-        "wg_port": identity.wg_port,
-        "tunnel_ip": identity.tunnel_ip,
-        "wg_pubkey": identity.wg_pubkey,
-    }))
+    Ok(OpenPairingWindowResponse {
+        window_id,
+        expires_at,
+        ttl_seconds: PAIRING_WINDOW_TTL_SECS,
+        pairing_string: pairing_string.into(),
+        https_url,
+        endpoint,
+        wg_port: identity.wg_port,
+        tunnel_ip: identity.tunnel_ip,
+        wg_pubkey: identity.wg_pubkey,
+    })
 }
 
 pub async fn close_all_pairing_windows(
@@ -2370,7 +2328,7 @@ pub async fn close_all_pairing_windows(
             (
                 StatusCode::OK,
                 [(axum::http::header::CACHE_CONTROL, "no-store")],
-                Json(serde_json::json!({ "closed": closed })),
+                Json(CloseAllPairingWindowsResponse { closed }),
             )
                 .into_response()
         }
@@ -2435,7 +2393,10 @@ pub async fn close_pairing_window(
             (
                 StatusCode::OK,
                 [(axum::http::header::CACHE_CONTROL, "no-store")],
-                Json(serde_json::json!({ "closed": true, "window_id": window_id })),
+                Json(ClosePairingWindowResponse {
+                    closed: true,
+                    window_id,
+                }),
             )
                 .into_response()
         }
@@ -2827,7 +2788,7 @@ pub async fn start_pairing(
     Extension(auth_user): Extension<AuthUser>,
     PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
-    payload: Result<Json<StartPairingReq>, JsonRejection>,
+    payload: Result<Json<StartPairingRequest>, JsonRejection>,
 ) -> Response {
     let req = match payload {
         Ok(Json(req)) => req,
@@ -2856,8 +2817,8 @@ async fn start_pairing_inner(
     auth_user: &AuthUser,
     peer_ip: Option<IpAddr>,
     headers: &HeaderMap,
-    req: StartPairingReq,
-) -> Result<serde_json::Value, PeerError> {
+    req: StartPairingRequest,
+) -> Result<StartPairingResponse, PeerError> {
     start_pairing_with_link_id(
         runtime,
         auth_user,
@@ -2874,13 +2835,13 @@ pub(crate) async fn start_pairing_with_link_id(
     auth_user: &AuthUser,
     peer_ip: Option<IpAddr>,
     headers: &HeaderMap,
-    req: StartPairingReq,
+    req: StartPairingRequest,
     link_id: String,
-) -> Result<serde_json::Value, PeerError> {
+) -> Result<StartPairingResponse, PeerError> {
     let local_server = runtime.local_server_name();
     let step = "start_pairing";
 
-    let payload = PairingPayload::decode(&req.pairing_string, &local_server)?;
+    let payload = PairingPayload::decode(req.pairing_string.expose_secret(), &local_server)?;
     let target_url = build_public_pairing_request_url(&payload.https_url, &local_server, step)?;
     let target_host_label = target_url.host_str().unwrap_or("remote-server").to_string();
 
@@ -3645,15 +3606,15 @@ pub(crate) async fn start_pairing_with_link_id(
         )
         .await;
 
-    Ok(serde_json::json!({
-        "link_id": link_id,
-        "attempt_id": remote_resp.attempt_id,
-        "name": peer_name,
-        "remote_server_name": remote_resp.server_name,
-        "comparison_code": expected_code,
-        "expires_at": committed_expires_at,
-        "state": "pending",
-    }))
+    Ok(StartPairingResponse {
+        link_id,
+        attempt_id: remote_resp.attempt_id,
+        name: peer_name,
+        remote_server_name: remote_resp.server_name,
+        comparison_code: expected_code,
+        expires_at: committed_expires_at,
+        state: "pending".to_string(),
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4045,12 +4006,24 @@ async fn expire_confirm_attempt_locked(
     PeerError::code_expired(&local_server, step)
 }
 
+/// Answer for a confirmation whose link is already live: a repeat, so nothing was measured.
+fn already_confirmed_response(link: PeerLink, attempt_id: &str) -> ConfirmPairingResponse {
+    ConfirmPairingResponse {
+        state: public_link_state(&link.state).to_string(),
+        link_id: link.id,
+        name: link.name,
+        attempt_id: attempt_id.to_string(),
+        confirmed: true,
+        rtt_ms: None,
+    }
+}
+
 async fn confirm_completed_attempt_response(
     runtime: &PeerRuntime,
     attempt_id: &str,
     remote_pubkey: &str,
     step: &str,
-) -> Result<serde_json::Value, PeerError> {
+) -> Result<ConfirmPairingResponse, PeerError> {
     let local_server = runtime.local_server_name();
     let remote_pubkey = remote_pubkey.to_string();
     let existing = runtime
@@ -4061,13 +4034,9 @@ async fn confirm_completed_attempt_response(
         })
         .await?;
     match existing {
-        Some(link) if is_live_link_state(&link.state) => Ok(serde_json::json!({
-            "link_id": link.id,
-            "name": link.name,
-            "state": public_link_state(&link.state),
-            "attempt_id": attempt_id,
-            "confirmed": true,
-        })),
+        Some(link) if is_live_link_state(&link.state) => {
+            Ok(already_confirmed_response(link, attempt_id))
+        }
         Some(link) if is_revoked_or_revoking_state(&link.state) => Err(PeerError::link_revoked(
             &link.name,
             step,
@@ -4096,11 +4065,11 @@ pub async fn confirm_pairing(
         Ok(bytes) => bytes,
         Err(err) => return bytes_rejection_to_peer_error(err, &server, step).into_response(),
     };
-    let req: ConfirmPairingReq = match parse_optional_json_bytes(&headers, &raw_body, &server, step)
-    {
-        Ok(req) => req,
-        Err(err) => return err.into_response(),
-    };
+    let req: ConfirmPairingRequest =
+        match parse_optional_json_bytes(&headers, &raw_body, &server, step) {
+            Ok(req) => req,
+            Err(err) => return err.into_response(),
+        };
     match confirm_pairing_inner(&runtime, &auth_user, peer_ip, &headers, &attempt_id, req).await {
         Ok(val) => (
             StatusCode::OK,
@@ -4118,8 +4087,8 @@ async fn confirm_pairing_inner(
     peer_ip: Option<IpAddr>,
     headers: &HeaderMap,
     attempt_id: &str,
-    req: ConfirmPairingReq,
-) -> Result<serde_json::Value, PeerError> {
+    req: ConfirmPairingRequest,
+) -> Result<ConfirmPairingResponse, PeerError> {
     let local_server = runtime.local_server_name();
     let step = "confirm_pairing";
 
@@ -4520,13 +4489,7 @@ async fn confirm_pairing_inner(
     let (b_link, is_existing_attempt_link) = match reserve_outcome {
         ReserveConfirmOutcome::Pending { link, is_existing } => (link, is_existing),
         ReserveConfirmOutcome::AlreadyLive(link) => {
-            return Ok(serde_json::json!({
-                "link_id": link.id,
-                "name": link.name,
-                "state": public_link_state(&link.state),
-                "attempt_id": attempt_id,
-                "confirmed": true,
-            }));
+            return Ok(already_confirmed_response(link, attempt_id));
         }
         ReserveConfirmOutcome::Completed => {
             drop(candidate_link_guard);
@@ -5474,14 +5437,14 @@ async fn confirm_pairing_inner(
         )
         .await;
 
-    Ok(serde_json::json!({
-        "link_id": b_link.id,
-        "name": b_link.name,
-        "state": "active",
-        "attempt_id": attempt_id,
-        "confirmed": true,
-        "rtt_ms": ack_rtt_ms,
-    }))
+    Ok(ConfirmPairingResponse {
+        link_id: b_link.id,
+        name: b_link.name,
+        state: "active".to_string(),
+        attempt_id: attempt_id.to_string(),
+        confirmed: true,
+        rtt_ms: Some(ack_rtt_ms),
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -5512,7 +5475,7 @@ async fn cancel_pairing_inner(
     peer_ip: Option<IpAddr>,
     headers: &HeaderMap,
     attempt_id: &str,
-) -> Result<serde_json::Value, PeerError> {
+) -> Result<CancelPairingResponse, PeerError> {
     let server = runtime.local_server_name();
     let step = "cancel_pairing";
 
@@ -5648,10 +5611,10 @@ async fn cancel_pairing_inner(
             .await;
     }
 
-    Ok(serde_json::json!({
-        "cancelled": true,
-        "attempt_id": attempt_id,
-    }))
+    Ok(CancelPairingResponse {
+        cancelled: true,
+        attempt_id: attempt_id.to_string(),
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
