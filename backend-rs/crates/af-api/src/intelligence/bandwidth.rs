@@ -1,5 +1,5 @@
 use super::ai_providers::{call_configured_ai, clean_json_fence, resolve_provider_settings};
-use super::telemetry::get_system_metrics_context;
+use super::telemetry::{get_system_metrics_context, system_metrics_unavailable};
 use crate::auth::api_error;
 use crate::metrics_rollup::Throughput;
 use af_services::network_usage::AppRate;
@@ -170,7 +170,10 @@ fn measured_traffic() -> (Option<Throughput>, Option<AppRate>) {
 
 pub async fn bandwidth_analyze() -> Response {
     let ps = resolve_provider_settings();
-    let m = af_hardware::get_system_metrics_core();
+    let Ok(Some(m)) = tokio::task::spawn_blocking(af_hardware::get_system_metrics_core).await
+    else {
+        return system_metrics_unavailable();
+    };
     let active_services = match tokio::task::spawn_blocking(af_services::get_active_services)
         .await
         .map_err(anyhow::Error::from)

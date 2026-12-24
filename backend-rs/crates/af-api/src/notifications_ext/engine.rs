@@ -590,7 +590,8 @@ async fn evaluate_active_rules_once() {
         return;
     }
 
-    let metrics = af_hardware::get_system_metrics_core();
+    let sampled = tokio::task::spawn_blocking(af_hardware::get_system_metrics_core).await;
+    let metrics = sampled.ok().flatten();
     let needs_services = rules
         .iter()
         .any(|entry| entry.rule.condition_type == "service_down");
@@ -617,6 +618,7 @@ async fn evaluate_active_rules_once() {
                 let Ok(threshold) = percentage_threshold(&rule.condition_value) else {
                     continue;
                 };
+                let Some(metrics) = &metrics else { continue };
                 for disk in &metrics.disks {
                     if disk.used_pct >= threshold {
                         triggered = true;
@@ -632,6 +634,7 @@ async fn evaluate_active_rules_once() {
                 let Ok(threshold) = percentage_threshold(&rule.condition_value) else {
                     continue;
                 };
+                let Some(metrics) = &metrics else { continue };
                 if metrics.cpu_usage >= threshold {
                     triggered = true;
                     message = format!("CPU usage is at {:.1}%", metrics.cpu_usage);
@@ -641,6 +644,7 @@ async fn evaluate_active_rules_once() {
                 let Ok(threshold) = percentage_threshold(&rule.condition_value) else {
                     continue;
                 };
+                let Some(metrics) = &metrics else { continue };
                 if let Some(&total) = metrics.memory.get("total") {
                     if total > 0.0 {
                         let used = metrics.memory.get("used").copied().unwrap_or(0.0);

@@ -7,8 +7,18 @@ use chrono::{Duration, Utc};
 use rusqlite::params;
 use std::collections::HashMap;
 
+pub(super) fn system_metrics_unavailable() -> Response {
+    api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "INTERNAL_ERROR",
+        "Failed to collect system metrics",
+    )
+}
+
 pub fn get_system_metrics_context() -> String {
-    let m = af_hardware::get_system_metrics_core();
+    let Some(m) = af_hardware::get_system_metrics_core() else {
+        return "=== CURRENT SYSTEM METRICS ===\nUnavailable\n=== END METRICS ===\n".into();
+    };
     let mut sb = String::from("=== CURRENT SYSTEM METRICS ===\n");
     sb.push_str(&format!("CPU Usage: {:.1}%\n", m.cpu_usage));
     sb.push_str(&format!("CPU Frequency: {:.0} MHz\n", m.cpu_freq_mhz));
@@ -292,7 +302,10 @@ async fn build_resource_predictions(invoke_ai: bool) -> Response {
             }
         };
 
-    let m = af_hardware::get_system_metrics_core();
+    let Ok(Some(m)) = tokio::task::spawn_blocking(af_hardware::get_system_metrics_core).await
+    else {
+        return system_metrics_unavailable();
+    };
     let disk_pct = m.disks.first().map(|d| d.used_pct).unwrap_or(0.0);
     let disk_free_gb = m
         .disks

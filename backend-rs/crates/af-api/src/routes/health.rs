@@ -201,7 +201,8 @@ pub(super) async fn prometheus_metrics(req: Request) -> Response {
         return api_error(StatusCode::UNAUTHORIZED, "UNAUTHORIZED", "Unauthorized");
     }
 
-    let Ok(m) = tokio::task::spawn_blocking(af_hardware::get_system_metrics_core).await else {
+    let Ok(Some(m)) = tokio::task::spawn_blocking(af_hardware::get_system_metrics_core).await
+    else {
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "INTERNAL_ERROR",
@@ -280,8 +281,15 @@ pub(super) async fn get_openapi_spec() -> Response {
 // Hardware, Metrics, Services & Marketplace
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub(super) async fn get_system_metrics() -> Json<af_models::SystemMetrics> {
-    Json(af_hardware::get_system_metrics_core())
+pub(super) async fn get_system_metrics() -> Response {
+    match tokio::task::spawn_blocking(af_hardware::get_system_metrics_core).await {
+        Ok(Some(metrics)) => Json(metrics).into_response(),
+        _ => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            "Failed to collect system metrics",
+        ),
+    }
 }
 
 pub(super) async fn get_hardware_info() -> Json<af_models::HardwareReport> {

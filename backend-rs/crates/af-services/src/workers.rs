@@ -114,7 +114,10 @@ fn record_metrics_snapshot(
     prev_net_source: &mut String,
     prev_sample_at: &mut Option<Instant>,
 ) {
-    let metrics = af_hardware::get_system_metrics_core();
+    // A missing or old sample would record a dip that never happened.
+    let Some(metrics) = af_hardware::get_system_metrics_within(Duration::from_secs(60)) else {
+        return;
+    };
     let now_inst = Instant::now();
     let timestamp = Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
 

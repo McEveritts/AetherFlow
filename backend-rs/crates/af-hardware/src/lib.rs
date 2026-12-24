@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_uint, c_ulonglong, c_void, CStr};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, Networks, RefreshKind, System};
 
@@ -353,8 +353,6 @@ struct TelemetryState {
     sys: System,
     disks: Disks,
     networks: Networks,
-    last_metrics_sample: SystemMetrics,
-    last_metrics_time: Option<Instant>,
     last_cpu_jiffies: Vec<CpuJiffies>,
     last_valid_per_core_cpu: Vec<f64>,
     last_valid_cpu_usage: f64,
@@ -394,8 +392,6 @@ impl TelemetryState {
             sys,
             disks,
             networks,
-            last_metrics_sample: SystemMetrics::default(),
-            last_metrics_time: None,
             last_cpu_jiffies: initial_jiffies,
             last_valid_per_core_cpu: Vec::new(),
             last_valid_cpu_usage: 0.0,
@@ -418,7 +414,20 @@ impl TelemetryState {
 
 static TELEMETRY: Lazy<Mutex<TelemetryState>> = Lazy::new(|| Mutex::new(TelemetryState::new()));
 
+/// The last finished sample. It has its own lock because a collection can hold
+/// `TELEMETRY` for as long as a mount stays unreachable.
+#[derive(Default)]
+struct LatestSample {
+    sample: Option<(Instant, SystemMetrics)>,
+    collecting_since: Option<Instant>,
+    warned: bool,
+}
+
+static LATEST: Lazy<(Mutex<LatestSample>, Condvar)> = Lazy::new(Default::default);
+
 const MIN_METRICS_INTERVAL: Duration = Duration::from_millis(800);
+const MAX_METRICS_WAIT: Duration = Duration::from_secs(1);
+const STUCK_COLLECTION_WARNING: Duration = Duration::from_secs(10);
 const PROCESS_CACHE_INTERVAL: Duration = Duration::from_secs(5);
 
 #[inline]
@@ -454,19 +463,64 @@ pub fn format_bytes(bytes: f64) -> String {
     format!("{:.1} {}B", bytes / div, units[exp])
 }
 
-/// Samples host CPU, Memory, Disk, Network, Process, and GPU metrics with an
-/// 800ms minimum interval guard matching `GetSystemMetricsCore()` in Go.
-pub fn get_system_metrics_core() -> SystemMetrics {
+/// Host CPU, Memory, Disk, Network, Process, and GPU metrics, sampled at most every
+/// 800ms. A collection that takes longer than a second leaves callers with the last
+/// finished sample, or `None` when there is none yet.
+pub fn get_system_metrics_core() -> Option<SystemMetrics> {
+    latest_sample(&LATEST, collect_system_metrics).map(|(_, sample)| sample)
+}
+
+/// Like [`get_system_metrics_core`], but `None` when the sample is older than `max_age`.
+/// An old sample repeats its byte counters, which reads as an idle network.
+pub fn get_system_metrics_within(max_age: Duration) -> Option<SystemMetrics> {
+    latest_sample(&LATEST, collect_system_metrics)
+        .filter(|(at, _)| at.elapsed() < max_age)
+        .map(|(_, sample)| sample)
+}
+
+/// Collects on a thread of its own, one at a time, so a mount that never answers
+/// holds that thread and no caller.
+fn latest_sample(
+    latest: &'static (Mutex<LatestSample>, Condvar),
+    collect: fn() -> SystemMetrics,
+) -> Option<(Instant, SystemMetrics)> {
+    let (lock, finished) = latest;
+    let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let fresh = |(at, _): &(Instant, _)| at.elapsed() < MIN_METRICS_INTERVAL;
+    if state.collecting_since.is_none() && !state.sample.as_ref().is_some_and(fresh) {
+        let run = move || {
+            let sample = std::panic::catch_unwind(collect);
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            (state.collecting_since, state.warned) = (None, false);
+            if let Ok(sample) = sample {
+                state.sample = Some((Instant::now(), sample));
+            }
+            finished.notify_all();
+        };
+        let thread = std::thread::Builder::new().name("system-metrics".into());
+        state.collecting_since = thread.spawn(run).ok().map(|_| Instant::now());
+    }
+    if let Some(since) = state.collecting_since {
+        let wait = MAX_METRICS_WAIT.saturating_sub(since.elapsed());
+        state = finished
+            .wait_timeout_while(state, wait, |s| s.collecting_since == Some(since))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+        if state.collecting_since == Some(since)
+            && since.elapsed() >= STUCK_COLLECTION_WARNING
+            && !std::mem::replace(&mut state.warned, true)
+        {
+            tracing::warn!("System metrics are stuck, probably on a mount that does not answer; showing the last sample");
+        }
+    }
+    state.sample.clone()
+}
+
+fn collect_system_metrics() -> SystemMetrics {
     let mut state = match TELEMETRY.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
-
-    if let Some(last_time) = state.last_metrics_time {
-        if last_time.elapsed() < MIN_METRICS_INTERVAL {
-            return state.last_metrics_sample.clone();
-        }
-    }
 
     let now = Instant::now();
     let cpu_elapsed = now.duration_since(state.last_cpu_sample_time);
@@ -671,7 +725,7 @@ pub fn get_system_metrics_core() -> SystemMetrics {
     total_net_bytes.insert("rx".to_string(), total_rx);
     total_net_bytes.insert("tx".to_string(), total_tx);
 
-    let sample = SystemMetrics {
+    SystemMetrics {
         cpu_usage,
         per_core_cpu,
         cpu_freq_mhz,
@@ -687,11 +741,7 @@ pub fn get_system_metrics_core() -> SystemMetrics {
         load_average: load_avg,
         processes: state.cached_processes.clone(),
         gpus: state.cached_gpus.clone(),
-    };
-
-    state.last_metrics_sample = sample.clone();
-    state.last_metrics_time = Some(now);
-    sample
+    }
 }
 
 /// Zero-allocation style `/proc/stat` per-core jiffy reader on Linux.
@@ -1410,6 +1460,60 @@ fn collect_detailed_hardware() -> HardwareReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn never_answers() -> SystemMetrics {
+        loop {
+            std::thread::park();
+        }
+    }
+
+    fn ask_at_once(
+        latest: &'static (Mutex<LatestSample>, Condvar),
+        collect: fn() -> SystemMetrics,
+    ) -> Vec<Option<f64>> {
+        let callers: Vec<_> = (0..100)
+            .map(|_| std::thread::spawn(move || latest_sample(latest, collect)))
+            .collect();
+        let samples = callers.into_iter().map(|caller| caller.join().unwrap());
+        samples.map(|s| s.map(|(_, s)| s.cpu_usage)).collect()
+    }
+
+    #[test]
+    fn stuck_collection_holds_one_thread_and_no_caller() {
+        static COLLECTIONS: AtomicUsize = AtomicUsize::new(0);
+        fn stuck() -> SystemMetrics {
+            COLLECTIONS.fetch_add(1, Ordering::SeqCst);
+            never_answers()
+        }
+        fn healthy() -> SystemMetrics {
+            SystemMetrics {
+                cpu_usage: 42.0,
+                ..Default::default()
+            }
+        }
+        let latest: &'static _ = Box::leak(Box::default());
+        assert_eq!(ask_at_once(latest, healthy), vec![Some(42.0); 100]);
+        std::thread::sleep(MIN_METRICS_INTERVAL);
+
+        let asked = Instant::now();
+        assert_eq!(ask_at_once(latest, stuck), vec![Some(42.0); 100]);
+        assert!(asked.elapsed() < Duration::from_secs(3));
+        let asked = Instant::now();
+        assert_eq!(ask_at_once(latest, stuck), vec![Some(42.0); 100]);
+        assert!(asked.elapsed() < MAX_METRICS_WAIT);
+        assert_eq!(COLLECTIONS.load(Ordering::SeqCst), 1);
+
+        let never_sampled: &'static _ = Box::leak(Box::default());
+        assert_eq!(ask_at_once(never_sampled, never_answers), vec![None; 100]);
+    }
+
+    #[test]
+    fn crashed_collection_does_not_stop_the_next_one() {
+        let latest: &'static _ = Box::leak(Box::default());
+        assert!(latest_sample(latest, || panic!("collector crash")).is_none());
+        assert!(latest_sample(latest, SystemMetrics::default).is_some());
+    }
 
     #[test]
     fn test_parse_proc_diskstats_avoids_partition_and_virtual_double_counting() {
