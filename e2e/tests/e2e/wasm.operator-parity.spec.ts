@@ -27,8 +27,6 @@ test.describe('WASM operator parity workflows', () => {
       json(route, {
         'aetherflow-api': {
           id: 'aetherflow-api',
-          name: 'AetherFlow API',
-          slug: 'aetherflow-api',
           status: 'running',
           managed_by: 'systemd',
           process: 'aetherflow-api',
@@ -176,28 +174,22 @@ test.describe('WASM operator parity workflows', () => {
 
     await page.route('**/api/v1/auth/services', route =>
       json(route, {
-        fail2ban: {
+        'Fail2Ban': {
           id: 'fail2ban',
-          name: 'Fail2Ban',
-          slug: 'fail2ban',
           status: 'running',
           default_port: 0,
           managed_by: 'systemd',
           process: 'fail2ban',
         },
-        'aetherflow-runner': {
+        'AetherFlow Runner': {
           id: 'aetherflow-runner',
-          name: 'AetherFlow Runner',
-          slug: 'aetherflow-runner',
           status: 'running',
           default_port: 0,
           managed_by: 'systemd',
           process: 'aetherflow-runner',
         },
-        rutorrent: {
+        'ruTorrent': {
           id: 'rutorrent',
-          name: 'ruTorrent',
-          slug: 'rutorrent',
           status: 'running',
           default_port: 8087,
           active_port: 8087,
@@ -206,10 +198,8 @@ test.describe('WASM operator parity workflows', () => {
           managed_by: 'systemd',
           process: 'rutorrent',
         },
-        sonarr: {
+        'Sonarr': {
           id: 'sonarr',
-          name: 'Sonarr',
-          slug: 'sonarr',
           status: 'running',
           default_port: 8989,
           active_port: 8989,
@@ -306,10 +296,8 @@ test.describe('WASM operator parity workflows', () => {
 
     await page.route('**/api/v1/auth/services', route =>
       json(route, {
-        librespeed: {
+        'LibreSpeed': {
           id: 'librespeed',
-          name: 'LibreSpeed',
-          slug: 'librespeed',
           status: 'running',
           default_port: 8980,
           active_port: 8980,
@@ -319,10 +307,8 @@ test.describe('WASM operator parity workflows', () => {
           managed_by: 'systemd',
           process: 'librespeed',
         },
-        netdata: {
+        'Netdata': {
           id: 'netdata',
-          name: 'Netdata',
-          slug: 'netdata',
           status: 'running',
           default_port: 19999,
           active_port: 19999,

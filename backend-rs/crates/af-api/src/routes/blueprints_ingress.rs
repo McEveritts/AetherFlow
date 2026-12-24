@@ -2,6 +2,9 @@ use super::health::privileged_runner_is_enabled;
 use super::marketplace::load_authoritative_app_ingress_config;
 use crate::auth::{api_error, AuthUser};
 use crate::ws::extract_client_ip;
+use af_models::api_services::{
+    BlueprintList, BlueprintSyncFailure, BlueprintSyncReceipt, DiagnosticFailure,
+};
 use af_models::AppIngressConfig;
 use axum::extract::{Extension, Path};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -15,10 +18,7 @@ pub(super) async fn get_blueprints(Extension(auth_user): Extension<AuthUser>) ->
         return *response;
     }
     crate::auth::blocking_response(|| match af_services::get_all_blueprints() {
-        Ok(blueprints) => Json(serde_json::json!({
-            "blueprints": blueprints
-        }))
-        .into_response(),
+        Ok(blueprints) => Json(BlueprintList { blueprints }).into_response(),
         Err(error) => {
             tracing::warn!(%error, "Failed to load application blueprints");
             api_error(
@@ -96,7 +96,11 @@ pub(super) fn blueprint_sync_failure_response(error: &anyhow::Error) -> Response
     };
     (
         status,
-        Json(serde_json::json!({"code":code,"message":message,"error_id":error_id})),
+        Json(DiagnosticFailure {
+            code: code.to_string(),
+            message: message.to_string(),
+            error_id: Some(error_id),
+        }),
     )
         .into_response()
 }
@@ -135,15 +139,17 @@ pub(super) fn blueprint_sync_partial_failure_response(
     };
     (
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(serde_json::json!({
-            "code": "BLUEPRINT_SYNC_FAILED",
-            "message": message,
-            "error_id": error_id,
-            "failed_phase": failed_phase,
-            "partial_commit": partial_commit,
-            "retryable": true,
-            "result": result,
-        })),
+        Json(BlueprintSyncFailure {
+            code: "BLUEPRINT_SYNC_FAILED".to_string(),
+            message: message.to_string(),
+            error_id: Some(error_id),
+            failed_phase: failed_phase.to_string(),
+            partial_commit,
+            retryable: true,
+            unprivileged_skips: None,
+            warnings: None,
+            result,
+        }),
     )
         .into_response()
 }
@@ -378,16 +384,17 @@ pub(super) async fn sync_app_blueprint_admitted(
     if !result.unprivileged_skips.is_empty() && !result.ingress_synced && !result.config_applied {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "code": "BLUEPRINT_HOST_WRITE_SKIPPED",
-                "message": "Blueprint host configuration writes were skipped due to unprivileged filesystem restrictions and no database/ingress sync occurred",
-                "failed_phase": "hosts",
-                "partial_commit": false,
-                "retryable": true,
-                "unprivileged_skips": result.unprivileged_skips,
-                "warnings": result.warnings,
-                "result": result,
-            })),
+            Json(BlueprintSyncFailure {
+                code: "BLUEPRINT_HOST_WRITE_SKIPPED".to_string(),
+                message: "Blueprint host configuration writes were skipped due to unprivileged filesystem restrictions and no database/ingress sync occurred".to_string(),
+                error_id: None,
+                failed_phase: "hosts".to_string(),
+                partial_commit: false,
+                retryable: true,
+                unprivileged_skips: Some(result.unprivileged_skips.clone()),
+                warnings: Some(result.warnings.clone()),
+                result,
+            }),
         )
             .into_response();
     }
@@ -400,10 +407,10 @@ pub(super) async fn sync_app_blueprint_admitted(
         "Blueprint synchronized with warnings"
     };
 
-    Json(serde_json::json!({
-        "message": message,
-        "result": result,
-    }))
+    Json(BlueprintSyncReceipt {
+        message: message.to_string(),
+        result,
+    })
     .into_response()
 }
 

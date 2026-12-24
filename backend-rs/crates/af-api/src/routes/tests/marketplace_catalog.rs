@@ -285,7 +285,12 @@ async fn test_progress_ingestion_and_projections_redact_secrets() {
         );
         let current = af_services::get_package_job_info("sonarr").unwrap();
         assert!(!current.last_line.contains("FRAGMENT_CANARY"));
-        let projected = package_progress_payload("sonarr", Some(current), None, true);
+        let projected = serde_json::json!(package_progress_payload(
+            "sonarr",
+            Some(current),
+            None,
+            true
+        ));
         assert!(!projected.to_string().contains("FRAGMENT_CANARY"));
     }
 
@@ -313,7 +318,12 @@ async fn test_progress_ingestion_and_projections_redact_secrets() {
     }
 
     // Test package_progress_payload redacts secrets for admin view
-    let progress_json = package_progress_payload("sonarr", None, Some(outcome.clone()), true);
+    let progress_json = serde_json::json!(package_progress_payload(
+        "sonarr",
+        None,
+        Some(outcome.clone()),
+        true
+    ));
     assert!(!progress_json.to_string().contains("secret_gh_tok_789"));
     assert!(!progress_json.to_string().contains("secret_api_key_000"));
 
@@ -371,7 +381,12 @@ async fn test_progress_ingestion_and_projections_redact_secrets() {
         assert!(!sum.contains("pass_val_456"));
         assert!(!sum.contains("dXNlcjpwYXNz"));
     }
-    let progress_json2 = package_progress_payload("sonarr", None, Some(outcome2), true);
+    let progress_json2 = serde_json::json!(package_progress_payload(
+        "sonarr",
+        None,
+        Some(outcome2),
+        true
+    ));
     assert!(!progress_json2.to_string().contains("mysecret123"));
     assert!(!progress_json2.to_string().contains("pass_val_456"));
     assert!(!progress_json2.to_string().contains("dXNlcjpwYXNz"));

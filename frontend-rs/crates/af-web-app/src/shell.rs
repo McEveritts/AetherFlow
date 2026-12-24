@@ -3,10 +3,10 @@ use crate::state::{
     ActivePeerHealth, AppContext, PeerArea, TabId,
 };
 use af_web_core::{
-    api::ApiClient,
+    api::{ApiClient, ApiError},
     worker::{SearchItem, SearchMatch, WorkerRequest, WorkerResponse},
     worker_pool::WorkerPool,
-    ws::{BrowserConnection, ConnectionState, TransportEvent},
+    ws::{is_unreadable, BrowserConnection, ConnectionState, TransportEvent},
 };
 use af_web_ui::{Badge, ConnectionStatus, Drawer, Modal, OverviewSkeleton};
 use futures::future::{AbortHandle, Abortable};
@@ -129,6 +129,14 @@ fn abort_shell_refresh(revisions: ShellRefreshState) {
     });
 }
 
+/// The connection status already shows a failed request, but not an answer of the
+/// wrong shape.
+fn report_unreadable(context: AppContext, error: ApiError) {
+    if is_unreadable(&error) {
+        context.publish_unreadable(error.message);
+    }
+}
+
 fn refresh_shell(context: AppContext, revisions: ShellRefreshState) {
     // A slow cohort is allowed to finish. Poll ticks while it is active are
     // coalesced; a later tick starts the next cohort after the guard drops.
@@ -153,10 +161,10 @@ fn refresh_shell(context: AppContext, revisions: ShellRefreshState) {
     spawn_local(async move {
         let work = async move {
             let (metrics, services, notifications) = futures::join!(
-                ApiClient.get("/api/v1/auth/system/metrics"),
+                ApiClient.get_typed("/api/v1/auth/system/metrics"),
                 async {
                     if can_read_services {
-                        Some(ApiClient.get("/api/v1/auth/services").await)
+                        Some(ApiClient.get_typed("/api/v1/auth/services").await)
                     } else {
                         None
                     }
@@ -170,14 +178,18 @@ fn refresh_shell(context: AppContext, revisions: ShellRefreshState) {
             {
                 return;
             }
-            if let Some(metrics) = metrics
-                .ok()
-                .filter(|_| revisions.metrics.try_get_untracked() == Some(metrics_revision))
-            {
-                context.publish_metrics(metrics);
+            if revisions.metrics.try_get_untracked() == Some(metrics_revision) {
+                match metrics {
+                    Ok(metrics) => context.publish_metrics(metrics),
+                    Err(error) => report_unreadable(context, error),
+                }
             }
-            if let Some(Ok(services)) = services {
-                context.finish_services_request(services_request, services);
+            match services {
+                Some(Ok(services)) => {
+                    context.finish_services_request(services_request, services);
+                }
+                Some(Err(error)) => report_unreadable(context, error),
+                None => {}
             }
             if let Ok(notifications) = notifications {
                 context.notifications.set(json_rows(&notifications));
@@ -307,11 +319,12 @@ fn AuthenticatedShell() -> impl IntoView {
                     }
                     TransportEvent::Metrics(metrics) => {
                         revisions.metrics.update(|n| *n = n.wrapping_add(1));
-                        context.publish_metrics(metrics);
+                        context.publish_metrics(*metrics);
                     }
                     TransportEvent::Services(services) => {
                         context.publish_live_services(services);
                     }
+                    TransportEvent::Unreadable(reason) => context.publish_unreadable(reason),
                     TransportEvent::Control(event) => match event["type"].as_str() {
                         Some("MARKETPLACE_UPDATE" | "package:progress" | "SYSTEM_HEAL") => {
                             context.marketplace_revision.update(|v| *v += 1)

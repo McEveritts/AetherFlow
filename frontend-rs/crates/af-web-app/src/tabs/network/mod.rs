@@ -3,12 +3,16 @@ use super::settings::{
     DraftSelect, JsonDraft, ResourceFeedback,
 };
 use crate::state::{
-    app, json_rows, owned_resource_reads, run_resource_read, use_api, use_api_when, ApiResource,
-    PeerArea, ResourceReads, TabId,
+    app, json_rows, owned_resource_reads, run_resource_read, use_api_typed, use_api_when,
+    ApiResource, PeerArea, ResourceReads, TabId,
 };
 use crate::tabs::l10n::{fmt_or_dash, fmt_time, render_text_with_mono_tokens, tt, tt_with};
 use crate::tabs::l10n::{ConfirmDialog, DataGrid, EmptyState, Modal, TabPanel};
-use af_web_core::{api::ApiClient, draft::FormDraft, models::AppIngressConfig};
+use af_web_core::{
+    api::ApiClient,
+    draft::FormDraft,
+    models::{AppIngressConfig, HardwareReport},
+};
 use af_web_ui::{GridColumn, GridCountLabel, Icon, IconName, QrCodeSvg, TabCount, TabsBar};
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -1202,7 +1206,9 @@ fn diagnostics_empty_checks_key(runner_available: Option<bool>) -> &'static str 
 #[component]
 fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
     let context = app();
-    let hardware = use_api("/api/v1/auth/system/hardware".to_string());
+    let hardware = crate::tabs::contracts::grid_resource(use_api_typed::<HardwareReport>(
+        Signal::stored("/api/v1/auth/system/hardware".to_string()),
+    ));
     let provider = RwSignal::new("wireguard".to_string());
     let diagnostics = ApiResource {
         data: RwSignal::new(Value::Null),
@@ -1284,10 +1290,9 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
         });
     });
     let interfaces = Signal::derive(move || {
-        serde_json::to_value(crate::tabs::contracts::hardware(&hardware.data.get()).network)
-            .ok()
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default()
+        hardware
+            .data
+            .with(|report| report["network"].as_array().cloned().unwrap_or_default())
     });
     let checks = Signal::derive(move || {
         diagnostics

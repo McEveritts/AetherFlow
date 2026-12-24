@@ -1,53 +1,70 @@
-//! Service inventory normalization, lifecycle contracts, and browser helpers.
-use crate::state::json_rows;
+//! Service rows, lifecycle rules, launch URLs, and browser helpers.
 use af_web_core::{
-    models::PackageLifecycleRecord,
-    topology::{format_service_name, is_core_service, is_service_exception},
+    models::{
+        api_services::{ServiceInventory, ServiceStatusItem},
+        MarketplaceApp, PackageJobOutcomeRecord,
+    },
+    topology::{format_service_name, is_core_service, is_failing_service},
 };
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use serde_json::Value;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
-/// Canonical inventory identity with runtime-specific fields kept intact.
-#[derive(Default, Deserialize, Serialize)]
-#[serde(default)]
-struct ServiceRow {
-    #[serde(deserialize_with = "crate::tabs::contracts::string")]
-    id: String,
-    #[serde(deserialize_with = "crate::tabs::contracts::string")]
-    name: String,
-    #[serde(deserialize_with = "crate::tabs::contracts::string")]
-    slug: String,
-    #[serde(deserialize_with = "crate::tabs::contracts::string")]
-    status: String,
-    #[serde(flatten)]
-    extra: BTreeMap<String, Value>,
+/// One entry of the service inventory.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct ServiceRow {
+    /// The name the server lists the service under.
+    pub key: String,
+    /// [`Self::key`] in its usual spelling.
+    pub name: String,
+    /// Its `id` is never blank: a service without one is addressed by its key.
+    pub service: ServiceStatusItem,
 }
 
-pub(super) fn field(value: &Value, keys: &[&str]) -> String {
-    keys.iter()
-        .find_map(|key| {
-            value
-                .get(key)
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
+pub(super) fn service_rows(inventory: &ServiceInventory) -> Vec<ServiceRow> {
+    let mut rows = inventory
+        .iter()
+        .map(|(key, service)| {
+            let mut service = service.clone();
+            if service.id.trim().is_empty() {
+                service.id = key.clone();
+            }
+            ServiceRow {
+                key: key.clone(),
+                name: format_service_name(key),
+                service,
+            }
         })
-        .unwrap_or_default()
-        .to_string()
+        .collect::<Vec<_>>();
+    rows.sort_by_cached_key(|row| row.name.to_lowercase());
+    rows
 }
-pub(super) fn service_subtitle(info: &Value) -> String {
-    let title = field(info, &["name", "slug", "id"]);
-    let subtitle = field(info, &["slug", "id", "name"]);
-    if !title.eq_ignore_ascii_case(&subtitle) {
-        return subtitle;
+
+/// The first text that is not blank.
+pub(super) fn first_text<'a>(candidates: &[&'a str]) -> &'a str {
+    candidates
+        .iter()
+        .find(|text| !text.trim().is_empty())
+        .copied()
+        .unwrap_or_default()
+}
+
+/// Whether the server resolved a real port. Zero means that there is none.
+fn listening_port(port: i32) -> Option<i32> {
+    (1..=65535).contains(&port).then_some(port)
+}
+
+pub(super) fn service_subtitle(row: &ServiceRow) -> String {
+    if !row.name.eq_ignore_ascii_case(&row.key) {
+        return row.key.clone();
     }
     let mut details = Vec::new();
-    for key in ["managed_by", "process"] {
-        let value = field(info, &[key]);
-        if !value.is_empty() && !title.eq_ignore_ascii_case(&value) && !details.contains(&value) {
-            details.push(value);
+    for value in [&row.service.managed_by, &row.service.process] {
+        if !value.trim().is_empty()
+            && !row.name.eq_ignore_ascii_case(value)
+            && !details.contains(&value.as_str())
+        {
+            details.push(value.as_str());
         }
     }
     if details.is_empty() {
@@ -57,290 +74,321 @@ pub(super) fn service_subtitle(info: &Value) -> String {
     }
 }
 
-pub(super) fn service_units(info: &Value) -> Vec<String> {
-    let mut units = info["units"]
-        .as_array()
+/// What the log viewer shows: the journal units to choose from, and the first one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LogTarget {
+    pub name: String,
+    pub units: Vec<String>,
+    pub initial_unit: String,
+}
+
+impl LogTarget {
+    /// The journal of one unit.
+    pub(crate) fn unit(name: impl Into<String>) -> Self {
+        let name = name.into();
+        Self {
+            units: vec![name.clone()],
+            initial_unit: name.clone(),
+            name,
+        }
+    }
+
+    pub(super) fn service(row: &ServiceRow) -> Self {
+        let ServiceStatusItem {
+            id,
+            process,
+            units,
+            components,
+            ..
+        } = &row.service;
+        let mut units = units
+            .iter()
+            .chain(components.iter().map(|component| &component.unit))
+            .filter(|unit| !unit.is_empty())
+            .cloned()
+            .collect::<Vec<_>>();
+        let initial_unit = first_text(&[process, id]).to_string();
+        if units.is_empty() {
+            units.push(initial_unit.clone());
+        }
+        units.sort();
+        units.dedup();
+        Self {
+            name: row.name.clone(),
+            units,
+            initial_unit,
+        }
+    }
+}
+
+fn is_core_unit(name: &str) -> bool {
+    let name = name.trim_end_matches(".service");
+    is_core_service(name) || name == "aetherflow-runner"
+}
+pub(super) fn core_service(row: &ServiceRow) -> bool {
+    [&row.service.id, &row.key, &row.service.process]
         .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect::<Vec<_>>();
-    for key in ["lifecycle", "last_job"] {
-        if let Ok(record) = serde_json::from_value::<PackageLifecycleRecord>(info[key].clone()) {
-            units.extend(
-                record
-                    .service_units
-                    .into_iter()
-                    .filter(|unit| !unit.is_empty()),
-            );
-        }
-    }
-    units.extend(
-        info["components"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|component| component["unit"].as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string),
-    );
-    if units.is_empty() {
-        let fallback = field(info, &["process", "id", "slug"]);
-        if !fallback.is_empty() {
-            units.push(fallback);
-        }
-    }
-    units.sort();
-    units.dedup();
-    units
+        .any(|name| is_core_unit(name))
 }
-pub(super) fn core_service(info: &Value) -> bool {
-    ["id", "slug", "process", "name"].iter().any(|key| {
-        let id = info[*key]
-            .as_str()
-            .unwrap_or_default()
-            .trim_end_matches(".service");
-        is_core_service(id) || id == "aetherflow-runner"
-    })
-}
-pub(super) fn running(info: &Value) -> bool {
+pub(super) fn running(row: &ServiceRow) -> bool {
     matches!(
-        info["status"].as_str(),
-        Some("running" | "active" | "installed")
+        row.service.status.as_str(),
+        "running" | "active" | "installed"
     )
 }
-pub(super) fn attention(info: &Value) -> bool {
-    info["needs_attention"] == true
-        || is_service_exception(info)
-        || is_failed_install(info)
-        || matches!(info["status"].as_str(), Some("failed" | "unhealthy"))
+pub(super) fn attention(row: &ServiceRow) -> bool {
+    is_failing_service(&row.service) || is_failed_install(row) || row.service.status == "unhealthy"
 }
-pub(super) fn uptime_text(locale: &str, info: &Value) -> String {
-    let reported = field(info, &["uptime"]);
-    if !reported.is_empty() {
-        return af_web_core::i18n::translate(locale, &reported);
-    }
-    ["uptime_seconds", "uptime"]
-        .iter()
-        .find_map(|key| info[*key].as_u64())
-        .map(|seconds| {
-            af_web_core::i18n::translate_with(
-                locale,
-                "{days}d {hours}h {minutes}m",
-                &[
-                    ("days", &(seconds / 86400).to_string()),
-                    ("hours", &(seconds % 86400 / 3600).to_string()),
-                    ("minutes", &(seconds % 3600 / 60).to_string()),
-                ],
-            )
-        })
-        .unwrap_or_else(|| af_web_core::i18n::translate(locale, "Unreported"))
+pub(super) fn uptime_text(locale: &str, row: &ServiceRow) -> String {
+    af_web_core::i18n::translate(locale, first_text(&[&row.service.uptime, "Unreported"]))
 }
-pub(super) fn resource_metrics(info: &Value) -> Vec<(&'static str, String)> {
-    let mut metrics = Vec::new();
-    if let Some(cpu) = ["cpu_pct", "cpu_usage", "cpu"]
-        .iter()
-        .find_map(|key| info.get(key).filter(|v| v.is_number() || v.is_string()))
-    {
-        metrics.push((
-            "CPU",
-            cpu.as_f64()
-                .map(|v| format!("{v:.1}%"))
-                .unwrap_or_else(|| cpu.as_str().unwrap_or_default().into()),
-        ));
-    }
-    if let Some(memory) = [
-        "memory_mb",
-        "memory_usage_mb",
-        "memory_bytes",
-        "memory",
-        "memory_usage",
-    ]
-    .iter()
-    .find_map(|key| {
-        info.get(key)
-            .filter(|v| v.is_number() || v.is_string())
-            .map(|v| (*key, v))
-    }) {
-        let (key, value) = memory;
-        metrics.push((
-            "Memory",
-            value
-                .as_f64()
-                .map(|n| {
-                    if key.ends_with("_mb") {
-                        format!("{n:.1} MiB")
-                    } else if key.ends_with("_bytes") {
-                        format!("{:.1} MiB", n / 1_048_576.0)
-                    } else {
-                        n.to_string()
-                    }
-                })
-                .unwrap_or_else(|| value.as_str().unwrap_or_default().into()),
-        ));
-    }
-    if let Some(port) = ["active_port", "default_port", "port"]
-        .iter()
-        .find_map(|key| info[*key].as_u64().filter(|n| *n > 0 && *n <= 65535))
-    {
-        metrics.push(("Port", port.to_string()));
-    }
-    metrics
-}
-pub(super) fn group(info: &Value) -> &'static str {
-    if core_service(info) {
+pub(super) fn group(row: &ServiceRow) -> &'static str {
+    if core_service(row) {
         "core"
-    } else if attention(info) {
+    } else if attention(row) {
         "attention"
-    } else if running(info) {
+    } else if running(row) {
         "running"
     } else {
         "stopped"
     }
 }
-pub(super) fn service_rows(value: &Value) -> Vec<Value> {
-    let mut rows = if let Some(object) = value
-        .as_object()
-        .filter(|v| !v.contains_key("services") && !v.contains_key("items"))
-    {
-        object
-            .iter()
-            .map(|(slug, info)| {
-                let mut row = if info.is_object() {
-                    info.clone()
-                } else {
-                    json!({"status":if info==true{"running"}else{"stopped"}})
-                };
-                if field(&row, &["id"]).is_empty() {
-                    row["id"] = json!(slug);
-                }
-                if field(&row, &["name"]).is_empty() {
-                    row["name"] = json!(format_service_name(slug));
-                }
-                row["slug"] = json!(slug);
-                row
-            })
-            .collect::<Vec<_>>()
-    } else {
-        json_rows(value)
-    };
-    rows = rows
+pub(super) fn shared_vhost(row: &ServiceRow) -> bool {
+    !core_service(row)
+        && (row.service.control_scope == "shared-vhost"
+            || (row.service.process == "apache2" && row.service.id != "apache2"))
+}
+pub(super) fn is_failed_install(row: &ServiceRow) -> bool {
+    row.service
+        .last_job
+        .as_ref()
+        .is_some_and(|job| job.action == "install" && job.status == "failed")
+        || row.service.status == "install_failed"
+        || row.service.job_status == "install_failed"
+}
+/// Why the last package job of this service needs a note, if it does.
+pub(super) fn unfinished_job(row: &ServiceRow) -> Option<&PackageJobOutcomeRecord> {
+    row.service
+        .last_job
+        .as_ref()
+        .filter(|job| !job.status.trim().is_empty() && job.status != "completed")
+}
+pub(super) fn job_detail(job: &PackageJobOutcomeRecord) -> &str {
+    first_text(&[
+        job.sanitized_summary.as_deref().unwrap_or_default(),
+        &job.message,
+    ])
+}
+pub(super) fn package_operation(row: &ServiceRow) -> Option<&str> {
+    [&row.service.job_status, &row.service.status]
         .into_iter()
-        .map(|row| {
-            serde_json::from_value::<ServiceRow>(row.clone())
-                .ok()
-                .and_then(|row| serde_json::to_value(row).ok())
-                .unwrap_or(row)
-        })
-        .collect();
-    rows.sort_by_key(|v| field(v, &["name", "id"]).to_lowercase());
-    rows
-}
-pub(super) fn shared_vhost(info: &Value) -> bool {
-    !core_service(info)
-        && (info["control_scope"] == "shared-vhost"
-            || (info["process"] == "apache2" && info["id"] != "apache2"))
-}
-pub(super) fn is_failed_install(info: &Value) -> bool {
-    (info["last_job"]["action"] == "install" && info["last_job"]["status"] == "failed")
-        || matches!(info["status"].as_str(), Some("install_failed"))
-        || matches!(info["job_status"].as_str(), Some("install_failed"))
-}
-pub(super) fn package_operation(info: &Value) -> Option<&str> {
-    ["job_status", "status"].into_iter().find_map(|key| {
-        info[key].as_str().filter(|status| {
+        .map(String::as_str)
+        .find(|status| {
             matches!(
                 *status,
                 "installing" | "updating" | "reinstalling" | "uninstalling" | "removing" | "queued"
             )
         })
-    })
 }
 
-pub(super) fn stopped(info: &Value) -> bool {
+pub(super) fn stopped(row: &ServiceRow) -> bool {
     matches!(
-        info["status"].as_str(),
-        Some("stopped" | "inactive" | "disabled")
+        row.service.status.as_str(),
+        "stopped" | "inactive" | "disabled"
     )
 }
 
-pub(super) fn can_control_runtime(info: &Value, action: &str) -> bool {
-    !shared_vhost(info)
-        && info["managed_by"] != "embedded"
-        && package_operation(info).is_none()
+pub(super) fn can_control_runtime(row: &ServiceRow, action: &str) -> bool {
+    !shared_vhost(row)
+        && row.service.managed_by != "embedded"
+        && package_operation(row).is_none()
         && match action {
-            "start" => !running(info),
-            "stop" => !stopped(info),
+            "start" => !running(row),
+            "stop" => !stopped(row),
             "restart" => true,
             _ => false,
         }
 }
 
-pub(super) fn has_available_update(info: &Value) -> bool {
-    !core_service(info)
-        && info["update_available"] == true
-        && field(info, &["update_error"]).is_empty()
+pub(super) fn has_available_update(row: &ServiceRow) -> bool {
+    !core_service(row) && row.service.update_available && row.service.update_error.trim().is_empty()
 }
-pub(crate) fn safe_release_url(info: &Value) -> Option<String> {
-    let url = field(info, &["update_url", "release_url"]);
+pub(crate) fn safe_release_url(url: &str) -> Option<String> {
     let lower = url.to_ascii_lowercase();
-    if lower.starts_with("https://") || lower.starts_with("http://") {
-        Some(url)
-    } else {
-        None
-    }
+    (lower.starts_with("https://") || lower.starts_with("http://")).then(|| url.to_string())
 }
-pub(super) fn safe_service_icon(info: &Value) -> Option<String> {
-    if core_service(info) {
+pub(super) fn safe_service_icon(row: &ServiceRow) -> Option<String> {
+    if core_service(row) {
         return None;
     }
-    let id = field(info, &["id"]).to_ascii_lowercase();
-    if !id.is_empty()
+    let id = row.service.id.to_ascii_lowercase();
+    (!id.is_empty()
         && id
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-    {
-        Some(format!("/img/{id}.png"))
-    } else {
-        None
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')))
+    .then(|| format!("/img/{id}.png"))
+}
+/// The default port, when the app had to move to another one.
+pub(super) fn reassigned_default_port(row: &ServiceRow) -> Option<i32> {
+    let active = listening_port(row.service.active_port)?;
+    listening_port(row.service.default_port).filter(|default| *default != active)
+}
+
+/// What decides where an app opens. The service inventory and the app catalog both
+/// report it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LaunchTarget<'a> {
+    pub id: &'a str,
+    pub process: &'a str,
+    pub active_port: i32,
+    pub default_port: i32,
+    pub launch_url: Option<&'a str>,
+    pub launch_scope: Option<&'a str>,
+    pub web_path: &'a str,
+    pub web_scheme: &'a str,
+    pub bind_scope: &'a str,
+    pub public_domain: &'a str,
+    pub internal_domain: &'a str,
+    pub external_access_enabled: bool,
+    pub tls_enabled: bool,
+}
+
+impl<'a> From<&'a ServiceStatusItem> for LaunchTarget<'a> {
+    fn from(service: &'a ServiceStatusItem) -> Self {
+        Self {
+            id: &service.id,
+            process: &service.process,
+            active_port: service.active_port,
+            default_port: service.default_port,
+            launch_url: service.launch_url.as_deref(),
+            launch_scope: service.launch_scope.as_deref(),
+            web_path: &service.web_path,
+            web_scheme: &service.web_scheme,
+            bind_scope: &service.bind_scope,
+            public_domain: &service.public_domain,
+            internal_domain: &service.internal_domain,
+            external_access_enabled: service.external_access_enabled,
+            tls_enabled: service.tls_enabled,
+        }
     }
 }
-pub(super) fn reassigned_default_port(info: &Value) -> Option<(u64, u64)> {
-    let active = ["active_port", "listen_port", "port"]
-        .iter()
-        .find_map(|key| info[*key].as_u64().filter(|n| *n > 0 && *n <= 65535))?;
-    let default = info["default_port"]
-        .as_u64()
-        .filter(|n| *n > 0 && *n <= 65535)?;
-    (active != default).then_some((active, default))
-}
-pub(super) fn effective_web_port(info: &Value) -> Option<u64> {
-    ["active_port", "listen_port", "default_port", "port"]
-        .iter()
-        .find_map(|key| info[*key].as_u64().filter(|n| *n > 0 && *n <= 65535))
-}
-pub(super) fn has_web_ui(info: &Value) -> bool {
-    let id = field(info, &["id", "slug", "process"]).to_ascii_lowercase();
-    let clean = id.trim_end_matches(".service");
-    if matches!(clean, "aetherflow-api" | "aetherflow-runner")
-        || info["has_web_ui"] == false
-        || matches!(
-            info["service_type"].as_str(),
-            Some("cli" | "daemon" | "oneshot")
-        )
-    {
-        return false;
+
+impl<'a> From<&'a MarketplaceApp> for LaunchTarget<'a> {
+    fn from(app: &'a MarketplaceApp) -> Self {
+        Self {
+            id: &app.id,
+            process: "",
+            active_port: app.active_port,
+            default_port: app.default_port,
+            launch_url: app.launch_url.as_deref(),
+            launch_scope: app.launch_scope.as_deref(),
+            web_path: &app.web_path,
+            web_scheme: &app.web_scheme,
+            bind_scope: &app.bind_scope,
+            public_domain: &app.public_domain,
+            internal_domain: &app.internal_domain,
+            external_access_enabled: app.external_access_enabled,
+            tls_enabled: app.tls_enabled,
+        }
     }
-    effective_web_port(info).is_some()
 }
-pub(crate) fn external_access_target(info: &Value) -> Option<String> {
-    if core_service(info) || !has_web_ui(info) {
-        return None;
+
+impl LaunchTarget<'_> {
+    pub(super) fn web_port(&self) -> Option<i32> {
+        listening_port(self.active_port).or_else(|| listening_port(self.default_port))
     }
-    let id = field(info, &["id", "slug", "process"]);
-    (!id.is_empty()).then_some(id)
+
+    /// The id to configure external access for, if the app has a web page.
+    pub(crate) fn external_access_id(&self) -> Option<String> {
+        (!is_core_unit(self.id)
+            && !is_core_unit(self.process)
+            && self.web_port().is_some()
+            && !self.id.trim().is_empty())
+        .then(|| self.id.to_string())
+    }
+
+    /// Where the app opens, or `None` when this browser cannot reach it.
+    pub(crate) fn url(&self, settings: &Value, is_remote: bool) -> Option<String> {
+        let host = if is_remote {
+            None
+        } else {
+            web_sys::window().and_then(|w| w.location().hostname().ok())
+        };
+        self.url_on_host(settings, host.as_deref(), is_remote)
+    }
+
+    /// Remote servers only permit validated public DNS destinations (explicit
+    /// `launch_scope: "public"` or un-scoped public URLs/domains) and never emit
+    /// local/internal/LAN/loopback/network scopes, non-public hosts, IP literals,
+    /// single-label hosts, relative paths, or local browser hostnames.
+    fn url_on_host(
+        &self,
+        settings: &Value,
+        browser_host: Option<&str>,
+        is_remote: bool,
+    ) -> Option<String> {
+        let scope = self.launch_scope.map(str::trim).unwrap_or_default();
+        if !scope_allows_launch(scope, is_remote) {
+            return None;
+        }
+        let resolved = self.launch_url.unwrap_or_default();
+        if !resolved.trim().is_empty() || !scope.is_empty() {
+            return valid_launch_url(resolved, is_remote, false).then(|| resolved.to_string());
+        }
+
+        // The server did not resolve a route, so derive one from what it reported.
+        let path =
+            af_models::app_metadata::validate_app_web_path(self.web_path).unwrap_or_default();
+        if self.external_access_enabled && !self.public_domain.trim().is_empty() {
+            if let Some(url) =
+                public_domain_url(self.public_domain, self.tls_enabled, &path, is_remote)
+            {
+                return Some(url);
+            }
+            if is_remote {
+                return None;
+            }
+        }
+        if matches!(
+            self.id.trim_end_matches(".service"),
+            "aetherflow-api" | "aetherflow-runner"
+        ) {
+            return None;
+        }
+        let port = self.web_port()?;
+
+        let subdomain = || {
+            (self.external_access_enabled
+                && self.public_domain.trim().is_empty()
+                && self.bind_scope != "loopback")
+                .then(|| base_domain_url(settings, self.id, &path, is_remote))
+                .flatten()
+        };
+        if is_remote {
+            return subdomain();
+        }
+        let internal = valid_domain(self.internal_domain)
+            .then(|| format!("http://{}{path}", self.internal_domain));
+        let loopback = self.bind_scope == "loopback";
+        if (!self.external_access_enabled || loopback) && internal.is_some() {
+            return internal;
+        }
+        if let Some(url) = subdomain() {
+            return Some(url);
+        }
+        let host = browser_host?;
+        if loopback && !matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1") {
+            return None;
+        }
+        let scheme = if self.web_scheme == "https" {
+            "https"
+        } else {
+            "http"
+        };
+        Some(format!("{scheme}://{host}:{port}{path}"))
+    }
 }
+
 fn valid_launch_url(raw: &str, is_remote: bool, allow_relative_local: bool) -> bool {
     if !is_remote
         && allow_relative_local
@@ -362,211 +410,109 @@ fn valid_launch_url(raw: &str, is_remote: bool, allow_relative_local: bool) -> b
     })
 }
 
-fn remote_scope_allowed(scope: Option<&str>) -> bool {
-    match scope {
-        None => true,
-        Some(value) => value.eq_ignore_ascii_case("public"),
-    }
+/// Whether the route that the server resolved can be opened from here. An empty scope
+/// means that it did not resolve one.
+fn scope_allows_launch(scope: &str, is_remote: bool) -> bool {
+    !scope.eq_ignore_ascii_case(af_models::APP_LAUNCH_SCOPE_UNAVAILABLE)
+        && (!is_remote || scope.is_empty() || scope.eq_ignore_ascii_case("public"))
 }
 
-/// Canonical launch-URL resolution policy shared across Services, Marketplace, and MediaFlow.
-///
-/// Remote servers only permit validated public DNS destinations (explicit `launch_scope: "public"`
-/// or un-scoped public URLs/domains) and never emit local/internal/LAN/loopback/network scopes,
-/// non-public hosts, IP literals, single-label hosts, relative paths, or local browser hostnames.
-pub(crate) fn resolve_launch_url_for_server(
-    info: &Value,
-    settings: &Value,
-    browser_host: Option<&str>,
-    is_remote: bool,
-    allow_mediaflow_aliases: bool,
-) -> Option<String> {
-    let scope = info["launch_scope"]
-        .as_str()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    if scope
-        .is_some_and(|value| value.eq_ignore_ascii_case(af_models::APP_LAUNCH_SCOPE_UNAVAILABLE))
-    {
-        return None;
-    }
-    if is_remote && !remote_scope_allowed(scope) {
-        return None;
-    }
-    let explicit_launch = if allow_mediaflow_aliases {
-        field(info, &["launch_url", "launchUrl"])
-    } else {
-        field(info, &["launch_url"])
-    };
-    if !explicit_launch.is_empty() || scope.is_some() {
-        return valid_launch_url(&explicit_launch, is_remote, allow_mediaflow_aliases)
-            .then_some(explicit_launch);
-    }
-    if allow_mediaflow_aliases {
-        let alias = field(info, &["web_ui_url", "webUiUrl", "public_url", "url"]);
-        if !alias.is_empty() {
-            return valid_launch_url(&alias, is_remote, true).then_some(alias);
-        }
-    }
-    let raw_path = if allow_mediaflow_aliases {
-        field(info, &["web_path", "webPath"])
-    } else {
-        field(info, &["web_path"])
-    };
-    let path = af_models::app_metadata::validate_app_web_path(&raw_path).unwrap_or_default();
-    let public = if allow_mediaflow_aliases {
-        field(info, &["public_domain", "publicDomain"])
-    } else {
-        field(info, &["public_domain"])
-    };
-    let public_allowed = if allow_mediaflow_aliases {
-        info["external_access_enabled"] != false
-    } else {
-        info["external_access_enabled"] == true
-    };
-    if public_allowed && !public.is_empty() {
-        if allow_mediaflow_aliases
-            && (public.starts_with("http://") || public.starts_with("https://"))
-        {
-            if valid_launch_url(&public, is_remote, true) {
-                return Some(public);
-            }
-            return None;
-        }
-        if valid_domain(&public)
-            && (!is_remote || crate::state::is_valid_public_remote_host(&public))
-        {
-            return Some(format!(
-                "{}://{public}{path}",
-                if info["tls_enabled"] == false {
-                    "http"
-                } else {
-                    "https"
-                }
-            ));
-        }
-        if is_remote {
-            return None;
-        }
-    }
-    if allow_mediaflow_aliases {
-        if core_service(info)
-            || info["has_web_ui"] == false
-            || info["default_port"].as_u64() == Some(0)
-            || matches!(
-                info["service_type"].as_str(),
-                Some("cli" | "daemon" | "oneshot")
-            )
-        {
-            return None;
-        }
-    } else if !has_web_ui(info) {
-        return None;
-    }
+fn public_domain_url(domain: &str, tls: bool, path: &str, is_remote: bool) -> Option<String> {
+    (valid_domain(domain) && (!is_remote || crate::state::is_valid_public_remote_host(domain)))
+        .then(|| format!("{}://{domain}{path}", if tls { "https" } else { "http" }))
+}
 
+/// `https://<id>.<base domain>`, when the server has a base domain.
+fn base_domain_url(settings: &Value, id: &str, path: &str, is_remote: bool) -> Option<String> {
     let base = field(settings, &["baseDomain", "base_domain"])
         .trim()
         .trim_start_matches("*.")
         .to_ascii_lowercase();
-    let id = field(info, &["id", "slug"]);
-    let base_candidate = || {
-        (info["external_access_enabled"] != false
-            && public.is_empty()
-            && info["bind_scope"] != "loopback"
-            && valid_domain(&base)
-            && (!is_remote || crate::state::is_valid_public_remote_host(&base))
-            && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-            && !id.is_empty())
-        .then(|| format!("https://{id}.{base}{path}"))
-    };
-
-    if is_remote {
-        return base_candidate();
-    }
-
-    if allow_mediaflow_aliases {
-        if let Some(url) = base_candidate() {
-            return Some(url);
-        }
-        let local = field(
-            info,
-            &[
-                "local_domain",
-                "localDomain",
-                "internal_domain",
-                "internalDomain",
-            ],
-        );
-        if !local.is_empty() {
-            if local.starts_with("http://") || local.starts_with("https://") {
-                return valid_launch_url(&local, false, true).then_some(local);
-            }
-            if valid_domain(&local) {
-                return Some(format!("http://{local}{path}"));
-            }
-        }
-        return None;
-    }
-
-    let port = effective_web_port(info)?;
-    let scheme = if info["web_scheme"] == "https" {
-        "https"
-    } else {
-        "http"
-    };
-    let internal = field(info, &["internal_domain"]);
-    if info["external_access_enabled"] == false && valid_domain(&internal) {
-        return Some(format!("http://{internal}{path}"));
-    }
-    if info["bind_scope"] == "loopback" {
-        if valid_domain(&internal) {
-            return Some(format!("http://{internal}{path}"));
-        }
-        let host = browser_host?;
-        if !matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1") {
-            return None;
-        }
-        return Some(format!("{scheme}://{host}:{port}{path}"));
-    }
-    if let Some(url) = base_candidate() {
-        return Some(url);
-    }
-    let host = browser_host?;
-    Some(format!("{scheme}://{host}:{port}{path}"))
+    (valid_domain(&base)
+        && (!is_remote || crate::state::is_valid_public_remote_host(&base))
+        && !id.is_empty()
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+    .then(|| format!("https://{id}.{base}{path}"))
 }
 
-#[cfg(test)]
-pub(crate) fn launch_url_with_host(
-    info: &Value,
-    settings: &Value,
-    browser_host: Option<&str>,
-) -> Option<String> {
-    resolve_launch_url_for_server(info, settings, browser_host, false, false)
+/// The first text in `value` under one of `keys`.
+pub(super) fn field(value: &Value, keys: &[&str]) -> String {
+    keys.iter()
+        .find_map(|key| value[*key].as_str().filter(|text| !text.trim().is_empty()))
+        .unwrap_or_default()
+        .to_string()
 }
 
-pub(crate) fn launch_url_for_server(
-    info: &Value,
-    settings: &Value,
-    is_remote: bool,
-) -> Option<String> {
-    let host = if is_remote {
-        None
-    } else {
-        web_sys::window().and_then(|w| w.location().hostname().ok())
-    };
-    resolve_launch_url_for_server(info, settings, host.as_deref(), is_remote, false)
-}
-
+/// [`LaunchTarget::url`] for the MediaFlow apps. That page passes JSON, accepts more
+/// field names, and never guesses a port on this host.
 pub(crate) fn mediaflow_launch_url_for_server(
     info: &Value,
     settings: &Value,
     is_remote: bool,
 ) -> Option<String> {
-    resolve_launch_url_for_server(info, settings, None, is_remote, true)
-}
-#[allow(dead_code)]
-pub(super) fn launch_url(info: &Value, settings: &Value) -> Option<String> {
-    launch_url_for_server(info, settings, false)
+    let scope = field(info, &["launch_scope"]);
+    let scope = scope.trim();
+    if !scope_allows_launch(scope, is_remote) {
+        return None;
+    }
+    let resolved = field(info, &["launch_url", "launchUrl"]);
+    if !resolved.is_empty() || !scope.is_empty() {
+        return valid_launch_url(&resolved, is_remote, true).then_some(resolved);
+    }
+    let alias = field(info, &["web_ui_url", "webUiUrl", "public_url", "url"]);
+    if !alias.is_empty() {
+        return valid_launch_url(&alias, is_remote, true).then_some(alias);
+    }
+    let raw_path = field(info, &["web_path", "webPath"]);
+    let path = af_models::app_metadata::validate_app_web_path(&raw_path).unwrap_or_default();
+    let public = field(info, &["public_domain", "publicDomain"]);
+    let external = info["external_access_enabled"] != false;
+    if external && !public.is_empty() {
+        if public.starts_with("http://") || public.starts_with("https://") {
+            return valid_launch_url(&public, is_remote, true).then_some(public);
+        }
+        let tls = info["tls_enabled"] != false;
+        if let Some(url) = public_domain_url(&public, tls, &path, is_remote) {
+            return Some(url);
+        }
+        if is_remote {
+            return None;
+        }
+    }
+    if ["id", "slug", "process", "name"]
+        .iter()
+        .any(|key| info[*key].as_str().is_some_and(is_core_unit))
+        || info["has_web_ui"] == false
+        || info["default_port"].as_u64() == Some(0)
+        || matches!(
+            info["service_type"].as_str(),
+            Some("cli" | "daemon" | "oneshot")
+        )
+    {
+        return None;
+    }
+    if external && public.is_empty() && info["bind_scope"] != "loopback" {
+        let id = field(info, &["id", "slug"]);
+        if let Some(url) = base_domain_url(settings, &id, &path, is_remote) {
+            return Some(url);
+        }
+    }
+    if is_remote {
+        return None;
+    }
+    let local = field(
+        info,
+        &[
+            "local_domain",
+            "localDomain",
+            "internal_domain",
+            "internalDomain",
+        ],
+    );
+    if local.starts_with("http://") || local.starts_with("https://") {
+        return valid_launch_url(&local, false, true).then_some(local);
+    }
+    valid_domain(&local).then(|| format!("http://{local}{path}"))
 }
 pub(super) fn valid_domain(value: &str) -> bool {
     !value.is_empty()
@@ -600,6 +546,97 @@ pub(super) async fn copy_text(value: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn service(value: &Value) -> ServiceStatusItem {
+        serde_json::from_value(value.clone()).unwrap()
+    }
+
+    fn row(value: Value) -> ServiceRow {
+        let service = service(&value);
+        ServiceRow {
+            key: service.id.clone(),
+            name: format_service_name(&service.id),
+            service,
+        }
+    }
+
+    fn launch_url_with_host(info: &Value, settings: &Value, host: Option<&str>) -> Option<String> {
+        LaunchTarget::from(&service(info)).url_on_host(settings, host, false)
+    }
+
+    fn remote_launch_url(info: &Value, settings: &Value) -> Option<String> {
+        LaunchTarget::from(&service(info)).url(settings, true)
+    }
+
+    fn external_access_target(info: &Value) -> Option<String> {
+        LaunchTarget::from(&service(info)).external_access_id()
+    }
+
+    #[test]
+    fn rows_are_named_after_their_key_and_sorted_by_name() {
+        let inventory = ServiceInventory::from([
+            ("sonarr".to_string(), ServiceStatusItem::default()),
+            (
+                "Apache2 Web Server".to_string(),
+                ServiceStatusItem {
+                    id: "apache2".into(),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let rows = service_rows(&inventory);
+        let ids = rows
+            .iter()
+            .map(|row| (row.name.as_str(), row.service.id.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids,
+            [("Apache2 Web Server", "apache2"), ("Sonarr", "sonarr")]
+        );
+        assert!(core_service(&rows[0]) && !core_service(&rows[1]));
+    }
+
+    #[test]
+    fn the_log_viewer_lists_each_unit_once() {
+        let target = LogTarget::service(&row(json!({
+            "id": "authentik",
+            "process": "authentik-server",
+            "units": ["authentik-server", "authentik-worker"],
+            "components": [{"unit": "authentik-worker"}, {"unit": "redis-server"}]
+        })));
+        assert_eq!(
+            target.units,
+            ["authentik-server", "authentik-worker", "redis-server"]
+        );
+        assert_eq!(target.initial_unit, "authentik-server");
+        assert_eq!(
+            LogTarget::service(&row(json!({"id": "sonarr"}))),
+            LogTarget {
+                name: "Sonarr".into(),
+                units: vec!["sonarr".into()],
+                initial_unit: "sonarr".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_failed_package_job_needs_attention() {
+        let after = |action: &str, status: &str| {
+            row(json!({
+                "id": "sonarr",
+                "status": "running",
+                "last_job": {"action": action, "status": status, "message": "Exit 1"}
+            }))
+        };
+        let install = after("install", "failed");
+        assert!(attention(&install) && is_failed_install(&install));
+        assert_eq!(unfinished_job(&install).map(job_detail), Some("Exit 1"));
+        let update = after("update", "failed");
+        assert!(attention(&update) && !is_failed_install(&update));
+        let done = after("update", "completed");
+        assert!(!attention(&done) && unfinished_job(&done).is_none());
+    }
 
     #[test]
     fn launch_url_blocks_headless_and_loopback_subdomain_fabrication() {
@@ -731,7 +768,12 @@ mod tests {
         }
 
         // Regular network-scoped web apps can use baseDomain subdomain routing or direct host:port
-        let sonarr = json!({ "id": "sonarr", "default_port": 8989, "active_port": 8989 });
+        let sonarr = json!({
+            "id": "sonarr",
+            "default_port": 8989,
+            "active_port": 8989,
+            "external_access_enabled": true
+        });
         assert_eq!(
             launch_url_with_host(&sonarr, &with_base, Some("panel.example.com")),
             Some("https://sonarr.apps.example.com".into())
@@ -742,17 +784,14 @@ mod tests {
         );
 
         assert_eq!(
-            reassigned_default_port(&json!({ "active_port": 18989, "default_port": 8989 })),
-            Some((18989, 8989))
+            reassigned_default_port(&row(json!({ "active_port": 18989, "default_port": 8989 }))),
+            Some(8989)
         );
-        assert!(is_failed_install(
-            &json!({ "last_job": { "action": "install", "status": "failed" } })
-        ));
         assert_eq!(
-            safe_service_icon(&json!({ "id": "Sonarr" })),
+            safe_service_icon(&row(json!({ "id": "Sonarr" }))),
             Some("/img/sonarr.png".into())
         );
-        assert_eq!(safe_service_icon(&json!({ "id": "../bad" })), None);
+        assert_eq!(safe_service_icon(&row(json!({ "id": "../bad" }))), None);
         assert_eq!(external_access_target(&sonarr), Some("sonarr".into()));
         assert_eq!(
             external_access_target(&json!({"id":"headless", "default_port":0})),
@@ -831,7 +870,7 @@ mod tests {
             launch_url_with_host(&bare_port, &json!({}), Some("server-a.example.com")).as_deref(),
             Some("http://server-a.example.com:8989")
         );
-        assert_eq!(launch_url_for_server(&bare_port, &json!({}), true), None);
+        assert_eq!(remote_launch_url(&bare_port, &json!({})), None);
 
         let peer_explicit = json!({
             "id": "sonarr",
@@ -840,7 +879,7 @@ mod tests {
             "launch_url": "https://sonarr.peer-b.example.com"
         });
         assert_eq!(
-            launch_url_for_server(&peer_explicit, &json!({}), true).as_deref(),
+            remote_launch_url(&peer_explicit, &json!({})).as_deref(),
             Some("https://sonarr.peer-b.example.com")
         );
 
@@ -852,7 +891,7 @@ mod tests {
             "tls_enabled": true
         });
         assert_eq!(
-            launch_url_for_server(&peer_public_domain, &json!({}), true).as_deref(),
+            remote_launch_url(&peer_public_domain, &json!({})).as_deref(),
             Some("https://jellyfin.peer-b.example.com")
         );
 
@@ -882,7 +921,7 @@ mod tests {
             json!({"id":"sonarr","default_port":8989,"public_domain":"singlelabel","external_access_enabled":true}),
         ] {
             assert_eq!(
-                launch_url_for_server(&blocked, &remote_settings, true),
+                remote_launch_url(&blocked, &remote_settings),
                 None,
                 "remote services/marketplace launch must block: {blocked}"
             );
@@ -894,10 +933,14 @@ mod tests {
         }
 
         // Non-public baseDomain settings must not synthesize remote launch URLs.
-        let sonarr = json!({"id": "sonarr", "default_port": 8989});
+        let sonarr = json!({"id": "sonarr", "default_port": 8989, "external_access_enabled": true});
+        assert_eq!(
+            remote_launch_url(&sonarr, &remote_settings).as_deref(),
+            Some("https://sonarr.peer-b.example.com")
+        );
         for bad_base in ["home.lan", "peer.aether.local", "10.0.0.1", "intranet"] {
             assert_eq!(
-                launch_url_for_server(&sonarr, &json!({"baseDomain": bad_base}), true),
+                remote_launch_url(&sonarr, &json!({"baseDomain": bad_base})),
                 None,
                 "bad remote baseDomain {bad_base}"
             );

@@ -38,13 +38,14 @@ pub(crate) use resources::{owned_resource_reads, run_resource_read, ResourceRead
 use session::is_spa_fallback_path;
 pub use session::{app, current_path, install_session, navigate, query_param, worker_pool};
 use session::{
-    confirmed_session_identity, deserialize_metrics, deserialize_user, purge_ai_sessions,
-    same_authenticated_identity, suspend_shell_interaction,
+    confirmed_session_identity, deserialize_user, purge_ai_sessions, same_authenticated_identity,
+    suspend_shell_interaction,
 };
 pub use tabs::{clamp_tab_for_role, stroke_icon, TabId};
 
 use af_web_core::{
     api::{storage_set, ApiClient, ApiError},
+    models::{api_services::ServiceInventory, SystemMetrics},
     ws::ConnectionState,
 };
 use leptos::prelude::*;
@@ -139,8 +140,12 @@ pub struct AppContext {
     pub sidebar_pinned: RwSignal<bool>,
     pub settings: RwSignal<Value>,
     settings_order: RwSignal<RequestOrder>,
-    pub metrics: RwSignal<Value>,
-    pub services: RwSignal<Value>,
+    /// The last measurement, or `None` before the first one.
+    pub metrics: RwSignal<Option<SystemMetrics>>,
+    /// The last known services, or `None` before the first list.
+    pub services: RwSignal<Option<ServiceInventory>>,
+    /// Why the last live update could not be read. The next readable one clears it.
+    pub live_error: RwSignal<Option<String>>,
     services_order: RwSignal<RequestOrder>,
     pub(crate) live_samples: RwSignal<Vec<crate::tabs::overview::Sample>>,
     pub connection: RwSignal<ConnectionState>,
@@ -214,8 +219,9 @@ impl AppContext {
             sidebar_pinned: RwSignal::new(hydrated.sidebar_pinned),
             settings: RwSignal::new(Value::Null),
             settings_order: RwSignal::new(RequestOrder::default()),
-            metrics: RwSignal::new(Value::Null),
-            services: RwSignal::new(Value::Null),
+            metrics: RwSignal::new(None),
+            services: RwSignal::new(None),
+            live_error: RwSignal::new(None),
             services_order: RwSignal::new(RequestOrder::default()),
             live_samples: RwSignal::new(vec![]),
             connection: RwSignal::new(ConnectionState::Connecting),
@@ -356,14 +362,14 @@ impl AppContext {
             self.is_remote_untracked() && !self.can_read_area_untracked(PeerArea::Services);
         if lost_services
             || (unauthorized_services
-                && (!self.services.with_untracked(Value::is_null)
+                && (self.services.with_untracked(Option::is_some)
                     || self.pending.get_untracked() != 0))
         {
             self.services_order.update(|order| {
                 order.issued += 1;
                 order.accepted = order.issued;
             });
-            self.services.set(Value::Null);
+            self.services.set(None);
             self.pending.set(0);
         }
         self.sync_active_area_signals();
@@ -383,7 +389,7 @@ impl AppContext {
                     entry.settings = Value::Null;
                 }
                 if !peer_snapshot_allows_area_read(peer_id, &snapshot, PeerArea::Services) {
-                    entry.services = Value::Null;
+                    entry.services = None;
                     entry.pending = 0;
                 }
             }
@@ -688,7 +694,7 @@ impl AppContext {
             };
         let (save_services, save_pending) =
             if current.is_some() && !self.can_read_area_untracked(PeerArea::Services) {
-                (Value::Null, 0)
+                (None, 0)
             } else {
                 (self.services.get_untracked(), self.pending.get_untracked())
             };
@@ -712,7 +718,7 @@ impl AppContext {
             // Remote peers must always revalidate Settings, Services, and pending actions
             // after fresh authorized reads so stale origins or revoked access never flash.
             restored.settings = Value::Null;
-            restored.services = Value::Null;
+            restored.services = None;
             restored.pending = 0;
         }
         af_web_core::api::set_active_server(normalized.clone());
@@ -734,6 +740,7 @@ impl AppContext {
         self.settings.set(restored.settings);
         self.metrics.set(restored.metrics);
         self.services.set(restored.services);
+        self.live_error.set(None);
         self.live_samples.set(restored.live_samples);
         self.pending.set(restored.pending);
         self.notifications.set(restored.notifications);
@@ -838,9 +845,10 @@ impl AppContext {
         self.user
             .with(|user| user.as_ref().and_then(deserialize_user))
     }
-    /// Tracks the existing JSON signal while exposing the shared domain model.
-    pub fn typed_metrics(self) -> af_web_core::models::SystemMetrics {
-        self.metrics.with(deserialize_metrics)
+    /// The last measurement, or an empty one before the first.
+    pub fn typed_metrics(self) -> SystemMetrics {
+        self.metrics
+            .with(|metrics| metrics.clone().unwrap_or_default())
     }
     /// All HTTP Settings readers and writers share a monotonic generation fenced
     /// across session, server, and Settings grant transitions. Fresh authorized GETs
@@ -898,7 +906,11 @@ impl AppContext {
             generation: self.services_order.get_untracked().issued,
         }
     }
-    pub(crate) fn finish_services_request(self, request: ServicesRequest, value: Value) -> bool {
+    pub(crate) fn finish_services_request(
+        self,
+        request: ServicesRequest,
+        services: ServiceInventory,
+    ) -> bool {
         if self.session_epoch.try_get_untracked() != Some(request.epoch)
             || self.server_epoch.try_get_untracked() != Some(request.server_epoch)
             || self.area_revocation_epoch_untracked(PeerArea::Services) != request.grant_epoch
@@ -913,16 +925,27 @@ impl AppContext {
         }
         self.services_order
             .update(|order| order.accepted = request.generation);
-        self.services.set(value);
+        self.services.set(Some(services));
         true
     }
-    pub(crate) fn publish_metrics(self, metrics: Value) {
+    pub(crate) fn publish_metrics(self, metrics: SystemMetrics) {
         self.live_samples
             .update(|samples| crate::tabs::overview::Sample::record_live(samples, &metrics));
-        self.metrics.set(metrics);
+        self.set_live_error(None);
+        self.metrics.set(Some(metrics));
+    }
+    /// Reports live data of the wrong shape. The last good values stay on screen.
+    pub(crate) fn publish_unreadable(self, reason: String) {
+        self.set_live_error(Some(reason));
+    }
+    /// A mismatch repeats with every update, so only a change is announced.
+    fn set_live_error(self, error: Option<String>) {
+        if self.live_error.with_untracked(|shown| *shown != error) {
+            self.live_error.set(error);
+        }
     }
 
-    pub(crate) fn publish_live_services(self, value: Value) {
+    pub(crate) fn publish_live_services(self, services: ServiceInventory) {
         if !self.can_read_area_untracked(PeerArea::Services)
             || self.user.try_get_untracked().flatten().is_none()
         {
@@ -932,7 +955,7 @@ impl AppContext {
             order.issued += 1;
             order.accepted = order.issued;
         });
-        self.services.set(value);
+        self.services.set(Some(services));
     }
     fn sync_legacy_system_storage(self) {
         let mut state_obj = initial_preference("aetherflow-system-storage")
@@ -1422,12 +1445,13 @@ impl AppContext {
             order.accepted = order.issued;
         });
         self.settings.set(Value::Null);
-        self.metrics.set(Value::Null);
+        self.metrics.set(None);
+        self.live_error.set(None);
         self.services_order.update(|order| {
             order.issued += 1;
             order.accepted = order.issued;
         });
-        self.services.set(Value::Null);
+        self.services.set(None);
         self.live_samples.set(vec![]);
         self.pending.set(0);
         self.pending_subtab.set(None);

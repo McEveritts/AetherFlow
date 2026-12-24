@@ -18,8 +18,8 @@ use crate::service_status::{
     is_queryable_unit_name, status_command_output, systemd_show_blocks, MAX_UNITS_PER_SHOW,
 };
 use crate::ServiceStatusItem;
+use af_models::MeasurementStatus;
 use once_cell::sync::Lazy;
-use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -33,22 +33,6 @@ const ENABLE_RETRY: Duration = Duration::from_secs(15 * 60);
 const RATE_MAX_AGE: Duration = Duration::from_secs(180);
 const SHOW_PROPERTIES: &str =
     "--property=Id,ActiveState,InvocationID,IPAccounting,IPIngressBytes,IPEgressBytes";
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MeasurementStatus {
-    /// No sample has returned counters yet.
-    #[default]
-    Starting,
-    Active,
-    /// Accounting is on, but systemd reports no data. The kernel or container
-    /// does not allow the BPF programs it needs.
-    Unsupported,
-    /// systemd could not be read, or accounting could not be turned on.
-    Unavailable,
-    /// Turned off with `AF_APP_NETWORK_ACCOUNTING=false`.
-    Disabled,
-}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct AppRate {

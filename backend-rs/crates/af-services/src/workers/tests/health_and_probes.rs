@@ -210,7 +210,5 @@ fn update_failures_never_copy_command_diagnostics_into_status() {
         record.error,
         "Installed version could not be confirmed; Latest version could not be confirmed"
     );
-    assert!(!serde_json::to_string(&record)
-        .unwrap()
-        .contains("SYNTHETIC_PRIVATE_DIAGNOSTIC"));
+    assert!(!format!("{record:?}").contains("SYNTHETIC_PRIVATE_DIAGNOSTIC"));
 }

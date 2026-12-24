@@ -96,7 +96,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
                 .fold(0u64, u64::saturating_add)
         })
     });
-    let storage = Memo::new(move |_| host_storage(&context.metrics.get(), observed_bytes.get()));
+    let storage = Memo::new(move |_| host_storage(&context.typed_metrics(), observed_bytes.get()));
     let used = Signal::derive(move || storage.get().used_bytes);
     let used_pct = Signal::derive(move || storage.get().percent().unwrap_or_default());
     let dragging = RwSignal::new(false);

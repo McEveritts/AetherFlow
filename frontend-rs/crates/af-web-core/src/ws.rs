@@ -1,17 +1,15 @@
+pub use crate::models::api_services::LogStreamFilter;
+use crate::models::api_services::{
+    LiveFrame, LogStreamEntry, ServiceInventory, TelemetryUpdate, LOG_ENTRY_EVENT,
+    METRICS_UPDATE_EVENT,
+};
+use crate::models::SystemMetrics;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Deserialize)]
 struct WsTicketResponse {
     ticket: String,
-}
-
-#[derive(Deserialize)]
-struct WsEnvelope {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default)]
-    data: Value,
 }
 
 pub const HEARTBEAT_INTERVAL_MS: u64 = 30_000;
@@ -50,16 +48,59 @@ fn ws_protocol(location_protocol: &str) -> &'static str {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LogStreamFilter {
-    #[serde(default)]
-    pub source: String,
-    #[serde(default)]
-    pub unit: String,
-    #[serde(default)]
-    pub priority: String,
-    #[serde(default)]
-    pub keyword: String,
+#[derive(Clone, Debug)]
+pub enum TransportEvent {
+    State(ConnectionState),
+    Metrics(Box<SystemMetrics>),
+    Services(ServiceInventory),
+    /// The server sent live data that this dashboard cannot read, for this reason.
+    Unreadable(String),
+    Control(Value),
+}
+
+/// Turns one telemetry message into events. Metrics arrive about once a second,
+/// so they are decoded straight from the text. Only another frame, or one that
+/// does not match, is parsed again.
+fn read_telemetry_frame(text: &str, emit: impl Fn(TransportEvent)) {
+    let mismatch = match serde_json::from_str::<LiveFrame<TelemetryUpdate>>(text) {
+        Ok(frame) if frame.kind == METRICS_UPDATE_EVENT => {
+            // Null means "not known yet", which must not clear a list that is.
+            if let Some(services) = frame.data.services {
+                emit(TransportEvent::Services(services));
+            }
+            return emit(TransportEvent::Metrics(Box::new(frame.data.system)));
+        }
+        Ok(_) => None,
+        Err(error) => Some(error),
+    };
+    let Ok(frame) = serde_json::from_str::<Value>(text) else {
+        return;
+    };
+    match (frame["type"].as_str(), mismatch) {
+        (Some(METRICS_UPDATE_EVENT), Some(error)) => {
+            emit(TransportEvent::Unreadable(error.to_string()));
+        }
+        (None | Some("PONG"), _) => {}
+        _ => emit(TransportEvent::Control(frame)),
+    }
+}
+
+/// The event for a polled response. A failed request is not reported here: the
+/// connection state already shows it.
+fn polled<T>(
+    response: Result<T, crate::api::ApiError>,
+    event: impl FnOnce(T) -> TransportEvent,
+) -> Option<TransportEvent> {
+    match response {
+        Ok(data) => Some(event(data)),
+        Err(error) if is_unreadable(&error) => Some(TransportEvent::Unreadable(error.message)),
+        Err(_) => None,
+    }
+}
+
+/// Whether the server answered, but with a body that does not match its type.
+pub fn is_unreadable(error: &crate::api::ApiError) -> bool {
+    (200..300).contains(&error.status)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,8 +115,13 @@ pub enum LogStreamState {
 #[derive(Clone, Debug)]
 pub enum LogStreamEvent {
     State(LogStreamState),
-    Entry(Value),
-    Closed { code: u16, reason: String },
+    Entry(LogStreamEntry),
+    /// A log line that this dashboard cannot read, for this reason.
+    Unreadable(String),
+    Closed {
+        code: u16,
+        reason: String,
+    },
 }
 
 pub fn logs_socket_path() -> String {
@@ -86,12 +132,14 @@ pub fn build_logs_ws_url(location_protocol: &str, host: &str, ticket: &str) -> S
     build_ws_url(location_protocol, host, &logs_socket_path(), ticket)
 }
 
-pub fn parse_log_stream_message(text: &str) -> Option<Value> {
-    let envelope: WsEnvelope = serde_json::from_str(text).ok()?;
-    if envelope.kind == "LOG_ENTRY" && envelope.data.is_object() {
-        Some(envelope.data)
-    } else {
-        None
+fn read_log_frame(text: &str) -> Option<LogStreamEvent> {
+    match serde_json::from_str::<LiveFrame<LogStreamEntry>>(text) {
+        Ok(frame) => (frame.kind == LOG_ENTRY_EVENT).then_some(LogStreamEvent::Entry(frame.data)),
+        Err(error) => {
+            let frame: Value = serde_json::from_str(text).ok()?;
+            (frame["type"] == LOG_ENTRY_EVENT)
+                .then(|| LogStreamEvent::Unreadable(error.to_string()))
+        }
     }
 }
 
@@ -267,13 +315,6 @@ mod browser {
     };
     use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::spawn_local;
-    #[derive(Clone, Debug)]
-    pub enum TransportEvent {
-        State(ConnectionState),
-        Metrics(Value),
-        Services(Value),
-        Control(Value),
-    }
     struct Inner {
         engine: RefCell<ConnectionEngine>,
         socket: RefCell<Option<web_sys::WebSocket>>,
@@ -365,22 +406,24 @@ mod browser {
         let poll_services =
             fallback_poll_paths((inner.can_poll_services)()).contains(&FALLBACK_SERVICES_PATH);
         spawn_local(async move {
-            let (metrics, services) = futures::join!(ApiClient.get(FALLBACK_METRICS_PATH), async {
-                if poll_services {
-                    Some(ApiClient.get(FALLBACK_SERVICES_PATH).await)
-                } else {
-                    None
-                }
-            });
+            let (metrics, services) =
+                futures::join!(ApiClient.get_typed(FALLBACK_METRICS_PATH), async {
+                    if poll_services {
+                        Some(ApiClient.get_typed(FALLBACK_SERVICES_PATH).await)
+                    } else {
+                        None
+                    }
+                });
             if !stop_if_stale(&inner)
                 && inner.generation.get() == generation
                 && inner.engine.borrow().state != ConnectionState::Connected
             {
-                if let Ok(metrics) = metrics {
-                    (inner.callback)(TransportEvent::Metrics(metrics));
-                }
-                if let Some(Ok(services)) = services {
-                    (inner.callback)(TransportEvent::Services(services));
+                let metrics = polled(metrics, |metrics| {
+                    TransportEvent::Metrics(Box::new(metrics))
+                });
+                let services = services.and_then(|body| polled(body, TransportEvent::Services));
+                for event in metrics.into_iter().chain(services) {
+                    (inner.callback)(event);
                 }
             }
             inner.polling.set(false);
@@ -480,27 +523,7 @@ mod browser {
                         .dyn_ref::<web_sys::MessageEvent>()
                         .and_then(|e| e.data().as_string())
                     {
-                        if let Ok(envelope) = serde_json::from_str::<WsEnvelope>(&text) {
-                            match envelope.kind.as_str() {
-                                "METRICS_UPDATE" => {
-                                    let data = &envelope.data;
-                                    let metrics = data.get("system").unwrap_or(data).clone();
-                                    if let Some(services) = data.get("services") {
-                                        (inner.callback)(TransportEvent::Services(
-                                            services.clone(),
-                                        ));
-                                    }
-                                    (inner.callback)(TransportEvent::Metrics(metrics));
-                                }
-                                "PONG" => {}
-                                _ => {
-                                    // Preserve extra control fields such as a top-level message.
-                                    if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                                        (inner.callback)(TransportEvent::Control(value));
-                                    }
-                                }
-                            }
-                        }
+                        read_telemetry_frame(&text, |event| (inner.callback)(event));
                     }
                 }
             });
@@ -760,8 +783,8 @@ mod browser {
                             .dyn_ref::<web_sys::MessageEvent>()
                             .and_then(|e| e.data().as_string())
                         {
-                            if let Some(entry) = parse_log_stream_message(&text) {
-                                (inner.callback)(LogStreamEvent::Entry(entry));
+                            if let Some(event) = read_log_frame(&text) {
+                                (inner.callback)(event);
                             }
                         }
                     }
@@ -799,6 +822,9 @@ pub use browser::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::ApiError;
+    use serde_json::json;
+
     #[test]
     fn stalled_attempts_have_deadlines_and_reach_fallback_polling() {
         let mut engine = ConnectionEngine::new(false);
@@ -866,6 +892,120 @@ mod tests {
         e.tick(80000);
         e.received();
         assert!(e.tick(90000).is_empty());
+    }
+
+    fn events(frame: Value) -> Vec<TransportEvent> {
+        let events = std::cell::RefCell::new(Vec::new());
+        read_telemetry_frame(&frame.to_string(), |event| events.borrow_mut().push(event));
+        events.into_inner()
+    }
+
+    #[test]
+    fn a_metrics_frame_becomes_typed_services_and_metrics() {
+        let frame = json!({"type": "METRICS_UPDATE", "data": {
+            "system": {"cpu_usage": 12.5, "from_a_newer_release": true},
+            "services": {"Sonarr": {"id": "sonarr", "status": "running"}}
+        }});
+        let events = events(frame);
+        let [TransportEvent::Services(services), TransportEvent::Metrics(metrics)] = &events[..]
+        else {
+            panic!("{events:?}");
+        };
+        assert_eq!(services["Sonarr"].status, "running");
+        assert_eq!(metrics.cpu_usage, 12.5);
+    }
+
+    #[test]
+    fn services_that_are_not_known_yet_are_left_out() {
+        for data in [
+            json!({"system": {}, "services": null}),
+            json!({"system": {}}),
+        ] {
+            let events = events(json!({"type": "METRICS_UPDATE", "data": data}));
+            assert!(
+                matches!(&events[..], [TransportEvent::Metrics(_)]),
+                "{events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_metrics_frame_that_does_not_match_is_reported() {
+        for (data, reason) in [
+            (
+                json!({"system": {"cpu_usage": "12.5"}, "services": null}),
+                "expected f64",
+            ),
+            (json!({"services": null}), "missing field `system`"),
+            (
+                json!({"system": {}, "services": {"Sonarr": {"active_port": "8989"}}}),
+                "expected i32",
+            ),
+        ] {
+            let events = events(json!({"type": "METRICS_UPDATE", "data": data}));
+            let [TransportEvent::Unreadable(error)] = &events[..] else {
+                panic!("{events:?}");
+            };
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn other_frames_stay_complete_control_events() {
+        for frame in [
+            json!({"type": "package:progress", "package_id": "sonarr", "progress": 40}),
+            json!({"type": "MAINTENANCE", "message": "Restarting"}),
+            json!({"type": "ACTION_QUEUED", "data": {"system": {}, "services": null}}),
+        ] {
+            let events = events(frame.clone());
+            let [TransportEvent::Control(event)] = &events[..] else {
+                panic!("{events:?}");
+            };
+            assert_eq!(*event, frame);
+        }
+        for ignored in [json!({"type": "PONG"}), json!({"data": 1}), json!([1])] {
+            assert!(events(ignored).is_empty());
+        }
+    }
+
+    #[test]
+    fn polling_reports_a_mismatch_but_not_a_failed_request() {
+        let error = |status| -> Result<SystemMetrics, ApiError> {
+            Err(ApiError {
+                status,
+                message: "reason".into(),
+                code: None,
+            })
+        };
+        let event = |metrics| TransportEvent::Metrics(Box::new(metrics));
+        assert!(matches!(
+            polled(error(200), event),
+            Some(TransportEvent::Unreadable(reason)) if reason == "reason"
+        ));
+        assert!(polled(error(0), event).is_none());
+        assert!(polled(error(503), event).is_none());
+    }
+
+    #[test]
+    fn log_frames_are_typed_and_other_frames_are_ignored() {
+        let read = |frame: Value| read_log_frame(&frame.to_string());
+        let entry = json!({"timestamp": "t", "source": "journald", "unit": "sonarr",
+            "priority": "err", "message": "Failed"});
+        let Some(LogStreamEvent::Entry(parsed)) = read(json!({"type": "LOG_ENTRY", "data": entry}))
+        else {
+            panic!("expected an entry");
+        };
+        assert_eq!(
+            (parsed.unit.as_str(), parsed.priority.as_str()),
+            ("sonarr", "err")
+        );
+        assert!(matches!(
+            read(json!({"type": "LOG_ENTRY", "data": {"message": 5}})),
+            Some(LogStreamEvent::Unreadable(_))
+        ));
+        assert!(read(json!({"type": "PONG", "data": entry})).is_none());
+        assert!(read(json!({"type": "PONG"})).is_none());
+        assert!(read_log_frame("not json").is_none());
     }
 
     struct ActiveServerGuard;

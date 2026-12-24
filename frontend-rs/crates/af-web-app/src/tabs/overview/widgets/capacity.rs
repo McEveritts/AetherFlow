@@ -1,24 +1,31 @@
 //! Administrator capacity predictions and bandwidth recommendations.
-use crate::state::{app, json_rows, use_api_when, PeerArea};
+use crate::state::{app, use_api_typed_when, PeerArea};
 use crate::tabs::l10n::{tt, tt_with};
 use crate::tabs::overview::telemetry::*;
 use af_web_core::{
     api::ApiClient,
     charts::{ChartTimeFormat, ChartValueFormat},
+    models::{
+        api_services::{
+            BandwidthFailure, BandwidthLimits, BandwidthReceipt, BandwidthRecommendation,
+        },
+        CapacitySample, ResourcePredictions,
+    },
 };
 use af_web_ui::{Icon, IconName, TimeSparkline};
 use leptos::prelude::*;
-use serde_json::Value;
 use wasm_bindgen_futures::spawn_local;
 
-fn bandwidth_limits(recommendation: &Value) -> Option<Value> {
-    let upload = recommendation["recommended_upload_kbps"]
-        .as_i64()
-        .filter(|value| *value >= 0)?;
-    let download = recommendation["recommended_download_kbps"]
-        .as_i64()
-        .filter(|value| *value >= 0)?;
-    Some(serde_json::json!({ "upload_kbps": upload, "download_kbps": download }))
+/// The limits to apply, or `None` for a recommendation that must not be applied. Zero
+/// means "unlimited" to the torrent clients, and is also what a missing limit reads as.
+fn bandwidth_limits(recommendation: &BandwidthRecommendation) -> Option<BandwidthLimits> {
+    let upload_kbps = recommendation.recommended_upload_kbps;
+    let download_kbps = recommendation.recommended_download_kbps;
+    (upload_kbps > 0 && download_kbps > 0).then_some(BandwidthLimits {
+        upload_kbps,
+        download_kbps,
+        client: None,
+    })
 }
 
 fn trend_chip_tone(trend: &str) -> Option<&'static str> {
@@ -42,20 +49,10 @@ fn trend_display_key(trend: &str) -> Option<&'static str> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct BandwidthDiagnostics {
-    partial_apply: bool,
-    warning: Option<String>,
-    warnings: Vec<String>,
-    recovery: Option<String>,
-    message: Option<String>,
-    error: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 struct BandwidthApplyOutcome {
     message: String,
     is_error: bool,
-    is_partial_or_warning: bool,
+    is_partial: bool,
 }
 
 impl BandwidthApplyOutcome {
@@ -68,7 +65,7 @@ impl BandwidthApplyOutcome {
     }
 
     fn callout_tone(&self) -> &'static str {
-        if self.is_partial_or_warning {
+        if self.is_partial {
             "warn"
         } else if self.is_error {
             "bad"
@@ -78,216 +75,92 @@ impl BandwidthApplyOutcome {
     }
 }
 
-fn non_empty_str(value: &Value) -> Option<String> {
-    value
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
-fn extract_bandwidth_diagnostics(payload: &Value) -> BandwidthDiagnostics {
-    let partial_apply = payload["partial_apply"].as_bool() == Some(true)
-        || payload["partialApply"].as_bool() == Some(true)
-        || payload["status"].as_str().is_some_and(|s| {
-            s.eq_ignore_ascii_case("partial") || s.eq_ignore_ascii_case("partial_apply")
-        });
-
-    let warning = ["/warning", "/recovery_warning", "/recoveryWarning"]
-        .iter()
-        .find_map(|ptr| payload.pointer(ptr).and_then(non_empty_str));
-
-    let mut warnings = Vec::new();
-    if let Some(items) = payload["warnings"].as_array() {
-        for item in items {
-            if let Some(text) = non_empty_str(item) {
-                if warning.as_deref() != Some(text.as_str()) && !warnings.contains(&text) {
-                    warnings.push(text);
+fn bandwidth_apply_outcome(
+    context: crate::state::AppContext,
+    status: u16,
+    body: &str,
+) -> BandwidthApplyOutcome {
+    if (200..300).contains(&status) {
+        let applied = tt(context, "Bandwidth limits applied");
+        return match serde_json::from_str::<BandwidthReceipt>(body) {
+            Ok(receipt) => {
+                let limits = limits_text(context, receipt.download_kbps, receipt.upload_kbps);
+                BandwidthApplyOutcome {
+                    message: match receipt.client.trim() {
+                        "" => format!("{applied} ({limits})"),
+                        client => format!("{applied} ({client}: {limits})"),
+                    },
+                    is_error: false,
+                    is_partial: false,
                 }
             }
-        }
-    }
-
-    let recovery = [
-        "/recovery_diagnostic",
-        "/recoveryDiagnostic",
-        "/recovery_error",
-        "/recoveryError",
-        "/recovery_message",
-        "/recoveryMessage",
-        "/recovery",
-        "/diagnostic",
-        "/rollback_error",
-        "/rollbackError",
-    ]
-    .iter()
-    .find_map(|ptr| payload.pointer(ptr).and_then(non_empty_str));
-
-    let message = non_empty_str(&payload["message"]);
-    let error = non_empty_str(&payload["error"]);
-
-    BandwidthDiagnostics {
-        partial_apply,
-        warning,
-        warnings,
-        recovery,
-        message,
-        error,
-    }
-}
-
-fn summarize_bandwidth_apply_outcome(
-    context: crate::state::AppContext,
-    ok: bool,
-    status: u16,
-    payload: &Value,
-    raw_body: &str,
-    requested_limits: &Value,
-) -> BandwidthApplyOutcome {
-    let diag = extract_bandwidth_diagnostics(payload);
-    let has_partial_or_warning = diag.partial_apply
-        || diag.warning.is_some()
-        || !diag.warnings.is_empty()
-        || diag.recovery.is_some();
-
-    if ok && !has_partial_or_warning {
-        return BandwidthApplyOutcome {
-            message: format_bandwidth_applied_toast(context, payload, requested_limits),
-            is_error: false,
-            is_partial_or_warning: false,
+            Err(error) => BandwidthApplyOutcome {
+                message: format!("{applied} — Invalid API response: {error}"),
+                is_error: true,
+                is_partial: true,
+            },
         };
     }
 
-    let mut parts: Vec<String> = Vec::new();
-    let push_unique = |parts: &mut Vec<String>, text: String| {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() && !parts.iter().any(|existing| existing == trimmed) {
-            parts.push(trimmed.to_string());
-        }
+    let http_failure = || {
+        tt_with(
+            context,
+            "Bandwidth apply failed (HTTP {status})",
+            &[("status", &status.to_string())],
+        )
     };
-
-    if diag.partial_apply {
-        let (client, rx, tx) = parse_bandwidth_applied_details(payload, requested_limits);
-        let headline = tt(context, "Bandwidth limits partially applied");
-        let detail = match (client, rx, tx) {
-            (Some(c), Some(r), Some(t)) => {
-                let limits_text = tt_with(
-                    context,
-                    "RX {rx} KiB/s · TX {tx} KiB/s",
-                    &[("rx", &r.to_string()), ("tx", &t.to_string())],
-                );
-                format!("{headline} ({c}: {limits_text})")
-            }
-            (Some(c), _, _) => format!("{headline} ({c})"),
-            _ => headline,
-        };
-        push_unique(&mut parts, detail);
-        if let Some(msg) = diag.message.as_ref().or(diag.error.as_ref()) {
-            push_unique(&mut parts, tt(context, msg));
-        }
-    } else if !ok {
-        if let Some(msg) = diag.message.as_ref().or(diag.error.as_ref()) {
-            push_unique(&mut parts, tt(context, msg));
-        } else if !raw_body.trim().is_empty() && payload.is_null() {
-            push_unique(&mut parts, raw_body.trim().to_string());
-        } else {
-            push_unique(
-                &mut parts,
-                tt_with(
-                    context,
-                    "Bandwidth apply failed (HTTP {status})",
-                    &[("status", &status.to_string())],
-                ),
-            );
-        }
-    } else {
-        push_unique(
-            &mut parts,
-            format_bandwidth_applied_toast(context, payload, requested_limits),
-        );
-    }
-
-    if let Some(warning) = diag.warning {
-        push_unique(&mut parts, tt(context, &warning));
-    }
-    for extra in diag.warnings {
-        push_unique(&mut parts, tt(context, &extra));
-    }
-    if let Some(recovery) = diag.recovery {
-        push_unique(&mut parts, tt(context, &recovery));
-    }
-
+    let (reason, is_partial) = match serde_json::from_str::<BandwidthFailure>(body) {
+        Ok(failure) if failure.message.trim().is_empty() => (http_failure(), failure.partial_apply),
+        Ok(failure) => (tt(context, failure.message.trim()), failure.partial_apply),
+        // A proxy between the browser and the server answers in plain text or HTML.
+        Err(_) if body.trim().is_empty() => (http_failure(), false),
+        Err(_) => (body.trim().to_string(), false),
+    };
     BandwidthApplyOutcome {
-        message: parts.join(" — "),
+        message: if is_partial {
+            format!(
+                "{} — {reason}",
+                tt(context, "Bandwidth limits partially applied")
+            )
+        } else {
+            reason
+        },
         is_error: true,
-        is_partial_or_warning: has_partial_or_warning,
+        is_partial,
     }
 }
 
-fn format_bandwidth_applied_toast(
-    context: crate::state::AppContext,
-    response: &Value,
-    requested_limits: &Value,
-) -> String {
-    let base = tt(context, "Bandwidth limits applied");
-    let (client, rx, tx) = parse_bandwidth_applied_details(response, requested_limits);
-    match (client, rx, tx) {
-        (Some(c), Some(r), Some(t)) => {
-            let limits_text = tt_with(
-                context,
-                "RX {rx} KiB/s · TX {tx} KiB/s",
-                &[("rx", &r.to_string()), ("tx", &t.to_string())],
-            );
-            format!("{base} ({c}: {limits_text})")
-        }
-        (Some(c), _, _) => format!("{base} ({c})"),
-        (None, Some(r), Some(t)) => {
-            let limits_text = tt_with(
-                context,
-                "RX {rx} KiB/s · TX {tx} KiB/s",
-                &[("rx", &r.to_string()), ("tx", &t.to_string())],
-            );
-            format!("{base} ({limits_text})")
-        }
-        (None, _, _) => base,
-    }
-}
-
-fn parse_bandwidth_applied_details(
-    response: &Value,
-    requested_limits: &Value,
-) -> (Option<String>, Option<i64>, Option<i64>) {
-    let client = response["applied_client"]
-        .as_str()
-        .or_else(|| response["client"].as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let rx = response["download_kbps"]
-        .as_i64()
-        .or_else(|| requested_limits["download_kbps"].as_i64());
-    let tx = response["upload_kbps"]
-        .as_i64()
-        .or_else(|| requested_limits["upload_kbps"].as_i64());
-    (client, rx, tx)
+fn limits_text(context: crate::state::AppContext, download_kbps: i64, upload_kbps: i64) -> String {
+    tt_with(
+        context,
+        "RX {rx} KiB/s · TX {tx} KiB/s",
+        &[
+            ("rx", &download_kbps.to_string()),
+            ("tx", &upload_kbps.to_string()),
+        ],
+    )
 }
 
 #[component]
 pub(in crate::tabs::overview) fn CapacityPredictions() -> impl IntoView {
     let context = app();
     let can_read_settings = Signal::derive(move || context.can_read_area(PeerArea::Settings));
-    let report = use_api_when(
+    let report = use_api_typed_when::<ResourcePredictions>(
         can_read_settings,
-        "/api/v1/admin/ai/predictions".to_string(),
+        Signal::stored("/api/v1/admin/ai/predictions".to_string()),
     );
-    let history_30d = use_api_when(can_read_settings, capacity_history_url());
+    let history_30d = use_api_typed_when::<Vec<CapacitySample>>(
+        can_read_settings,
+        Signal::stored(capacity_history_url()),
+    );
     let capacity_series =
-        Memo::new(move |_| derive_capacity_history(&json_rows(&history_30d.data.get())));
+        Memo::new(move |_| history_30d.data.with(|buckets| capacity_history(buckets)));
     let busy = RwSignal::new(false);
     let applying = RwSignal::new(false);
     let action_ticket = RwSignal::new(0u64);
     let apply_ticket = RwSignal::new(0u64);
-    let bandwidth = RwSignal::new(Value::Null);
+    let bandwidth = RwSignal::new(None::<BandwidthRecommendation>);
+    let limits = Memo::new(move |_| bandwidth.with(|advice| bandwidth_limits(advice.as_ref()?)));
     let bandwidth_feedback = RwSignal::new(None::<BandwidthApplyOutcome>);
     let last_epochs = StoredValue::new((
         context.session_epoch.get_untracked(),
@@ -309,7 +182,7 @@ pub(in crate::tabs::overview) fn CapacityPredictions() -> impl IntoView {
         apply_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         busy.set(false);
         applying.set(false);
-        bandwidth.set(Value::Null);
+        bandwidth.set(None);
         bandwidth_feedback.set(None);
     });
     Effect::new(move |_| {
@@ -383,7 +256,10 @@ pub(in crate::tabs::overview) fn CapacityPredictions() -> impl IntoView {
                             history_30d.refresh();
                             spawn_local(async move {
                                 let result = ApiClient
-                                    .post("/api/v1/admin/ai/predictions/analyze", None)
+                                    .post_typed::<ResourcePredictions>(
+                                        "/api/v1/admin/ai/predictions/analyze",
+                                        None,
+                                    )
                                     .await;
                                 if busy.is_disposed()
                                     || action_ticket.try_get_untracked() != Some(ticket)
@@ -399,7 +275,7 @@ pub(in crate::tabs::overview) fn CapacityPredictions() -> impl IntoView {
                                     return;
                                 }
                                 match result {
-                                    Ok(value) => report.commit(value),
+                                    Ok(predictions) => report.commit(predictions),
                                     Err(e)
                                         if matches!(
                                             e.code.as_deref(),
@@ -454,7 +330,10 @@ pub(in crate::tabs::overview) fn CapacityPredictions() -> impl IntoView {
                             bandwidth_feedback.set(None);
                             spawn_local(async move {
                                 let result = ApiClient
-                                    .post("/api/v1/admin/ai/bandwidth/analyze", None)
+                                    .post_typed::<BandwidthRecommendation>(
+                                        "/api/v1/admin/ai/bandwidth/analyze",
+                                        None,
+                                    )
                                     .await;
                                 if busy.is_disposed()
                                     || action_ticket.try_get_untracked() != Some(ticket)
@@ -470,7 +349,7 @@ pub(in crate::tabs::overview) fn CapacityPredictions() -> impl IntoView {
                                     return;
                                 }
                                 match result {
-                                    Ok(value) => bandwidth.set(value),
+                                    Ok(advice) => bandwidth.set(Some(advice)),
                                     Err(e)
                                         if matches!(
                                             e.code.as_deref(),
@@ -521,13 +400,13 @@ pub(in crate::tabs::overview) fn CapacityPredictions() -> impl IntoView {
             </Show>
             <div class="af-ov-trends" data-testid="capacity-history-plots">
                 {[
-                    ("cpu_trend", "CPU trend", "cpu", ChartValueFormat::Percent),
-                    ("memory_trend", "Memory trend", "memory", ChartValueFormat::Percent),
-                    ("disk_io_trend", "Disk I/O trend", "disk", ChartValueFormat::BytesPerSec),
-                    ("network_trend", "Network trend", "network", ChartValueFormat::BytesPerSec),
+                    ("CPU trend", "cpu", ChartValueFormat::Percent),
+                    ("Memory trend", "memory", ChartValueFormat::Percent),
+                    ("Disk I/O trend", "disk", ChartValueFormat::BytesPerSec),
+                    ("Network trend", "network", ChartValueFormat::BytesPerSec),
                 ]
                     .into_iter()
-                    .map(|(trend_key, label, series_kind, fmt)| {
+                    .map(|(label, series_kind, fmt)| {
                         let pts = Signal::derive(move || {
                             capacity_series.with(|s| match series_kind {
                                 "memory" => s.memory.clone(),
@@ -537,9 +416,16 @@ pub(in crate::tabs::overview) fn CapacityPredictions() -> impl IntoView {
                             })
                         });
                         let raw_trend = Signal::derive(move || {
-                            report
-                                .data
-                                .with(|v| raw_text(v, &[&format!("/{trend_key}")]).unwrap_or_default())
+                            report.data.with(|report| {
+                                match series_kind {
+                                    "memory" => &report.memory_trend,
+                                    "disk" => &report.disk_io_trend,
+                                    "network" => &report.network_trend,
+                                    _ => &report.cpu_trend,
+                                }
+                                .trim()
+                                .to_string()
+                            })
                         });
                         let chip_tone = move || trend_chip_tone(&raw_trend.get());
                         view! {
@@ -592,7 +478,7 @@ pub(in crate::tabs::overview) fn CapacityPredictions() -> impl IntoView {
                     .collect_view()}
             </div>
             <Show
-                when=move || report.data.with(|v| v["trend_summary"].as_str().is_some())
+                when=move || report.data.with(|report| !report.trend_summary.is_empty())
                 fallback=move || {
                     view! {
                         <p class="af-ov-empty-note af-ov-capacity-empty">
@@ -605,18 +491,17 @@ pub(in crate::tabs::overview) fn CapacityPredictions() -> impl IntoView {
                 }
             >
                 <p class="af-ov-analysis">
-                    {move || report.data.with(|v| text(&crate::tabs::l10n::locale(context), v, &["/trend_summary"]))}
+                    {move || report.data.with(|report| tt(context, report.trend_summary.trim()))}
                 </p>
                 <dl class="af-v2-facts af-v2-facts--inline af-ov-capacity-facts">
                     <div>
                         <dt>{move || tt(context, "Predicted bottleneck")}</dt>
                         <dd>
                             {move || {
-                                report.data.with(|v| {
-                                    text(
+                                report.data.with(|report| {
+                                    label(
                                         &crate::tabs::l10n::locale(context),
-                                        v,
-                                        &["/predicted_bottleneck"],
+                                        &report.predicted_bottleneck,
                                     )
                                 })
                             }}
@@ -626,30 +511,18 @@ pub(in crate::tabs::overview) fn CapacityPredictions() -> impl IntoView {
                         <dt>{move || tt(context, "Confidence score")}</dt>
                         <dd class="tabular-nums">
                             {move || {
-                                report.data.with(|v| {
-                                    text(
-                                        &crate::tabs::l10n::locale(context),
-                                        v,
-                                        &["/confidence_score"],
-                                    )
-                                })
+                                report.data.with(|report| report.confidence_score.to_string())
                             }}
                         </dd>
                     </div>
                 </dl>
                 {move || {
-                    report.data.with(|v| {
-                        let warnings: Vec<String> = list(v, &["/warnings"])
-                            .into_iter()
-                            .filter_map(|item| item.as_str().map(str::to_string))
-                            .collect();
-                        let recommendations: Vec<String> = list(v, &["/recommendations"])
-                            .into_iter()
-                            .filter_map(|item| item.as_str().map(str::to_string))
-                            .collect();
+                    report.data.with(|report| {
                         view! {
-                            {warnings
-                                .into_iter()
+                            {report
+                                .warnings
+                                .iter()
+                                .cloned()
                                 .map(|s| {
                                     view! {
                                         <div class="af-v2-callout af-ov-capacity-callout" data-tone="warn">
@@ -661,8 +534,10 @@ pub(in crate::tabs::overview) fn CapacityPredictions() -> impl IntoView {
                                     }
                                 })
                                 .collect_view()}
-                            {recommendations
-                                .into_iter()
+                            {report
+                                .recommendations
+                                .iter()
+                                .cloned()
                                 .map(|s| {
                                     view! {
                                         <div class="af-v2-callout af-ov-capacity-callout" data-tone="accent">
@@ -686,47 +561,33 @@ pub(in crate::tabs::overview) fn CapacityPredictions() -> impl IntoView {
                     </div>
                 </div>
             </Show>
-            <Show when=move || !bandwidth.with(Value::is_null)>
+            <Show when=move || bandwidth.with(Option::is_some)>
                 <div class="af-v2-tile af-ov-bw">
                     <div class="af-ov-bw-info">
                         <h4 class="af-ov-bw-k">{move || tt(context, "Bandwidth recommendation")}</h4>
                         <p class="af-ov-bw-v tabular-nums">
                             {move || {
-                                bandwidth.with(|v| {
-                                    tt_with(
-                                        context,
-                                        "RX {rx} KiB/s · TX {tx} KiB/s",
-                                        &[
-                                            (
-                                                "rx",
-                                                &text(
-                                                    &crate::tabs::l10n::locale(context),
-                                                    v,
-                                                    &["/recommended_download_kbps"],
-                                                ),
-                                            ),
-                                            (
-                                                "tx",
-                                                &text(
-                                                    &crate::tabs::l10n::locale(context),
-                                                    v,
-                                                    &["/recommended_upload_kbps"],
-                                                ),
-                                            ),
-                                        ],
-                                    )
+                                bandwidth.with(|advice| {
+                                    advice.as_ref().map(|advice| {
+                                        limits_text(
+                                            context,
+                                            advice.recommended_download_kbps,
+                                            advice.recommended_upload_kbps,
+                                        )
+                                    })
                                 })
                             }}
                         </p>
                         {move || {
                             bandwidth
-                                .with(|v| raw_text(v, &["/reasoning"]))
+                                .with(|advice| Some(advice.as_ref()?.reasoning.trim().to_string()))
+                                .filter(|reason| !reason.is_empty())
                                 .map(|reason| {
                                     let localized = tt(context, &reason);
                                     view! { <p class="af-ov-bw-reason">{localized}</p> }
                                 })
                         }}
-                        <Show when=move || bandwidth.with(bandwidth_limits).is_none()>
+                        <Show when=move || limits.with(Option::is_none)>
                             <p role="status" class="af-ov-bw-invalid">
                                 {move || tt(context, "Invalid bandwidth recommendation")}
                             </p>
@@ -741,7 +602,7 @@ pub(in crate::tabs::overview) fn CapacityPredictions() -> impl IntoView {
                                 || !context.can_write_area(crate::state::PeerArea::Network)
                                 || busy.get()
                                 || applying.get()
-                                || bandwidth.with(bandwidth_limits).is_none()
+                                || limits.with(Option::is_none)
                         }
                         title=move || {
                             context
@@ -756,7 +617,10 @@ pub(in crate::tabs::overview) fn CapacityPredictions() -> impl IntoView {
                             {
                                 return;
                             }
-                            let Some(limits) = bandwidth.with_untracked(bandwidth_limits) else {
+                            let Some(body) = limits
+                                .get_untracked()
+                                .and_then(|limits| serde_json::to_value(limits).ok())
+                            else {
                                 return;
                             };
                             let epoch = context.session_epoch.get_untracked();
@@ -776,7 +640,7 @@ pub(in crate::tabs::overview) fn CapacityPredictions() -> impl IntoView {
                             bandwidth_feedback.set(None);
                             spawn_local(async move {
                                 let result = ApiClient
-                                    .fetch("/api/v1/admin/ai/bandwidth/apply", "POST", Some(&limits))
+                                    .fetch("/api/v1/admin/ai/bandwidth/apply", "POST", Some(&body))
                                     .await;
                                 if applying.is_disposed()
                                     || apply_ticket.try_get_untracked() != Some(ticket)
@@ -795,7 +659,6 @@ pub(in crate::tabs::overview) fn CapacityPredictions() -> impl IntoView {
                                 }
                                 match result {
                                     Ok(response) => {
-                                        let ok = response.ok();
                                         let status = response.status();
                                         let body_text = response.text().await.unwrap_or_default();
                                         if applying.is_disposed()
@@ -816,11 +679,8 @@ pub(in crate::tabs::overview) fn CapacityPredictions() -> impl IntoView {
                                         {
                                             return;
                                         }
-                                        let payload = serde_json::from_str::<Value>(&body_text)
-                                            .unwrap_or(Value::Null);
-                                        let outcome = summarize_bandwidth_apply_outcome(
-                                            context, ok, status, &payload, &body_text, &limits,
-                                        );
+                                        let outcome =
+                                            bandwidth_apply_outcome(context, status, &body_text);
                                         bandwidth_feedback.set(Some(outcome));
                                     }
                                     Err(failure)
@@ -836,7 +696,7 @@ pub(in crate::tabs::overview) fn CapacityPredictions() -> impl IntoView {
                                         bandwidth_feedback.set(Some(BandwidthApplyOutcome {
                                             message,
                                             is_error: true,
-                                            is_partial_or_warning: false,
+                                            is_partial: false,
                                         }));
                                     }
                                 }
@@ -860,7 +720,7 @@ pub(in crate::tabs::overview) fn CapacityPredictions() -> impl IntoView {
                     bandwidth_feedback.get().map(|outcome| {
                         let role = outcome.aria_role();
                         let tone = outcome.callout_tone();
-                        let icon = if outcome.is_error || outcome.is_partial_or_warning {
+                        let icon = if outcome.is_error {
                             IconName::CircleAlert
                         } else {
                             IconName::Check
@@ -877,5 +737,25 @@ pub(in crate::tabs::overview) fn CapacityPredictions() -> impl IntoView {
                 }}
             </Show>
         </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_recommendation_without_both_limits_cannot_be_applied() {
+        let advice = |recommended_upload_kbps, recommended_download_kbps| BandwidthRecommendation {
+            recommended_upload_kbps,
+            recommended_download_kbps,
+            ..Default::default()
+        };
+        let limits = bandwidth_limits(&advice(100, 200)).unwrap();
+        assert_eq!((limits.upload_kbps, limits.download_kbps), (100, 200));
+        // Zero is "unlimited", and also what a limit that was not sent reads as.
+        for invalid in [advice(0, 200), advice(100, 0), advice(-1, 200)] {
+            assert_eq!(bandwidth_limits(&invalid), None);
+        }
     }
 }

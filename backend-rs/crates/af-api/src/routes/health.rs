@@ -208,15 +208,15 @@ pub(super) async fn prometheus_metrics(req: Request) -> Response {
             "Failed to collect system metrics",
         );
     };
-    let mem_total_gb = m.memory.get("total").copied().unwrap_or(0.0);
-    let mem_used_gb = m.memory.get("used").copied().unwrap_or(0.0);
+    let mem_total_gb = m.memory.total;
+    let mem_used_gb = m.memory.used;
     let mem_pct = if mem_total_gb > 0.0 {
         (mem_used_gb / mem_total_gb) * 100.0
     } else {
         0.0
     };
-    let disk_total_gb = m.disk_space.get("total").copied().unwrap_or(0.0);
-    let disk_used_gb = m.disk_space.get("used").copied().unwrap_or(0.0);
+    let disk_total_gb = m.disk_space.total;
+    let disk_used_gb = m.disk_space.used;
     let disk_pct = if disk_total_gb > 0.0 {
         (disk_used_gb / disk_total_gb) * 100.0
     } else {

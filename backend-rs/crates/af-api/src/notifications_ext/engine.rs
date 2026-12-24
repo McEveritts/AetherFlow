@@ -641,14 +641,10 @@ async fn evaluate_active_rules_once() {
                 let Ok(threshold) = percentage_threshold(&rule.condition_value) else {
                     continue;
                 };
-                if let Some(&total) = metrics.memory.get("total") {
-                    if total > 0.0 {
-                        let used = metrics.memory.get("used").copied().unwrap_or(0.0);
-                        let pct = (used / total) * 100.0;
-                        if pct >= threshold {
-                            triggered = true;
-                            message = format!("Memory usage is at {:.1}%", pct);
-                        }
+                if let Some(pct) = metrics.memory.used_pct() {
+                    if pct >= threshold {
+                        triggered = true;
+                        message = format!("Memory usage is at {:.1}%", pct);
                     }
                 }
             }

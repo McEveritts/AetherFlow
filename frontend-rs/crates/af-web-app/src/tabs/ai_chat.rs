@@ -632,12 +632,10 @@ pub fn AiChatTab() -> impl IntoView {
             let mode = context_mode.get_untracked();
             body["context_mode"] = json!(mode);
             if mode == "full" || mode == "metrics" {
-                let metrics = context.metrics.get_untracked();
-                let health = service_health(&context.services.get_untracked());
-                let mut snapshot = if metrics.is_object() {
-                    metrics
-                } else {
-                    json!({"telemetry":metrics})
+                let health = service_health(&json!(context.services.get_untracked()));
+                let mut snapshot = match context.metrics.get_untracked() {
+                    Some(metrics) => json!(metrics),
+                    None => json!({"telemetry": null}),
                 };
                 snapshot["service_health"] = health;
                 body["metrics_snapshot"] = snapshot;

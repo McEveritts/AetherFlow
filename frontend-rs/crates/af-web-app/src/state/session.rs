@@ -11,7 +11,7 @@ use af_web_core::{
 };
 use gloo_events::EventListener;
 use leptos::prelude::*;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
@@ -122,33 +122,6 @@ pub(super) fn same_authenticated_identity(prev: Option<&Value>, next: Option<&Va
         }
         _ => false,
     }
-}
-
-fn defaulted_payload<T: Default + Serialize>(value: &Value) -> Value {
-    let mut defaults = serde_json::to_value(T::default()).expect("serializable model defaults");
-    if let (Some(defaults), Some(fields)) = (defaults.as_object_mut(), value.as_object()) {
-        for (key, value) in fields.iter().filter(|(_, value)| !value.is_null()) {
-            defaults.insert(key.clone(), value.clone());
-        }
-    }
-    defaults
-}
-
-pub(super) fn deserialize_metrics(value: &Value) -> af_web_core::models::SystemMetrics {
-    use af_web_core::models::{DiskPartition, GpuMetric, ProcessInfo, SystemMetrics};
-    let mut payload = defaulted_payload::<SystemMetrics>(value);
-    for key in ["disks", "gpus", "processes"] {
-        if let Some(records) = payload.get_mut(key).and_then(Value::as_array_mut) {
-            for record in records {
-                *record = match key {
-                    "disks" => defaulted_payload::<DiskPartition>(record),
-                    "gpus" => defaulted_payload::<GpuMetric>(record),
-                    _ => defaulted_payload::<ProcessInfo>(record),
-                };
-            }
-        }
-    }
-    serde_json::from_value(payload).unwrap_or_default()
 }
 
 pub fn app() -> AppContext {

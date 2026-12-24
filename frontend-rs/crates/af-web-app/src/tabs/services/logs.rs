@@ -1,12 +1,13 @@
 //! Administrator journal session and export controls.
-use super::helpers::{copy_text, field, service_units};
-use crate::state::{app, json_rows, use_api_when, PeerArea};
+use super::helpers::{copy_text, field, LogTarget};
+use crate::state::{app, use_api_typed_when, PeerArea};
 use crate::tabs::l10n::{tt, tt_with, Badge, Modal, SearchInput};
 use af_web_core::{
     api::ApiClient,
+    models::api_services::{LogStreamEntry, ServiceLogEntry, ServiceLogs},
     ws::{LogStreamConnection, LogStreamEvent, LogStreamFilter, LogStreamState},
 };
-use af_web_ui::{use_worker_rows, Icon, IconName};
+use af_web_ui::{use_worker_rows_indexed, Icon, IconName};
 use leptos::prelude::*;
 use serde_json::{json, Value};
 use wasm_bindgen::JsCast;
@@ -47,20 +48,51 @@ fn download_logs(name: &str, content: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn log_level(row: &Value) -> String {
-    let explicit = field(row, &["level", "severity", "priority"]).to_ascii_uppercase();
-    let message = field(row, &["message", "line"]).to_ascii_uppercase();
-    if let Some(priority) = row["priority"]
-        .as_u64()
-        .or_else(|| row["priority"].as_str()?.parse().ok())
-    {
-        return match priority {
-            0..=3 => "ERROR",
-            4 => "WARN",
-            _ => "INFO",
+/// One journal line, from the first read or from the live stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LogRow {
+    timestamp: String,
+    level: &'static str,
+    message: String,
+}
+
+impl LogRow {
+    fn new(timestamp: String, severity: &str, message: String) -> Self {
+        Self {
+            level: log_level(severity, &message),
+            timestamp,
+            message,
         }
-        .into();
     }
+}
+
+impl From<ServiceLogEntry> for LogRow {
+    fn from(entry: ServiceLogEntry) -> Self {
+        Self::new(entry.timestamp, &entry.level, entry.message)
+    }
+}
+
+impl From<LogStreamEntry> for LogRow {
+    fn from(entry: LogStreamEntry) -> Self {
+        Self::new(entry.timestamp, &entry.priority, entry.message)
+    }
+}
+
+impl std::fmt::Display for LogRow {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} [{}] {}",
+            self.timestamp, self.level, self.message
+        )
+    }
+}
+
+/// The level to show. Many services log an error at the default priority, so the text
+/// counts too.
+fn log_level(severity: &str, message: &str) -> &'static str {
+    let explicit = severity.to_ascii_uppercase();
+    let message = message.to_ascii_uppercase();
     if explicit.contains("ERR")
         || explicit.contains("CRIT")
         || message.contains("ERROR")
@@ -72,7 +104,6 @@ fn log_level(row: &Value) -> String {
     } else {
         "INFO"
     }
-    .into()
 }
 
 fn console_level_attr(level: &str) -> &'static str {
@@ -87,30 +118,25 @@ fn console_level_attr(level: &str) -> &'static str {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ConsoleLine {
     key: String,
-    ts: String,
-    level: String,
-    msg: String,
+    row: LogRow,
 }
 
 /// Keys each line by its content plus its occurrence among identical lines, so a keyed `<For>` only creates
 /// rows for new lines (live follow appends one; the line cap trims the oldest) instead of rebuilding the list.
-fn keyed_console_lines(rows: &[Value]) -> Vec<ConsoleLine> {
-    let mut seen = std::collections::HashMap::<(String, String, String), usize>::new();
+fn keyed_console_lines(rows: &[LogRow]) -> Vec<ConsoleLine> {
+    let mut seen = std::collections::HashMap::<(&str, &str), usize>::new();
     rows.iter()
         .map(|row| {
-            let ts = field(row, &["timestamp", "time"]);
-            let level = field(row, &["level"]);
-            let msg = field(row, &["message"]);
             let nth = seen
-                .entry((ts.clone(), level.clone(), msg.clone()))
+                .entry((&row.timestamp, &row.message))
                 .and_modify(|n| *n += 1)
                 .or_insert(0);
-            let key = format!("{ts}\u{1f}{level}\u{1f}{msg}\u{1f}{nth}");
             ConsoleLine {
-                key,
-                ts,
-                level,
-                msg,
+                key: format!(
+                    "{}\u{1f}{}\u{1f}{}\u{1f}{nth}",
+                    row.timestamp, row.level, row.message
+                ),
+                row: row.clone(),
             }
         })
         .collect()
@@ -127,7 +153,7 @@ fn split_remediation_prefix<'a>(formatted: &'a str, recommendation: &str) -> (&'
 #[component]
 pub(crate) fn ServiceLogsModal(
     open: RwSignal<bool>,
-    service: RwSignal<Option<Value>>,
+    target: RwSignal<Option<LogTarget>>,
 ) -> impl IntoView {
     let context = app();
     let lines = RwSignal::new("100".to_string());
@@ -138,24 +164,25 @@ pub(crate) fn ServiceLogsModal(
     let ai_analysis = RwSignal::new(None::<Value>);
     let ai_ticket = RwSignal::new(0u64);
     let remediation_open = RwSignal::new(false);
-    let stream_entries = RwSignal::new(Vec::<Value>::new());
+    let stream_entries = RwSignal::new(Vec::<LogRow>::new());
     let stream_state = RwSignal::new(LogStreamState::Fallback);
     let stream_closed_notice = RwSignal::new(None::<String>);
     let stream_conn = StoredValue::new_local(None::<LogStreamConnection>);
     on_cleanup(move || stream_conn.set_value(None));
     let units = Signal::derive(move || {
-        service.with(|v| {
-            let Some(v) = v else {
-                return Vec::new();
-            };
-            service_units(v)
+        target.with(|target| {
+            target
+                .as_ref()
+                .map(|target| target.units.clone())
+                .unwrap_or_default()
         })
     });
     let unit = RwSignal::new(String::new());
     Effect::new(move |_| {
-        let requested = service.with(|v| {
-            v.as_ref()
-                .map(|v| field(v, &["initial_unit", "process", "id", "slug"]))
+        let requested = target.with(|target| {
+            target
+                .as_ref()
+                .map(|target| target.initial_unit.clone())
                 .unwrap_or_default()
         });
         let units = units.get();
@@ -166,7 +193,7 @@ pub(crate) fn ServiceLogsModal(
         }
     });
     // Mounted only while an administrator has opened a service's log session and has Services read access.
-    let logs = use_api_when(
+    let logs = use_api_typed_when::<ServiceLogs>(
         Signal::derive(move || {
             open.get() && context.is_admin() && context.can_read_area(PeerArea::Services)
         }),
@@ -188,7 +215,7 @@ pub(crate) fn ServiceLogsModal(
         let can_read_services =
             context.is_admin_untracked() && context.can_read_area_untracked(PeerArea::Services);
         // Never relabel a previous unit's, server's, or revoked grant's cached lines/diagnostics as the current journal.
-        logs.data.set(Value::Null);
+        logs.data.set(ServiceLogs::default());
         logs.error.set(None);
         stream_entries.set(Vec::new());
         stream_closed_notice.set(None);
@@ -203,7 +230,7 @@ pub(crate) fn ServiceLogsModal(
     });
     Effect::new(move |_| {
         if !context.is_admin() || !context.can_read_area(PeerArea::Services) {
-            logs.data.set(Value::Null);
+            logs.data.set(ServiceLogs::default());
             logs.error.set(None);
             stream_entries.set(Vec::new());
             stream_closed_notice.set(None);
@@ -271,12 +298,23 @@ pub(crate) fn ServiceLogsModal(
                         .and_then(|n| n.parse::<usize>().ok())
                         .unwrap_or(100);
                     let _ = stream_entries.try_update(|items| {
-                        items.push(entry);
+                        items.push(entry.into());
                         if items.len() > cap {
                             let excess = items.len() - cap;
                             items.drain(0..excess);
                         }
                     });
+                }
+                // The stream stays open: the lines it can read keep coming.
+                LogStreamEvent::Unreadable(reason) => {
+                    let reason = Some(tt_with(
+                        context,
+                        "Some log lines could not be read: {reason}",
+                        &[("reason", &reason)],
+                    ));
+                    if stream_closed_notice.with_untracked(|shown| *shown != reason) {
+                        stream_closed_notice.set(reason);
+                    }
                 }
                 LogStreamEvent::Closed { code, .. } => {
                     let revoked = matches!(code, 1008 | 4001 | 4003 | 4401 | 4403)
@@ -326,58 +364,36 @@ pub(crate) fn ServiceLogsModal(
     )));
     on_cleanup(move || interval.set_value(None));
     let rows = Signal::derive(move || {
-        let data = logs.data.get();
-        let mut source = data["logs"]
-            .as_array()
-            .cloned()
-            .unwrap_or_else(|| json_rows(&data));
-        let streamed = stream_entries.get();
-        if !streamed.is_empty() {
-            source.extend(streamed);
-        }
         let count = lines.get().parse::<usize>().unwrap_or(100);
-        let start = source.len().saturating_sub(count);
-        source
-            .into_iter()
-            .skip(start)
-            .map(|v| {
-                let mut row = if let Some(line) = v.as_str() {
-                    json!({"message":line})
-                } else {
-                    v
-                };
-                if row["message"].is_null() {
-                    row["message"] = row["line"].clone();
-                }
-                row["level"] = json!(log_level(&row));
-                row
+        logs.data.with(|journal| {
+            stream_entries.with(|streamed| {
+                let start = (journal.logs.len() + streamed.len()).saturating_sub(count);
+                journal
+                    .logs
+                    .iter()
+                    .cloned()
+                    .map(LogRow::from)
+                    .chain(streamed.iter().cloned())
+                    .skip(start)
+                    .collect::<Vec<_>>()
             })
-            .collect::<Vec<_>>()
+        })
     });
-    let searched = use_worker_rows(
-        rows,
-        query.into(),
-        vec!["message".into(), "level".into(), "timestamp".into()],
-    );
+    let searched = use_worker_rows_indexed(rows, query.into(), |row: &LogRow| {
+        format!("{} {} {}", row.message, row.level, row.timestamp)
+    });
     let visible = Signal::derive(move || {
         let severity = severity.get();
         searched
             .get()
             .into_iter()
-            .filter(|v| severity == "ALL" || v["level"] == severity)
+            .filter(|row| severity == "ALL" || row.level == severity)
             .collect::<Vec<_>>()
     });
     let output = move || {
         visible.with(|rows| {
             rows.iter()
-                .map(|v| {
-                    format!(
-                        "{} [{}] {}",
-                        field(v, &["timestamp", "time"]),
-                        field(v, &["level"]),
-                        field(v, &["message"])
-                    )
-                })
+                .map(LogRow::to_string)
                 .collect::<Vec<_>>()
                 .join("\n")
         })
@@ -389,8 +405,7 @@ pub(crate) fn ServiceLogsModal(
                     <div class="af-svc-logs-sub">
                         <h3 class="af-svc-logs-name">
                             {move || {
-                                service
-                                    .with(|v| v.as_ref().map(|v| field(v, &["name", "id", "slug"])))
+                                target.with(|target| Some(target.as_ref()?.name.clone()))
                             }}
                         </h3>
                         <span data-testid="logs-stream-status">
@@ -527,16 +542,7 @@ pub(crate) fn ServiceLogsModal(
                                             return;
                                         }
                                         let captured = visible.with_untracked(|rows| {
-                                            rows.iter()
-                                                .map(|v| {
-                                                    format!(
-                                                        "{} [{}] {}",
-                                                        field(v, &["timestamp", "time"]),
-                                                        field(v, &["level"]),
-                                                        field(v, &["message"])
-                                                    )
-                                                })
-                                                .collect::<Vec<_>>()
+                                            rows.iter().map(LogRow::to_string).collect::<Vec<_>>()
                                         });
                                         if captured.is_empty() {
                                             return;
@@ -758,18 +764,18 @@ pub(crate) fn ServiceLogsModal(
                                 each=move || visible.with(|rows| keyed_console_lines(rows))
                                 key=|line| line.key.clone()
                                 children=move |line| {
-                                    let level_attr = console_level_attr(&line.level);
+                                    let LogRow { timestamp, level, message } = line.row;
                                     view! {
                                         <div class="af-v2-console-line">
                                             // The spaces separate fields for copied text and
                                             // screen readers; the grid drops whitespace-only runs.
-                                            <span class="af-v2-console-ts">{line.ts}</span>
+                                            <span class="af-v2-console-ts">{timestamp}</span>
                                             {" "}
-                                            <span class="af-v2-console-level" data-level=level_attr>
-                                                {line.level}
+                                            <span class="af-v2-console-level" data-level=console_level_attr(level)>
+                                                {level}
                                             </span>
                                             {" "}
-                                            <span class="af-v2-console-msg">{line.msg}</span>
+                                            <span class="af-v2-console-msg">{message}</span>
                                         </div>
                                     }
                                 }
@@ -869,5 +875,48 @@ pub(crate) fn ServiceLogsModal(
                 }}
             </Modal>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn journal_and_live_lines_share_the_same_levels() {
+        let stored = |level: &str, message: &str| {
+            LogRow::from(ServiceLogEntry {
+                level: level.into(),
+                message: message.into(),
+                ..Default::default()
+            })
+        };
+        let live = |priority: &str| {
+            LogRow::from(LogStreamEntry {
+                priority: priority.into(),
+                ..Default::default()
+            })
+        };
+        for (level, expected) in [
+            ("CRIT", "ERROR"),
+            ("ERROR", "ERROR"),
+            ("WARN", "WARN"),
+            ("INFO", "INFO"),
+            ("DEBUG", "INFO"),
+        ] {
+            assert_eq!(stored(level, "Listening").level, expected, "{level}");
+        }
+        for (priority, expected) in [("err", "ERROR"), ("warning", "WARN"), ("info", "INFO")] {
+            assert_eq!(live(priority).level, expected, "{priority}");
+        }
+        assert_eq!(stored("INFO", "fatal: no config").level, "ERROR");
+    }
+
+    #[test]
+    fn repeated_lines_keep_distinct_keys() {
+        let row = LogRow::new("10:00".into(), "info", "Ready".into());
+        let lines = keyed_console_lines(&[row.clone(), row]);
+        assert_eq!(lines.len(), 2);
+        assert_ne!(lines[0].key, lines[1].key);
     }
 }
