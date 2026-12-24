@@ -1877,7 +1877,7 @@ html[data-theme="light"] {
     max-width: 100%;
   }
 
-  /* The page crash.rs draws without the app. */
+  /* Pages drawn without the app: the loading screen in index.html, and crash.rs. */
   .af-fullpage {
     min-height: 100vh;
     min-height: 100dvh;
@@ -1895,6 +1895,55 @@ html[data-theme="light"] {
     justify-items: center;
     gap: 0.75rem;
     max-width: 28rem;
+  }
+
+  .af-fullpage > [hidden] {
+    display: none;
+  }
+
+  .af-fullpage a:not(.af-btn-primary) {
+    color: var(--af-fg-primary);
+    text-decoration: underline;
+  }
+
+  /* Delays, not motion, so they also apply with reduced motion: a quick start
+     shows nothing at all, and only a slow one offers to reload. */
+  #af-boot-loading {
+    animation: af-boot-reveal 0s 200ms both !important;
+  }
+
+  .af-boot-slow {
+    animation: af-boot-reveal 0s 20s both !important;
+  }
+
+  @keyframes af-boot-reveal {
+    from { visibility: hidden; }
+    to { visibility: visible; }
+  }
+
+  .af-boot-bar {
+    width: 10rem;
+    height: 2px;
+    overflow: hidden;
+    background-color: var(--af-border-hairline);
+  }
+
+  .af-boot-bar::after {
+    content: "";
+    display: block;
+    width: 40%;
+    height: 100%;
+    background-color: var(--af-accent-border);
+    animation: af-boot-slide 1.2s ease-in-out infinite;
+  }
+
+  @keyframes af-boot-slide {
+    from { transform: translateX(-100%); }
+    to { transform: translateX(250%); }
+  }
+
+  @media (scripting: none) {
+    #af-boot { display: none; }
   }
 
   /* Standalone Public Routes, DataGrid, Charts, Editor & Markdown */

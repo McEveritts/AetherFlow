@@ -188,6 +188,72 @@ test.describe('signed-out visit', () => {
   });
 });
 
+test.describe('loading screen', () => {
+  const loading = (page: Page) => page.getByRole('status').filter({ hasText: 'Loading AetherFlow' });
+  const signIn = (page: Page) => page.getByRole('heading', { name: 'Sign in', exact: true });
+  const appWasm = /\/af-web-app_bg-[a-f0-9]+\.wasm$/;
+
+  test.beforeEach(async ({ page }) => {
+    await installAetherFlowMocks(page, { authenticated: false });
+    await page.addInitScript(() => {
+      const target = window as Window & { cspViolations?: string[] };
+      target.cspViolations = [];
+      document.addEventListener('securitypolicyviolation', (event) => {
+        target.cspViolations!.push(`${event.effectiveDirective}: ${event.blockedURI}`);
+      });
+    });
+  });
+  test.afterEach(async ({ page }) => {
+    expect(await page.evaluate(() => (window as Window & { cspViolations?: string[] }).cspViolations)).toEqual([]);
+  });
+
+  for (const [saved, device, theme, canvas] of [
+    [null, 'light', 'dark', 'rgb(7, 9, 14)'],
+    ['light', 'dark', 'light', 'rgb(244, 246, 250)'],
+    ['system', 'light', 'light', 'rgb(244, 246, 250)'],
+    ['system', 'dark', 'dark', 'rgb(7, 9, 14)'],
+  ] as const) {
+    test(`uses the theme "${saved ?? 'unset'}" on a ${device} device until the app replaces it`, async ({ page }) => {
+      await page.emulateMedia({ colorScheme: device });
+      await page.addInitScript((value) => {
+        if (value) localStorage.setItem('aetherflow-theme', value);
+      }, saved);
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      await page.route(appWasm, async (route) => { await held; await route.continue(); });
+      await page.goto('/login', { waitUntil: 'commit' });
+      await expect(loading(page)).toBeVisible();
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+      await expect(page.locator('html')).toHaveClass(theme);
+      await expect(page.locator('body')).toHaveCSS('background-color', canvas);
+      await expect(page.getByText('taking longer than usual')).toBeHidden();
+      release();
+      await expect(signIn(page)).toBeVisible();
+      await expect(page.locator('#af-boot')).toHaveCount(0);
+      await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+    });
+  }
+
+  for (const motion of ['no-preference', 'reduce'] as const) {
+    test(`appears after 200 ms and offers to reload after 20 s (motion: ${motion})`, async ({ page }) => {
+      await page.emulateMedia({ reducedMotion: motion });
+      await page.route(appWasm, () => {}); // Never answered.
+      await page.goto('/login', { waitUntil: 'commit' });
+      await expect(loading(page)).toBeVisible();
+      const visibility = (selector: string, ms: number) => page.locator(selector).evaluate((element, time) => {
+        const [reveal] = element.getAnimations();
+        reveal.pause();
+        reveal.currentTime = time;
+        return getComputedStyle(element).visibility;
+      }, ms);
+      expect(await visibility('#af-boot-loading', 199)).toBe('hidden');
+      expect(await visibility('#af-boot-loading', 201)).toBe('visible');
+      expect(await visibility('.af-boot-slow', 19_999)).toBe('hidden');
+      expect(await visibility('.af-boot-slow', 20_001)).toBe('visible');
+    });
+  }
+});
+
 test.describe('a page that closes before its next animation frame', () => {
   const closes: Record<string, (page: Page) => Promise<void>> = {
     'the service map': async (page) => {
