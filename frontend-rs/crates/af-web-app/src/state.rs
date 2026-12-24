@@ -928,17 +928,18 @@ impl AppContext {
     pub(crate) fn publish_metrics(self, metrics: SystemMetrics) {
         self.live_samples
             .update(|samples| crate::tabs::overview::Sample::record_live(samples, &metrics));
-        self.set_live_error(None);
+        if self.live_error.with_untracked(Option::is_some) {
+            self.live_error.set(None);
+        }
         self.metrics.set(Some(metrics));
     }
     /// Reports live data of the wrong shape. The last good values stay on screen.
+    ///
+    /// The reason quotes the current reading, so it differs with almost every update.
+    /// The first one stays, or a screen reader would announce the notice every second.
     pub(crate) fn publish_unreadable(self, reason: String) {
-        self.set_live_error(Some(reason));
-    }
-    /// A mismatch repeats with every update, so only a change is announced.
-    fn set_live_error(self, error: Option<String>) {
-        if self.live_error.with_untracked(|shown| *shown != error) {
-            self.live_error.set(error);
+        if self.live_error.with_untracked(Option::is_none) {
+            self.live_error.set(Some(reason));
         }
     }
 

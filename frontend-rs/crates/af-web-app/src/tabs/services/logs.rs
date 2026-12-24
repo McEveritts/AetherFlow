@@ -308,15 +308,15 @@ pub(crate) fn ServiceLogsModal(
                         }
                     });
                 }
-                // The stream stays open: the lines it can read keep coming.
+                // The stream stays open: the lines it can read keep coming. One notice is
+                // enough, since the reason differs with every line.
                 LogStreamEvent::Unreadable(reason) => {
-                    let reason = Some(tt_with(
-                        context,
-                        "Some log lines could not be read: {reason}",
-                        &[("reason", &reason)],
-                    ));
-                    if stream_closed_notice.with_untracked(|shown| *shown != reason) {
-                        stream_closed_notice.set(reason);
+                    if stream_closed_notice.with_untracked(Option::is_none) {
+                        stream_closed_notice.set(Some(tt_with(
+                            context,
+                            "Some log lines could not be read: {reason}",
+                            &[("reason", &reason)],
+                        )));
                     }
                 }
                 LogStreamEvent::Closed { code, .. } => {

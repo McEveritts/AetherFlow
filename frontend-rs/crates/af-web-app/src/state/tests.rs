@@ -94,11 +94,14 @@ fn an_unreadable_update_is_shown_until_the_next_good_one_and_keeps_the_values() 
     Owner::new().with(|| {
         let context = AppContext::new();
         context.publish_metrics(metrics(12.0));
-        context.publish_unreadable("missing field `system`".into());
-        assert_eq!(
-            context.live_error.get_untracked().as_deref(),
-            Some("missing field `system`")
-        );
+        // The same mismatch, quoting a new reading each time.
+        for reading in ["12.5", "12.6"] {
+            context.publish_unreadable(format!("invalid type: string {reading:?}"));
+            assert_eq!(
+                context.live_error.get_untracked().as_deref(),
+                Some("invalid type: string \"12.5\"")
+            );
+        }
         assert_eq!(context.metrics.get_untracked(), Some(metrics(12.0)));
         context.publish_metrics(metrics(13.0));
         assert_eq!(context.live_error.get_untracked(), None);
