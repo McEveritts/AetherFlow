@@ -16,6 +16,8 @@ pub mod api_users;
 pub mod app_metadata;
 mod constant_time;
 pub use constant_time::constant_time_eq;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod crash;
 mod lenient;
 mod marketplace;
 pub mod md5;

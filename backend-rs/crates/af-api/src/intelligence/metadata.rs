@@ -12,6 +12,7 @@ use af_models::api_assistant::{
     MediaMetadataRecord, MetadataScanRequest, MetadataScanStarted, MetadataScanState,
     MetadataScanStatus,
 };
+use af_models::crash::Mutex;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use chrono::Utc;
@@ -19,7 +20,6 @@ use once_cell::sync::Lazy;
 use rusqlite::params;
 use std::collections::HashMap;
 use std::path::{Path as StdPath, PathBuf};
-use std::sync::Mutex;
 
 #[derive(Default, Clone)]
 struct EnricherState {

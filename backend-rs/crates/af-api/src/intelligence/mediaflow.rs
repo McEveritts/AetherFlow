@@ -9,6 +9,7 @@ use af_models::api_mediaflow::{
     MediaflowApproveRequest, MediaflowDecisionResponse, MediaflowProgressEvent, MediaflowQueueItem,
     MediaflowScanRequest, MediaflowScanResponse,
 };
+use af_models::crash::Mutex;
 use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
@@ -16,7 +17,6 @@ use once_cell::sync::Lazy;
 use rusqlite::{params, OptionalExtension as _};
 use std::collections::HashMap;
 use std::path::{Path as StdPath, PathBuf};
-use std::sync::Mutex;
 
 pub(super) static MEDIAFLOW_SCAN_CURSORS: Lazy<Mutex<HashMap<PathBuf, String>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));

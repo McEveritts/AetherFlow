@@ -36,11 +36,12 @@ mod protocol;
 mod session;
 mod staging;
 
+use af_models::crash::Mutex as StdMutex;
 use axum::extract::DefaultBodyLimit;
 use axum::Router;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex as AsyncMutex;
 

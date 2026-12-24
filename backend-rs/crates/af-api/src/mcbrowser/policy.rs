@@ -1,6 +1,7 @@
 use crate::auth::AuthUser;
 #[cfg(test)]
 use af_files::Entry;
+use af_models::crash::Mutex;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Extension, Path};
 use axum::http::{header, HeaderValue};
@@ -11,7 +12,7 @@ use once_cell::sync::Lazy;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use super::McBrowserError;
 
