@@ -221,6 +221,8 @@ if name == "tailscale":
         print(status.read_text())
         sys.exit(0)
     if args == ["serve", "status", "--json"]:
+        if (S / "serve-status-fails").exists():
+            sys.exit("failed to connect to local tailscaled")
         print(json.dumps(serve))
         sys.exit(0)
     if args[0] == "serve":
@@ -485,6 +487,17 @@ class TailRemoteInstallerTests(unittest.TestCase):
         self.assertEqual(host.handler(8443), f"http://127.0.0.1:{host.port}")
         self.assertEqual(host.serve["TCP"]["7443"], {"TCPForward": "127.0.0.1:22"})
 
+    def test_unreadable_serve_config_is_refused(self):
+        host = FakeHost(self)
+        host.write("state/serve.json", json.dumps({
+            "TCP": {"7443": {"HTTPS": True}},
+            "Web": {f"{DNS}:7443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3000"}}}},
+        }))
+        host.flag("serve-status-fails")
+        self.failed(host.run(), "Could not read what tailscale serve already publishes")
+        self.assert_untouched(host)
+        self.assertEqual(host.handler(7443), "http://127.0.0.1:3000")
+
     def test_loopback_port_in_use_is_refused(self):
         host = FakeHost(self)
         with socket.socket() as sock:
@@ -604,6 +617,16 @@ class TailRemoteInstallerTests(unittest.TestCase):
         self.assertEqual(host.handler(8443), f"http://127.0.0.1:{new_port}")
         self.assertIn(f"AF_TAILREMOTE_PORT={new_port}\n", host.path("etc/tailremote/tailremote.env").read_text())
 
+    def test_failed_commit_keeps_the_handler_on_the_previous_port(self):
+        host = self.installed()
+        lock = host.path("install/.tailremote.lock")
+        lock.unlink()
+        lock.mkdir()
+        self.failed(host.run(AF_TAILREMOTE_HTTPS_PORT="8443"), "unsafe installation lock path")
+        self.assertEqual(host.handler(7443), f"http://127.0.0.1:{host.port}")
+        self.assertIsNone(host.handler(8443))
+        self.assertIn("AF_TAILREMOTE_HTTPS_PORT=7443\n", host.path("etc/tailremote/tailremote.env").read_text())
+
     def test_removal_keeps_the_desktop_home_until_asked(self):
         host = self.installed()
         host.write("var/lib/tailremote/.config/tailremote/settings.json", "{}")
@@ -635,6 +658,14 @@ class TailRemoteInstallerTests(unittest.TestCase):
         self.ok(host.run("remove"))
         self.assertEqual(host.handler(7443), "http://127.0.0.1:3000")
         self.assertEqual(host.calls("tailscale", "serve", "--https=7443", "off"), [])
+
+    def test_removal_without_tailscale_running_says_how_to_unpublish(self):
+        host = self.installed(AF_TAILREMOTE_HTTPS_PORT="8443")
+        host.flag("serve-status-fails")
+        output = self.ok(host.run("remove"))
+        self.assertIn("tailscale serve --https=8443 off", output)
+        self.assertEqual(host.calls("tailscale", "serve", "--https=8443", "off"), [])
+        self.assertFalse(host.path("install/.tailremote.lock").exists())
 
     def test_session_starts_the_host_once_sway_is_up_and_stops_both_together(self):
         host = self.installed()

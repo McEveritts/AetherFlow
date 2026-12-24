@@ -169,12 +169,14 @@ sys.exit("Tailnet HTTPS port %s is already published by tailscale serve (%s)" % 
 ' "$port" "$target"
 }
 
+# Without this answer a handler that belongs to something else would look like a free port.
 if ! TS_SERVE_JSON="$(tailscale serve status --json 2>/dev/null)"; then
-    TS_SERVE_JSON="{}"
+    print_error "Could not read what tailscale serve already publishes. Check 'tailscale serve status', then retry."
+    exit 1
 fi
 # A previous install that used other ports leaves a handler this run replaces:
 # - same HTTPS port, old loopback target: SERVE_STATE=stale, rewritten in place (restored on rollback);
-# - different HTTPS port: dropped only after the new handler is live.
+# - different HTTPS port: dropped only after this run is committed, because a rollback can't restore it.
 OLD_SERVE_PORT=""
 OLD_SERVE_TARGET=""
 SERVE_RESTORE_TARGET=""
@@ -533,14 +535,14 @@ if ! TS_SERVE_JSON="$(tailscale serve status --json 2>/dev/null)" \
     print_error "tailscale serve does not route https://${TS_DNS}:${HTTPS_PORT} to ${SERVE_TARGET}."
     exit 1
 fi
-if [[ -n "$OLD_SERVE_PORT" ]]; then
-    af_logged timeout 60 tailscale serve --https="$OLD_SERVE_PORT" off < /dev/null \
-        || log_warn "Could not remove the old tailscale serve handler on port ${OLD_SERVE_PORT} (${OLD_SERVE_TARGET})"
-fi
 
 queue_app_version "$VERSION_FILE" "$DEB_VERSION"
 commit_app_versions
 write_lock "$PACKAGE_NAME"
+if [[ -n "$OLD_SERVE_PORT" ]]; then
+    af_logged timeout 60 tailscale serve --https="$OLD_SERVE_PORT" off < /dev/null \
+        || print_warn "Could not remove the old tailscale serve handler on port ${OLD_SERVE_PORT}; run: tailscale serve --https=${OLD_SERVE_PORT} off"
+fi
 if declare -F af_emit_readiness_record >/dev/null 2>&1; then
     af_emit_readiness_record "$SERVICE_UNIT" "${SERVE_TARGET}/api/status" true false
 fi

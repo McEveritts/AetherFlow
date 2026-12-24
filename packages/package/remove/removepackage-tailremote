@@ -50,8 +50,9 @@ fi
 report_progress 15 "Unpublishing TailRemote from the tailnet..."
 # Only drop the handler when it still points at this install; never touch another service's port.
 if command -v tailscale >/dev/null 2>&1; then
-    SERVE_JSON="$(tailscale serve status --json 2>/dev/null || true)"
-    if python3 -I -c '
+    if ! SERVE_JSON="$(tailscale serve status --json 2>/dev/null)"; then
+        print_warn "Tailscale did not answer, so tailnet port ${HTTPS_PORT} may still be published. Once Tailscale runs again, check 'tailscale serve status'. If the port still points at 127.0.0.1:${APP_PORT}, run: tailscale serve --https=${HTTPS_PORT} off"
+    elif python3 -I -c '
 import json, sys
 port, target = sys.argv[1], "http://127.0.0.1:" + sys.argv[2]
 try:
