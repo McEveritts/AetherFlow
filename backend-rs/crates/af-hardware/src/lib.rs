@@ -414,11 +414,21 @@ impl TelemetryState {
 
 static TELEMETRY: Lazy<Mutex<TelemetryState>> = Lazy::new(|| Mutex::new(TelemetryState::new()));
 
+#[derive(Clone)]
+struct Sample {
+    /// Paces collections, so a slow one does not delay the next.
+    started: Instant,
+    /// Gives the age. Counted from the start, the previous sample of a caller that
+    /// asks once a minute would always look older than a minute on a slow host.
+    finished: Instant,
+    metrics: SystemMetrics,
+}
+
 /// The last finished sample. It has its own lock because a collection can hold
 /// `TELEMETRY` for as long as a mount stays unreachable.
 #[derive(Default)]
 struct LatestSample {
-    sample: Option<(Instant, SystemMetrics)>,
+    sample: Option<Sample>,
     collecting_since: Option<Instant>,
     warned: bool,
 }
@@ -467,15 +477,15 @@ pub fn format_bytes(bytes: f64) -> String {
 /// 800ms. A collection that takes longer than a second leaves callers with the last
 /// finished sample, or `None` when there is none yet.
 pub fn get_system_metrics_core() -> Option<SystemMetrics> {
-    latest_sample(&LATEST, collect_system_metrics).map(|(_, sample)| sample)
+    latest_sample(&LATEST, collect_system_metrics).map(|sample| sample.metrics)
 }
 
 /// Like [`get_system_metrics_core`], but `None` when the sample is older than `max_age`.
 /// An old sample repeats its byte counters, which reads as an idle network.
 pub fn get_system_metrics_within(max_age: Duration) -> Option<SystemMetrics> {
     latest_sample(&LATEST, collect_system_metrics)
-        .filter(|(at, _)| at.elapsed() < max_age)
-        .map(|(_, sample)| sample)
+        .filter(|sample| sample.finished.elapsed() < max_age)
+        .map(|sample| sample.metrics)
 }
 
 /// Collects on a thread of its own, one at a time, so a mount that never answers
@@ -483,17 +493,22 @@ pub fn get_system_metrics_within(max_age: Duration) -> Option<SystemMetrics> {
 fn latest_sample(
     latest: &'static (Mutex<LatestSample>, Condvar),
     collect: fn() -> SystemMetrics,
-) -> Option<(Instant, SystemMetrics)> {
+) -> Option<Sample> {
     let (lock, finished) = latest;
     let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let fresh = |(at, _): &(Instant, _)| at.elapsed() < MIN_METRICS_INTERVAL;
+    let fresh = |sample: &Sample| sample.started.elapsed() < MIN_METRICS_INTERVAL;
     if state.collecting_since.is_none() && !state.sample.as_ref().is_some_and(fresh) {
         let run = move || {
-            let sample = std::panic::catch_unwind(collect);
+            let started = Instant::now();
+            let collected = std::panic::catch_unwind(collect);
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
             (state.collecting_since, state.warned) = (None, false);
-            if let Ok(sample) = sample {
-                state.sample = Some((Instant::now(), sample));
+            if let Ok(metrics) = collected {
+                state.sample = Some(Sample {
+                    started,
+                    finished: Instant::now(),
+                    metrics,
+                });
             }
             finished.notify_all();
         };
@@ -1476,7 +1491,7 @@ mod tests {
             .map(|_| std::thread::spawn(move || latest_sample(latest, collect)))
             .collect();
         let samples = callers.into_iter().map(|caller| caller.join().unwrap());
-        samples.map(|s| s.map(|(_, s)| s.cpu_usage)).collect()
+        samples.map(|s| s.map(|s| s.metrics.cpu_usage)).collect()
     }
 
     #[test]
@@ -1487,6 +1502,7 @@ mod tests {
             never_answers()
         }
         fn healthy() -> SystemMetrics {
+            std::thread::sleep(MIN_METRICS_INTERVAL / 2);
             SystemMetrics {
                 cpu_usage: 42.0,
                 ..Default::default()
@@ -1494,11 +1510,16 @@ mod tests {
         }
         let latest: &'static _ = Box::leak(Box::default());
         assert_eq!(ask_at_once(latest, healthy), vec![Some(42.0); 100]);
-        std::thread::sleep(MIN_METRICS_INTERVAL);
+        std::thread::sleep(MIN_METRICS_INTERVAL / 2);
 
         let asked = Instant::now();
         assert_eq!(ask_at_once(latest, stuck), vec![Some(42.0); 100]);
         assert!(asked.elapsed() < Duration::from_secs(3));
+        assert_eq!(
+            COLLECTIONS.load(Ordering::SeqCst),
+            1,
+            "the interval counts from the start of a collection"
+        );
         let asked = Instant::now();
         assert_eq!(ask_at_once(latest, stuck), vec![Some(42.0); 100]);
         assert!(asked.elapsed() < MAX_METRICS_WAIT);

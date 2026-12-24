@@ -590,7 +590,11 @@ async fn evaluate_active_rules_once() {
         return;
     }
 
-    let sampled = tokio::task::spawn_blocking(af_hardware::get_system_metrics_core).await;
+    // Numbers nobody has confirmed for a minute cannot show a new problem.
+    let sampled = tokio::task::spawn_blocking(|| {
+        af_hardware::get_system_metrics_within(Duration::from_secs(60))
+    })
+    .await;
     let metrics = sampled.ok().flatten();
     let needs_services = rules
         .iter()
