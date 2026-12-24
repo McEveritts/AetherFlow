@@ -788,19 +788,7 @@ pub fn start_smart_backup_scheduler() {
 }
 
 /// Structured telemetry analysis for Smart Backup window selection.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct OptimalBackupWindowAnalysis {
-    pub hour: u32,
-    pub optimal_hour: u32,
-    pub confidence: f64,
-    pub source: String,
-    pub sample_count: usize,
-    pub distinct_hours: usize,
-    pub avg_cpu_pct: f64,
-    pub avg_memory_pct: f64,
-    pub combined_load_score: f64,
-    pub reason: String,
-}
+pub use af_models::api_backups::OptimalBackupWindowAnalysis;
 
 /// Computes the next upcoming `optimal_hour:00:00 UTC` at least 1 hour in the future.
 pub fn compute_next_optimal_backup_at(

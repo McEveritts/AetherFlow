@@ -5,6 +5,9 @@ use crate::auth::{
 use crate::ws::{build_set_cookie, extract_client_ip_for_peer, extract_cookie};
 use af_db::{SaveGoogleOAuthError, StoredGoogleOAuth};
 use af_models::api_session::GoogleLoginStart;
+use af_models::api_settings::{
+    GoogleLoginResponse, GoogleLoginSource, GoogleLoginSummary, UpdateGoogleOAuthRequest,
+};
 use af_models::secret_zeroize::SecretString;
 use axum::extract::{ConnectInfo, Query, Request};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -13,7 +16,6 @@ use chrono::Utc;
 use once_cell::sync::Lazy;
 use rand::RngCore;
 use rusqlite::{params, OptionalExtension};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -136,9 +138,13 @@ pub(crate) fn google_login_available() -> bool {
 
 /// Admin summary of Google sign-in configuration without ever revealing stored or environment
 /// client secrets (nor exposing environment client IDs or allowlists).
-pub(super) fn google_login_summary() -> serde_json::Value {
+pub(super) fn google_login_summary() -> GoogleLoginSummary {
     let env_cfg = GoogleConfig::load_from_env();
-    let env_configured = env_cfg.is_some();
+    let unconfigured = GoogleLoginSummary {
+        source: Some(GoogleLoginSource::None),
+        env_configured: Some(env_cfg.is_some()),
+        ..GoogleLoginSummary::default()
+    };
     match af_db::load_google_oauth_config() {
         Ok(Some(StoredGoogleOAuth::Configured(cfg))) => {
             let redirect = (!cfg.redirect_uri.trim().is_empty()).then(|| cfg.redirect_uri.clone());
@@ -148,72 +154,42 @@ pub(super) fn google_login_summary() -> serde_json::Value {
                 cfg.redirect_uri,
             )
             .is_some();
-            serde_json::json!({
-                "configured": valid,
-                "source": "database",
-                "redirectUri": redirect,
-                "clientId": cfg.client_id,
-                "hasClientSecret": true,
-                "allowedEmails": cfg.allowed_emails,
-                "allowedDomains": cfg.allowed_domains,
-                "envConfigured": env_configured,
-            })
+            GoogleLoginSummary {
+                configured: valid,
+                source: Some(GoogleLoginSource::Database),
+                redirect_uri: redirect,
+                client_id: cfg.client_id,
+                has_client_secret: true,
+                allowed_emails: cfg.allowed_emails,
+                allowed_domains: cfg.allowed_domains,
+                ..unconfigured
+            }
         }
         Ok(Some(StoredGoogleOAuth::SecretDecryptFailed {
             client_id,
             redirect_uri,
             allowed_emails,
             allowed_domains,
-        })) => {
-            let redirect = (!redirect_uri.trim().is_empty()).then_some(redirect_uri);
-            serde_json::json!({
-                "configured": false,
-                "source": "database",
-                "redirectUri": redirect,
-                "clientId": client_id,
-                "hasClientSecret": false,
-                "allowedEmails": allowed_emails,
-                "allowedDomains": allowed_domains,
-                "envConfigured": env_configured,
-            })
-        }
-        Ok(Some(StoredGoogleOAuth::Unconfigured)) | Ok(None) => {
-            if let Some(env) = env_cfg {
-                serde_json::json!({
-                    "configured": true,
-                    "source": "env",
-                    "redirectUri": env.redirect_uri,
-                    "clientId": "",
-                    "hasClientSecret": false,
-                    "allowedEmails": "",
-                    "allowedDomains": "",
-                    "envConfigured": true,
-                })
-            } else {
-                serde_json::json!({
-                    "configured": false,
-                    "source": "none",
-                    "redirectUri": serde_json::Value::Null,
-                    "clientId": "",
-                    "hasClientSecret": false,
-                    "allowedEmails": "",
-                    "allowedDomains": "",
-                    "envConfigured": false,
-                })
-            }
-        }
+        })) => GoogleLoginSummary {
+            source: Some(GoogleLoginSource::Database),
+            redirect_uri: (!redirect_uri.trim().is_empty()).then_some(redirect_uri),
+            client_id,
+            allowed_emails,
+            allowed_domains,
+            ..unconfigured
+        },
+        Ok(Some(StoredGoogleOAuth::Unconfigured)) | Ok(None) => match env_cfg {
+            Some(env) => GoogleLoginSummary {
+                configured: true,
+                source: Some(GoogleLoginSource::Env),
+                redirect_uri: Some(env.redirect_uri),
+                ..unconfigured
+            },
+            None => unconfigured,
+        },
         Err(err) => {
             tracing::warn!(error = %err, "Failed to summarize Google OAuth configuration");
-            serde_json::json!({
-                "configured": false,
-                "source": "none",
-                "redirectUri": serde_json::Value::Null,
-                "clientId": "",
-                "hasClientSecret": false,
-                "allowedEmails": "",
-                "allowedDomains": "",
-                "envConfigured": env_configured,
-            })
+            unconfigured
         }
     }
 }
@@ -670,35 +646,6 @@ const MAX_CLIENT_SECRET_BYTES: usize = 2048;
 const MAX_REDIRECT_URI_BYTES: usize = 2048;
 const MAX_ALLOWLIST_BYTES: usize = 8192;
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct UpdateGoogleOAuthRequest {
-    pub client_id: String,
-    #[serde(default)]
-    pub client_secret: Option<SecretString>,
-    pub redirect_uri: String,
-    #[serde(default)]
-    pub allowed_emails: String,
-    #[serde(default)]
-    pub allowed_domains: String,
-}
-
-impl fmt::Debug for UpdateGoogleOAuthRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let secret_state = match &self.client_secret {
-            Some(s) if !s.is_empty() => "[REDACTED]",
-            _ => "<unchanged>",
-        };
-        f.debug_struct("UpdateGoogleOAuthRequest")
-            .field("client_id", &self.client_id)
-            .field("client_secret", &secret_state)
-            .field("redirect_uri", &self.redirect_uri)
-            .field("allowed_emails", &self.allowed_emails)
-            .field("allowed_domains", &self.allowed_domains)
-            .finish()
-    }
-}
-
 fn validate_client_id(raw: &str) -> Result<String, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -984,11 +931,11 @@ fn update_google_oauth_config_blocking(
         &ua,
     );
 
-    let summary = google_login_summary();
+    let google_login = google_login_summary();
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({ "googleLogin": summary })),
+        Json(GoogleLoginResponse { google_login }),
     )
         .into_response()
 }
@@ -1058,11 +1005,11 @@ fn delete_google_oauth_config_blocking(actor: AuthUser, ip: String, ua: String) 
         &ua,
     );
 
-    let summary = google_login_summary();
+    let google_login = google_login_summary();
     (
         StatusCode::OK,
         [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({ "googleLogin": summary })),
+        Json(GoogleLoginResponse { google_login }),
     )
         .into_response()
 }

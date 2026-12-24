@@ -3,6 +3,7 @@ use super::deploy_rollback::{
     DeployStage,
 };
 use crate::auth::{api_error, AuthUser};
+use af_models::api_updates::DeployStartedResponse;
 use axum::body::Body;
 use axum::extract::{Path, Query};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -412,11 +413,11 @@ pub async fn handle_deploy_process(
 
     (
         StatusCode::ACCEPTED,
-        Json(serde_json::json!({
-            "status": "Initiated deployment cycle",
-            "target": bp.internal_domain,
-            "streamTarget": format!("/api/v1/auth/deploy/stream?appName={}", bp.app_name),
-        })),
+        Json(DeployStartedResponse {
+            status: "Initiated deployment cycle".to_owned(),
+            stream_target: format!("/api/v1/auth/deploy/stream?appName={}", bp.app_name),
+            target: bp.internal_domain,
+        }),
     )
         .into_response()
 }

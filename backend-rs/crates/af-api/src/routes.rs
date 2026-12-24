@@ -124,7 +124,7 @@ use account::{
 };
 #[cfg(test)]
 #[allow(unused_imports)]
-use account::{read_users, update_password_blocking, validate_avatar_uri, ChangePasswordReq};
+use account::{read_users, update_password_blocking, validate_avatar_uri};
 use actions::{approve_action, list_pending_actions, reject_action};
 use blueprints_ingress::{
     get_app_blueprint, get_blueprints, get_ingress_configs, sync_app_blueprint,
@@ -164,7 +164,6 @@ use services::{
 };
 #[allow(unused_imports)]
 pub(crate) use settings::is_generated_public_domain;
-pub use settings::SettingsPayload;
 use settings::{get_settings, update_settings};
 #[cfg(test)]
 #[allow(unused_imports)]

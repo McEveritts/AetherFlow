@@ -7,9 +7,9 @@
 use std::{fs, path::Path};
 
 /// `value["key"]`, `.get("key")`, `.pointer(..)` and the `.as_u64()` family.
-const RAW_ACCESSOR_CEILING: usize = 801;
+const RAW_ACCESSOR_CEILING: usize = 643;
 /// Calls to `decode`, `rows` and `grid_rows` in `tabs/contracts.rs`.
-const SILENT_DECODE_CEILING: usize = 43;
+const SILENT_DECODE_CEILING: usize = 35;
 
 const RAW_ACCESSORS: [&str; 8] = [
     ".get(\"",

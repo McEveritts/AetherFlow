@@ -107,7 +107,27 @@ async fn client_list_reports_type_and_auth_method_and_update_matches_create_vali
     let confidential_id = confidential["client_id"].as_str().unwrap().to_string();
     let public_id = public["client_id"].as_str().unwrap().to_string();
 
+    assert_eq!(confidential["client_secret"].as_str().unwrap().len(), 64);
+    assert_eq!(
+        confidential,
+        json!({
+            "client_id": confidential_id, "client_secret": confidential["client_secret"],
+            "name": "Grafana",
+            "redirect_uris": ["https://grafana.example/login/generic_oauth"],
+            "message": "Save the client_secret now — it cannot be retrieved later",
+        })
+    );
+    assert_eq!(public["client_secret"], "");
     let listed = admin.listed(&confidential_id).await;
+    assert_eq!(
+        listed,
+        json!({
+            "id": confidential_id, "name": "Grafana",
+            "redirect_uris": ["https://grafana.example/login/generic_oauth"],
+            "created_at": listed["created_at"], "public": false,
+            "token_endpoint_auth_method": "client_secret_basic",
+        })
+    );
     assert_eq!(listed["public"], false);
     assert_eq!(listed["token_endpoint_auth_method"], "client_secret_basic");
     assert!(listed.get("client_secret_hash").is_none());
@@ -202,6 +222,23 @@ async fn client_list_reports_type_and_auth_method_and_update_matches_create_vali
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, rotated) = admin
+        .call("POST", &format!("{path}/rotate-secret"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    assert_eq!(rotated["client_secret"].as_str().unwrap().len(), 64);
+    assert_ne!(rotated["client_secret"], confidential["client_secret"]);
+    assert_eq!(
+        rotated,
+        json!({"client_id": confidential_id, "client_secret": rotated["client_secret"]})
+    );
+    let (status, deleted) = admin.call("DELETE", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
+    assert_eq!(
+        deleted,
+        json!({"message": "Client deleted and tokens revoked"})
+    );
 }
 
 #[tokio::test]
