@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
@@ -117,7 +118,8 @@ case $name in
         done
         shift
         exec /usr/bin/install "$@" ;;
-    chown) exit 0 ;;
+    chown | loginctl) exit 0 ;;
+    pkill) [ -e "$S/leftover" ] && /usr/bin/rm "$S/leftover"; exit ;;
     sleep) exit 0 ;;
     timeout) shift; exec "$@" ;;
 esac
@@ -251,6 +253,7 @@ raise SystemExit("unexpected host command: %s %s" % (name, args))
 FAKE_COMMANDS = (
     "apt-get", "apt-cache", "dpkg", "dpkg-query", "dpkg-deb", "systemctl", "curl", "tailscale",
     "id", "getent", "useradd", "usermod", "userdel", "groupdel", "install", "chown", "sleep", "timeout",
+    "loginctl", "pkill",
 )
 
 # common.sh resets PATH, so the fakes are put first again before anything runs.
@@ -260,6 +263,12 @@ require_root() { :; }
 check_disk_space() { :; }
 wait_for_service_ready() { :; }
 '''
+
+
+def landlock_limits_ports():
+    """Linux 6.7 and newer (Landlock ABI 4) can limit which TCP ports a process listens on."""
+    create_ruleset, version_flag = 444, 1
+    return ctypes.CDLL(None).syscall(create_ruleset, None, ctypes.c_size_t(0), version_flag) >= 4
 
 
 def free_port():
@@ -682,6 +691,22 @@ class TailRemoteInstallerTests(unittest.TestCase):
         self.assertEqual(host.calls("tailscale", "serve", "--https=8443", "off"), [])
         self.assertFalse(host.path("install/.tailremote.lock").exists())
 
+    def test_removal_ends_what_the_desktop_left_running(self):
+        for delete_data in ("false", "true"):
+            with self.subTest(delete_data=delete_data):
+                host = self.installed()
+                host.flag("leftover")
+                self.ok(host.run("remove", DELETE_DATA=delete_data))
+                self.assertFalse(host.path("state/leftover").exists())
+                self.assertEqual(host.calls("loginctl"), [["loginctl", "disable-linger", "tailremote"]])
+                calls = host.calls()
+                self.assertLess(calls.index(["systemctl", "stop", "--", "af-tailremote.service"]),
+                                calls.index(["loginctl", "disable-linger", "tailremote"]))
+                self.assertLess(calls.index(["systemctl", "stop", "user-997.slice"]),
+                                calls.index(["pkill", "-KILL", "-U", "997"]))
+                if delete_data == "true":
+                    self.assertLess(calls.index(["pkill", "-KILL", "-U", "997"]), calls.index(["userdel", "tailremote"]))
+
     def test_session_starts_the_host_once_sway_is_up_and_stops_both_together(self):
         host = self.installed()
         runtime = host.path("run/af-tailremote")
@@ -718,7 +743,7 @@ exit 3
         home = host.path("var/lib/tailremote")
         env = {"PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": str(runtime),
                "XDG_CONFIG_HOME": str(home / ".config"), "XDG_STATE_HOME": str(home / ".local/state"),
-               "AF_TAILREMOTE_PORT": "7442", "AF_TAILREMOTE_HTTPS_PORT": "7443"}
+               "AF_TAILREMOTE_PORT": str(host.port), "AF_TAILREMOTE_HTTPS_PORT": "7443"}
         started = time.monotonic()
         result = subprocess.run([str(host.path("usr/local/bin/af-tailremote-session"))], env=env,
                                 capture_output=True, text=True, timeout=30)
@@ -732,25 +757,38 @@ exit 3
         self.assertLess(time.monotonic() - started, 15)
         lines = log.read_text().splitlines()
         self.assertEqual(lines[0], f"sway -c {host.root}/etc/tailremote/sway.conf backend=headless renderer=pixman")
-        self.assertRegex(lines[1], r"^host wayland-1 sway-ipc\.\d+\.\d+\.sock up --port 7442 --https-port 7443 --no-serve$")
+        self.assertRegex(lines[1], r"^host wayland-1 sway-ipc\.\d+\.\d+\.sock "
+                                   rf"up --port {host.port} --https-port 7443 --no-serve$")
         self.assertEqual(lines[2:], ["sway stopped"])
         self.assertFalse((runtime / "wayland-0").exists())
         self.assertFalse((runtime / "sway-ipc.1.1.sock").exists())
 
+        # The host can listen only on its own port, so its Direct Network switch opens nothing.
         # A stop from systemd ends both processes. The unit counts this exit code as success.
         log.unlink()
-        host.write("usr/bin/tailremote", f"""#!/bin/sh
-echo started >> {log}
-exec /usr/bin/sleep 60
+        host.write("usr/bin/tailremote", f"""#!/usr/bin/python3 -IS
+import socket, time
+def listen(address):
+    with socket.socket() as sock:
+        try:
+            sock.bind(address)
+            return "open"
+        except PermissionError:
+            return "refused"
+own, other = listen(("127.0.0.1", {host.port})), listen(("0.0.0.0", {free_port()}))
+with open({str(log)!r}, "a") as f:
+    f.write("own port %s, other port %s\\n" % (own, other))
+time.sleep(60)
 """)
         session = subprocess.Popen([str(host.path("usr/local/bin/af-tailremote-session"))], env=env)
         self.addCleanup(session.kill)
         deadline = time.monotonic() + 15
-        while time.monotonic() < deadline and not (log.exists() and "started" in log.read_text()):
+        while time.monotonic() < deadline and not (log.exists() and "own port" in log.read_text()):
             time.sleep(0.05)
         session.terminate()
         self.assertEqual(session.wait(timeout=15), 143)
-        self.assertEqual(log.read_text().splitlines()[1:], ["started", "sway stopped"])
+        other = "refused" if landlock_limits_ports() else "open"
+        self.assertEqual(log.read_text().splitlines()[1:], [f"own port open, other port {other}", "sway stopped"])
         self.assertEqual(settings.read_text(), '{"directNetwork":{"enabled":true}}')
 
         host.write("usr/bin/sway", "#!/bin/sh\nexit 1\n")

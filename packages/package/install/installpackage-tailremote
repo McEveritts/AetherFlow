@@ -456,7 +456,23 @@ for _ in $(seq 1 150); do
 done
 [[ -n "$display" && -n "$ipc" ]] || { echo "sway did not create its sockets in time" >&2; exit 1; }
 export WAYLAND_DISPLAY="$display" SWAYSOCK="$ipc"
-/usr/bin/tailremote up --port "$AF_TAILREMOTE_PORT" --https-port "$AF_TAILREMOTE_HTTPS_PORT" --no-serve &
+# TailRemote's Direct Network switch opens a second address on every interface, on any port the user picks.
+# Landlock (Linux 6.7+) lets TailRemote listen only on its own port. SocketBindDeny= in the unit would also
+# limit every other program in the desktop, and Debian's packaging supports it only from systemd 256 on
+# (Ubuntu 24.04 has 255).
+python3 -I -c '
+import ctypes, os, struct, sys
+CREATE_RULESET, ADD_RULE, RESTRICT_SELF = 444, 445, 446
+BIND_TCP, RULE_NET_PORT, NO_NEW_PRIVS = 1, 2, 38
+libc = ctypes.CDLL(None)
+def call(*args):
+    return libc.syscall(*(ctypes.c_long(a) if isinstance(a, int) else a for a in args))
+rules = call(CREATE_RULESET, struct.pack("=QQ", 0, BIND_TCP), 16, 0)
+if (rules < 0 or call(ADD_RULE, rules, RULE_NET_PORT, struct.pack("=QQ", BIND_TCP, int(sys.argv[1])), 0)
+        or libc.prctl(NO_NEW_PRIVS, *map(ctypes.c_ulong, (1, 0, 0, 0))) or call(RESTRICT_SELF, rules, 0)):
+    print("This kernel cannot block the Direct Network switch in TailRemote; leave it off.", file=sys.stderr)
+os.execv(sys.argv[2], sys.argv[2:])
+' "$AF_TAILREMOTE_PORT" /usr/bin/tailremote up --port "$AF_TAILREMOTE_PORT" --https-port "$AF_TAILREMOTE_HTTPS_PORT" --no-serve &
 host_pid=$!
 # Restart=always brings the pair back whichever one exited, including a Sway logout.
 set +e
