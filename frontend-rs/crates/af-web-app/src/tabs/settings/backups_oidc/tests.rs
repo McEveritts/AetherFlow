@@ -47,3 +47,52 @@ fn backup_download_href_routes_direct_anchor_without_pre_rewriting_api_path() {
     );
     assert_eq!(backup_download_href_for_server(None, &api_path), api_path);
 }
+
+#[test]
+fn backups_list_newest_first_and_unreadable_times_last() {
+    let backups: Vec<BackupFile> = serde_json::from_value(json!([
+        {"filename": "b.sqlite", "timestamp": "2026-01-01T00:00:00Z"},
+        {"filename": "unknown.sqlite", "timestamp": ""},
+        {"filename": "c.sqlite", "timestamp": "2026-01-02T00:00:00+00:00"},
+        {"filename": "a.sqlite", "timestamp": "2026-01-01T00:00:00Z"},
+    ]))
+    .unwrap();
+    let names: Vec<String> = newest_first(backups)
+        .into_iter()
+        .map(|backup| backup.filename)
+        .collect();
+    assert_eq!(
+        names,
+        ["c.sqlite", "b.sqlite", "a.sqlite", "unknown.sqlite"]
+    );
+}
+
+#[test]
+fn a_schedule_receipt_keeps_what_it_does_not_mention() {
+    let read = |body: Value| serde_json::from_value::<BackupSchedule>(body).unwrap();
+    let mut schedule = Some(read(json!({
+        "mode": "manual", "running": false,
+        "optimal_window": {"optimal_hour": 3, "reason": "Quietest"},
+    })));
+    apply_schedule_receipt(
+        &mut schedule,
+        read(json!({"mode": "smart", "running": true, "next_backup_at": "2026-01-02T03:00:00Z"})),
+    );
+    assert_eq!(schedule_mode(&schedule), "smart");
+    assert_eq!(next_backup_at(&schedule), Some("2026-01-02T03:00:00Z"));
+    let window = schedule.as_ref().unwrap().optimal_window.as_ref();
+    assert_eq!(window.unwrap().optimal_hour, 3);
+
+    // The answer to switching back clears the next run.
+    apply_schedule_receipt(
+        &mut schedule,
+        read(json!({"mode": "manual", "running": false, "next_backup_at": ""})),
+    );
+    assert_eq!(schedule_mode(&schedule), "manual");
+    assert_eq!(next_backup_at(&schedule), Some(""));
+
+    // Before the schedule was read, a receipt is all there is to show.
+    let mut unread = None;
+    apply_schedule_receipt(&mut unread, read(json!({"mode": "weekly"})));
+    assert_eq!(schedule_mode(&unread), "weekly");
+}

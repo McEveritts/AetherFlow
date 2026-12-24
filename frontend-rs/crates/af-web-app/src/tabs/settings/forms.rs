@@ -44,6 +44,10 @@ pub fn text(value: &Value, key: &str) -> String {
         value => value.to_string(),
     }
 }
+/// The JSON body of a typed request.
+pub fn json_body(request: &impl serde::Serialize) -> Value {
+    serde_json::to_value(request).expect("request types serialize to JSON")
+}
 pub fn draft_value(draft: JsonDraft) -> Value {
     draft.with(|draft| draft.value().unwrap_or(Value::Null))
 }
@@ -54,11 +58,11 @@ pub fn edit(draft: JsonDraft, key: &str, value: Value) {
         }
     });
 }
-pub fn poll_resource(resource: ApiResource, milliseconds: u32) {
+pub fn poll_resource<T: 'static>(resource: ApiResource<T>, milliseconds: u32) {
     poll_resource_when(resource, milliseconds, || true);
 }
-pub fn poll_resource_when(
-    resource: ApiResource,
+pub fn poll_resource_when<T: 'static>(
+    resource: ApiResource<T>,
     milliseconds: u32,
     can_poll: impl Fn() -> bool + 'static,
 ) {
@@ -127,8 +131,12 @@ pub fn download_text(content: &str, filename: &str, mime: &str) -> Result<(), St
         .map_err(|_| "Could not prepare the download".to_string())?;
     download_blob(&blob, filename)
 }
+/// The loading line and the error of a resource. A resource that still holds its
+/// default value counts as not loaded yet.
 #[component]
-pub fn ResourceFeedback(resource: ApiResource) -> impl IntoView {
+pub fn ResourceFeedback<T: Default + PartialEq + Send + Sync + 'static>(
+    resource: ApiResource<T>,
+) -> impl IntoView {
     let context = app();
     let v2 = in_settings_v2();
     let retry = move || {
@@ -146,7 +154,7 @@ pub fn ResourceFeedback(resource: ApiResource) -> impl IntoView {
             .map(|error| tt(context, &error.message))
     };
     view! {
-        <Show when=move || resource.loading.get() && resource.data.with(Value::is_null)>
+        <Show when=move || resource.loading.get() && resource.data.with(|data| *data == T::default())>
             <p role="status" class=if v2 { "af-set-loading" } else { V1_LOADING }>
                 {move || tt(context, "Common.loading")}
             </p>

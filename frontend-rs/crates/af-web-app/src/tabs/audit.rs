@@ -1,11 +1,12 @@
-use super::settings::{download_text, poll_resource_when, text};
+use super::settings::{download_text, json_body, poll_resource_when, text};
 use crate::state::{
-    app, owned_resource_reads, run_resource_read, use_api_when, ActivePeerHealth, AppContext,
+    app, owned_resource_reads, run_resource_read, use_api_typed_when, ActivePeerHealth, AppContext,
     PeerArea, ResourceReads,
 };
 use crate::tabs::l10n::{fmt_label, fmt_or_dash, fmt_time, format_count, tt, tt_with};
 use crate::tabs::l10n::{DataGrid, Drawer, EmptyState};
 use crate::tabs::services::ServiceLogsModal;
+use af_models::api_users::AuditLogPage;
 use af_web_core::api::ApiClient;
 use af_web_core::worker::{execute_worker_request, WorkerRequest, WorkerResponse};
 use af_web_ui::{use_worker_rows, GridColumn, Icon, IconName, SkeletonBox};
@@ -691,8 +692,21 @@ fn severity_display_label(context: AppContext, raw: &str) -> String {
     }
 }
 
+/// The entries of a page as the search worker, the grid and the exports take them.
+fn audit_page_rows(page: &Option<AuditLogPage>) -> Vec<Value> {
+    page.as_ref()
+        .map(|page| page.entries.iter().map(json_body).collect())
+        .unwrap_or_default()
+}
+
+fn audit_total(page: &Option<AuditLogPage>) -> u64 {
+    page.as_ref()
+        .and_then(|page| u64::try_from(page.total).ok())
+        .unwrap_or(0)
+}
+
 fn event_time(value: &Value) -> f64 {
-    let timestamp = super::contracts::decode::<super::contracts::AuditLog>(value).created_at;
+    let timestamp = text(value, "created_at");
     let timestamp = if timestamp.contains('T') {
         timestamp
     } else {
@@ -793,7 +807,7 @@ fn AuditAdminContent(
     let filters_open = RwSignal::new(false);
     let can_read_settings = Signal::derive(move || context.can_read_area(PeerArea::Settings));
     let path = Signal::derive(move || audit_path(page.get(), &actor.get(), &action.get()));
-    let audit = use_api_when(can_read_settings, path);
+    let audit = use_api_typed_when::<Option<AuditLogPage>>(can_read_settings, path);
     poll_resource_when(audit, 30_000, move || {
         context.can_read_area_untracked(PeerArea::Settings)
     });
@@ -847,9 +861,7 @@ fn AuditAdminContent(
     let hidden_filter_count = Memo::new(move |_| {
         count_active_hidden_filters(&actor.get(), &action.get(), &start.get(), &end.get())
     });
-    let page_rows = Memo::new(move |_| {
-        super::contracts::grid_rows::<super::contracts::AuditLog>(&audit.data.get())
-    });
+    let page_rows = Memo::new(move |_| audit.data.with(audit_page_rows));
     let categories = Memo::new(move |_| page_rows.with(|rows| sorted_categories(rows)));
     // D31: the applied category always stays in the list, ordered by its displayed label in the active locale.
     let category_options = Memo::new(move |_| {
@@ -866,12 +878,12 @@ fn AuditAdminContent(
     let initial_loading = Signal::derive(move || {
         audit_initial_loading(
             audit.loading.get(),
-            audit.data.with(Value::is_null),
+            audit.data.with(Option::is_none),
             audit.error.with(Option::is_some),
         )
     });
     let load_failed_empty = Signal::derive(move || {
-        audit.error.with(Option::is_some) && audit.data.with(Value::is_null)
+        audit.error.with(Option::is_some) && audit.data.with(Option::is_none)
     });
     // D26: the request whose response is on screen. `audit.data` only changes when a response for the
     // request now in flight lands (older ones are fenced off by the resource), so reading the inputs
@@ -881,7 +893,7 @@ fn AuditAdminContent(
     let shown_request = Memo::new(move |_| {
         audit
             .data
-            .with(|data| (!data.is_null()).then(|| current_request.get_untracked()))
+            .with(|data| data.is_some().then(|| current_request.get_untracked()))
     });
     let searching = Memo::new(move |_| !query.with(|q| q.trim().is_empty()));
     let client_filters = Memo::new(move |_| {
@@ -913,7 +925,7 @@ fn AuditAdminContent(
         failed: failed_request.get(),
         client_filters: client_filters.get(),
         searching: searching.get(),
-        shown_total: audit.data.with(|v| v["total"].as_u64().unwrap_or(0)),
+        shown_total: audit.data.with(audit_total),
         shown_page_rows: page_rows.with(Vec::len),
     });
     let show_controls = Memo::new(move |_| panel_state.with(audit_show_controls));
@@ -1034,7 +1046,7 @@ fn AuditAdminContent(
         })
     });
     let kpis = Memo::new(move |_| {
-        let total = audit.data.with(|v| v["total"].as_u64().unwrap_or(0));
+        let total = audit.data.with(audit_total);
         if searching.get() {
             filtered.with(|rows| audit_kpi_counts(total, rows))
         } else {
@@ -1530,7 +1542,7 @@ fn AuditAdminContent(
                         }>
                             <span class="af-v2-meta af-v2-panel-count tabular-nums">
                                 {move || {
-                                    let total = audit.data.with(|v| v["total"].as_u64().unwrap_or(0));
+                                    let total = audit.data.with(audit_total);
                                     tt_with(
                                         context,
                                         AUDIT_EVENT_TOTAL_KEY,
@@ -1890,8 +1902,7 @@ fn AuditAdminContent(
                                             reload_failed.get(),
                                             page.get(),
                                             audit.data.with(|v| {
-                                                usize::try_from(v["total"].as_u64().unwrap_or(0))
-                                                    .unwrap_or(usize::MAX)
+                                                usize::try_from(audit_total(v)).unwrap_or(usize::MAX)
                                             }),
                                         )
                                     }
@@ -2122,6 +2133,32 @@ fn AuditAdminContent(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_audit_page_keeps_every_entry_as_the_server_sent_it() {
+        let entry = json!({
+            "id": 1, "user_id": 2, "username": "sam", "action": "login", "target_type": "user",
+            "target_id": "2", "detail": "", "ip_address": "192.0.2.1", "user_agent": "test",
+            "created_at": "2026-01-01 00:00:00",
+        });
+        let mut newer = entry.clone();
+        newer["severity"] = json!("warning");
+        let page: Option<AuditLogPage> = serde_json::from_value(json!({
+            "entries": [entry, newer], "total": 41, "limit": 50, "offset": 0,
+        }))
+        .unwrap();
+        let rows = audit_page_rows(&page);
+        assert_eq!(rows, [entry, newer]);
+        assert_eq!(audit_total(&page), 41);
+        assert!(audit_row_matches_selects(&rows[0], "user", "unrecorded"));
+        assert!(audit_row_matches_selects(&rows[1], "", "warning"));
+        // One unreadable entry fails the page instead of vanishing from it.
+        assert!(serde_json::from_value::<Option<AuditLogPage>>(json!({
+            "entries": [{"id": "one"}], "total": 1,
+        }))
+        .is_err());
+        assert_eq!((audit_page_rows(&None).len(), audit_total(&None)), (0, 0));
+    }
 
     #[test]
     fn csv_export_escapes_formulas_and_quoted_multiline_details() {

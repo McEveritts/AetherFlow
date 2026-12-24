@@ -1,5 +1,12 @@
 use super::*;
 use crate::tabs::l10n::fmt_time;
+use af_models::{
+    api_users::{
+        ChangePasswordRequest, MessageResponse, ProfileChangeResponse, UpdateAvatarRequest,
+        UpdateProfileRequest,
+    },
+    SecretString,
+};
 use af_web_ui::{Icon, IconName};
 use serde::Deserialize;
 
@@ -378,8 +385,15 @@ fn LocalProfileSecurity() -> impl IntoView {
                     let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
                     let data = avatar_data_uri(&file.type_(), &bytes)
                         .ok_or_else(|| "Avatar encoded size must not exceed 2 MiB.".to_string())?;
+                    let request = json_body(&UpdateAvatarRequest {
+                        avatar: data,
+                        ..UpdateAvatarRequest::default()
+                    });
                     ApiClient
-                        .put("/api/v1/auth/profile/avatar", Some(&json!({"avatar":data})))
+                        .put_typed::<ProfileChangeResponse>(
+                            "/api/v1/auth/profile/avatar",
+                            Some(&request),
+                        )
                         .await
                         .map_err(|e| e.message)?;
                 } else {
@@ -387,7 +401,7 @@ fn LocalProfileSecurity() -> impl IntoView {
                         return Ok(());
                     }
                     ApiClient
-                        .delete("/api/v1/auth/profile/avatar", None)
+                        .delete_typed::<ProfileChangeResponse>("/api/v1/auth/profile/avatar", None)
                         .await
                         .map_err(|e| e.message)?;
                 }
@@ -461,37 +475,49 @@ fn LocalProfileSecurity() -> impl IntoView {
         busy.set(true);
         let mut busy_guard = crate::tabs::busy::BusyGuard::new(busy);
         spawn_local(async move {
-            let (path, method, payload) = match action {
-                "profile" => (
-                    "/api/v1/auth/profile",
-                    "PUT",
-                    json!({"email":sent["email"]}),
-                ),
-                "password" => (
-                    "/api/v1/auth/profile/password",
-                    "PUT",
-                    json!({"current_password":sent["current_password"],"new_password":sent["new_password"]}),
-                ),
-                "setup" => ("/api/v1/auth/user/2fa/setup", "POST", Value::Null),
-                "verify" => (
-                    "/api/v1/auth/user/2fa/verify",
-                    "POST",
-                    json!({"code":sent["code"]}),
-                ),
-                "disable" => (
-                    "/api/v1/auth/user/2fa/disable",
-                    "POST",
-                    json!({"code":sent["code"],"password":sent["password"]}),
-                ),
-                _ => (
-                    "/api/v1/auth/user/2fa/recovery/regenerate",
-                    "POST",
-                    json!({"code":sent["code"],"password":sent["password"]}),
-                ),
+            let two_factor = |path: &'static str, payload: Option<Value>| async move {
+                ApiClient.post(path, payload.as_ref()).await
             };
-            let result = ApiClient
-                .request(path, method, (!payload.is_null()).then_some(&payload))
-                .await;
+            let code_and_password = json!({"code":sent["code"],"password":sent["password"]});
+            let result = match action {
+                "profile" => {
+                    let request = json_body(&UpdateProfileRequest {
+                        email: text(&sent, "email"),
+                    });
+                    ApiClient
+                        .put_typed::<MessageResponse>("/api/v1/auth/profile", Some(&request))
+                        .await
+                        .map(|saved| json_body(&saved))
+                }
+                "password" => {
+                    let request = json_body(&ChangePasswordRequest {
+                        current_password: SecretString::new(text(&sent, "current_password")),
+                        new_password: SecretString::new(text(&sent, "new_password")),
+                    });
+                    ApiClient
+                        .put_typed::<ProfileChangeResponse>(
+                            "/api/v1/auth/profile/password",
+                            Some(&request),
+                        )
+                        .await
+                        .map(|saved| json_body(&saved))
+                }
+                "setup" => two_factor("/api/v1/auth/user/2fa/setup", None).await,
+                "verify" => {
+                    let code = json!({"code":sent["code"]});
+                    two_factor("/api/v1/auth/user/2fa/verify", Some(code)).await
+                }
+                "disable" => {
+                    two_factor("/api/v1/auth/user/2fa/disable", Some(code_and_password)).await
+                }
+                _ => {
+                    two_factor(
+                        "/api/v1/auth/user/2fa/recovery/regenerate",
+                        Some(code_and_password),
+                    )
+                    .await
+                }
+            };
             if busy.try_get_untracked().is_none() {
                 return;
             }
@@ -535,7 +561,10 @@ fn LocalProfileSecurity() -> impl IntoView {
                         context.toast(
                             tt(
                                 context,
-                                value["message"].as_str().unwrap_or("Account updated"),
+                                value["message"]
+                                    .as_str()
+                                    .filter(|message| !message.is_empty())
+                                    .unwrap_or("Account updated"),
                             ),
                             false,
                         );

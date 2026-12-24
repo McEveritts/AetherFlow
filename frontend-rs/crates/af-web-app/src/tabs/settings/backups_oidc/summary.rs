@@ -3,9 +3,11 @@
 //! as an argument so it can be tested natively.
 use crate::state::AppContext;
 use crate::tabs::l10n::{fmt_bytes, fmt_time, tt, tt_with};
+use af_models::api_backups::{
+    BackupFile, BackupOverview, BackupSchedule, BackupScheduleMode, OptimalBackupWindowAnalysis,
+};
 use af_web_core::charts::parse_utc_timestamp_str_ms;
 use af_web_core::format::EMPTY_VALUE;
-use serde_json::Value;
 
 const MINUTE_MS: f64 = 60_000.0;
 const HOUR_MS: f64 = 60.0 * MINUTE_MS;
@@ -72,29 +74,19 @@ pub(super) fn until_label(context: AppContext, raw: &str, now_ms: f64) -> String
 }
 
 /// The absolute time, or nothing at all when there is no timestamp.
-pub(super) fn optional_time(context: AppContext, value: &Value) -> String {
-    value
-        .as_str()
-        .filter(|raw| !raw.trim().is_empty())
+pub(super) fn optional_time(context: AppContext, raw: Option<&str>) -> String {
+    raw.filter(|raw| !raw.trim().is_empty())
         .map(|raw| fmt_time(context, raw))
         .unwrap_or_default()
 }
 
 /// Manifests newest first. Entries without a readable timestamp go last.
-pub(super) fn newest_first(mut rows: Vec<Value>) -> Vec<Value> {
-    let key = |row: &Value| {
-        (
-            row["timestamp"]
-                .as_str()
-                .and_then(parse_utc_timestamp_str_ms)
-                .unwrap_or(0.0),
-            row["filename"].as_str().unwrap_or_default().to_string(),
-        )
-    };
+pub(super) fn newest_first(mut rows: Vec<BackupFile>) -> Vec<BackupFile> {
+    let time = |row: &BackupFile| parse_utc_timestamp_str_ms(&row.timestamp).unwrap_or(0.0);
     rows.sort_by(|a, b| {
-        let (a_time, a_name) = key(a);
-        let (b_time, b_name) = key(b);
-        b_time.total_cmp(&a_time).then_with(|| b_name.cmp(&a_name))
+        time(b)
+            .total_cmp(&time(a))
+            .then_with(|| b.filename.cmp(&a.filename))
     });
     rows
 }
@@ -113,11 +105,11 @@ pub(super) fn short_checksum(checksum: &str) -> String {
 /// timestamp in the browser's locale.
 pub(super) fn created_lines(
     context: AppContext,
-    row: &Value,
+    row: &BackupFile,
     now_ms: f64,
     absolute: impl Fn(&str) -> String,
 ) -> (String, String) {
-    match row["imported_at"].as_str() {
+    match row.imported_at.as_deref() {
         Some(imported) => (
             tt_with(
                 context,
@@ -126,10 +118,10 @@ pub(super) fn created_lines(
             ),
             tt(context, "SettingsBackups.createdUnknown"),
         ),
-        None => {
-            let created = row["timestamp"].as_str().unwrap_or_default();
-            (elapsed_label(context, created, now_ms), absolute(created))
-        }
+        None => (
+            elapsed_label(context, &row.timestamp, now_ms),
+            absolute(&row.timestamp),
+        ),
     }
 }
 
@@ -144,39 +136,52 @@ pub(super) fn delete_path(encoded_filename: &str, encoded_checksum: &str) -> Str
     path
 }
 
-pub(super) fn last_backup_value(context: AppContext, overview: &Value, now_ms: f64) -> String {
-    if !overview.is_object() {
+/// When this server last made a backup, if the overview names one.
+pub(super) fn latest_backup_time(overview: &Option<BackupOverview>) -> Option<&str> {
+    let latest = overview.as_ref()?.latest.as_ref()?;
+    Some(&latest.timestamp)
+}
+
+pub(super) fn last_backup_value(
+    context: AppContext,
+    overview: &Option<BackupOverview>,
+    now_ms: f64,
+) -> String {
+    let Some(known) = overview else {
         return EMPTY_VALUE.into();
-    }
-    match overview["latest"]["timestamp"].as_str() {
+    };
+    match latest_backup_time(overview) {
         Some(raw) => elapsed_label(context, raw, now_ms),
         // Imported files are listed but are not backups of this server.
-        None if overview["totals"]["count"].as_u64() > Some(0) => {
+        None if known.totals.is_some_and(|totals| totals.count > 0) => {
             tt(context, "SettingsBackups.noneMadeHere")
         }
         None => tt(context, "SettingsBackups.never"),
     }
 }
 
-pub(super) fn kept_value(context: AppContext, overview: &Value) -> String {
-    match (
-        overview["totals"]["count"].as_u64(),
-        overview["retention"]["maxBackups"].as_u64(),
-    ) {
-        (Some(count), Some(max)) => tt_with(
+pub(super) fn kept_value(context: AppContext, overview: &Option<BackupOverview>) -> String {
+    match overview
+        .as_ref()
+        .and_then(|overview| overview.totals.zip(overview.retention))
+    {
+        Some((totals, retention)) => tt_with(
             context,
             "SettingsBackups.keptValue",
-            &[("count", &count.to_string()), ("max", &max.to_string())],
+            &[
+                ("count", &totals.count.to_string()),
+                ("max", &retention.max_backups.to_string()),
+            ],
         ),
-        _ => EMPTY_VALUE.into(),
+        None => EMPTY_VALUE.into(),
     }
 }
 
-pub(super) fn skipped_count(overview: &Value) -> u64 {
-    overview["skipped"].as_u64().unwrap_or(0)
+pub(super) fn skipped_count(overview: &Option<BackupOverview>) -> usize {
+    overview.as_ref().map_or(0, |overview| overview.skipped)
 }
 
-pub(super) fn skipped_hint(context: AppContext, overview: &Value) -> String {
+pub(super) fn skipped_hint(context: AppContext, overview: &Option<BackupOverview>) -> String {
     match skipped_count(overview) {
         count if count > 0 => tt_with(
             context,
@@ -187,30 +192,60 @@ pub(super) fn skipped_hint(context: AppContext, overview: &Value) -> String {
     }
 }
 
-pub(super) fn total_size_value(context: AppContext, overview: &Value) -> String {
-    match overview["totals"]["bytes"].as_f64() {
-        Some(bytes) => fmt_bytes(context, bytes),
+pub(super) fn total_size_value(context: AppContext, overview: &Option<BackupOverview>) -> String {
+    match overview.as_ref().and_then(|overview| overview.totals) {
+        Some(totals) => fmt_bytes(context, totals.bytes as f64),
         None => EMPTY_VALUE.into(),
     }
 }
 
+/// The mode the server reported, or nothing before it has answered.
+pub(super) fn schedule_mode(schedule: &Option<BackupSchedule>) -> &str {
+    schedule
+        .as_ref()
+        .and_then(|schedule| schedule.mode.as_ref())
+        .map(BackupScheduleMode::as_str)
+        .unwrap_or_default()
+}
+
+pub(super) fn next_backup_at(schedule: &Option<BackupSchedule>) -> Option<&str> {
+    schedule.as_ref()?.next_backup_at.as_deref()
+}
+
+/// Shows the answer to a schedule change until the next read of the schedule.
+/// What the answer leaves out keeps its last reported value.
+pub(super) fn apply_schedule_receipt(
+    schedule: &mut Option<BackupSchedule>,
+    receipt: BackupSchedule,
+) {
+    let current = schedule.get_or_insert_default();
+    current.running = receipt.running;
+    current.mode = receipt.mode.or(current.mode.take());
+    current.optimal_window = receipt.optimal_window.or(current.optimal_window.take());
+    current.next_backup_at = receipt.next_backup_at.or(current.next_backup_at.take());
+}
+
 /// `schedule` is the `/admin/ai/backup/optimal-window` document.
-pub(super) fn next_run_value(context: AppContext, schedule: &Value, now_ms: f64) -> String {
-    match schedule["mode"].as_str() {
-        Some("smart") => until_label(
+pub(super) fn next_run_value(
+    context: AppContext,
+    schedule: &Option<BackupSchedule>,
+    now_ms: f64,
+) -> String {
+    match schedule_mode(schedule) {
+        "smart" => until_label(
             context,
-            schedule["next_backup_at"].as_str().unwrap_or_default(),
+            next_backup_at(schedule).unwrap_or_default(),
             now_ms,
         ),
-        Some("manual") => tt(context, "SettingsBackups.notScheduled"),
+        "manual" => tt(context, "SettingsBackups.notScheduled"),
         _ => EMPTY_VALUE.into(),
     }
 }
 
-pub(super) fn next_run_hint(context: AppContext, schedule: &Value) -> String {
-    match schedule["mode"].as_str() {
-        Some("smart") => optional_time(context, &schedule["next_backup_at"]),
-        Some("manual") => tt(context, "SettingsBackups.manualMode"),
+pub(super) fn next_run_hint(context: AppContext, schedule: &Option<BackupSchedule>) -> String {
+    match schedule_mode(schedule) {
+        "smart" => optional_time(context, next_backup_at(schedule)),
+        "manual" => tt(context, "SettingsBackups.manualMode"),
         _ => String::new(),
     }
 }
@@ -253,64 +288,64 @@ pub(super) fn fact(context: AppContext, key: &str, name: &str, value: &str) -> F
     split_fact(&tt_with(context, key, &[(name, VALUE_MARK)]), value)
 }
 
+fn optimal_window(schedule: &Option<BackupSchedule>) -> Option<&OptimalBackupWindowAnalysis> {
+    schedule.as_ref()?.optimal_window.as_ref()
+}
+
 /// What the scheduler measured: the quietest hour, how sure it is and how many
 /// samples it used.
-pub(super) fn window_facts(context: AppContext, schedule: &Value) -> Vec<Fact> {
-    let window = &schedule["optimal_window"];
+pub(super) fn window_facts(context: AppContext, schedule: &Option<BackupSchedule>) -> Vec<Fact> {
+    let Some(window) = optimal_window(schedule) else {
+        return Vec::new();
+    };
     let mut facts = Vec::new();
-    if let Some(hour) = window["optimal_hour"]
-        .as_u64()
-        .or_else(|| window["hour"].as_u64())
-        .filter(|hour| *hour < 24)
-    {
+    if window.optimal_hour < 24 {
         facts.push(fact(
             context,
             "SettingsBackups.window",
             "window",
-            &format!("{hour:02}:00 UTC"),
+            &format!("{:02}:00 UTC", window.optimal_hour),
         ));
     }
-    if let Some(confidence) = window["confidence"]
-        .as_f64()
-        .filter(|value| (0.0..=1.0).contains(value))
-    {
+    if (0.0..=1.0).contains(&window.confidence) {
         facts.push(fact(
             context,
             "SettingsBackups.confidence",
             "percent",
-            &format!("{:.0}", confidence * 100.0),
+            &format!("{:.0}", window.confidence * 100.0),
         ));
     }
-    if let Some(samples) = window["sample_count"].as_u64() {
-        facts.push(fact(
-            context,
-            "SettingsBackups.samples",
-            "count",
-            &samples.to_string(),
-        ));
-    }
+    facts.push(fact(
+        context,
+        "SettingsBackups.samples",
+        "count",
+        &window.sample_count.to_string(),
+    ));
     facts
 }
 
 /// Why the scheduler chose that hour, as a sentence of its own.
-pub(super) fn window_reason(context: AppContext, schedule: &Value) -> Option<String> {
-    schedule["optimal_window"]["reason"]
-        .as_str()
-        .filter(|text| !text.is_empty())
+pub(super) fn window_reason(
+    context: AppContext,
+    schedule: &Option<BackupSchedule>,
+) -> Option<String> {
+    optimal_window(schedule)
+        .map(|window| window.reason.as_str())
+        .filter(|reason| !reason.is_empty())
         .map(|reason| tt(context, reason))
 }
 
-pub(super) fn retention_text(context: AppContext, overview: &Value) -> String {
-    match (
-        overview["retention"]["maxBackups"].as_u64(),
-        overview["retention"]["maxAgeDays"].as_u64(),
-    ) {
-        (Some(max), Some(days)) => tt_with(
+pub(super) fn retention_text(context: AppContext, overview: &Option<BackupOverview>) -> String {
+    match overview.as_ref().and_then(|overview| overview.retention) {
+        Some(retention) => tt_with(
             context,
             "SettingsBackups.retention",
-            &[("max", &max.to_string()), ("days", &days.to_string())],
+            &[
+                ("max", &retention.max_backups.to_string()),
+                ("days", &retention.max_age_days.to_string()),
+            ],
         ),
-        _ => EMPTY_VALUE.into(),
+        None => EMPTY_VALUE.into(),
     }
 }
 

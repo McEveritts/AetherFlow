@@ -298,39 +298,6 @@ pub fn hardware(value: &Value) -> HardwareReport {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
-pub struct UserRecord {
-    pub id: i64,
-    pub username: String,
-    pub email: String,
-    #[serde(alias = "avatarUrl")]
-    pub avatar_url: String,
-    pub role: String,
-    #[serde(alias = "isOauth", deserialize_with = "boolean")]
-    pub is_oauth: bool,
-    #[serde(alias = "totpEnabled", deserialize_with = "boolean")]
-    pub totp_enabled: bool,
-    pub google_id: String,
-    #[serde(alias = "createdAt")]
-    pub created_at: String,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-impl UserRecord {
-    pub fn user(&self) -> af_web_core::models::User {
-        af_web_core::models::User {
-            id: self.id,
-            username: self.username.clone(),
-            email: self.email.clone(),
-            avatar_url: self.avatar_url.clone(),
-            role: self.role.clone(),
-            is_oauth: self.is_oauth,
-            totp_enabled: self.totp_enabled,
-            ..Default::default()
-        }
-    }
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
 pub struct ClusterNode {
     #[serde(deserialize_with = "string")]
     pub id: String,
@@ -345,26 +312,6 @@ pub struct ClusterNode {
     pub metrics: BTreeMap<String, Option<f64>>,
     pub heartbeat_latency_ms: Option<f64>,
     pub mtls_verified: Option<bool>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct AuditLog {
-    pub id: i64,
-    pub username: String,
-    pub action: String,
-    #[serde(alias = "targetType")]
-    pub target_type: String,
-    #[serde(alias = "targetId", deserialize_with = "string")]
-    pub target_id: String,
-    #[serde(deserialize_with = "string")]
-    pub detail: String,
-    #[serde(alias = "ipAddress")]
-    pub ip_address: String,
-    #[serde(alias = "createdAt")]
-    pub created_at: String,
-    pub severity: Option<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
