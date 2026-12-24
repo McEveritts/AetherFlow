@@ -1,6 +1,11 @@
-// Runs before the app, which is Rust. It gives the loading screen the saved theme
-// and shows an error if the app cannot start.
+// Runs before the app, which is Rust. It starts the app's download, gives the
+// loading screen the saved theme, and shows an error if the app cannot start.
 (() => {
+  // The largest file by far, so ask for it first. A preload link would do the
+  // same, but WebKit then downloads it twice. The bootstrap takes the response.
+  const { wasm, wasmIntegrity } = document.currentScript.dataset;
+  if (wasm) window.afAppWasm = fetch(wasm, { integrity: wasmIntegrity });
+
   const root = document.documentElement;
   try {
     // Mirrors apply_theme_dom: dark is the default, "system" follows the device.

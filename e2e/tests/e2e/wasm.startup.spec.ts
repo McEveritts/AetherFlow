@@ -254,6 +254,37 @@ test.describe('loading screen', () => {
   }
 });
 
+test.describe('application download', () => {
+  const appWasm = /\/af-web-app_bg-[a-f0-9]+\.wasm$/;
+  function trackDownloads(page: Page) {
+    const downloads: string[] = [];
+    page.on('request', (request) => { if (appWasm.test(request.url())) downloads.push(request.url()); });
+    return downloads;
+  }
+
+  test.beforeEach(({ page }) => installAetherFlowMocks(page, { authenticated: false }));
+
+  test('starts before the module script and is used by it', async ({ page }) => {
+    const downloads = trackDownloads(page);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    await page.route(/\/af-bootstrap-[a-f0-9]+\.js$/, async (route) => { await held; await route.continue(); });
+    await page.goto('/login', { waitUntil: 'commit' });
+    await expect.poll(() => downloads.length).toBe(1);
+    release();
+    await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
+    expect(downloads).toHaveLength(1);
+  });
+
+  test('falls back to the module script when the boot script is missing', async ({ page }) => {
+    const downloads = trackDownloads(page);
+    await page.route(/\/af-boot-[a-f0-9]+\.js$/, (route) => route.abort());
+    await page.goto('/login');
+    await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
+    expect(downloads).toHaveLength(1);
+  });
+});
+
 test.describe('a page that closes before its next animation frame', () => {
   const closes: Record<string, (page: Page) => Promise<void>> = {
     'the service map': async (page) => {

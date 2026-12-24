@@ -296,9 +296,11 @@ def finalize(dist: Path):
     index = dist / "index.html"
     text = rewrite_references(index.read_text(encoding="utf-8"), replacements)
     # Trunk 0.22 emits both a fetch preload and a bindgen fetch for the app.
-    # WebKit can transfer both, so start one explicit fetch concurrently with
-    # the module import instead. The pinned bindgen initializer accepts a
-    # Response in module_or_path and retains its streaming/fallback handling.
+    # WebKit transfers both, whatever the credentials and integrity attributes.
+    # Drop the preload and let af-boot.js, the first script in the document,
+    # start one fetch. The bootstrap hands that response to the pinned bindgen
+    # initializer, which accepts a Response in module_or_path and retains its
+    # streaming/fallback handling.
     wasm_preloads = []
     for link in re.finditer(r"<link\b[^>]*>", text, re.IGNORECASE):
         parser = LinkAttributes()
@@ -309,6 +311,7 @@ def finalize(dist: Path):
                 and (attrs.get("as") or "").lower() == "fetch" and href.endswith(".wasm")):
             wasm_preloads.append(href)
     app_wasm = []
+    app_integrity = []
 
     def externalize(match):
         attrs = match.group(1)
@@ -339,11 +342,13 @@ def finalize(dist: Path):
                 raise ValueError(f"Application WASM is outside the build directory: {wasm_url}")
             integrity = base64.b64encode(hashlib.sha384(wasm_path.read_bytes()).digest()).decode("ascii")
             app_wasm.append(wasm_url)
+            app_integrity.append(f"sha384-{integrity}")
             bootstrap = (bootstrap[:initializer.start()] + initializer.group(1) + "wasmResponse"
                          + initializer.group(4) + bootstrap[initializer.end():])
             replacement = (
                 "\nconst [wasmResponse, { default: init }] = await Promise.all([\n"
-                f"    fetch({json.dumps(wasm_url)}, {{ integrity: {json.dumps('sha384-' + integrity)} }}),\n"
+                "    window.afAppWasm ?? "
+                f"fetch({json.dumps(wasm_url)}, {{ integrity: {json.dumps('sha384-' + integrity)} }}),\n"
                 f"    import({json.dumps(imported.group(2))})\n"
                 "]);"
             )
@@ -369,6 +374,13 @@ def finalize(dist: Path):
         return match.group()
 
     text = re.sub(r"<link\b[^>]*>", replace_app_preload, text, flags=re.IGNORECASE)
+    if app_wasm:
+        text, boot_scripts = re.subn(
+            r'(<script\b)(?=[^>]*\ssrc="/af-boot-[0-9a-f]+\.js")',
+            rf'\1 data-wasm="{app_wasm[0]}" data-wasm-integrity="{app_integrity[0]}"',
+            text, flags=re.IGNORECASE)
+        if boot_scripts != 1:
+            raise ValueError("Expected one af-boot script to start the application WASM download")
     text = re.sub(r"<link\b[^>]*>", anonymous_stylesheet, text, flags=re.IGNORECASE)
     text = re.sub(r"<link\b[^>]*>", supported_preload_integrity, text, flags=re.IGNORECASE)
     audit = ScriptAudit()
@@ -480,6 +492,7 @@ def self_test():
                 (dist / "af-web-worker.js").write_text("fetch('af-web-worker_bg.wasm');")
                 (dist / "af-web-worker_loader.js").write_text("import './af-web-worker.js';")
                 (dist / "index.html").write_text(
+                    '<script src="/af-boot-0123456789abcdef.js"></script>'
                     f'<link rel="preload" href="/{old_wasm}" as="fetch" type="application/wasm" integrity="sha384-{original_sri}">'
                     f'<link rel="modulepreload" href="/{old_glue}" integrity="sha384-{glue_sri}">'
                     f'<script type="module">\nimport init from "/{old_launcher}";\n'
@@ -500,9 +513,9 @@ def self_test():
                 for asset in [wasm, glue]:
                     sri = base64.b64encode(hashlib.sha384(asset.read_bytes()).digest()).decode("ascii")
                     if asset == wasm:
-                        self.assertNotIn(f'integrity="sha384-{sri}"', html)
+                        self.assertNotIn(f' integrity="sha384-{sri}"', html)
                     else:
-                        self.assertIn(f'integrity="sha384-{sri}"', html)
+                        self.assertIn(f' integrity="sha384-{sri}"', html)
                     self.assertFalse(asset.with_name(asset.name + ".br").exists())
                 for old in [old_wasm, old_glue]:
                     self.assertFalse((dist / old).exists())
@@ -512,7 +525,10 @@ def self_test():
                 launcher, = dist.glob("a-launcher-*.js")
                 self.assertIn(launcher.name, bootstrap.read_text())
                 self.assertIn(glue.name, launcher.read_text())
-                self.assertIn(f'fetch("/{wasm.name}", {{ integrity: "sha384-', bootstrap.read_text())
+                self.assertIn(f'window.afAppWasm ?? fetch("/{wasm.name}", {{ integrity: "sha384-', bootstrap.read_text())
+                wasm_sri = base64.b64encode(hashlib.sha384(executable).digest()).decode("ascii")
+                self.assertIn(f'<script data-wasm="/{wasm.name}" data-wasm-integrity="sha384-{wasm_sri}" '
+                              'src="/af-boot-0123456789abcdef.js"></script>', html)
                 self.assertIn(f'sha384-{base64.b64encode(hashlib.sha384(executable).digest()).decode("ascii")}',
                               bootstrap.read_text())
                 self.assertIn('module_or_path: wasmResponse', bootstrap.read_text())
@@ -536,6 +552,7 @@ def self_test():
                     (dist / "af-web-worker_loader.js").write_text("import './af-web-worker.js';\n" + "// loader\n" * 30)
                     (dist / "sw.js").write_text("const CACHE_NAME = 'aetherflow-cache-wasm-__BUILD_HASH__';\n")
                     (dist / "index.html").write_text(
+                        '<script src="/af-boot-0123456789abcdef.js"></script>'
                         f'<link rel="modulepreload" href="/{glue}" integrity="sha384-test">'
                         f'<link rel="preload" href="/{wasm}" as="fetch" type="application/wasm">'
                         f'<script type="module">\nimport init, * as bindings from "/{glue}";\n'
@@ -559,7 +576,12 @@ def self_test():
                 self.assertEqual(gzip.decompress(files[0][bootstrap + ".gz"]), files[0][bootstrap])
 
         def test_unmatched_or_duplicate_application_preloads_fail_closed(self):
+            start = 'import init from "/app.js"; const wasm = await init({ module_or_path: "/app.wasm" });'
+            preload = '<link rel="preload" as="fetch" href="/app.wasm">'
+            boot = '<script src="/af-boot-0123456789abcdef.js"></script>'
             for links, script in [
+                (preload, start),
+                (boot * 2 + preload, start),
                 ('<link rel="preload" as="fetch" href="/app.wasm">', 'import init from "/app.js"; init();'),
                 ('<link rel="preload" as="fetch" href="/other.wasm">',
                  'import init from "/app.js"; const wasm = await init({ module_or_path: "/app.wasm" });'),
