@@ -122,6 +122,7 @@ pub struct SystemMetrics {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
 pub struct User {
     pub id: i64,
     pub username: String,

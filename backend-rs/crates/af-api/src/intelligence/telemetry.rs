@@ -1,5 +1,6 @@
 use super::ai_providers::{call_configured_ai, clean_json_fence, resolve_provider_settings};
 use crate::auth::{api_error, AuthUser};
+use af_models::api_topology::{SystemTopology, TopologyLink, TopologyNode};
 use axum::extract::{Query, Request};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
@@ -800,8 +801,14 @@ pub(super) fn topology_from_inventory(
     inventory: HashMap<String, af_services::ServiceStatusItem>,
     runner_online: bool,
     db_online: bool,
-) -> serde_json::Value {
-    use serde_json::json;
+) -> SystemTopology {
+    const DATABASE: &str = "SQLite WAL";
+    let reported = |online: bool| if online { "running" } else { "unknown" }.to_string();
+    let link = |source: &str, target: &str| TopologyLink {
+        source: source.into(),
+        target: target.into(),
+        value: 1,
+    };
     let mut links = Vec::new();
     let label_for = |id: &str| {
         inventory
@@ -812,18 +819,30 @@ pub(super) fn topology_from_inventory(
     let api = label_for("aetherflow-api");
     let gateway = label_for("apache2");
     let runner = label_for("aetherflow-runner").unwrap_or_else(|| "Runner Daemon".into());
-    let mut nodes = vec![
-        json!({"id":runner,"service_id":"aetherflow-runner","group":1,"status":if runner_online {"running"} else {"unknown"},"details":"Privileged runner socket"}),
-        json!({"id":"SQLite WAL","group":2,"status":if db_online {"running"} else {"unknown"},"details":"SQLite (WAL mode)"}),
-    ];
     if let Some(api) = &api {
-        for target in [runner.as_str(), "SQLite WAL"] {
-            links.push(json!({"source": api, "target": target, "value": 1}));
+        for target in [runner.as_str(), DATABASE] {
+            links.push(link(api, target));
         }
         if let Some(gateway) = &gateway {
-            links.push(json!({"source": gateway, "target": api, "value": 1}));
+            links.push(link(gateway, api));
         }
     }
+    let mut nodes = vec![
+        TopologyNode {
+            id: runner,
+            service_id: Some("aetherflow-runner".into()),
+            group: 1,
+            status: reported(runner_online),
+            details: "Privileged runner socket".into(),
+        },
+        TopologyNode {
+            id: DATABASE.into(),
+            service_id: None,
+            group: 2,
+            status: reported(db_online),
+            details: "SQLite (WAL mode)".into(),
+        },
+    ];
     let mut inventory: Vec<_> = inventory.into_iter().collect();
     inventory.sort_by(|a, b| a.0.cmp(&b.0));
     for (label, item) in inventory {
@@ -845,21 +864,27 @@ pub(super) fn topology_from_inventory(
         } else if item.default_port > 0 {
             details = format!("Port {} (blueprint)", item.default_port);
         }
-        nodes.push(json!({"id":label,"service_id":item.id,"group":group,"status":item.status,"details":details}));
         if group == 4
             && (item.control_scope == "shared-vhost"
                 || (item.external_access_enabled && !item.public_domain.is_empty()))
         {
             if let Some(gateway) = &gateway {
-                links.push(json!({"source":gateway,"target":label,"value":1}));
+                links.push(link(gateway, &label));
             }
         } else if item.id == "aetherflow-frontend" {
             if let Some(api) = &api {
-                links.push(json!({"source":api,"target":label,"value":1}));
+                links.push(link(api, &label));
             }
         }
+        nodes.push(TopologyNode {
+            id: label,
+            service_id: Some(item.id),
+            group,
+            status: item.status,
+            details,
+        });
     }
-    json!({"nodes":nodes,"links":links})
+    SystemTopology { nodes, links }
 }
 
 pub(crate) fn infer_log_level(line: &str) -> &'static str {
@@ -1072,4 +1097,84 @@ pub async fn get_bookmarks(req: Request) -> Response {
         }
     };
     Json(serde_json::json!({ "bookmarks": bookmarks })).into_response()
+}
+
+#[cfg(test)]
+mod topology_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn service(id: &str, status: &str) -> af_services::ServiceStatusItem {
+        af_services::ServiceStatusItem {
+            id: id.into(),
+            status: status.into(),
+            ..Default::default()
+        }
+    }
+
+    /// The expected body was recorded from the `json!` version of this function.
+    #[test]
+    fn topology_body_matches_the_untyped_handler() {
+        let mut plex = service("plex", "running");
+        plex.active_port = 32400;
+        plex.public_domain = "plex.example.test".into();
+        plex.external_access_enabled = true;
+        let mut sonarr = service("sonarr", "stopped");
+        sonarr.default_port = 8989;
+        let mut rutorrent = service("rutorrent", "running");
+        rutorrent.control_scope = "shared-vhost".into();
+        let inventory: HashMap<String, af_services::ServiceStatusItem> = [
+            ("AetherFlow API", service("aetherflow-api", "running")),
+            (
+                "AetherFlow Frontend",
+                service("aetherflow-frontend", "running"),
+            ),
+            ("AetherFlow Runner", service("aetherflow-runner", "running")),
+            ("Apache", service("apache2", "running")),
+            ("Plex", plex),
+            ("Sonarr", sonarr),
+            ("ruTorrent", rutorrent),
+        ]
+        .into_iter()
+        .map(|(label, item)| (label.to_string(), item))
+        .collect();
+
+        let body = serde_json::to_value(topology_from_inventory(inventory, true, false)).unwrap();
+        assert_eq!(
+            body,
+            json!({
+                "nodes": [
+                    {"id":"AetherFlow Runner","service_id":"aetherflow-runner","group":1,"status":"running","details":"Privileged runner socket"},
+                    {"id":"SQLite WAL","group":2,"status":"unknown","details":"SQLite (WAL mode)"},
+                    {"id":"AetherFlow API","service_id":"aetherflow-api","group":1,"status":"running","details":"running"},
+                    {"id":"AetherFlow Frontend","service_id":"aetherflow-frontend","group":1,"status":"running","details":"running"},
+                    {"id":"Apache","service_id":"apache2","group":3,"status":"running","details":"running"},
+                    {"id":"Plex","service_id":"plex","group":4,"status":"running","details":"Port 32400 | plex.example.test"},
+                    {"id":"Sonarr","service_id":"sonarr","group":4,"status":"stopped","details":"Port 8989 (blueprint)"},
+                    {"id":"ruTorrent","service_id":"rutorrent","group":4,"status":"running","details":"running"},
+                ],
+                "links": [
+                    {"source":"AetherFlow API","target":"AetherFlow Runner","value":1},
+                    {"source":"AetherFlow API","target":"SQLite WAL","value":1},
+                    {"source":"Apache","target":"AetherFlow API","value":1},
+                    {"source":"AetherFlow API","target":"AetherFlow Frontend","value":1},
+                    {"source":"Apache","target":"Plex","value":1},
+                    {"source":"Apache","target":"ruTorrent","value":1},
+                ],
+            })
+        );
+
+        let empty =
+            serde_json::to_value(topology_from_inventory(HashMap::new(), false, true)).unwrap();
+        assert_eq!(
+            empty,
+            json!({
+                "nodes": [
+                    {"id":"Runner Daemon","service_id":"aetherflow-runner","group":1,"status":"unknown","details":"Privileged runner socket"},
+                    {"id":"SQLite WAL","group":2,"status":"running","details":"SQLite (WAL mode)"},
+                ],
+                "links": [],
+            })
+        );
+    }
 }
