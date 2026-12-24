@@ -303,9 +303,48 @@ fn plugins_keep_their_wire_format() {
                 last_error: None,
                 ..plugin
             }],
-            rejected: Vec::new(),
+            rejected: vec![PluginRejection {
+                id: text("broken"),
+                error: text("No manifest"),
+            }],
         },
-        json!({"plugins": [before], "rejected": []}),
+        json!({
+            "plugins": [before], "rejected": [{"id": "broken", "error": "No manifest"}],
+        }),
+    );
+    let plugin = PluginRuntimeView::default();
+    same_wire(
+        PluginControlReceipt {
+            message: text("done"),
+            plugin: plugin.clone(),
+        },
+        json!({"message": "done", "plugin": to_value(plugin).unwrap()}),
+    );
+}
+
+#[test]
+fn log_sources_and_bookmarks_keep_their_wire_format() {
+    same_wire(
+        LogSources {
+            sources: vec![text("journald"), text("syslog")],
+        },
+        json!({"sources": ["journald", "syslog"]}),
+    );
+    same_wire(
+        LogBookmarks {
+            bookmarks: vec![LogBookmark {
+                id: 3,
+                log_source: text("syslog"),
+                log_line: text("line"),
+                timestamp: text("2026-12-01"),
+                note: String::new(),
+                created_at: text("2026-12-02"),
+            }],
+        },
+        json!({"bookmarks": [{
+            "id": 3, "log_source": "syslog", "log_line": "line", "timestamp": "2026-12-01",
+            "note": "", "created_at": "2026-12-02",
+        }]}),
     );
 }
 

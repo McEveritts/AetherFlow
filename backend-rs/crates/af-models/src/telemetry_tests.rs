@@ -113,6 +113,83 @@ fn unknown_measurement_states_do_not_fail_the_report() {
 }
 
 #[test]
+fn history_traffic_and_predictions_keep_their_wire_format() {
+    assert_eq!(
+        to_value(MetricsHistoryRow {
+            id: 7,
+            timestamp: "2026-12-01 10:00:00".into(),
+            recorded_at: "2026-12-01 10:00:00".into(),
+            cpu_avg: 12.5,
+            cpu_usage: 12.5,
+            mem_used_gb: 4.0,
+            mem_total_gb: 16.0,
+            disk_read_bps: 1.0,
+            disk_write_bps: 2.0,
+            net_rx_bytes: 3,
+            net_tx_bytes: 4,
+            load_avg_1: 0.5,
+            load_1m: 0.5,
+            active_conns: 9,
+        })
+        .unwrap(),
+        json!({
+            "id": 7, "timestamp": "2026-12-01 10:00:00", "recorded_at": "2026-12-01 10:00:00",
+            "cpu_avg": 12.5, "cpu_usage": 12.5, "mem_used_gb": 4.0, "mem_total_gb": 16.0,
+            "disk_read_bps": 1.0, "disk_write_bps": 2.0, "net_rx_bytes": 3, "net_tx_bytes": 4,
+            "load_avg_1": 0.5, "load_1m": 0.5, "active_conns": 9,
+        })
+    );
+    assert_eq!(
+        to_value(AppNetworkReport {
+            days: 30,
+            status: MeasurementStatus::Active,
+            measured_since: None,
+            apps: vec![AppNetworkTraffic {
+                id: "sonarr".into(),
+                name: "Sonarr".into(),
+                rx_bytes: 1,
+                tx_bytes: 2,
+                rx_bytes_sec: Some(3.5),
+                tx_bytes_sec: None,
+            }],
+        })
+        .unwrap(),
+        json!({
+            "days": 30, "status": "active", "measured_since": null,
+            "apps": [{
+                "id": "sonarr", "name": "Sonarr", "rx_bytes": 1, "tx_bytes": 2,
+                "rx_bytes_sec": 3.5, "tx_bytes_sec": null,
+            }],
+        })
+    );
+    assert_eq!(
+        to_value(ResourcePredictions {
+            trend_summary: "Steady".into(),
+            cpu_trend: "stable".into(),
+            memory_trend: "increasing".into(),
+            disk_trend: "stable".into(),
+            disk_io_trend: "decreasing".into(),
+            network_trend: "stable".into(),
+            days_until_disk_full: 40,
+            anomalies: Vec::new(),
+            warnings: vec!["Busy".into()],
+            recommendations: Vec::new(),
+            predicted_bottleneck: "memory".into(),
+            confidence_score: Some(0.8),
+            generated_at: "2026-12-01T10:00:00Z".into(),
+        })
+        .unwrap(),
+        json!({
+            "trend_summary": "Steady", "cpu_trend": "stable", "memory_trend": "increasing",
+            "disk_trend": "stable", "disk_io_trend": "decreasing", "network_trend": "stable",
+            "days_until_disk_full": 40, "anomalies": [], "warnings": ["Busy"],
+            "recommendations": [], "predicted_bottleneck": "memory", "confidence_score": 0.8,
+            "generated_at": "2026-12-01T10:00:00Z",
+        })
+    );
+}
+
+#[test]
 fn a_prediction_without_a_confidence_score_is_not_read_as_zero() {
     // Release 4.1.0 and earlier pass on what the AI answered, with fields missing.
     let partial: ResourcePredictions = from_value(json!({"trend_summary": "Steady"})).unwrap();

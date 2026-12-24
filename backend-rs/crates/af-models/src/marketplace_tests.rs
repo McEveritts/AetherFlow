@@ -120,6 +120,54 @@ fn lifecycle_and_channel_answers_keep_their_wire_format() {
 }
 
 #[test]
+fn the_update_list_names_a_source_only_where_one_is_known() {
+    let bare = PackageUpdate {
+        package_id: "radarr".into(),
+        installed: true,
+        ..Default::default()
+    };
+    let known = PackageUpdate {
+        package_id: "sonarr".into(),
+        latest_version: "2.0.0".into(),
+        update_available: true,
+        release_url: "https://example.test/r".into(),
+        source_key: "github:sonarr/sonarr".into(),
+        update_repo_url: "https://example.test/repo".into(),
+        update_source_key: "github:sonarr/sonarr".into(),
+        update_url: "https://example.test/r".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        to_value(PackageUpdateList {
+            message: "checked".into(),
+            updates: vec![bare, known],
+            updates_available: 1,
+        })
+        .unwrap(),
+        json!({
+            "message": "checked",
+            "updates": [
+                {
+                    "package_id": "radarr", "installed": true, "installed_version": "",
+                    "latest_version": "", "update_available": false, "checked_at": "",
+                    "release_url": "", "error": "", "source_key": "",
+                },
+                {
+                    "package_id": "sonarr", "installed": false, "installed_version": "",
+                    "latest_version": "2.0.0", "update_available": true, "checked_at": "",
+                    "release_url": "https://example.test/r", "error": "",
+                    "source_key": "github:sonarr/sonarr",
+                    "update_repo_url": "https://example.test/repo",
+                    "update_source_key": "github:sonarr/sonarr",
+                    "update_url": "https://example.test/r",
+                },
+            ],
+            "updates_available": 1,
+        })
+    );
+}
+
+#[test]
 fn an_update_entry_reads_both_names_of_the_release_page() {
     // The list repeats the release page as `update_url`, so neither name may be
     // an alias of the other.
