@@ -1026,7 +1026,7 @@ pub fn init_db() -> anyhow::Result<()> {
     } else {
         (
             Some(build_read_pool(&db_path)?),
-            Some(VersionProbe::open(&db_path)?),
+            Some(VersionProbe::new(db_path.clone())),
         )
     };
     *DB_PATH_RESOLVED.write().unwrap_or_else(|e| e.into_inner()) = db_path.clone();

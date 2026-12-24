@@ -2,10 +2,11 @@ use super::tickets::WsAuthorizationSnapshot;
 use af_models::api_services::{
     LiveFrame, ServiceInventory, ServicesUpdate, TelemetryUpdate, METRICS_UPDATE_EVENT,
 };
+use af_models::crash::Mutex;
 use af_models::SystemMetrics;
 use once_cell::sync::Lazy;
 use serde::Serialize;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot, watch, Notify};
 use tokio::time::MissedTickBehavior;
