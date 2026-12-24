@@ -688,7 +688,7 @@ pub fn AiChatTab() -> impl IntoView {
             if mode == "full" || mode == "metrics" {
                 request.metrics_snapshot = Some(metrics_snapshot(
                     &untrack(|| context.typed_metrics()),
-                    service_health(&context.services.get_untracked()),
+                    service_health(&json!(context.services.get_untracked())),
                 ));
             }
             if mode == "full" || mode == "logs" {

@@ -28,10 +28,6 @@ fn bool_or_false<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::
     Ok(Value::deserialize(deserializer)?.as_bool().unwrap_or(false))
 }
 
-fn integer_or_zero<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
-    Ok(Value::deserialize(deserializer)?.as_i64().unwrap_or(0))
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Chat
 // ─────────────────────────────────────────────────────────────────────────────
@@ -258,13 +254,11 @@ pub struct BandwidthUnavailable {
 }
 
 /// `POST /admin/ai/bandwidth/apply`
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+///
+/// `0` removes a limit, so one that is missing or not a whole number is refused.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApplyBandwidthRequest {
-    /// `0` removes the limit.
-    #[serde(default, deserialize_with = "integer_or_zero")]
     pub upload_kbps: i64,
-    /// `0` removes the limit.
-    #[serde(default, deserialize_with = "integer_or_zero")]
     pub download_kbps: i64,
     /// `auto` (the default), `transmission`, `qbittorrent` or `deluge`.
     #[serde(

@@ -2,6 +2,7 @@
 use crate::tabs::cluster::peers::{AccessLevel, AccessMapView, PeerLinkView, PeersSnapshot};
 use crate::tabs::overview::Sample;
 use af_models::api_notifications::Notification;
+use af_web_core::models::{api_services::ServiceInventory, SystemMetrics};
 use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -365,8 +366,8 @@ pub fn peer_has_capability(peer: &PeerLinkView, capability: &str) -> bool {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ServerStateSnapshot {
     pub(crate) settings: Value,
-    pub(crate) metrics: Value,
-    pub(crate) services: Value,
+    pub(crate) metrics: Option<SystemMetrics>,
+    pub(crate) services: Option<ServiceInventory>,
     pub(crate) live_samples: Vec<Sample>,
     pub(crate) pending: usize,
     pub(crate) notifications: Vec<Notification>,

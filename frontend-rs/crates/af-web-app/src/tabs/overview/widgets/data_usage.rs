@@ -1,9 +1,10 @@
 //! Data usage history: daily network transfer from persisted host counters.
 use super::app_usage::AppNetworkUsage;
-use crate::state::{app, use_api};
+use crate::state::{app, use_api_typed};
 use crate::tabs::l10n::{tt, tt_with};
 use crate::tabs::overview::telemetry::*;
 use af_web_core::charts::{ChartTimeFormat, ChartValueFormat};
+use af_web_core::models::TransferHistory;
 use af_web_ui::{AreaChart, Icon, IconName};
 use leptos::prelude::*;
 
@@ -21,11 +22,11 @@ pub(in crate::tabs::overview) fn DataUsageHistory() -> impl IntoView {
     let days = RwSignal::new(30u32);
     // Uses the signed-in auth history endpoint with server-side daily_transfer
     // aggregation so 7/30/90-day coverage is never truncated by raw row caps.
-    let history = use_api(Signal::derive(move || {
+    let history = use_api_typed::<TransferHistory>(Signal::derive(move || {
         context.history_revision.track();
         daily_transfer_history_url(days.get())
     }));
-    let summary = Memo::new(move |_| history.data.with(decode_daily_usage));
+    let summary = Memo::new(move |_| history.data.with(daily_usage));
     let series = Memo::new(move |_| summary.with(DailyUsageSummary::chart_series));
     let download_points = Signal::derive(move || series.with(|(d, _)| d.clone()));
     let upload_points = Signal::derive(move || series.with(|(_, u)| u.clone()));

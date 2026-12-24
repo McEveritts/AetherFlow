@@ -2,6 +2,7 @@ use crate::state::{
     app, clamp_tab_for_role, current_path, navigate, query_param, stroke_icon, ActivePeerHealth,
     AppContext, PeerArea, TabId,
 };
+use crate::tabs::typed_feedback::is_decode_error;
 use af_models::api_notifications::{NotificationsPage, PendingActionsPage};
 use af_web_core::{
     api::{decode_json, invalid_response, ApiClient, ApiError},
@@ -141,6 +142,14 @@ fn abort_shell_refresh(revisions: ShellRefreshState) {
     });
 }
 
+/// The connection status already shows a failed request, but not an answer of the
+/// wrong shape.
+fn report_unreadable(context: AppContext, error: ApiError) {
+    if is_decode_error(&error) {
+        context.publish_unreadable(error.message);
+    }
+}
+
 /// Loads the notification list. A live event can start this while the 30-second refresh
 /// is still waiting, so only the request that started last may publish.
 async fn load_notifications(context: AppContext, revisions: ShellRefreshState) {
@@ -215,10 +224,10 @@ fn refresh_shell(context: AppContext, revisions: ShellRefreshState) {
     spawn_local(async move {
         let work = async move {
             let (metrics, services, ()) = futures::join!(
-                ApiClient.get("/api/v1/auth/system/metrics"),
+                ApiClient.get_typed("/api/v1/auth/system/metrics"),
                 async {
                     if can_read_services {
-                        Some(ApiClient.get("/api/v1/auth/services").await)
+                        Some(ApiClient.get_typed("/api/v1/auth/services").await)
                     } else {
                         None
                     }
@@ -232,14 +241,18 @@ fn refresh_shell(context: AppContext, revisions: ShellRefreshState) {
             {
                 return;
             }
-            if let Some(metrics) = metrics
-                .ok()
-                .filter(|_| revisions.metrics.try_get_untracked() == Some(metrics_revision))
-            {
-                context.publish_metrics(metrics);
+            if revisions.metrics.try_get_untracked() == Some(metrics_revision) {
+                match metrics {
+                    Ok(metrics) => context.publish_metrics(metrics),
+                    Err(error) => report_unreadable(context, error),
+                }
             }
-            if let Some(Ok(services)) = services {
-                context.finish_services_request(services_request, services);
+            match services {
+                Some(Ok(services)) => {
+                    context.finish_services_request(services_request, services);
+                }
+                Some(Err(error)) => report_unreadable(context, error),
+                None => {}
             }
             if context.is_admin_untracked()
                 && can_read_services
@@ -359,11 +372,12 @@ fn AuthenticatedShell() -> impl IntoView {
                     }
                     TransportEvent::Metrics(metrics) => {
                         revisions.metrics.update(|n| *n = n.wrapping_add(1));
-                        context.publish_metrics(metrics);
+                        context.publish_metrics(*metrics);
                     }
                     TransportEvent::Services(services) => {
                         context.publish_live_services(services);
                     }
+                    TransportEvent::Unreadable(reason) => context.publish_unreadable(reason),
                     TransportEvent::Control(event) => match decode_json(event) {
                         Ok(event) => apply_live_event(context, revisions, event),
                         Err(error) => context.report_mismatch(&error),

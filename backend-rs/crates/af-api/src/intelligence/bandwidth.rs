@@ -204,16 +204,8 @@ pub async fn bandwidth_analyze() -> Response {
         .await
         .unwrap_or_default();
 
-    let mem_used = m.memory.get("used").copied().unwrap_or(0.0);
-    let mem_total = m.memory.get("total").copied().unwrap_or(0.0);
-    let mem_pct = if mem_total > 0.0 {
-        (mem_used / mem_total) * 100.0
-    } else {
-        0.0
-    };
-    let disk_read_bps = m.disk_io.get("read_bytes_sec").copied().unwrap_or(0.0);
-    let disk_write_bps = m.disk_io.get("write_bytes_sec").copied().unwrap_or(0.0);
-    let disk_io_mb_s = (disk_read_bps + disk_write_bps) / (1024.0 * 1024.0);
+    let mem_pct = m.memory.used_pct().unwrap_or(0.0);
+    let disk_io_mb_s = (m.disk_io.read_bytes_sec + m.disk_io.write_bytes_sec) / (1024.0 * 1024.0);
 
     let inputs = AdvisorInputs {
         cpu_pct: m.cpu_usage,

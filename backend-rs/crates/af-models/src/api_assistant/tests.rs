@@ -312,9 +312,27 @@ fn bandwidth_bodies_keep_their_wire_format() {
         },
         json!({ "upload_kbps": 500, "download_kbps": 1000 }),
     );
-    let odd = json!({ "upload_kbps": "500", "download_kbps": 1.5, "client": 3 });
+}
+
+#[test]
+fn only_an_explicit_zero_removes_a_bandwidth_limit() {
+    let read = serde_json::from_value::<ApplyBandwidthRequest>;
     assert_eq!(
-        serde_json::from_value::<ApplyBandwidthRequest>(odd).unwrap(),
-        ApplyBandwidthRequest::default()
+        read(json!({ "upload_kbps": 0, "download_kbps": 2, "client": 3 })).unwrap(),
+        ApplyBandwidthRequest {
+            upload_kbps: 0,
+            download_kbps: 2,
+            client: None,
+        }
     );
+    for refused in [
+        json!({}),
+        json!({ "upload_kbps": 1 }),
+        json!({ "download_kbps": 2 }),
+        json!({ "upload_kbps": null, "download_kbps": 2 }),
+        json!({ "upload_kbps": "1", "download_kbps": 2 }),
+        json!({ "upload_kbps": 1, "download_kbps": 2.5 }),
+    ] {
+        assert!(read(refused.clone()).is_err(), "{refused}");
+    }
 }

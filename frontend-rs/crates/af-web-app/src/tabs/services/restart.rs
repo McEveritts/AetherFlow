@@ -1,6 +1,7 @@
 //! Persisted core restart receipt tracking, job polling, and API/database readiness verification.
 use crate::tabs::l10n::{tt, tt_with};
 use af_web_core::api::{storage_get, storage_set, ApiClient};
+use af_web_core::models::api_services::ServiceControlReceipt;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,13 +41,6 @@ pub(super) enum RestartJobOutcome {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
-struct ServiceControlReceipt {
-    status: String,
-    job_unit: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
 struct CoreRestartStatusResponse {
     state: String,
     #[serde(rename = "operationId")]
@@ -72,9 +66,10 @@ pub(super) fn is_valid_restart_unit(unit: &str) -> bool {
         && af_models::is_valid_self_update_job_unit_name(trimmed)
 }
 
-pub(super) fn validate_restart_receipt(receipt: &Value) -> Result<String, &'static str> {
-    let parsed: ServiceControlReceipt = serde_json::from_value(receipt.clone()).unwrap_or_default();
-    let unit = parsed.job_unit.as_deref().map(str::trim).unwrap_or("");
+pub(super) fn validate_restart_receipt(
+    receipt: &ServiceControlReceipt,
+) -> Result<String, &'static str> {
+    let unit = receipt.job_unit.as_deref().map(str::trim).unwrap_or("");
     if is_valid_restart_unit(unit) {
         Ok(unit.to_string())
     } else {
@@ -289,7 +284,7 @@ impl CoreRestartTracker {
         key: String,
         target: String,
         label: String,
-        receipt: &Value,
+        receipt: &ServiceControlReceipt,
         refresh: Callback<()>,
     ) {
         let display_name = if label.is_empty() {
@@ -525,23 +520,23 @@ mod tests {
 
     #[test]
     fn restart_receipt_requires_aetherflow_restart_job_unit() {
-        assert_eq!(
-            validate_restart_receipt(&json!({
-                "status": "accepted",
-                "job_unit": VALID_UNIT
-            })),
-            Ok(VALID_UNIT.into())
-        );
+        let accepted = |job_unit: Option<&str>| {
+            validate_restart_receipt(&ServiceControlReceipt {
+                status: "accepted".into(),
+                job_unit: job_unit.map(str::to_string),
+                ..Default::default()
+            })
+        };
+        assert_eq!(accepted(Some(VALID_UNIT)), Ok(VALID_UNIT.into()));
         for bad in [
-            json!({"status": "accepted"}),
-            json!({"status": "accepted", "job_unit": null}),
-            json!({"status": "accepted", "job_unit": ""}),
-            json!({"status": "accepted", "job_unit": "aetherflow-self-update-deploy-stable-1234567890abcdef.service"}),
-            json!({"status": "accepted", "job_unit": "aetherflow-self-update-restart-101.service"}),
-            json!({"status": "accepted", "job_unit": "aetherflow-self-update-restart-"}),
-            json!({"status": "accepted", "job_unit": "aetherflow-self-update-restart-../bad"}),
+            None,
+            Some(""),
+            Some("aetherflow-self-update-deploy-stable-1234567890abcdef.service"),
+            Some("aetherflow-self-update-restart-101.service"),
+            Some("aetherflow-self-update-restart-"),
+            Some("aetherflow-self-update-restart-../bad"),
         ] {
-            assert!(validate_restart_receipt(&bad).is_err(), "{bad}");
+            assert!(accepted(bad).is_err(), "{bad:?}");
         }
     }
 
