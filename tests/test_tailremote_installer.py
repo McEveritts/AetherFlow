@@ -725,6 +725,10 @@ exit 3
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
         self.assertTrue((home / ".config/sway/config.d").is_dir())
         self.assertTrue((home / ".local/state").is_dir())
+        # Off until someone turns it on, and then left alone.
+        settings = home / ".config/tailremote/settings.json"
+        self.assertEqual(json.loads(settings.read_text()), {"directNetwork": {"enabled": False}})
+        settings.write_text('{"directNetwork":{"enabled":true}}')
         self.assertLess(time.monotonic() - started, 15)
         lines = log.read_text().splitlines()
         self.assertEqual(lines[0], f"sway -c {host.root}/etc/tailremote/sway.conf backend=headless renderer=pixman")
@@ -747,6 +751,7 @@ exec /usr/bin/sleep 60
         session.terminate()
         self.assertEqual(session.wait(timeout=15), 143)
         self.assertEqual(log.read_text().splitlines()[1:], ["started", "sway stopped"])
+        self.assertEqual(settings.read_text(), '{"directNetwork":{"enabled":true}}')
 
         host.write("usr/bin/sway", "#!/bin/sh\nexit 1\n")
         result = subprocess.run([str(host.path("usr/local/bin/af-tailremote-session"))], env=env,

@@ -422,7 +422,11 @@ set -euo pipefail
 : "${XDG_RUNTIME_DIR:?}" "${XDG_CONFIG_HOME:?}" "${XDG_STATE_HOME:?}" "${AF_TAILREMOTE_PORT:?}" "${AF_TAILREMOTE_HTTPS_PORT:?}"
 export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER="${WLR_RENDERER:-pixman}"
 export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway
-mkdir -p -- "$XDG_CONFIG_HOME/sway/config.d" "$XDG_STATE_HOME" || echo "could not create the settings folders" >&2
+mkdir -p -- "$XDG_CONFIG_HOME/sway/config.d" "$XDG_CONFIG_HOME/tailremote" "$XDG_STATE_HOME"
+# With no choice on file, TailRemote turns on Direct Network (plain HTTP on every interface) by itself
+# whenever it finds no Tailscale, for example after Tailscale was removed. Start with it off.
+settings="$XDG_CONFIG_HOME/tailremote/settings.json"
+[[ -e "$settings" ]] || printf '{"directNetwork":{"enabled":false}}\n' > "$settings"
 shopt -s nullglob
 rm -f -- "$XDG_RUNTIME_DIR"/wayland-* "$XDG_RUNTIME_DIR"/sway-ipc.*.sock
 sway_pid="" host_pid=""
