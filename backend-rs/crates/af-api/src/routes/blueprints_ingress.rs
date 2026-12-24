@@ -2,13 +2,13 @@ use super::health::privileged_runner_is_enabled;
 use super::marketplace::load_authoritative_app_ingress_config;
 use crate::auth::{api_error, AuthUser};
 use crate::ws::extract_client_ip;
+use af_models::api_network::{IngressConfigList, IngressUpdateRequest, IngressUpdateResponse};
 use af_models::AppIngressConfig;
 use axum::extract::{Extension, Path};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use chrono::Utc;
 use rusqlite::params;
-use serde::Deserialize;
 
 pub(super) async fn get_blueprints(Extension(auth_user): Extension<AuthUser>) -> Response {
     if let Err(response) = crate::auth::require_admin(&auth_user) {
@@ -412,7 +412,10 @@ pub(super) async fn get_ingress_configs(Extension(user): Extension<AuthUser>) ->
         return *response;
     }
     crate::auth::blocking_response(|| match af_db::get_all_app_ingress_configs() {
-        Ok(configs) => Json(serde_json::json!({ "configs": configs })).into_response(),
+        Ok(configs) => Json(IngressConfigList {
+            configs: configs.into_iter().map(Into::into).collect(),
+        })
+        .into_response(),
         Err(error) => {
             tracing::warn!(%error, "Failed to load ingress configurations");
             api_error(
@@ -425,22 +428,9 @@ pub(super) async fn get_ingress_configs(Extension(user): Extension<AuthUser>) ->
     .await
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct UpdateIngressReq {
-    #[serde(default)]
-    pub(super) public_domain: Option<String>,
-    #[serde(default)]
-    pub(super) external_access_enabled: Option<bool>,
-    #[serde(default)]
-    pub(super) listen_port: Option<i32>,
-    #[serde(default)]
-    pub(super) tls_enabled: Option<bool>,
-}
-
 pub(super) fn resolve_patched_ingress_config(
     clean_app: &str,
-    req: &UpdateIngressReq,
+    req: &IngressUpdateRequest,
     existing: Option<&AppIngressConfig>,
     blueprint_default_port: i32,
     now: chrono::DateTime<Utc>,
@@ -558,7 +548,7 @@ pub(super) fn is_valid_ingress_app_slug(slug: &str) -> bool {
 pub(super) async fn update_app_ingress_config(
     Path(app_name): Path<String>,
     Extension(user): Extension<AuthUser>,
-    Json(req): Json<UpdateIngressReq>,
+    Json(req): Json<IngressUpdateRequest>,
 ) -> Response {
     if let Err(response) = crate::auth::require_admin(&user) {
         return *response;
@@ -614,7 +604,7 @@ pub(super) async fn update_app_ingress_config(
 
 pub(super) async fn upsert_app_ingress_config(
     clean_app: String,
-    req: UpdateIngressReq,
+    req: IngressUpdateRequest,
 ) -> anyhow::Result<Response> {
     let staged = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         af_db::invalidate_ingress_cache();
@@ -712,10 +702,10 @@ pub(super) async fn upsert_app_ingress_config(
     if cfg.tls_enabled {
         af_services::mutators::trigger_apache_cert_sync().await;
     }
-    Ok(Json(serde_json::json!({
-        "message": "Ingress configuration updated successfully",
-        "config": cfg,
-    }))
+    Ok(Json(IngressUpdateResponse {
+        message: "Ingress configuration updated successfully".into(),
+        config: cfg.into(),
+    })
     .into_response())
 }
 

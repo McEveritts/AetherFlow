@@ -7,16 +7,83 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use serde_json::Value;
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::net::UnixListener;
 use tower::ServiceExt;
 
+/// What `af-runner` answers to each action, with every field it sends.
+fn runner_output(action: &str, request: &Value) -> Value {
+    match action {
+        "network_status" => {
+            json!({"platform":"linux","runner_available":true,
+            "checked_at":"2026-11-01T00:00:00Z","wireguard_available":true,"tailscale_available":true,
+            "wireguard":{"installed":true,"state":"stopped","interface":"wg0","public_key":"public",
+                "listen_port":"51820","address":["10.66.66.1/24"],"next_ip":"10.66.66.3/32",
+                "peers":[runner_peer("saved","Phone")],"service_state":"inactive","config_available":true},
+            "tailscale":{"installed":true,"state":"needs_login","backend_state":"NeedsLogin",
+                "version":"1.78.1","magic_dns":true,"magic_dns_suffix":"tail1234.ts.net",
+                "approved_routes":["10.0.0.0/8"],
+                "self":{"id":"self","hostname":"server","dns_name":"server.tail1234.ts.net.",
+                    "tailscale_ip":"100.64.0.1","tailscale_ips":["100.64.0.1"],"os":"linux",
+                    "online":true,"exit_node":false,"exit_node_option":true,"rx_bytes":0,"tx_bytes":0,
+                    "tags":["tag:server"],"connection":"direct","relay":"nyc",
+                    "last_handshake":"","key_expiry":"2027-01-15T10:00:00Z","key_expired":false,
+                    "active":true,"primary_routes":["10.0.0.0/8"],"last_seen":""},
+                "peers":[{"id":"peer","hostname":"laptop","dns_name":"","tailscale_ip":"",
+                    "tailscale_ips":[],"os":"","online":false,"exit_node":false,
+                    "exit_node_option":false,"rx_bytes":1,"tx_bytes":2,"tags":[],
+                    "connection":"relay","relay":"sfo",
+                    "last_handshake":"2026-12-01T12:00:00Z","key_expiry":"","key_expired":false,
+                    "active":false,"primary_routes":[],"last_seen":""}],
+                "health":["Log in to connect"],"advertised_routes":["10.0.0.0/8"],
+                "accept_routes":false,"advertise_exit_node":false,"exit_node":"",
+                "exit_node_allow_lan_access":false,"route_approval":"managed_in_admin_console",
+                "tailnet_name":null,"auth_url":"https://login.tailscale.com/a/network-api-test",
+                "service_state":"active"}})
+        }
+        "wg_keygen" => {
+            json!({"private_key":"one-time-synthetic-key","public_key":"synthetic-public"})
+        }
+        "wg_add_peer" | "wg_update_peer" => {
+            json!({"message":"Peer saved","peer":runner_peer(
+                request["public_key"].as_str().unwrap_or_default(),
+                request["options"]["name"].as_str().unwrap_or_default(),
+            )})
+        }
+        "wg_remove_peer" => json!({"message":"Peer saved","peer":null}),
+        "tailscale_set_routes" => {
+            json!({"message":"Routes saved",
+                "routes":request["routes"].as_array().cloned().unwrap_or_default()})
+        }
+        "tailscale_connect" => {
+            json!({"message":"Login required","backend_state":"NeedsLogin",
+            "auth_url":"https://login.tailscale.com/a/network-api-test"})
+        }
+        "network_service" => json!({"message":"Saved","service_state":"active"}),
+        "network_diagnostics" => {
+            json!({"provider":request["subsystem"],"service_state":"active","logs":"line",
+                "checks":[{"name":"Service","detail":"active","ok":true},
+                    {"name":"UDP reachability","detail":"Allow the port"}]})
+        }
+        _ => json!({"message":"Saved"}),
+    }
+}
+
+fn runner_peer(public_key: &str, name: &str) -> Value {
+    json!({"name":name,"public_key":public_key,"persistent":true,"allowed_ips":"10.66.66.3/32",
+        "endpoint":"","persistent_keepalive":25,"latest_handshake":"0","transfer_rx":"0",
+        "transfer_tx":"0","active":false})
+}
+
 struct FakeRunner {
     path: PathBuf,
     previous: Option<std::ffi::OsString>,
     seen: Arc<StdMutex<Vec<Value>>>,
+    /// The outputs the runner sent, before the API read them.
+    sent: Arc<StdMutex<Vec<Value>>>,
     task: tokio::task::JoinHandle<()>,
 }
 impl FakeRunner {
@@ -48,15 +115,19 @@ impl FakeRunner {
         *STATUS.lock().await = None;
         let seen = Arc::new(StdMutex::new(Vec::new()));
         let received = seen.clone();
+        let sent = Arc::new(StdMutex::new(Vec::new()));
+        let outputs = sent.clone();
         let task = tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
                 let received = received.clone();
+                let outputs = outputs.clone();
                 tokio::spawn(async move {
                     let service = service_fn(move |request: hyper::Request<Incoming>| {
                         let received = received.clone();
+                        let outputs = outputs.clone();
                         async move {
                             assert_eq!(request.uri().path(), "/v1/network");
                             let bytes = request.into_body().collect().await.unwrap().to_bytes();
@@ -68,40 +139,8 @@ impl FakeRunner {
                             } else {
                                 None
                             };
-                            let output = match action {
-                                "network_status" => {
-                                    json!({"platform":"linux","runner_available":true,
-                                    "checked_at":"2026-11-01T00:00:00Z","wireguard_available":true,"tailscale_available":true,
-                                    "wireguard":{"installed":true,"state":"stopped","interface":"wg0","public_key":"public",
-                                        "listen_port":"51820","address":["10.66.66.1/24"],"next_ip":"10.66.66.3/32",
-                                        "peers":[],"service_state":"inactive","config_available":true},
-                                    "tailscale":{"installed":true,"state":"needs_login","backend_state":"NeedsLogin",
-                                        "version":"1.78.1","magic_dns_suffix":"tail1234.ts.net",
-                                        "approved_routes":["10.0.0.0/8"],
-                                        "self":{"id":"self","hostname":"server","connection":"direct","relay":"nyc",
-                                            "last_handshake":"","key_expiry":"2027-01-15T10:00:00Z","key_expired":false,
-                                            "active":true,"primary_routes":["10.0.0.0/8"],"last_seen":""},
-                                        "peers":[{"id":"peer","hostname":"laptop","connection":"relay","relay":"sfo",
-                                            "last_handshake":"2026-12-01T12:00:00Z","key_expiry":"","key_expired":false,
-                                            "active":false,"primary_routes":[],"last_seen":""}],
-                                        "advertised_routes":["10.0.0.0/8"],"service_state":"active"}})
-                                }
-                                "wg_keygen" => {
-                                    json!({"private_key":"one-time-synthetic-key","public_key":"synthetic-public"})
-                                }
-                                "wg_add_peer" | "wg_update_peer" => {
-                                    json!({"message":"Peer saved","peer":{
-                                    "public_key":request["public_key"],"name":request["options"]["name"],"allowed_ips":"10.66.66.3/32"}})
-                                }
-                                "tailscale_set_routes" => {
-                                    json!({"message":"Routes saved","routes":request["routes"]})
-                                }
-                                "tailscale_connect" => {
-                                    json!({"message":"Login required","backend_state":"NeedsLogin",
-                                    "auth_url":"https://login.tailscale.com/a/network-api-test"})
-                                }
-                                _ => json!({"message":"Saved"}),
-                            };
+                            let output = runner_output(action, &request);
+                            outputs.lock().unwrap().push(output.clone());
                             let response = af_models::RunnerResponse {
                                 success: error.is_none(),
                                 output: if error.is_some() {
@@ -126,6 +165,7 @@ impl FakeRunner {
             path,
             previous,
             seen,
+            sent,
             task,
         }
     }
@@ -154,7 +194,15 @@ fn router() -> Router {
             put(update_wireguard_peer).delete(remove_wireguard_peer),
         )
         .route("/wireguard/keygen", post(generate_wireguard_keys))
-        .route("/tailscale/routes", post(advertise_tailscale_routes))
+        .route(
+            "/tailscale/routes",
+            post(advertise_tailscale_routes).get(tailscale_routes),
+        )
+        .route("/tailscale/status", get(get_tailscale_status))
+        .route("/tailscale/peers", get(get_tailscale_peers))
+        .route("/tailscale/disconnect", post(tailscale_disconnect))
+        .route("/tailscale/logout", post(tailscale_logout))
+        .route("/diagnostics", get(network_diagnostics))
         .route("/tailscale/connect", post(tailscale_connect))
         .route("/tailscale/settings", post(tailscale_settings))
         .route("/:provider/service", post(network_service))
@@ -371,4 +419,96 @@ async fn actual_admin_router_blocks_unauthenticated_network_operations() {
         );
     }
     assert!(runner.seen.lock().unwrap().is_empty());
+}
+
+/// The API used to pass the runner's JSON on as it was, so every body has to be
+/// equal to what the runner sent.
+#[tokio::test]
+async fn every_body_is_the_one_the_runner_sent() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
+    let runner = FakeRunner::new().await;
+    for (method, path, payload) in [
+        ("GET", "/status", Value::Null),
+        ("POST", "/wireguard/keygen", json!({})),
+        (
+            "POST",
+            "/wireguard/peers",
+            json!({"public_key":"public","name":"Phone"}),
+        ),
+        ("PUT", "/wireguard/peers/public", json!({"name":"Tablet"})),
+        ("DELETE", "/wireguard/peers/public", json!({})),
+        (
+            "POST",
+            "/tailscale/routes",
+            json!({"routes":["10.0.0.0/8"]}),
+        ),
+        ("POST", "/tailscale/connect", json!({"reauth":false})),
+        ("POST", "/tailscale/settings", json!({"accept_routes":true})),
+        ("POST", "/tailscale/disconnect", json!({})),
+        ("POST", "/tailscale/logout", json!({})),
+        ("POST", "/wireguard/service", json!({"action":"restart"})),
+        ("GET", "/diagnostics?provider=tailscale", Value::Null),
+    ] {
+        let (code, body, cache) = call(router(), method, path, payload).await;
+        assert!(code.is_success(), "{method} {path}: {code}");
+        assert_eq!(cache, "no-store", "{method} {path}");
+        assert_eq!(
+            Some(body),
+            runner.sent.lock().unwrap().last().cloned(),
+            "{method} {path}"
+        );
+    }
+
+    let status = runner_output("network_status", &Value::Null);
+    for (path, body) in [
+        (
+            "/wireguard/peers",
+            json!({"peers":status["wireguard"]["peers"]}),
+        ),
+        (
+            "/tailscale/peers",
+            json!({"peers":status["tailscale"]["peers"]}),
+        ),
+        ("/tailscale/status", status["tailscale"].clone()),
+        ("/tailscale/routes", status["tailscale"].clone()),
+    ] {
+        assert_eq!(
+            call(router(), "GET", path, Value::Null).await.1,
+            body,
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn the_status_without_a_runner_is_the_one_the_old_code_sent() {
+    let status = unavailable("connection refused");
+    let message = "Privileged VPN runner is unavailable: connection refused. Check aetherflow-runner in Services.";
+    assert_eq!(
+        serde_json::to_value(&status).unwrap(),
+        json!({"platform":std::env::consts::OS,"runner_available":false,
+            "checked_at":status.checked_at,"wireguard_available":false,"tailscale_available":false,
+            "wireguard":{"installed":false,"state":"error","error":message,"interface":"wg0","public_key":"",
+                "listen_port":"","address":[],"peers":[],"service_state":"unknown","config_available":false},
+            "tailscale":{"installed":false,"state":"error","error":message,"backend_state":"Unknown",
+                "self":null,"peers":[],"health":[],"advertised_routes":[],"accept_routes":false,
+                "advertise_exit_node":false,"exit_node":"","exit_node_allow_lan_access":false,
+                "magic_dns":false,"route_approval":"managed_in_admin_console","service_state":"unknown"}})
+    );
+}
+
+#[test]
+fn an_unreadable_runner_answer_does_not_put_a_key_into_the_error() {
+    let output = r#"{"private_key":"public","public_key":{"a synthetic private key":1}}"#;
+    let quoted = r#""a synthetic private key""#;
+    assert!(serde_json::from_str::<WireGuardKeyPair>(quoted)
+        .unwrap_err()
+        .to_string()
+        .contains("a synthetic private key"));
+    for output in [output, quoted] {
+        let error = parse_output::<WireGuardKeyPair>("wg_keygen", output).unwrap_err();
+        assert_eq!(format!("{error:#}"), "Invalid network runner response");
+    }
 }
