@@ -11,6 +11,7 @@ mod pending_actions;
 mod pool;
 mod retained_ingress;
 mod schema;
+mod session_lifetime;
 pub mod streaming;
 
 #[cfg(test)]
@@ -28,8 +29,8 @@ use std::time::Duration;
 
 use crate::auth::TOKEN_BLACKLIST;
 use crate::pool::{
-    apply_pragmas, build_read_pool, migrate, VersionProbe, DB_PATH_RESOLVED, DB_POOL, DB_READ_POOL,
-    VERSION_PROBE,
+    apply_pragmas, build_read_pool, migrate, ConnectionManager, VersionProbe, DB_PATH_RESOLVED,
+    DB_POOL, DB_READ_POOL, VERSION_PROBE,
 };
 use crate::schema::{
     ensure_column, ensure_hot_query_indexes, ensure_pending_actions_schema_invariants,
@@ -111,6 +112,10 @@ pub use retained_ingress::{
     update_retained_app_ingress_config_in_tx, PendingBaseDomainSync,
 };
 pub use schema::{ensure_mediaflow_schema_invariants, ensure_notification_schema_invariants};
+pub use session_lifetime::{
+    record_session_use, session_deadline, session_last_used, ACCESS_TOKEN_LIFETIME, REVOCATION_TTL,
+    SESSION_ABSOLUTE_LIFETIME, SESSION_IDLE_LIMIT,
+};
 
 // NOTE: `init_db` stays in `lib.rs` so downstream streaming migration tests that inspect
 // core schema and migration 19 blocks via `include_str!("../../af-db/src/lib.rs")` continue
@@ -246,7 +251,7 @@ pub fn init_db() -> anyhow::Result<()> {
     let pool = Pool::builder()
         .max_size(1)
         .connection_timeout(Duration::from_secs(5))
-        .build(manager)?;
+        .build(ConnectionManager(manager))?;
     let conn = pool.get()?;
     apply_pragmas(&conn);
 
@@ -1026,7 +1031,7 @@ pub fn init_db() -> anyhow::Result<()> {
     } else {
         (
             Some(build_read_pool(&db_path)?),
-            Some(VersionProbe::open(&db_path)?),
+            Some(VersionProbe::new(db_path.clone())),
         )
     };
     *DB_PATH_RESOLVED.write().unwrap_or_else(|e| e.into_inner()) = db_path.clone();

@@ -3,34 +3,29 @@ use super::analytics::HistoryAnalytics;
 use super::common::*;
 use super::types::*;
 use crate::state::{app, run_resource_read, worker_pool, ApiResource, PeerArea, ResourceReads};
-use crate::tabs::contracts;
 use crate::tabs::l10n::{tt, tt_with, DataGrid};
 use af_web_core::api::ApiClient;
 use af_web_core::worker::{WorkerRequest, WorkerResponse};
 use af_web_ui::{GridColumn, Icon, IconName};
 use leptos::prelude::*;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use wasm_bindgen_futures::spawn_local;
 
-fn format_history_count(value: Option<f64>, locale: &str) -> String {
-    value
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .map(|v| format_library_count(v.round() as u64, locale))
-        .unwrap_or_else(|| af_web_core::i18n::translate(locale, "Unrecorded"))
+fn format_history_count(value: i64, locale: &str) -> String {
+    format_library_count(u64::try_from(value).unwrap_or(0), locale)
 }
 
 /// r6 R4.14: the History header's counts sentence. Equal figures are named once ("1,284
 /// records, all confirmed plays" rather than "1,284 matching / 1,284 available · 1,284
-/// confirmed plays"); every figure is still stated. Unrecorded figures never compare equal, and
-/// neither do zeros, so an empty result never reads "all confirmed plays".
-fn history_counts_key(
-    matching: Option<f64>,
-    available: Option<f64>,
-    confirmed: Option<f64>,
-) -> &'static str {
-    let same = |a: Option<f64>, b: Option<f64>| matches!((a, b), (Some(a), Some(b)) if a.is_finite() && a.round() > 0.0 && a.round() == b.round());
-    match (same(matching, available), same(confirmed, matching)) {
+/// confirmed plays"); every figure is still stated. Zeros never compare equal, so an empty
+/// result never reads "all confirmed plays".
+fn history_counts_key(counts: &HistoryCounts) -> &'static str {
+    let same = |a: i64, b: i64| a > 0 && a == b;
+    match (
+        same(counts.matching_records, counts.available_records),
+        same(counts.confirmed_plays, counts.matching_records),
+    ) {
         (true, true) => {
             "{available} records, all confirmed plays · {watch_time} watch time · {undated} undated"
         }
@@ -407,7 +402,7 @@ fn use_history(query: RwSignal<HistoryQuery>) -> ApiResource<Option<CommittedHis
                 {
                     return None;
                 }
-                Some(ApiClient.get_typed::<Value>(&path).await)
+                Some(ApiClient.get_typed::<HistoryPage>(&path).await)
             };
             let Some(Some(result)) = run_resource_read(job, work).await else {
                 return;
@@ -423,13 +418,13 @@ fn use_history(query: RwSignal<HistoryQuery>) -> ApiResource<Option<CommittedHis
                 return;
             }
             match result {
-                Ok(data) => {
+                Ok(page) => {
                     resource.data.set(Some(CommittedHistory {
                         query: requested_query,
                         revision,
                         epoch,
                         server_epoch,
-                        page: contracts::decode::<HistoryPage>(&data),
+                        page,
                     }));
                     resource.error.set(None);
                 }
@@ -585,7 +580,7 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
         page.get()
             .items
             .into_iter()
-            .filter_map(|record| serde_json::to_value(record).ok())
+            .map(|record| json!(record))
             .collect::<Vec<_>>()
     });
     let grid_rows = Signal::derive(move || {
@@ -752,24 +747,12 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                 <div class="af-v2-section-head">
                     <div class="af-st-history-title-group">
                         <h2>{move || tt(context, "Playback history")}</h2>
-                        // Counts appear once the archive has reported at least one of them; an
-                        // empty archive shows the table's own empty state instead of a row of
-                        // "Unrecorded".
+                        // Counts appear once the archive has answered.
                         {move || {
-                            let counts = page.get().counts;
-                            let reported = counts.matching_records.is_some()
-                                || counts.available_records.is_some()
-                                || counts.confirmed_plays.is_some()
-                                || counts.watch_time_secs.is_some()
-                                || counts.undated_records.is_some();
-                            reported.then(|| {
+                            committed.with(|data| data.as_ref().map(|data| data.page.counts.clone())).map(|counts| {
                                 let locale = crate::tabs::l10n::locale(context);
                                 // r6 R4.14: one sentence that names each distinct figure once.
-                                let key = history_counts_key(
-                                    counts.matching_records,
-                                    counts.available_records,
-                                    counts.confirmed_plays,
-                                );
+                                let key = history_counts_key(&counts);
                                 view! {
                                     <span class="af-v2-meta af-st-history-counts tabular-nums">
                                         {segmented(tt_with(
@@ -779,7 +762,7 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                                                 ("matching", &format_history_count(counts.matching_records, &locale)),
                                                 ("available", &format_history_count(counts.available_records, &locale)),
                                                 ("confirmed", &format_history_count(counts.confirmed_plays, &locale)),
-                                                ("watch_time", &duration(&locale, counts.watch_time_secs)),
+                                                ("watch_time", &duration(&locale, Some(counts.watch_time_secs as f64))),
                                                 ("undated", &format_history_count(counts.undated_records, &locale)),
                                             ],
                                         ))}
@@ -1265,7 +1248,6 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
 mod tests {
 
     use super::*;
-    use serde_json::json;
 
     fn parse_archive_contract_fixture(raw: &str) -> Result<(HistoryPage, HistoryPage), String> {
         let root: Value = serde_json::from_str(raw)
@@ -1284,6 +1266,29 @@ mod tests {
                 .map_err(|e| format!("failed to decode archive fixture '{key}' HistoryPage: {e}"))
         };
         Ok((decode_page("administrative")?, decode_page("linked")?))
+    }
+
+    /// The server rejects unknown filters. The filter form names them by string, so read the names
+    /// from the form itself.
+    #[test]
+    fn every_filter_field_is_one_the_server_accepts() {
+        let form_fields: Vec<&str> = include_str!("history.rs")
+            .split("field=\"")
+            .skip(1)
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert!(form_fields.contains(&"libraryId"));
+        let mut query = HistoryQuery::new();
+        for field in form_fields.into_iter().chain(["search", "includeExcluded"]) {
+            query.edit(field, "x".into());
+        }
+        let mut sent = json!(query.fields);
+        // Numbers and flags are text in a query string.
+        sent["pageSize"] = json!(50);
+        sent["includeExcluded"] = json!(true);
+        sent["cursor"] = json!("c");
+        sent["snapshot"] = json!("s");
+        serde_json::from_value::<af_models::api_streaming::history::HistoryQuery>(sent).unwrap();
     }
 
     #[test]

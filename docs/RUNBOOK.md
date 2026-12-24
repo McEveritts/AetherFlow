@@ -184,7 +184,7 @@ See [Unified Rust Admin CLI (`af`)](./rust-admin-cli.md) for the complete comman
 | Property | Value |
 | :--- | :--- |
 | Algorithm | HS256 (`JWT_SECRET`) |
-| Access Token TTL | 15 minutes (2-hour refresh grace window, 30-day absolute session cap) |
+| Access Token TTL | 15 minutes, refreshed automatically. A session ends 7 days after AetherFlow was last used and always 30 days after sign-in. An open tab nobody touches does not count as use |
 | Revocation Store | SQLite `revoked_tokens` + unexpired `active_sessions` + `sessions_revoked_after` enforced uniformly across all human-session HTTP, proxy, app-launch, `/metrics`, optional marketplace, WebSocket, and OIDC `/authorize` surfaces (`verify_active_session_on_conn`; see [Security & Hardening](./security.md)) |
 | 2FA | Optional per-user TOTP (`totp-lite`) with bcrypt-hashed recovery codes |
 
@@ -219,7 +219,7 @@ AetherFlow includes a built-in OpenID Connect provider for downstream applicatio
 
    ![Step 1 — Create or download a WAL-safe backup in Settings → Backups & restore](assets/guides/backups/01-backups.png)
 
-Dashboard and scheduled backups capture the AetherFlow SQLite database. `af-host` snapshots capture committed WAL data (default `VACUUM INTO`), verify **both** `PRAGMA quick_check` and `PRAGMA integrity_check`, and write archives to `/var/lib/aetherflow/backups/` (or `AETHERFLOW_BACKUP_DIR`) alongside a `.manifest.json` and `.sha256` sidecar. CLI backup commands take a bare `<backup-filename>` inside that backup directory (not an arbitrary absolute path).
+Dashboard and scheduled backups capture the AetherFlow SQLite database. `af-host` snapshots capture committed WAL data (default `VACUUM INTO`), verify **both** `PRAGMA quick_check` and `PRAGMA integrity_check`, and write archives to `/var/lib/aetherflow/backups/` (or `AETHERFLOW_BACKUP_DIR`) alongside a `.manifest.json` and `.sha256` sidecar. CLI backup commands take a bare `<backup-filename>` inside that backup directory (not an arbitrary absolute path). Backups leave out signed-in sessions, so everyone signs in again after a restore.
 
 `af backup create` (default `--archive`, or pass `--sqlite-only` for a standalone SQLite snapshot) archives:
 

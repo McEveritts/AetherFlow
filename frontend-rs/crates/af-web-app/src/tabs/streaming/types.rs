@@ -1,86 +1,35 @@
-//! Version-tolerant wire records. Unknown metadata survives details and exports.
-use crate::tabs::contracts::{
-    lenient_boolean, nullable, number, optional_boolean, string, string_list,
-    StreamingSummaryContract,
+//! The Streaming page's response types and the display helpers shared by its panels.
+//!
+//! The types are `af_models::api_streaming`, which `af-api` serializes. Everything here that hangs
+//! off them is presentation, so it lives in extension traits and free functions.
+pub(super) use af_models::api_streaming::history::{HistoryCounts, HistoryPage};
+pub(super) use af_models::api_streaming::{
+    ActiveStreamSession as PlaybackSession, BreakdownEntry, StreamTypeDistribution,
+    StreamingAnalytics as DashboardAnalytics, StreamingDashboardResponse as Dashboard,
+    StreamingHistoryEstimate as HistoryEstimate, StreamingHistoryItem,
+    StreamingLibraryCounts as LibraryCounts, StreamingScheduledTask as ScheduledTask,
+    StreamingServerStatus as ProviderStatus, StreamingTitleStat,
 };
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::BTreeMap;
 
-fn non_negative_count<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
-    Ok(crate::tabs::contracts::integer_opt(deserializer)?
-        .unwrap_or(0)
-        .max(0) as u64)
-}
-
-/// UI-facing projection of [`LibraryCounts`] excluding volatile flattened `extra` keys.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(in crate::tabs::streaming) struct LibraryCountsView {
-    pub movies: u64,
-    pub series: u64,
-    pub episodes: u64,
-    pub audio: u64,
-    pub collections: u64,
-}
-
-impl LibraryCountsView {
-    /// Ordered `(catalog_key, data_key, count)` rows for the library overview grid.
-    /// Always shows Movies, Series, and Episodes; includes Collections when present
-    /// and Audio when present or when Collections is zero.
-    pub fn metric_entries(&self) -> Vec<(&'static str, &'static str, u64)> {
-        let mut entries = vec![
-            ("Movies", "movies", self.movies),
-            ("Series", "series", self.series),
-            ("Episodes", "episodes", self.episodes),
-        ];
-        if self.collections > 0 {
-            entries.push(("Collections", "collections", self.collections));
-        }
-        if self.audio > 0 || self.collections == 0 {
-            entries.push(("Audio", "audio", self.audio));
-        }
-        entries
+/// Ordered `(catalog_key, data_key, count)` rows for the library overview grid.
+/// Always shows Movies, Series, and Episodes; includes Collections when present
+/// and Audio when present or when Collections is zero.
+pub(super) fn library_metric_entries(
+    counts: &LibraryCounts,
+) -> Vec<(&'static str, &'static str, u64)> {
+    let count = |value: i32| u64::try_from(value).unwrap_or(0);
+    let mut entries = vec![
+        ("Movies", "movies", count(counts.movies)),
+        ("Series", "series", count(counts.series)),
+        ("Episodes", "episodes", count(counts.episodes)),
+    ];
+    if counts.collections > 0 {
+        entries.push(("Collections", "collections", count(counts.collections)));
     }
-
-    pub fn to_library_counts(&self) -> LibraryCounts {
-        LibraryCounts {
-            movies: self.movies,
-            series: self.series,
-            episodes: self.episodes,
-            audio: self.audio,
-            collections: self.collections,
-            extra: BTreeMap::new(),
-        }
+    if counts.audio > 0 || counts.collections <= 0 {
+        entries.push(("Audio", "audio", count(counts.audio)));
     }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct LibraryCounts {
-    #[serde(deserialize_with = "non_negative_count")]
-    pub movies: u64,
-    #[serde(deserialize_with = "non_negative_count")]
-    pub series: u64,
-    #[serde(deserialize_with = "non_negative_count")]
-    pub episodes: u64,
-    #[serde(deserialize_with = "non_negative_count")]
-    pub audio: u64,
-    #[serde(deserialize_with = "non_negative_count")]
-    pub collections: u64,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-impl LibraryCounts {
-    pub fn ui_projection(&self) -> LibraryCountsView {
-        LibraryCountsView {
-            movies: self.movies,
-            series: self.series,
-            episodes: self.episodes,
-            audio: self.audio,
-            collections: self.collections,
-        }
-    }
+    entries
 }
 
 /// Returns `(thousands_separator, decimal_separator)` for a supported locale code.
@@ -137,9 +86,8 @@ pub(in crate::tabs::streaming) fn format_locale_decimal(
 }
 
 // One provider-status API: these free functions over the raw `status` token are the only
-// status helpers. Both `ProviderStatus` and `ProviderStatusView` callers pass `&x.status`, so
-// the two layers can never disagree. Tokens compare case-insensitively (backends and fixtures
-// send both `connected` and `Connected`), and surrounding whitespace is ignored.
+// status helpers. Tokens compare case-insensitively (backends and fixtures send both
+// `connected` and `Connected`), and surrounding whitespace is ignored.
 
 /// Catalog keys for the known backend status tokens (lower-case, `_` or space separated).
 const PROVIDER_STATUS_KEYS: &[(&str, &str)] = &[
@@ -217,298 +165,76 @@ pub(in crate::tabs::streaming) fn provider_status_tone(status: &str) -> &'static
 /// broken or degraded status, otherwise a non-blank reported error message.
 pub(in crate::tabs::streaming) fn provider_connection_issue<'a>(
     status: &'a str,
-    error_message: Option<&'a str>,
+    error_message: &'a str,
 ) -> Option<&'a str> {
     if provider_status_is(status, PROVIDER_ISSUE_STATUSES) {
         Some(provider_status_key(status))
     } else {
-        error_message.filter(|message| !message.trim().is_empty())
+        (!error_message.trim().is_empty()).then_some(error_message)
     }
 }
 
-/// UI-facing projection of [`ProviderStatus`] excluding volatile flattened `extra`
-/// fields (such as `lastConnectedAt`, refreshed on every backend telemetry probe).
-///
-/// # Why there are two layers
-///
-/// - `mod.rs` memoises the dashboard's servers as `Vec<ProviderStatusView>`, so a poll
-///   that only changes volatile `extra` keys does not notify, and the Live panels
-///   don't re-render every 5s.
-/// - The Live, History and Administration children still receive
-///   `Signal<Vec<ProviderStatus>>`, rebuilt from that memo with [`Self::to_provider_status`]
-///   (an empty `extra`). `ProviderStatus` is the type their callbacks hand back:
-///   "Connection & identity" passes the selected server to the connections modal, and
-///   the admin and imports forms use the same type.
-/// - Components that key or compare provider rows re-project with
-///   [`ProviderStatus::ui_projection`]. That is cheap, because the list only changes
-///   when a rendered field changes.
-///
-/// Passing the `ProviderStatusView` signal straight to every child would mean changing
-/// the props of eleven components owned by three builders. Round 4 (A1.2) kept the
-/// current shape, because that change was too risky that late. Status helpers are
-/// shared by both layers: the free functions [`provider_status_key`],
-/// [`provider_status_tone`] and [`provider_connection_issue`] take `&x.status`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(in crate::tabs::streaming) struct ProviderStatusView {
-    pub provider: String,
-    pub name: String,
-    pub status: String,
-    pub server_id: String,
-    pub version: String,
-    pub url: String,
-    pub enabled: Option<bool>,
-    pub library_counts: Option<LibraryCountsView>,
-    pub error_message: Option<String>,
+/// The dashboard's servers without `last_connected_at`, which every telemetry probe refreshes.
+/// The page memoises this list, so a poll that changes nothing on screen does not re-render the
+/// Live panels every five seconds.
+pub(super) fn servers_without_probe_time(servers: &[ProviderStatus]) -> Vec<ProviderStatus> {
+    servers
+        .iter()
+        .map(|server| ProviderStatus {
+            last_connected_at: String::new(),
+            ..server.clone()
+        })
+        .collect()
 }
 
-impl ProviderStatusView {
-    pub fn to_provider_status(&self) -> ProviderStatus {
-        ProviderStatus {
-            provider: self.provider.clone(),
-            name: self.name.clone(),
-            status: self.status.clone(),
-            server_id: self.server_id.clone(),
-            version: self.version.clone(),
-            url: self.url.clone(),
-            enabled: self.enabled,
-            library_counts: self
-                .library_counts
-                .as_ref()
-                .map(LibraryCountsView::to_library_counts),
-            error_message: self.error_message.clone(),
-            extra: BTreeMap::new(),
-        }
-    }
+/// Whether the page can pause, stop or message this session.
+pub(super) fn session_is_controllable(session: &PlaybackSession) -> bool {
+    session.provider == "jellyfin"
+        && session.supports_media_control
+        && !session.session_id.is_empty()
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct ProviderStatus {
-    pub provider: String,
-    pub name: String,
-    pub status: String,
-    #[serde(deserialize_with = "string")]
-    pub server_id: String,
-    #[serde(deserialize_with = "string")]
-    pub version: String,
-    pub url: String,
-    pub enabled: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub library_counts: Option<LibraryCounts>,
-    pub error_message: Option<String>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-impl ProviderStatus {
-    pub fn ui_projection(&self) -> ProviderStatusView {
-        ProviderStatusView {
-            provider: self.provider.clone(),
-            name: self.name.clone(),
-            status: self.status.clone(),
-            server_id: self.server_id.clone(),
-            version: self.version.clone(),
-            url: self.url.clone(),
-            enabled: self.enabled,
-            library_counts: self
-                .library_counts
-                .as_ref()
-                .map(LibraryCounts::ui_projection),
-            error_message: self.error_message.clone(),
-        }
-    }
+pub(super) trait ScheduledTaskExt {
+    fn is_running(&self) -> bool;
+    fn is_cancelling(&self) -> bool;
+    fn is_trickplay(&self) -> bool;
+    fn is_library_scan(&self) -> bool;
+    fn is_highlighted(&self) -> bool;
+    fn state_key(&self) -> &'static str;
+    fn state_tone(&self) -> &'static str;
+    fn progress_clamped(&self) -> Option<f64>;
+    /// Percentage label for the running task's meter, with the locale's decimal separator
+    /// ("46.5%" in en, "46,5%" in de), matching the drawer's `format_locale_decimal` output.
+    /// Whole percentages drop the fraction ("84%").
+    fn format_progress(&self, locale: &str) -> Option<String>;
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct PlaybackSession {
-    pub provider: String,
-    pub session_id: String,
-    #[serde(deserialize_with = "string")]
-    pub server_id: String,
-    pub server_name: String,
-    #[serde(deserialize_with = "string")]
-    pub user_id: String,
-    pub user_name: String,
-    #[serde(deserialize_with = "string")]
-    pub client_name: String,
-    #[serde(deserialize_with = "string")]
-    pub device_name: String,
-    #[serde(deserialize_with = "string")]
-    pub device_id: String,
-    #[serde(deserialize_with = "string")]
-    pub app_version: String,
-    #[serde(deserialize_with = "string")]
-    pub ip_address: String,
-    #[serde(
-        deserialize_with = "optional_boolean",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub is_lan: Option<bool>,
-    pub item_name: String,
-    #[serde(deserialize_with = "string")]
-    pub item_type: String,
-    #[serde(deserialize_with = "lenient_boolean")]
-    pub has_artwork: bool,
-    #[serde(deserialize_with = "string")]
-    pub artwork_item_id: String,
-    #[serde(deserialize_with = "string")]
-    pub series_name: String,
-    #[serde(deserialize_with = "string")]
-    pub season_number: String,
-    #[serde(deserialize_with = "string")]
-    pub episode_number: String,
-    #[serde(deserialize_with = "string")]
-    pub production_year: String,
-    #[serde(deserialize_with = "string")]
-    pub play_method: String,
-    pub state: String,
-    #[serde(deserialize_with = "number")]
-    pub progress_pct: Option<f64>,
-    #[serde(deserialize_with = "number")]
-    pub position_secs: Option<f64>,
-    #[serde(deserialize_with = "number")]
-    pub duration_secs: Option<f64>,
-    #[serde(deserialize_with = "string")]
-    pub container: String,
-    #[serde(deserialize_with = "string")]
-    pub target_container: String,
-    #[serde(deserialize_with = "string")]
-    pub video_resolution: String,
-    #[serde(deserialize_with = "string")]
-    pub video_codec: String,
-    #[serde(deserialize_with = "string")]
-    pub target_video_codec: String,
-    #[serde(deserialize_with = "string")]
-    pub video_range: String,
-    #[serde(deserialize_with = "number", skip_serializing_if = "Option::is_none")]
-    pub video_framerate: Option<f64>,
-    #[serde(
-        deserialize_with = "optional_boolean",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub is_video_direct: Option<bool>,
-    #[serde(deserialize_with = "string")]
-    pub audio_codec: String,
-    #[serde(deserialize_with = "string")]
-    pub target_audio_codec: String,
-    #[serde(deserialize_with = "string")]
-    pub audio_channels: String,
-    #[serde(deserialize_with = "string")]
-    pub audio_layout: String,
-    #[serde(deserialize_with = "string")]
-    pub audio_language: String,
-    #[serde(
-        deserialize_with = "optional_boolean",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub is_audio_direct: Option<bool>,
-    #[serde(deserialize_with = "string")]
-    pub subtitle_codec: String,
-    #[serde(deserialize_with = "string")]
-    pub subtitle_language: String,
-    #[serde(deserialize_with = "string")]
-    pub hw_accel: String,
-    #[serde(
-        deserialize_with = "string_list",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub transcode_reasons: Vec<String>,
-    #[serde(deserialize_with = "number", skip_serializing_if = "Option::is_none")]
-    pub transcode_progress_pct: Option<f64>,
-    #[serde(deserialize_with = "number", skip_serializing_if = "Option::is_none")]
-    pub transcode_fps: Option<f64>,
-    #[serde(deserialize_with = "number", skip_serializing_if = "Option::is_none")]
-    pub transcode_speed: Option<f64>,
-    #[serde(
-        deserialize_with = "optional_boolean",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub transcode_throttled: Option<bool>,
-    #[serde(deserialize_with = "number", skip_serializing_if = "Option::is_none")]
-    pub buffered_secs: Option<f64>,
-    #[serde(deserialize_with = "string")]
-    pub bandwidth_mbps: String,
-    #[serde(deserialize_with = "string")]
-    pub bitrate_bps: String,
-    #[serde(deserialize_with = "number", skip_serializing_if = "Option::is_none")]
-    pub session_data_bytes: Option<f64>,
-    #[serde(deserialize_with = "string")]
-    pub started_at: String,
-    #[serde(deserialize_with = "lenient_boolean")]
-    pub started_at_observed: bool,
-    #[serde(deserialize_with = "lenient_boolean")]
-    pub supports_media_control: bool,
-    #[serde(deserialize_with = "lenient_boolean")]
-    pub can_send_message: bool,
-    #[serde(
-        deserialize_with = "string_list",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub supported_commands: Vec<String>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-impl PlaybackSession {
-    pub fn controllable(&self) -> bool {
-        self.provider == "jellyfin" && self.supports_media_control && !self.session_id.is_empty()
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct ScheduledTask {
-    pub id: String,
-    #[serde(deserialize_with = "string")]
-    pub key: String,
-    pub provider: String,
-    #[serde(deserialize_with = "string")]
-    pub server_name: String,
-    pub name: String,
-    #[serde(deserialize_with = "string")]
-    pub category: String,
-    #[serde(deserialize_with = "string")]
-    pub description: String,
-    pub state: String,
-    #[serde(deserialize_with = "number", skip_serializing_if = "Option::is_none")]
-    pub current_progress_pct: Option<f64>,
-    #[serde(deserialize_with = "string")]
-    pub last_execution_status: String,
-    #[serde(deserialize_with = "string")]
-    pub last_execution_start: String,
-    #[serde(deserialize_with = "string")]
-    pub last_execution_end: String,
-    #[serde(deserialize_with = "string")]
-    pub last_error_message: String,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-impl ScheduledTask {
-    pub fn is_running(&self) -> bool {
+impl ScheduledTaskExt for ScheduledTask {
+    fn is_running(&self) -> bool {
         self.state.eq_ignore_ascii_case("running") || self.is_cancelling()
     }
 
-    pub fn is_cancelling(&self) -> bool {
+    fn is_cancelling(&self) -> bool {
         self.state.eq_ignore_ascii_case("cancelling")
             || self.state.eq_ignore_ascii_case("canceling")
     }
 
-    pub fn is_trickplay(&self) -> bool {
+    fn is_trickplay(&self) -> bool {
         self.key
             .trim()
             .eq_ignore_ascii_case("refreshtrickplayimages")
             || self.name.to_ascii_lowercase().contains("trickplay")
     }
 
-    pub fn is_library_scan(&self) -> bool {
+    fn is_library_scan(&self) -> bool {
         self.key.trim().eq_ignore_ascii_case("refreshlibrary")
     }
 
-    pub fn is_highlighted(&self) -> bool {
+    fn is_highlighted(&self) -> bool {
         self.is_running() || self.is_trickplay() || self.is_library_scan()
     }
 
-    pub fn state_key(&self) -> &'static str {
+    fn state_key(&self) -> &'static str {
         if self.state.eq_ignore_ascii_case("running") {
             "Running"
         } else if self.is_cancelling() {
@@ -518,7 +244,7 @@ impl ScheduledTask {
         }
     }
 
-    pub fn state_tone(&self) -> &'static str {
+    fn state_tone(&self) -> &'static str {
         if self.state.eq_ignore_ascii_case("running") {
             "success"
         } else if self.is_cancelling() {
@@ -528,16 +254,13 @@ impl ScheduledTask {
         }
     }
 
-    pub fn progress_clamped(&self) -> Option<f64> {
+    fn progress_clamped(&self) -> Option<f64> {
         self.current_progress_pct
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.0, 100.0))
     }
 
-    /// Percentage label for the running task's meter, with the locale's decimal separator
-    /// ("46.5%" in en, "46,5%" in de), matching the drawer's `format_locale_decimal` output.
-    /// Whole percentages drop the fraction ("84%").
-    pub fn format_progress(&self, locale: &str) -> Option<String> {
+    fn format_progress(&self, locale: &str) -> Option<String> {
         let pct = self.progress_clamped()?;
         let pct_tenths = (pct * 10.0).round() / 10.0;
         let decimals = if pct_tenths.fract() == 0.0 { 0 } else { 1 };
@@ -548,449 +271,40 @@ impl ScheduledTask {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct Dashboard {
-    #[serde(deserialize_with = "nullable")]
-    pub servers: Vec<ProviderStatus>,
-    #[serde(deserialize_with = "nullable")]
-    pub active_sessions: Vec<PlaybackSession>,
-    #[serde(deserialize_with = "nullable")]
-    pub scheduled_tasks: Vec<ScheduledTask>,
-    #[serde(deserialize_with = "nullable")]
-    pub live_summary: StreamingSummaryContract,
-    pub updated_at: String,
-    #[serde(deserialize_with = "nullable")]
-    pub analytics: DashboardAnalytics,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct StreamTypeDistribution {
-    pub direct_play_count: i64,
-    pub direct_play_pct: f64,
-    pub direct_stream_count: i64,
-    pub direct_stream_pct: f64,
-    pub transcode_count: i64,
-    pub transcode_pct: f64,
-}
-
-impl StreamTypeDistribution {
-    pub(super) fn rows(&self, total_plays: i64) -> Vec<(&'static str, i64, f64)> {
-        let known = self.direct_play_count + self.direct_stream_count + self.transcode_count;
-        let unknown_count = (total_plays - known).max(0);
-        let mut out = vec![
-            (
-                "Direct Play",
-                self.direct_play_count,
-                self.direct_play_pct.clamp(0.0, 100.0),
-            ),
-            (
-                "Direct Stream",
-                self.direct_stream_count,
-                self.direct_stream_pct.clamp(0.0, 100.0),
-            ),
-            (
-                "Transcode",
-                self.transcode_count,
-                self.transcode_pct.clamp(0.0, 100.0),
-            ),
-        ];
-        if unknown_count > 0 {
-            let unknown_pct = if total_plays > 0 {
-                ((unknown_count as f64 / total_plays as f64) * 100.0).clamp(0.0, 100.0)
-            } else {
-                0.0
-            };
-            out.push(("Unknown", unknown_count, unknown_pct));
-        }
-        out
+/// `(catalog_key, plays, percent)` rows for the delivery-method split. Plays without a known
+/// method fill an "Unknown" row, so the rows always add up to `total_plays`.
+pub(super) fn stream_type_rows(
+    types: &StreamTypeDistribution,
+    total_plays: i32,
+) -> Vec<(&'static str, i64, f64)> {
+    let row = |label, count: i32, pct: f64| (label, i64::from(count), pct.clamp(0.0, 100.0));
+    let mut out = vec![
+        row(
+            "Direct Play",
+            types.direct_play_count,
+            types.direct_play_pct,
+        ),
+        row(
+            "Direct Stream",
+            types.direct_stream_count,
+            types.direct_stream_pct,
+        ),
+        row("Transcode", types.transcode_count, types.transcode_pct),
+    ];
+    let known: i64 = out.iter().map(|(_, count, _)| count).sum();
+    let total = i64::from(total_plays);
+    let unknown = total - known;
+    if unknown > 0 {
+        let pct = (unknown as f64 / total as f64 * 100.0).clamp(0.0, 100.0);
+        out.push(("Unknown", unknown, pct));
     }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct BreakdownEntry {
-    #[serde(deserialize_with = "string")]
-    pub label: String,
-    pub count: i64,
-    pub pct: f64,
-    pub watch_time_secs: i64,
-    pub data_used_bytes: i64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct AnalyticsTimeSeriesPoint {
-    #[serde(deserialize_with = "string")]
-    pub date: String,
-    pub plays: i64,
-    pub watch_time_secs: f64,
-    pub data_used_bytes: i64,
-    pub peak_bandwidth_mbps: f64,
-    pub direct_play_count: i64,
-    pub direct_stream_count: i64,
-    pub transcode_count: i64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct StreamingUserStat {
-    #[serde(deserialize_with = "string")]
-    pub user_id: String,
-    #[serde(deserialize_with = "string")]
-    pub user_name: String,
-    #[serde(deserialize_with = "string")]
-    pub provider: String,
-    pub total_plays: i64,
-    pub total_watch_secs: i64,
-    pub total_data_bytes: i64,
-    pub unique_items: i64,
-    pub direct_play_count: i64,
-    pub transcode_count: i64,
-    pub avg_completion_pct: f64,
-    #[serde(deserialize_with = "string")]
-    pub last_device: String,
-    #[serde(deserialize_with = "string")]
-    pub last_seen_at: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct StreamingTitleStat {
-    #[serde(deserialize_with = "string")]
-    pub item_id: String,
-    #[serde(deserialize_with = "string")]
-    pub item_name: String,
-    #[serde(deserialize_with = "string")]
-    pub item_type: String,
-    #[serde(deserialize_with = "string")]
-    pub series_name: String,
-    pub production_year: i32,
-    #[serde(deserialize_with = "string")]
-    pub provider: String,
-    #[serde(deserialize_with = "string")]
-    pub video_resolution: String,
-    #[serde(deserialize_with = "string")]
-    pub video_codec: String,
-    pub total_plays: i64,
-    pub unique_viewers: i64,
-    pub total_watch_secs: i64,
-    pub total_data_bytes: i64,
-    pub avg_completion_pct: f64,
-    #[serde(deserialize_with = "string")]
-    pub last_watched_at: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct DashboardAnalytics {
-    pub window_days: i32,
-    pub total_plays: i64,
-    pub total_watch_time_secs: i64,
-    pub total_data_used_bytes: i64,
-    pub unique_users: i64,
-    pub unique_titles: i64,
-    pub avg_completion_pct: f64,
-    pub peak_bandwidth_mbps: f64,
-    pub stream_types: StreamTypeDistribution,
-    #[serde(deserialize_with = "nullable")]
-    pub media_type_breakdown: Vec<BreakdownEntry>,
-    #[serde(deserialize_with = "nullable")]
-    pub resolution_breakdown: Vec<BreakdownEntry>,
-    #[serde(deserialize_with = "nullable")]
-    pub codec_breakdown: Vec<BreakdownEntry>,
-    #[serde(deserialize_with = "nullable")]
-    pub audio_codec_breakdown: Vec<BreakdownEntry>,
-    #[serde(deserialize_with = "nullable")]
-    pub client_breakdown: Vec<BreakdownEntry>,
-    #[serde(deserialize_with = "nullable")]
-    pub hw_accel_breakdown: Vec<BreakdownEntry>,
-    #[serde(deserialize_with = "string")]
-    pub time_series_granularity: String,
-    #[serde(deserialize_with = "nullable")]
-    pub time_series: Vec<AnalyticsTimeSeriesPoint>,
-    #[serde(deserialize_with = "nullable")]
-    pub top_users: Vec<StreamingUserStat>,
-    #[serde(deserialize_with = "nullable")]
-    pub top_titles: Vec<StreamingTitleStat>,
-    #[serde(deserialize_with = "nullable")]
-    pub recent_history: Vec<HistoryItem>,
-    #[serde(deserialize_with = "nullable")]
-    pub historical_estimates: Vec<HistoryEstimate>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct HistoryEstimate {
-    pub provenance: String,
-    #[serde(deserialize_with = "string")]
-    pub records: String,
-    #[serde(deserialize_with = "string")]
-    pub undated_records: String,
-    #[serde(deserialize_with = "number")]
-    pub reported_watch_time_secs: Option<f64>,
-    #[serde(deserialize_with = "nullable")]
-    pub time_series: Vec<EstimatePoint>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct EstimatePoint {
-    pub date: String,
-    #[serde(deserialize_with = "number")]
-    pub watch_time_secs: Option<f64>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct HistoryItem {
-    pub id: i64,
-    pub provider: String,
-    pub server_id: String,
-    pub user_id: String,
-    pub user_name: String,
-    pub item_id: String,
-    pub item_name: String,
-    pub started_at: Option<String>,
-    pub ended_at: Option<String>,
-    pub last_seen_at: Option<String>,
-    pub provenance: String,
-    pub policy_status: String,
-    #[serde(deserialize_with = "number")]
-    pub watched_secs: Option<f64>,
-    pub included: bool,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct HistoryScope {
-    pub snapshot_token: String,
-    pub as_of: String,
-    pub expires_at: String,
-    pub permission_scope: String,
-    pub date_semantics: String,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct HistoryPage {
-    #[serde(deserialize_with = "nullable")]
-    pub scope: HistoryScope,
-    #[serde(deserialize_with = "nullable")]
-    pub items: Vec<HistoryItem>,
-    pub next_cursor: Option<String>,
-    #[serde(deserialize_with = "nullable")]
-    pub counts: HistoryCounts,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct ImportCapability {
-    pub provider: String,
-    pub server_id: String,
-    pub json_batch_import_supported: bool,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct HistoryCounts {
-    #[serde(alias = "matching_records", deserialize_with = "number")]
-    pub matching_records: Option<f64>,
-    #[serde(alias = "available_records", deserialize_with = "number")]
-    pub available_records: Option<f64>,
-    #[serde(alias = "confirmed_plays", deserialize_with = "number")]
-    pub confirmed_plays: Option<f64>,
-    #[serde(alias = "watch_time_secs", deserialize_with = "number")]
-    pub watch_time_secs: Option<f64>,
-    #[serde(alias = "undated_records", deserialize_with = "number")]
-    pub undated_records: Option<f64>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct ImportCheckpoint {
-    pub provider: String,
-    pub server_id: String,
-    pub source: String,
-    pub checkpoint: Option<String>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct ImportStatus {
-    pub max_batch_events: Option<usize>,
-    #[serde(deserialize_with = "nullable")]
-    pub capabilities: Vec<ImportCapability>,
-    #[serde(deserialize_with = "nullable")]
-    pub checkpoints: Vec<ImportCheckpoint>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-// Required identity fields deliberately have no defaults: malformed events fail closed.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct ImportEvent {
-    pub source_event_id: String,
-    pub user_id: String,
-    pub item_id: String,
-    pub item_name: String,
-    pub started_at: String,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct ImportBatch {
-    pub provider: String,
-    pub server_id: String,
-    pub server_name: Option<String>,
-    pub source: String,
-    pub checkpoint: String,
-    pub expected_checkpoint: Option<String>,
-    pub events: Vec<ImportEvent>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct PolicyTarget {
-    pub provider: String,
-    pub server_id: String,
-    pub id: String,
-    pub name: String,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct TrackingPolicy {
-    pub minimum_watch_secs: i64,
-    pub reconnect_window_secs: i64,
-    #[serde(deserialize_with = "nullable")]
-    pub excluded_users: Vec<PolicyTarget>,
-    #[serde(deserialize_with = "nullable")]
-    pub excluded_libraries: Vec<PolicyTarget>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct UserBinding {
-    pub af_user_id: i64,
-    pub provider: String,
-    pub server_id: String,
-    pub provider_user_id: String,
-    pub af_username: Option<String>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct UserBindings {
-    #[serde(deserialize_with = "nullable")]
-    pub links: Vec<UserBinding>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct OmittedSamples {
-    pub session_samples: u64,
-    pub bandwidth_samples: u64,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-impl OmittedSamples {
-    pub(super) fn has_omissions(&self) -> bool {
-        self.session_samples > 0 || self.bandwidth_samples > 0
-    }
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct ArchivePreview {
-    pub mode: String,
-    pub approval_token: String,
-    pub expires_at: String,
-    pub archive_counts: BTreeMap<String, u64>,
-    pub target_counts: BTreeMap<String, u64>,
-    pub plan: BTreeMap<String, BTreeMap<String, u64>>,
-    pub replacement_counts: Option<BTreeMap<String, u64>>,
-    pub replacement_notice: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub omitted_samples: Option<OmittedSamples>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub partial_telemetry_notice: Option<String>,
-    #[serde(deserialize_with = "nullable")]
-    pub conflicts: Vec<Value>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub(super) struct ReconciliationPreview {
-    pub preview_hash: String,
-    pub approval_token: String,
-    pub expires_at: String,
-    pub total_affected_rows: u64,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(super) struct PortableArchive {
-    pub manifest: ArchiveManifest,
-    pub data: BTreeMap<String, Value>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct ArchiveManifest {
-    pub format: String,
-    #[serde(default)]
-    pub record_counts: BTreeMap<String, u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub omitted_samples: Option<OmittedSamples>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     fn parse_dashboard_contract_fixture(
         raw: &str,

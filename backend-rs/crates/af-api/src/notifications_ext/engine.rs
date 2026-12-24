@@ -608,7 +608,7 @@ pub(crate) async fn evaluate_active_rules_once() {
 }
 
 pub fn start_notification_engine() {
-    tokio::spawn(async move {
+    af_services::spawn_supervised("notification engine", || async move {
         // Resume committed unsent channel deliveries immediately on startup without
         // prematurely firing rules before system telemetry settles.
         drain_due_deliveries_once().await;

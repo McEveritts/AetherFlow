@@ -1,10 +1,11 @@
 use super::tickets::WsAuthorizationSnapshot;
 use af_models::api_notifications::PendingActionsTotal;
 use af_models::api_services::{ServiceInventory, ServicesUpdate, TelemetryUpdate};
+use af_models::crash::Mutex;
 use af_models::live_events::LiveEvent;
 use af_models::SystemMetrics;
 use once_cell::sync::Lazy;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot, watch, Notify};
 use tokio::time::MissedTickBehavior;
@@ -533,11 +534,11 @@ pub(crate) fn remember_services(services: &ServiceInventory) {
 }
 
 pub fn start_metrics_broadcast_loop() {
-    let telemetry = Arc::clone(&TELEMETRY);
-    tokio::spawn(telemetry.metrics_loop(af_hardware::get_system_metrics_core));
-
-    let telemetry = Arc::clone(&TELEMETRY);
-    tokio::spawn(
-        telemetry.services_loop(|| Ok(af_services::get_active_services()?.into_iter().collect())),
-    );
+    af_services::spawn_supervised("live metrics", || {
+        Arc::clone(&TELEMETRY).metrics_loop(af_hardware::get_system_metrics_core)
+    });
+    af_services::spawn_supervised("live service status", || {
+        Arc::clone(&TELEMETRY)
+            .services_loop(|| Ok(af_services::get_active_services()?.into_iter().collect()))
+    });
 }

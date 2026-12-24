@@ -219,3 +219,50 @@ test('SESSION_CHANGED terminates the quota batch without a success notification'
   await expect(page.getByText('Quota reconciliation completed')).toHaveCount(0);
 });
 
+test('an open tab refreshes its session but only a person counts as use', async ({ page }) => {
+  await page.clock.install();
+  await installAetherFlowMocks(page, { authenticated: true, setupRequired: false });
+  let refreshes = 0;
+  let uses = 0;
+  await page.route('**/api/v1/auth/refresh', async (route) => {
+    refreshes += 1;
+    await json(route, { status: 'success' });
+  });
+  await page.route('**/api/v1/auth/sessions/activity', async (route) => {
+    uses += 1;
+    await route.fulfill({ status: 204 });
+  });
+
+  await page.goto('/');
+  await expect.poll(() => uses).toBe(1); // Opening the page.
+
+  await page.clock.fastForward('10:01');
+  await expect.poll(() => refreshes).toBeGreaterThan(0);
+  expect(uses).toBe(1);
+
+  await page.keyboard.press('Shift');
+  await expect.poll(() => uses).toBe(2);
+  await page.keyboard.press('Shift');
+  await browserTurns(page);
+  expect(uses).toBe(2);
+});
+
+test('signed-out tabs do not keep telling each other', async ({ context, baseURL }) => {
+  let checks = 0;
+  const tabs = [await context.newPage(), await context.newPage()];
+  for (const tab of tabs) {
+    await installAetherFlowMocks(tab, { authenticated: false, setupRequired: false });
+    await tab.route('**/api/v1/auth/refresh', (route) => json(route, { code: 'UNAUTHORIZED' }, 401));
+    await tab.route('**/api/v1/auth/session', async (route) => {
+      checks += 1;
+      await json(route, { code: 'UNAUTHORIZED' }, 401);
+    });
+    await tab.goto('/login');
+    await tab.locator('input[type="password"]').waitFor();
+  }
+  checks = 0;
+  await signalFromAnotherTab(tabs[0], new URL(baseURL!).origin, 'storage');
+  await expect.poll(() => checks).toBeGreaterThanOrEqual(tabs.length);
+  await tabs[0].waitForTimeout(1_000);
+  expect(checks).toBe(tabs.length);
+});

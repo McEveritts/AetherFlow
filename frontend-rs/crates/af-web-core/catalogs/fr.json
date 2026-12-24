@@ -83,8 +83,6 @@
   "API": "API",
   "API credential detected · wiring unverified": "Identifiant API détecté · connexion non vérifiée",
   "API key": "Clé API",
-  "API wiring confirmed by configuration status": "Connexion API confirmée par l’état de configuration",
-  "API wiring requires configuration": "La connexion API doit être configurée",
   "API wiring status not reported": "État de la connexion API non signalé",
   "Accelerators & NICs": "Accélérateurs et cartes réseau",
   "Accept": "Accepter",
@@ -1386,7 +1384,6 @@
   "FlowAI: find PDFs modified this week…": "FlowAI : retrouvez les PDF modifiés cette semaine…",
   "Folders": "Dossiers",
   "Font {size}px": "Police de {size}px",
-  "Frame {frame} · {fps} fps · {speed} · {time} · {size}": "Cadre {frame} · {fps} fps · {speed} · {time} · {size}",
   "Frame {} · {} fps · {} · {} · {}": "Cadre {} · {} fps · {} · {} · {}",
   "From (inclusive)": "À partir de (inclus)",
   "From (local time)": "De (heure locale)",
@@ -4062,6 +4059,12 @@
     "scanning": "Analyse · {done} / {total} ({progress} %)",
     "complete": "Terminé · {done} / {total} ({progress} %)",
     "scanRunningAnnouncement": "Analyse des métadonnées en cours"
+  },
+  "Session": {
+    "unreachable": "Impossible de joindre le serveur",
+    "unreachableDetail": "AetherFlow continue d’essayer de se connecter. Cette page reprendra dès que le serveur répondra.",
+    "unreadable": "Impossible de lire la réponse du serveur",
+    "unreadableDetail": "AetherFlow continue d’essayer. Si ce message persiste, rechargez la page ou vérifiez le serveur."
   },
   "Network.oneDevice": "1 appareil"
 }

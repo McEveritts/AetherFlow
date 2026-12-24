@@ -7,6 +7,7 @@
 //! 4. [`start_app_update_watcher`] & [`refresh_all_package_updates`] / [`refresh_package_update_by_id`] / [`get_package_update_map`] —
 //!    upstream GitHub / apt / git-tag release checker and thread-safe update cache.
 
+use af_models::crash::Mutex;
 use af_models::Package;
 use af_release::lifecycle::libc;
 use chrono::{Timelike, Utc};
@@ -18,10 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Mutex,
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 
@@ -41,7 +39,7 @@ pub fn start_metrics_recorder() {
         return;
     }
 
-    tokio::spawn(async move {
+    crate::spawn_supervised("metrics recorder", || async move {
         tracing::info!(
             interval_secs = 60,
             retention_days = 90,
@@ -295,7 +293,7 @@ pub fn start_heal_worker(interval_secs: u64) {
 
     let period = Duration::from_secs(interval_secs.max(1));
 
-    tokio::spawn(async move {
+    crate::spawn_supervised("af-heal", move || async move {
         tracing::info!(
             interval_secs = period.as_secs(),
             max_retries = MAX_HEAL_RETRIES,
@@ -472,25 +470,22 @@ fn is_heal_auto_approve_enabled() -> bool {
 }
 
 fn notify_all_admin_users(level: &str, title: &str, message: &str) {
-    let Ok(conn) = af_db::get_conn() else {
-        return;
-    };
-    let mut admin_ids = Vec::new();
-    if let Ok(mut stmt) =
-        conn.prepare("SELECT id FROM users WHERE LOWER(TRIM(role)) = 'admin' ORDER BY id ASC")
-    {
-        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, i64>(0)) {
-            for uid in rows.flatten() {
-                admin_ids.push(uid);
-            }
-        }
+    if let Ok(conn) = af_db::get_conn() {
+        let _ = insert_admin_notifications(&conn, level, title, message);
     }
-    for uid in admin_ids {
-        let _ = conn.execute(
-            "INSERT INTO notifications (user_id, level, title, message, read) VALUES (?1, ?2, ?3, ?4, 0)",
-            params![uid, level, title, message],
-        );
-    }
+}
+
+fn insert_admin_notifications(
+    conn: &rusqlite::Connection,
+    level: &str,
+    title: &str,
+    message: &str,
+) -> rusqlite::Result<usize> {
+    conn.execute(
+        "INSERT INTO notifications (user_id, level, title, message, read)
+         SELECT id, ?1, ?2, ?3, 0 FROM users WHERE LOWER(TRIM(role)) = 'admin' ORDER BY id ASC",
+        params![level, title, message],
+    )
 }
 
 fn queue_pending_heal_restart_dedup(unit: &str, display_name: &str) -> Option<i64> {
@@ -767,12 +762,13 @@ static LAST_BACKUP_DATE: Lazy<Mutex<String>> = Lazy::new(|| Mutex::new(String::n
 /// `smart_backup_hour` and no backup has run today (tracked by `YYYY-MM-DD`),
 /// performs an online SQLite backup (`VACUUM INTO` into the backups directory
 /// with a `.sha256` sidecar) and updates `smart_backup_last_run` in `settings`.
+/// Administrators are told when backups start failing and when they work again.
 pub fn start_smart_backup_scheduler() {
     if SMART_BACKUP_ACTIVE.swap(true, Ordering::SeqCst) {
         return;
     }
 
-    tokio::spawn(async move {
+    crate::spawn_supervised("backup scheduler", || async move {
         tracing::info!(interval_mins = 30, "smart backup scheduler initialized");
 
         ensure_smart_backup_columns();
@@ -780,9 +776,10 @@ pub fn start_smart_backup_scheduler() {
         let mut ticker = tokio::time::interval(Duration::from_secs(30 * 60));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+        let mut unreported = None;
         loop {
             ticker.tick().await;
-            let _ = tokio::task::spawn_blocking(check_and_run_smart_backup).await;
+            unreported = backup_alerts::run_pass(check_and_run_smart_backup, unreported).await;
         }
     });
 }
@@ -937,18 +934,20 @@ pub fn ensure_smart_backup_columns() {
         "ALTER TABLE settings ADD COLUMN smart_backup_enabled TEXT DEFAULT 'false';",
         "ALTER TABLE settings ADD COLUMN smart_backup_hour INTEGER DEFAULT 3;",
         "ALTER TABLE settings ADD COLUMN smart_backup_last_run TEXT DEFAULT '';",
+        "ALTER TABLE settings ADD COLUMN smart_backup_alerted_at TEXT DEFAULT '';",
     ];
     for s in stmts {
         let _ = conn.execute_batch(s);
     }
 }
 
-fn check_and_run_smart_backup() {
+fn check_and_run_smart_backup() -> BackupPass {
     ensure_smart_backup_columns();
 
     let (enabled, target_hour, is_smart_mode, persisted_last_run, persisted_next_run) = {
-        let Ok(conn) = af_db::get_conn() else {
-            return;
+        let conn = match af_db::get_conn() {
+            Ok(conn) => conn,
+            Err(error) => return backup_alerts::schedule_unreadable(&error),
         };
 
         let row: Result<(String, i64, String, String, String), _> = conn.query_row(
@@ -979,26 +978,21 @@ fn check_and_run_smart_backup() {
                 };
                 (is_enabled, resolved_hr, smart_mode, last_run, next_run)
             }
-            Err(_) => return,
+            Err(error) => return backup_alerts::schedule_unreadable(&error),
         }
     };
 
+    let next_due = chrono::DateTime::parse_from_rfc3339(persisted_next_run.trim())
+        .ok()
+        .map(|due| due.with_timezone(&Utc));
+    backup_alerts::remember_next_due(next_due.filter(|_| enabled));
     if !enabled {
-        return;
+        return BackupPass::Off;
     }
 
     let now = Utc::now();
-    let trimmed_next_run = persisted_next_run.trim();
-    if !trimmed_next_run.is_empty() {
-        if let Ok(next_dt) = chrono::DateTime::parse_from_rfc3339(trimmed_next_run) {
-            if now < next_dt.with_timezone(&Utc) {
-                return;
-            }
-        } else if now.hour() != target_hour {
-            return;
-        }
-    } else if now.hour() != target_hour {
-        return;
+    if next_due.map_or(now.hour() != target_hour, |due| now < due) {
+        return BackupPass::NotDue;
     }
 
     let today_str = now.format("%Y-%m-%d").to_string();
@@ -1008,12 +1002,12 @@ fn check_and_run_smart_backup() {
         if let Ok(mut guard) = LAST_BACKUP_DATE.lock() {
             *guard = today_str;
         }
-        return;
+        return BackupPass::NotDue;
     }
 
     if let Ok(guard) = LAST_BACKUP_DATE.lock() {
         if *guard == today_str {
-            return;
+            return BackupPass::NotDue;
         }
     }
 
@@ -1046,6 +1040,7 @@ fn check_and_run_smart_backup() {
                 if next_dt.date_naive() <= now_after.date_naive() {
                     next_dt += chrono::Duration::days(1);
                 }
+                backup_alerts::remember_next_due(Some(next_dt));
                 let next_run = next_dt.to_rfc3339();
                 let _ = conn.execute(
                     "UPDATE settings SET smart_backup_last_run = ?1, backup_next_run_at = ?2, updated_at = CURRENT_TIMESTAMP WHERE id = 1",
@@ -1056,9 +1051,11 @@ fn check_and_run_smart_backup() {
                 path = %backup_path.display(),
                 "smart backup: completed online SQLite backup with SHA-256 sidecar"
             );
+            BackupPass::Completed
         }
         Err(err) => {
             tracing::error!(error = %err, "smart backup: scheduled backup failed");
+            BackupPass::Failed(format!("{err:#}"))
         }
     }
 }
@@ -1114,9 +1111,11 @@ fn execute_online_sqlite_backup() -> anyhow::Result<PathBuf> {
     Ok(receipt.primary_artifact_path)
 }
 
+mod backup_alerts;
 mod mediaflow;
 mod package_updates;
 
+use backup_alerts::BackupPass;
 pub use mediaflow::*;
 pub use package_updates::*;
 

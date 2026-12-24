@@ -1,3 +1,4 @@
+use af_models::crash::Mutex;
 use chrono::Utc;
 use once_cell::sync::Lazy;
 use r2d2::Pool;
@@ -7,16 +8,46 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SQLite Connection Pool, WAL PRAGMAs & Schema Migrations
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub(crate) static DB_POOL: Lazy<RwLock<Option<Pool<SqliteConnectionManager>>>> =
+/// Hands connections back without an open transaction.
+///
+/// The pool has one writer. A crash between a plain `BEGIN` and its `COMMIT` would otherwise
+/// return it in the middle of a transaction: every later write would join that transaction, and
+/// all of them would be lost at the next restart.
+#[derive(Debug)]
+pub struct ConnectionManager(pub(crate) SqliteConnectionManager);
+
+impl r2d2::ManageConnection for ConnectionManager {
+    type Connection = Connection;
+    type Error = rusqlite::Error;
+
+    fn connect(&self) -> Result<Connection, rusqlite::Error> {
+        self.0.connect()
+    }
+
+    fn is_valid(&self, conn: &mut Connection) -> Result<(), rusqlite::Error> {
+        self.0.is_valid(conn)
+    }
+
+    /// Runs whenever a connection is returned to the pool, which drops a broken one.
+    fn has_broken(&self, conn: &mut Connection) -> bool {
+        if conn.is_autocommit() {
+            return false;
+        }
+        tracing::error!("rolled back a database transaction that was left open");
+        conn.execute_batch("ROLLBACK").is_err()
+    }
+}
+
+pub(crate) static DB_POOL: Lazy<RwLock<Option<Pool<ConnectionManager>>>> =
     Lazy::new(|| RwLock::new(None));
-pub(crate) static DB_READ_POOL: Lazy<RwLock<Option<Pool<SqliteConnectionManager>>>> =
+pub(crate) static DB_READ_POOL: Lazy<RwLock<Option<Pool<ConnectionManager>>>> =
     Lazy::new(|| RwLock::new(None));
 pub(crate) static DB_PATH_RESOLVED: Lazy<RwLock<String>> = Lazy::new(|| RwLock::new(String::new()));
 
@@ -76,7 +107,7 @@ pub fn get_db_path() -> String {
     resolve_db_path()
 }
 
-pub type DbConn = r2d2::PooledConnection<r2d2_sqlite::SqliteConnectionManager>;
+pub type DbConn = r2d2::PooledConnection<ConnectionManager>;
 
 pub fn get_conn() -> anyhow::Result<DbConn> {
     let pool = DB_POOL
@@ -116,35 +147,54 @@ pub struct DataVersion {
 /// Reads nothing but [`data_version`], and never writes: SQLite does not count a
 /// connection's own commits.
 pub(crate) struct VersionProbe {
-    id: u64,
-    conn: Connection,
+    db_path: String,
+    /// The connection and the number that sets it apart from every other one.
+    connection: Option<(u64, Connection)>,
 }
 
 pub(crate) static VERSION_PROBE: Mutex<Option<VersionProbe>> = Mutex::new(None);
 
 impl VersionProbe {
-    pub(crate) fn open(db_path: &str) -> anyhow::Result<Self> {
+    pub(crate) fn new(db_path: String) -> Self {
+        Self {
+            db_path,
+            connection: None,
+        }
+    }
+
+    fn connect(&self) -> rusqlite::Result<(u64, Connection)> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let conn = Connection::open_with_flags(
-            db_path,
+            &self.db_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY
                 | OpenFlags::SQLITE_OPEN_URI
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.busy_timeout(Duration::from_millis(750))?;
-        Ok(Self {
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            conn,
+        Ok((NEXT_ID.fetch_add(1, Ordering::Relaxed), conn))
+    }
+
+    fn read(&mut self) -> rusqlite::Result<DataVersion> {
+        self.read_with(|conn| {
+            conn.prepare_cached("PRAGMA data_version")?
+                .query_row([], |row| row.get(0))
         })
     }
 
-    fn read(&self) -> rusqlite::Result<DataVersion> {
-        let version = self
-            .conn
-            .prepare_cached("PRAGMA data_version")?
-            .query_row([], |row| row.get(0))?;
+    /// An error or a crash in `query` drops the connection. The next one has a new number,
+    /// so nothing that was read before can match it.
+    fn read_with(
+        &mut self,
+        query: impl FnOnce(&Connection) -> rusqlite::Result<i64>,
+    ) -> rusqlite::Result<DataVersion> {
+        let (id, conn) = match self.connection.take() {
+            Some(connection) => connection,
+            None => self.connect()?,
+        };
+        let version = query(&conn)?;
+        self.connection = Some((id, conn));
         Ok(DataVersion {
-            connection: self.id,
+            connection: id,
             version,
         })
     }
@@ -153,9 +203,9 @@ impl VersionProbe {
 /// Costs microseconds, unlike reading again what may have changed. Fails for an
 /// in-memory database, whose commits other connections cannot see.
 pub fn data_version() -> anyhow::Result<DataVersion> {
-    let probe = VERSION_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut probe = VERSION_PROBE.lock().unwrap_or_else(|e| e.into_inner());
     let probe = probe
-        .as_ref()
+        .as_mut()
         .ok_or_else(|| anyhow::anyhow!("No database file to watch"))?;
     Ok(probe.read()?)
 }
@@ -165,7 +215,7 @@ pub fn data_version() -> anyhow::Result<DataVersion> {
 /// them again before they are reused.
 const STATEMENT_CACHE_CAPACITY: usize = 64;
 
-pub(crate) fn build_read_pool(db_path: &str) -> anyhow::Result<Pool<SqliteConnectionManager>> {
+pub(crate) fn build_read_pool(db_path: &str) -> anyhow::Result<Pool<ConnectionManager>> {
     let manager = SqliteConnectionManager::file(db_path)
         .with_flags(OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI)
         .with_init(|conn| {
@@ -180,7 +230,7 @@ pub(crate) fn build_read_pool(db_path: &str) -> anyhow::Result<Pool<SqliteConnec
         .max_size(8)
         .min_idle(Some(1))
         .connection_timeout(Duration::from_secs(2))
-        .build(manager)?)
+        .build(ConnectionManager(manager))?)
 }
 
 pub(crate) fn apply_pragmas(conn: &Connection) {
@@ -555,6 +605,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_crash_inside_a_transaction_does_not_break_the_only_writer() {
+        let path = temp_db_path("crash");
+        let pool = Pool::builder()
+            .max_size(1)
+            .build(ConnectionManager(SqliteConnectionManager::file(&path)))
+            .unwrap();
+        pool.get()
+            .unwrap()
+            .execute_batch("CREATE TABLE example (id INTEGER);")
+            .unwrap();
+
+        let crashing = pool.clone();
+        let crashed = std::thread::spawn(move || {
+            let conn = crashing.get().unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO example VALUES (1);")
+                .unwrap();
+            panic!("injected crash");
+        });
+        assert!(crashed.join().is_err());
+
+        let conn = pool.get().unwrap();
+        assert!(conn.is_autocommit());
+        assert_eq!(count(&conn, "example"), 0, "half a transaction was kept");
+        conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO example VALUES (2); COMMIT;")
+            .unwrap();
+        // Another connection sees it, so it was really committed.
+        assert_eq!(count(&Connection::open(&path).unwrap(), "example"), 1);
+        drop(conn);
+        drop(pool);
+        remove_db(&path);
+    }
+
     /// Commit frames in a WAL file, one for each transaction.
     fn wal_commits(wal: &[u8]) -> usize {
         let word = |at: usize| u32::from_be_bytes(wal[at..at + 4].try_into().unwrap());
@@ -635,7 +718,7 @@ mod tests {
         writer
             .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE example (id INTEGER)")
             .unwrap();
-        let probe = VersionProbe::open(path.to_str().unwrap()).unwrap();
+        let mut probe = VersionProbe::new(path.to_str().unwrap().into());
         let start = probe.read().unwrap();
         assert_eq!(probe.read().unwrap(), start);
 
@@ -649,9 +732,45 @@ mod tests {
         assert_eq!(probe.read().unwrap(), committed);
 
         // A replaced connection counts anew, so it must not match by chance.
-        let replaced = VersionProbe::open(path.to_str().unwrap()).unwrap();
+        let mut replaced = VersionProbe::new(path.to_str().unwrap().into());
         assert_ne!(replaced.read().unwrap(), committed);
         drop((writer, probe, replaced));
+        remove_db(&path);
+    }
+
+    #[test]
+    fn nothing_read_before_a_failure_matches_the_data_version_after_it() {
+        let path = temp_db_path("data-version-crash");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE example (id INTEGER)")
+            .unwrap();
+        let probe = Mutex::new(VersionProbe::new(path.to_str().unwrap().into()));
+        let read = || probe.lock().unwrap().read().unwrap();
+
+        let before = read();
+        let crash = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    probe
+                        .lock()
+                        .unwrap()
+                        .read_with(|_| panic!("injected crash"))
+                })
+                .join()
+        });
+        assert!(crash.is_err());
+        let after_crash = read();
+        assert_ne!(after_crash, before);
+        assert_eq!(read(), after_crash);
+
+        assert!(probe
+            .lock()
+            .unwrap()
+            .read_with(|_| Err(rusqlite::Error::InvalidQuery))
+            .is_err());
+        assert_ne!(read(), after_crash);
+        drop(probe);
         remove_db(&path);
     }
 

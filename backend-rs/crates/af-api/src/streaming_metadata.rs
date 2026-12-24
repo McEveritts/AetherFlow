@@ -1,3 +1,4 @@
+use af_models::crash::Mutex;
 use axum::http::{header, StatusCode};
 use once_cell::sync::Lazy;
 use reqwest::Client;
@@ -5,7 +6,6 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use url::Url;
 

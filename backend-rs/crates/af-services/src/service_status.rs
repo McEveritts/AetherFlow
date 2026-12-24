@@ -6,10 +6,6 @@ use std::borrow::Cow;
 // Service Manager
 // ─────────────────────────────────────────────────────────────────────────────
 
-pub(crate) fn is_zero_i32(v: &i32) -> bool {
-    *v == 0
-}
-
 pub use af_models::api_services::{ServiceComponentStatus, ServiceStatusItem};
 
 #[derive(Debug, Clone, PartialEq, Eq)]

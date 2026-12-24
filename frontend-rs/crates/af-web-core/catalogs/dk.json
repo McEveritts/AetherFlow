@@ -83,8 +83,6 @@
   "API": "API",
   "API credential detected · wiring unverified": "API-legitimationsoplysninger fundet · tilslutning ikke bekræftet",
   "API key": "API-nøgle",
-  "API wiring confirmed by configuration status": "API-tilslutning bekræftet af konfigurationsstatus",
-  "API wiring requires configuration": "API-tilslutning kræver konfiguration",
   "API wiring status not reported": "API-tilslutningsstatus ikke rapporteret",
   "Accelerators & NICs": "Acceleratorer og NIC'er",
   "Accept": "Acceptere",
@@ -1386,7 +1384,6 @@
   "FlowAI: find PDFs modified this week…": "FlowAI: find PDF'er ændret i denne uge...",
   "Folders": "Mapper",
   "Font {size}px": "Skriftstørrelse {size}px",
-  "Frame {frame} · {fps} fps · {speed} · {time} · {size}": "Ramme {frame} · {fps} fps · {speed} · {time} · {size}",
   "Frame {} · {} fps · {} · {} · {}": "Ramme {} · {} fps · {} · {} · {}",
   "From (inclusive)": "Fra (inklusive)",
   "From (local time)": "Fra (lokal tid)",
@@ -4062,6 +4059,12 @@
     "scanning": "Scanner · {done} / {total} ({progress}%)",
     "complete": "Fuldført · {done} / {total} ({progress}%)",
     "scanRunningAnnouncement": "Metadatascanning kører"
+  },
+  "Session": {
+    "unreachable": "Kan ikke få forbindelse til serveren",
+    "unreachableDetail": "AetherFlow bliver ved med at prøve at oprette forbindelse. Siden fortsætter, når serveren svarer.",
+    "unreadable": "Serverens svar kan ikke læses",
+    "unreadableDetail": "AetherFlow bliver ved med at prøve. Hvis denne besked ikke forsvinder, så genindlæs siden, eller tjek serveren."
   },
   "Network.oneDevice": "1 enhed"
 }

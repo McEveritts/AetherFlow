@@ -4,6 +4,7 @@ use super::deploy_rollback::{
 };
 use crate::auth::{api_error, AuthUser};
 use af_models::api_updates::DeployStartedResponse;
+use af_models::crash::Mutex;
 use axum::body::Body;
 use axum::extract::{Path, Query};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -12,7 +13,6 @@ use chrono::Utc;
 use once_cell::sync::Lazy;
 use rusqlite::OptionalExtension;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use tokio::sync::broadcast;
 
 pub(super) static DEPLOY_STREAMS: Lazy<Mutex<HashMap<String, broadcast::Sender<String>>>> =
@@ -464,11 +464,17 @@ pub(super) fn deploy_sse_session_still_authorized_for_peer_with_conn(
             return false;
         }
     } else if !auth_user.jti.is_empty()
-        && crate::auth::is_session_token_revoked_beyond_grace_with_conn(
+        && (crate::auth::is_session_token_revoked_beyond_grace_with_conn(
             conn,
             &auth_user.jti,
             auth_user.user_id,
+        ) || !af_db::has_unexpired_active_session(
+            conn,
+            &crate::auth::resolve_current_session_jti(&auth_user.jti),
+            auth_user.user_id,
+            Utc::now().timestamp(),
         )
+        .unwrap_or(false))
     {
         return false;
     }

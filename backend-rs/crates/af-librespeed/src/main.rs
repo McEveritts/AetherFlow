@@ -53,7 +53,18 @@ fn capture_and_clear_systemd_listen_env() -> SystemdListenEnv {
     SystemdListenEnv { pid, fds }
 }
 
+/// Ends the process at any panic so that systemd restarts it. The workspace is built with
+/// `panic = "unwind"` for the API server, but nothing here recovers from a crash.
+fn abort_on_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        report(panic);
+        process::abort();
+    }));
+}
+
 fn main() {
+    abort_on_panic();
     let systemd_env = capture_and_clear_systemd_listen_env();
 
     tracing_subscriber::fmt()

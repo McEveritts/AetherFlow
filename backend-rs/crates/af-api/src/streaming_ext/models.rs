@@ -1,3 +1,4 @@
+use af_models::api_streaming::StreamingScheduledTask;
 use axum::body::Body;
 use axum::http::{header, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
@@ -21,39 +22,8 @@ pub(super) static JELLYFIN_CLIENT: Lazy<Client> = Lazy::new(|| {
 });
 
 // ──────────────────────────────────────────────────────────────────────────────
-// Public Request, Config & Sync Types
+// Config & Sync Types
 // ──────────────────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct TestStreamingServerReq {
-    #[serde(default)]
-    pub provider: String,
-    #[serde(default)]
-    pub url: String,
-    #[serde(default)]
-    pub api_key: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionCommandReq {
-    pub command: String,
-    #[serde(default)]
-    pub header: String,
-    #[serde(default)]
-    pub message: String,
-    #[serde(default)]
-    pub provider: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct ScheduledTaskCommandReq {
-    #[serde(default)]
-    pub provider: String,
-    pub action: String,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JellyfinSummarySyncOutcome {
@@ -170,8 +140,8 @@ pub(super) fn normalize_scheduled_task_state(raw: &str) -> String {
     }
 }
 
-pub(super) fn sort_scheduled_tasks(tasks: &mut [af_services::StreamingScheduledTask]) {
-    let rank = |task: &af_services::StreamingScheduledTask| -> (u8, u8, String, String) {
+pub(super) fn sort_scheduled_tasks(tasks: &mut [StreamingScheduledTask]) {
+    let rank = |task: &StreamingScheduledTask| -> (u8, u8, String, String) {
         let state_rank = match task.state.as_str() {
             "Running" => 0,
             "Cancelling" => 1,

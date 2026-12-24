@@ -41,6 +41,7 @@ fn init_worker_tracing() {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    af_models::crash::abort_on_panic();
     let raw_args: Vec<_> = env::args_os().collect();
     let argv0 = raw_args.first().map(|arg| arg.as_os_str());
 

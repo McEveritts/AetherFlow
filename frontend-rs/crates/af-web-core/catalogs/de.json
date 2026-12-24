@@ -83,8 +83,6 @@
   "API": "API",
   "API credential detected · wiring unverified": "API-Zugangsdaten erkannt · Anbindung unbestätigt",
   "API key": "API-Schlüssel",
-  "API wiring confirmed by configuration status": "API-Anbindung durch Konfigurationsstatus bestätigt",
-  "API wiring requires configuration": "API-Anbindung muss konfiguriert werden",
   "API wiring status not reported": "Status der API-Anbindung nicht gemeldet",
   "Accelerators & NICs": "Beschleuniger und NICs",
   "Accept": "Akzeptieren",
@@ -1386,7 +1384,6 @@
   "FlowAI: find PDFs modified this week…": "FlowAI: PDFs finden, die diese Woche geändert wurden…",
   "Folders": "Ordner",
   "Font {size}px": "Schriftgröße {size}px",
-  "Frame {frame} · {fps} fps · {speed} · {time} · {size}": "Rahmen {frame} · {fps} fps · {speed} · {time} · {size}",
   "Frame {} · {} fps · {} · {} · {}": "Rahmen {} · {} fps · {} · {} · {}",
   "From (inclusive)": "Von (inklusive)",
   "From (local time)": "Von (Ortszeit)",
@@ -4062,6 +4059,12 @@
     "scanning": "Wird gescannt · {done} / {total} ({progress} %)",
     "complete": "Abgeschlossen · {done} / {total} ({progress} %)",
     "scanRunningAnnouncement": "Metadaten-Scan läuft"
+  },
+  "Session": {
+    "unreachable": "Server nicht erreichbar",
+    "unreachableDetail": "AetherFlow versucht weiter, eine Verbindung herzustellen. Diese Seite wird fortgesetzt, sobald der Server antwortet.",
+    "unreadable": "Die Antwort des Servers ist nicht lesbar",
+    "unreadableDetail": "AetherFlow versucht es weiter. Bleibt diese Meldung bestehen, laden Sie die Seite neu oder prüfen Sie den Server."
   },
   "Network.oneDevice": "1 Gerät"
 }

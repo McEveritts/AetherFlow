@@ -229,10 +229,13 @@ class Document(HTMLParser):
     def __init__(self):
         super().__init__()
         self.scripts, self.wasm, self.app_wasm, self.modules, self.workers = [], [], [], [], []
+        self.downloads = []
     def handle_starttag(self, tag, attributes):
         attrs = dict(attributes)
         if tag == "script" and attrs.get("src"):
             self.scripts.append(attrs["src"])
+            if "data-wasm" in attrs:
+                self.downloads.append((attrs["data-wasm"], attrs.get("data-wasm-integrity")))
         if tag == "link" and (attrs.get("href") or "").endswith(".wasm"):
             self.wasm.append(attrs["href"])
         if tag == "link" and "modulepreload" in (attrs.get("rel") or "").lower().split() and attrs.get("href"):
@@ -260,12 +263,15 @@ try:
     if document.app_wasm:
         reference = document.app_wasm[0]
         digest = base64.b64encode(hashlib.sha384(asset(reference).read_bytes()).digest()).decode("ascii")
+        if document.downloads != [(reference, "sha384-" + digest)]:
+            raise ValueError("index.html must start exactly one integrity-checked application WASM download")
         scripts = [path.read_text(encoding="utf-8") for path in script_paths]
-        # Check the complete shape emitted by the finalizer: this exact fetch
-        # feeds bindgen and runs with the preloaded app module. Merely finding
-        # an unrelated valid WASM file or a stray fetch is insufficient.
+        # Check the complete shape emitted by the finalizer: that download, or
+        # this exact fetch without it, feeds bindgen and runs with the preloaded
+        # app module. Merely finding an unrelated valid WASM file or a stray
+        # fetch is insufficient.
         fetch = (r"\bconst\s*\[\s*wasmResponse\s*,\s*\{\s*default\s*:\s*init\s*\}\s*\]"
-                 r"\s*=\s*await\s+Promise\.all\s*\(\s*\[\s*fetch\s*\(\s*"
+                 r"\s*=\s*await\s+Promise\.all\s*\(\s*\[\s*window\.afAppWasm\s*\?\?\s*fetch\s*\(\s*"
                  + re.escape(json.dumps(reference)) + r"\s*,\s*\{\s*integrity\s*:\s*"
                  + re.escape(json.dumps("sha384-" + digest))
                  + r'''\s*\}\s*\)\s*,\s*import\s*\(\s*"([^"\\]+\.js)"\s*\)\s*\]\s*\)''')

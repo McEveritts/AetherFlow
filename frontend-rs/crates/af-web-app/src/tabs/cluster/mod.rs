@@ -15,10 +15,11 @@ use crate::state::{
 use crate::tabs::busy::BusyGuard;
 use crate::tabs::l10n::{fmt_or_dash, tt, tt_with, EmptyState};
 use crate::tabs::network::strip_tab_prefix;
+use af_models::api_session::{ApiErrorBody, CsrfToken};
 use af_web_core::api::{
-    api_url_for_server, clear_csrf_token, cookie_value, current_auth_epoch, ensure_same_auth_epoch,
-    is_csrf_rejection, percent_encode_header_component, ApiClient, ApiError, API_ACCEPT,
-    API_VERSION,
+    api_url_for_server, clear_csrf_token, cookie_value, current_auth_epoch, decode_json,
+    ensure_same_auth_epoch, invalid_response, is_csrf_rejection, percent_encode_header_component,
+    ApiClient, ApiError, API_ACCEPT, API_VERSION,
 };
 use af_web_core::i18n::{translate, translate_with};
 use af_web_ui::{Icon, IconName, TabCount, TabsBar};
@@ -31,7 +32,10 @@ use pairing::{
 use peers::{is_unlinked_empty_state, PeerLinkView, PeerListSection, PeersSnapshot};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use storage::{classify_mount_health, format_storage_export_count, format_storage_mount_count};
+use storage::{
+    classify_mount_health, format_storage_export_count, format_storage_mount_count,
+    PeerErrorEnvelope,
+};
 use transcode::{RemoteTranscodeLocalOnly, TranscodeSection, TranscodeStripSummary};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
@@ -203,16 +207,40 @@ impl PeerApiError {
         Self::from_parts(0, None, None, None, message.into(), None, None)
     }
 
+    /// Converts a decoded error body. Blank fields count as absent, so the banner never shows an
+    /// empty label.
     pub(super) fn from_envelope(
         status: u16,
-        code: Option<String>,
-        server: Option<String>,
-        step: Option<String>,
-        message: String,
-        action: Option<String>,
-        request_id: Option<String>,
+        envelope: &PeerErrorEnvelope,
+        fallback_message: &str,
+        fallback_request_id: Option<&str>,
     ) -> Self {
-        Self::from_parts(status, code, server, step, message, action, request_id)
+        let non_empty = |text: &str| {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let request_id = envelope
+            .request_id
+            .as_deref()
+            .and_then(sanitize_request_id)
+            .or_else(|| fallback_request_id.and_then(sanitize_request_id));
+        Self::from_parts(
+            status,
+            non_empty(&envelope.code),
+            non_empty(&envelope.server),
+            non_empty(&envelope.step),
+            non_empty(&envelope.message).unwrap_or_else(|| fallback_message.to_string()),
+            non_empty(&envelope.action),
+            request_id,
+        )
+    }
+
+    /// Adds the `X-Request-ID` header of the answer, unless its body already named one.
+    fn or_request_id(mut self, request_id: Option<&str>) -> Self {
+        if self.0.request_id.is_none() {
+            self.0.request_id = request_id.and_then(sanitize_request_id);
+        }
+        self
     }
 
     pub fn code(&self) -> Option<&str> {
@@ -310,15 +338,6 @@ impl From<ApiError> for PeerApiError {
     }
 }
 
-fn non_empty_field(value: &Value, key: &str) -> Option<String> {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(str::to_string)
-}
-
 fn response_request_id(headers: &web_sys::Headers) -> Option<String> {
     headers
         .get("X-Request-ID")
@@ -328,37 +347,26 @@ fn response_request_id(headers: &web_sys::Headers) -> Option<String> {
         .and_then(sanitize_request_id)
 }
 
-/// Decodes a raw peer API response, preserving typed backend error `action`, `server`, `step`,
-/// `code`, `message`, and `request_id` fields (falling back to the HTTP `X-Request-ID` response
-/// header when the JSON body omits `request_id`) when the HTTP status is non-success or decoding
-/// fails.
-pub fn parse_peer_api_response_with_request_id<T: DeserializeOwned>(
+/// Reads the answer of a peer admin route as JSON; an empty one reads as `null`. Errors keep the
+/// typed fields of [`PeerErrorEnvelope`], and take the HTTP `X-Request-ID` header when the body
+/// omits `request_id`.
+fn read_peer_api_body(
     status: u16,
     ok: bool,
     body_text: &str,
     header_request_id: Option<&str>,
-) -> Result<T, PeerApiError> {
-    let fallback_request_id = header_request_id.and_then(sanitize_request_id);
+) -> Result<Value, PeerApiError> {
     let trimmed = body_text.trim();
-    if !ok {
-        if let Ok(json) = serde_json::from_str::<Value>(trimmed) {
-            let message = non_empty_field(&json, "message")
-                .or_else(|| non_empty_field(&json, "error"))
-                .unwrap_or_else(|| format!("Request failed (HTTP {status})"));
-            let request_id = non_empty_field(&json, "request_id")
-                .as_deref()
-                .and_then(sanitize_request_id)
-                .or(fallback_request_id);
-            return Err(PeerApiError::from_parts(
-                status,
-                non_empty_field(&json, "code"),
-                non_empty_field(&json, "server"),
-                non_empty_field(&json, "step"),
-                message,
-                non_empty_field(&json, "action"),
-                request_id,
-            ));
-        }
+    if ok && trimmed.is_empty() {
+        return Ok(Value::Null);
+    }
+    let body = serde_json::from_str::<Value>(trimmed);
+    if ok {
+        return body.map_err(|error| {
+            PeerApiError::from(invalid_response(error)).or_request_id(header_request_id)
+        });
+    }
+    let Ok(body) = body else {
         return Err(PeerApiError::from_parts(
             status,
             None,
@@ -370,68 +378,57 @@ pub fn parse_peer_api_response_with_request_id<T: DeserializeOwned>(
                 trimmed.chars().take(240).collect()
             },
             None,
-            fallback_request_id,
+            header_request_id.map(str::to_owned),
         ));
-    }
-
-    if trimmed.is_empty() {
-        return serde_json::from_value(Value::Null).map_err(|err| {
-            PeerApiError::from_parts(
-                status,
-                None,
-                None,
-                None,
-                format!("Invalid API response: {err}"),
-                None,
-                fallback_request_id,
-            )
-        });
-    }
-
-    serde_json::from_str::<T>(trimmed).map_err(|err| {
-        PeerApiError::from_parts(
-            status,
-            None,
-            None,
-            None,
-            format!("Invalid API response: {err}"),
-            None,
-            fallback_request_id,
-        )
-    })
+    };
+    // Middleware in front of the peer routes answers `{"error": …}` instead.
+    let ApiErrorBody { message, error, .. } = ApiErrorBody::from_value(&body);
+    let fallback_message = [message, error]
+        .into_iter()
+        .flatten()
+        .map(|text| text.trim().to_string())
+        .find(|text| !text.is_empty())
+        .unwrap_or_else(|| format!("Request failed (HTTP {status})"));
+    Err(PeerApiError::from_envelope(
+        status,
+        &serde_json::from_value(body).unwrap_or_default(),
+        &fallback_message,
+        header_request_id,
+    ))
 }
 
-/// Decodes a raw peer API response without an external `X-Request-ID` header fallback.
-pub fn parse_peer_api_response<T: DeserializeOwned>(
-    status: u16,
-    ok: bool,
-    body_text: &str,
-) -> Result<T, PeerApiError> {
-    parse_peer_api_response_with_request_id(status, ok, body_text, None)
+/// Sends an authenticated local same-origin request to `/api/v1/admin/peers*` via `ApiClient.fetch`
+/// (preserving session refresh and CSRF token handling), returning the JSON body and any sanitized
+/// `X-Request-ID` response header.
+async fn peer_api_fetch(
+    path: &str,
+    method: &str,
+    body: Option<&Value>,
+) -> Result<(Value, Option<String>), PeerApiError> {
+    let response = ApiClient.fetch(path, method, body).await?;
+    let status = response.status();
+    let ok = response.ok();
+    let request_id = response_request_id(&response.headers());
+    let text = response.text().await?;
+    let body = read_peer_api_body(status, ok, &text, request_id.as_deref())?;
+    Ok((body, request_id))
 }
 
-/// Sends an authenticated local same-origin request to `/api/v1/admin/peers*` via `ApiClient.fetch`,
-/// returning both the parsed payload and any sanitized `X-Request-ID` response header.
+/// [`peer_api_fetch`] followed by [`decode_json`]. Only the decoding is compiled per type, which
+/// keeps typed callers cheap in the WASM bundle.
 pub(super) async fn peer_api_request_with_request_id<T: DeserializeOwned>(
     path: &str,
     method: &str,
     body: Option<&Value>,
 ) -> Result<(T, Option<String>), PeerApiError> {
-    let response = ApiClient
-        .fetch(path, method, body)
-        .await
-        .map_err(PeerApiError::from)?;
-    let status = response.status();
-    let ok = response.ok();
-    let header_request_id = response_request_id(&response.headers());
-    let text = response.text().await.map_err(PeerApiError::from)?;
-    let value =
-        parse_peer_api_response_with_request_id(status, ok, &text, header_request_id.as_deref())?;
-    Ok((value, header_request_id))
+    let (body, request_id) = peer_api_fetch(path, method, body).await?;
+    match decode_json(body) {
+        Ok(value) => Ok((value, request_id)),
+        Err(error) => Err(PeerApiError::from(error).or_request_id(request_id.as_deref())),
+    }
 }
 
-/// Sends an authenticated local same-origin request to `/api/v1/admin/peers*` via `ApiClient.fetch`
-/// (preserving session refresh, CSRF token handling, and typed `PeerError` bodies).
+/// [`peer_api_request_with_request_id`] for callers that do not show the request ID.
 pub async fn peer_api_request<T: DeserializeOwned>(
     path: &str,
     method: &str,
@@ -445,7 +442,7 @@ pub async fn peer_api_request<T: DeserializeOwned>(
 /// Sends a strictly local same-origin GET request (bypassing peer proxy rewriting even while a
 /// remote server is selected in the dashboard switcher) for browsing local export directories.
 /// If the access cookie needs rotation (HTTP 401), refreshes once via local `/api/v1/admin/peers`.
-pub async fn local_same_origin_get<T: DeserializeOwned>(path: &str) -> Result<T, PeerApiError> {
+pub async fn local_same_origin_get(path: &str) -> Result<Value, PeerApiError> {
     let response = ApiClient
         .public_fetch(path, "GET", None)
         .await
@@ -468,14 +465,14 @@ pub async fn local_same_origin_get<T: DeserializeOwned>(path: &str) -> Result<T,
         let retry_ok = retried.ok();
         let retry_request_id = response_request_id(&retried.headers());
         let retry_text = retried.text().await.map_err(PeerApiError::from)?;
-        return parse_peer_api_response_with_request_id(
+        return read_peer_api_body(
             retry_status,
             retry_ok,
             &retry_text,
             retry_request_id.as_deref(),
         );
     }
-    parse_peer_api_response_with_request_id(status, ok, &text, header_request_id.as_deref())
+    read_peer_api_body(status, ok, &text, header_request_id.as_deref())
 }
 
 fn read_local_csrf_cookie() -> Option<String> {
@@ -498,12 +495,12 @@ async fn fetch_local_csrf_token(force_refresh: bool) -> Result<String, PeerApiEr
         .await
         .map_err(PeerApiError::from)?;
     let text = response.text().await.map_err(PeerApiError::from)?;
-    if let Ok(json) = serde_json::from_str::<Value>(text.trim()) {
-        if let Some(token) = json["csrf_token"].as_str().filter(|s| !s.is_empty()) {
-            return Ok(token.to_string());
-        }
-    }
-    read_local_csrf_cookie().ok_or_else(|| PeerApiError::client("CSRF token unavailable"))
+    serde_json::from_str::<CsrfToken>(text.trim())
+        .ok()
+        .map(|body| body.csrf_token)
+        .filter(|token| !token.is_empty())
+        .or_else(read_local_csrf_cookie)
+        .ok_or_else(|| PeerApiError::client("CSRF token unavailable"))
 }
 
 struct LocalPostResponse {
@@ -577,10 +574,10 @@ async fn send_local_post_once(
 /// Sends a strictly local same-origin authenticated POST with `X-CSRF-Token` attached
 /// (bypassing peer proxy rewriting even while a remote peer is selected in the dashboard
 /// switcher), supporting single session refresh on 401 and CSRF retry on 403.
-pub async fn local_same_origin_post<T: DeserializeOwned>(
+pub async fn local_same_origin_post(
     path: &str,
     body: Option<&Value>,
-) -> Result<T, PeerApiError> {
+) -> Result<Value, PeerApiError> {
     if api_url_for_server(None, path) != path {
         return Err(PeerApiError::client("API path must be local"));
     }
@@ -633,12 +630,7 @@ pub async fn local_same_origin_post<T: DeserializeOwned>(
         break;
     }
 
-    parse_peer_api_response_with_request_id(
-        resp.status,
-        resp.ok,
-        &resp.text,
-        resp.request_id.as_deref(),
-    )
+    read_peer_api_body(resp.status, resp.ok, &resp.text, resp.request_id.as_deref())
 }
 
 pub fn current_unix_secs() -> i64 {
@@ -2168,8 +2160,34 @@ mod tests {
 
         // 204 No Content empty responses parse cleanly as Value::Null for DELETE mutations.
         assert_eq!(
-            parse_peer_api_response::<Value>(204, true, "").unwrap(),
+            read_peer_api_body(204, true, "", None).unwrap(),
             Value::Null
         );
+    }
+
+    #[test]
+    fn peer_answers_keep_their_error_text_and_request_id() {
+        let failed = |body: &str| read_peer_api_body(409, false, body, Some("req-7")).unwrap_err();
+        for (body, message) in [
+            (r#"{"error":"CSRF token mismatch"}"#, "CSRF token mismatch"),
+            (r#"{"message":" ","error":"Denied"}"#, "Denied"),
+            (r#"{"message":"Taken","code":7}"#, "Taken"),
+            ("{}", "Request failed (HTTP 409)"),
+            ("", "Request failed (HTTP 409)"),
+            ("Bad gateway", "Bad gateway"),
+        ] {
+            let error = failed(body);
+            assert_eq!(error.message(), message, "{body}");
+            assert_eq!(error.request_id(), Some("req-7"), "{body}");
+        }
+        let named = failed(r#"{"message":"Taken","code":"PEER_BUSY","request_id":"req-1"}"#);
+        assert_eq!(named.code(), Some("PEER_BUSY"));
+        assert_eq!(named.request_id(), Some("req-1"));
+
+        // The request worked, so the answer is what is wrong.
+        let unreadable = read_peer_api_body(200, true, "<p>Proxy page</p>", Some("req-7"));
+        let error = unreadable.unwrap_err();
+        assert_eq!(error.code(), Some(af_web_core::api::INVALID_RESPONSE));
+        assert_eq!(error.request_id(), Some("req-7"));
     }
 }

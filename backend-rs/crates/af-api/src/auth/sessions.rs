@@ -5,8 +5,8 @@ use super::revocation::{
     ROTATED_SESSION_SUCCESSOR_TTL, ROTATED_TOKEN_GRACE, ROTATED_TOKEN_GRACE_WINDOW,
 };
 use super::tokens::{
-    api_error, blocking_response, column_exists, create_session_jwt_in_conn, decode_session_claims,
-    legacy_client_fingerprint, load_active_human_subject, matches_client_fingerprint,
+    api_error, blocking_response, column_exists, decode_session_claims, legacy_client_fingerprint,
+    load_active_human_subject, matches_client_fingerprint, mint_session_jwt_in_conn,
     resolve_raw_token, secure_cookie_enabled, session_auth_time, table_exists,
     verify_active_session_on_conn, AuthUser, RotationGrace, SessionValidationError,
     SubjectStatusError, SESSION_COOKIE_MAX_AGE,
@@ -168,7 +168,7 @@ fn refresh_session_for_peer_blocking(
     }
 
     let now = Utc::now().timestamp();
-    if now - claims.exp > 7200 {
+    if now - claims.exp > af_db::SESSION_IDLE_LIMIT {
         return api_error(
             StatusCode::UNAUTHORIZED,
             "UNAUTHORIZED",
@@ -483,13 +483,31 @@ fn refresh_session_for_peer_blocking(
         }
     };
 
-    let Ok((new_token, new_claims)) = create_session_jwt_in_conn(
+    // A timer refreshes every open tab, so a refresh is never use: it keeps the last-used time.
+    let signed_in = session_auth_time(&claims);
+    let Ok(last_used) = af_db::session_last_used(&tx, &claims.jti, signed_in, now) else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "INTERNAL_ERROR",
+            "Failed to query session activity",
+        );
+    };
+    if now >= af_db::session_deadline(last_used, signed_in) {
+        return api_error(
+            StatusCode::UNAUTHORIZED,
+            "SESSION_EXPIRED",
+            "Session has expired",
+        );
+    }
+
+    let Ok((new_token, new_claims)) = mint_session_jwt_in_conn(
         &tx,
         subj.user_id,
         &headers,
-        session_auth_time(&claims),
+        signed_in,
         Some(&family_id),
         subj.sessions_revoked_after,
+        last_used,
     ) else {
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,

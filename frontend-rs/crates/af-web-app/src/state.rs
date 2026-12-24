@@ -1,8 +1,10 @@
+mod activity;
 mod polling;
 mod preferences;
 mod resources;
 pub mod server;
 mod session;
+mod session_check;
 mod tabs;
 
 use crate::tabs::cluster::peers::{AccessLevel, PeerLinkView, PeersSnapshot};
@@ -111,6 +113,7 @@ pub struct AppContext {
     pub user: RwSignal<Option<Value>>,
     pub auth_loading: RwSignal<bool>,
     auth_generation: RwSignal<u64>,
+    pub unanswered_checks: RwSignal<session_check::UnansweredChecks>,
     pub session_epoch: RwSignal<u64>,
     pub server_epoch: RwSignal<u64>,
     pub active_server_id: RwSignal<Option<String>>,
@@ -194,6 +197,7 @@ impl AppContext {
             user: RwSignal::new(None),
             auth_loading: RwSignal::new(true),
             auth_generation: RwSignal::new(0),
+            unanswered_checks: RwSignal::new(Default::default()),
             session_epoch: RwSignal::new(0),
             server_epoch: RwSignal::new(0),
             active_server_id: RwSignal::new(None),
@@ -1446,11 +1450,7 @@ impl AppContext {
             let consent = web_sys::window()
                 .and_then(|w| w.location().pathname().ok())
                 .is_some_and(|p| p.trim_end_matches('/') == "/oauth/consent");
-            let result = if consent {
-                ApiClient.probe_session().await
-            } else {
-                ApiClient.get_typed("/api/v1/auth/session").await
-            };
+            let result = session_check::request_session(consent).await;
             if self.auth_generation.try_get_untracked() != Some(generation)
                 || self.session_epoch.try_get_untracked() != Some(epoch)
                 || af_web_core::api::current_auth_epoch() != transport_epoch
@@ -1470,6 +1470,14 @@ impl AppContext {
                     Ok(user)
                 }
             });
+            if let Some(error) = result
+                .as_ref()
+                .err()
+                .filter(|error| !session_check::ends_session(error))
+            {
+                return self.retry_session_later(error);
+            }
+            self.unanswered_checks.set(Default::default());
             let prev_user = self.user.get_untracked();
             match result {
                 Ok(next_user) => {

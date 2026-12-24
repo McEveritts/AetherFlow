@@ -9,6 +9,7 @@ use af_models::api_backups::{
     BackupTotals, LatestBackup, RestoreGuidance, RestoreStep, SetBackupScheduleRequest,
     BACKUP_KIND_SQLITE_SNAPSHOT,
 };
+use af_models::crash::Mutex;
 use axum::extract::{Path, Query, Request};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
@@ -23,7 +24,6 @@ use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path as StdPath, PathBuf};
-use std::sync::Mutex;
 use std::time::{Duration as StdDuration, Instant};
 
 static VALID_BACKUP_FILENAME_RE: Lazy<Regex> =

@@ -1,6 +1,6 @@
 use super::models::build_artwork_http_response;
 use crate::auth::api_error;
-use af_services::StreamingServerStatus;
+use af_models::api_streaming::{StreamingServerStatus, TestStreamingServerResponse};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use rusqlite::{params, OptionalExtension};
@@ -231,11 +231,11 @@ pub(super) async fn finalize_emby_server_test(
                     );
                 }
             }
-            Json(serde_json::json!({
-                "ok": server.status == "connected",
-                "message": "Emby adapter probe only; real-client acceptance is pending",
-                "server": server,
-            }))
+            Json(TestStreamingServerResponse {
+                ok: server.status == "connected",
+                message: "Emby adapter probe only; real-client acceptance is pending".to_string(),
+                server,
+            })
             .into_response()
         }
         Err(error) => {
