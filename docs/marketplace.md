@@ -80,7 +80,7 @@ Piped and Invidious are experimental and have [additional installation requireme
 
 ### Jellyfin and Emby
 
-- **Jellyfin** listens on `127.0.0.1:8096` (or AetherFlow's allocated port) and is reached through Apache. Installs and updates set this in `/etc/jellyfin/network.xml` only when `<LocalNetworkAddresses>` is missing or empty, which Jellyfin treats as "every interface". If apps on your LAN connected straight to port `8096`, point them at the Apache address, or choose the bind addresses yourself.
+- **Jellyfin** listens on `127.0.0.1:8096` (or AetherFlow's allocated port) and is reached through Apache. Installs, updates and repairs set this in `/etc/jellyfin/network.xml` only when `<LocalNetworkAddresses>` is missing or empty, which Jellyfin treats as "every interface". If apps on your LAN connected straight to port `8096`, point them at the Apache address (`https://jellyfin.<baseDomain>`, once you turn on **External access** for Jellyfin; it is off by default), or choose the bind addresses yourself.
 - To choose your own addresses, set **Bind to local network address** under Jellyfin's **Networking** settings (or `<LocalNetworkAddresses>` in `network.xml`) and restart Jellyfin. Updates never change an address you set, including `0.0.0.0`. Keep `127.0.0.1` in the list next to a LAN address, because Apache and AetherFlow's health checks connect through it.
 - **Emby** always listens on every interface (`http://+:8097/`) and has no setting to change that. Keep port `8097` closed in the host firewall and use Emby through Apache.
 
