@@ -73,21 +73,9 @@ In `backend-rs/crates/af-release/src/artifact/provider.rs` and `backend-rs/crate
 
 ---
 
-## Running Unit Tests (Local Host / CI)
+## Harness Test Coverage
 
-From the repository root:
-
-```bash
-# Lifecycle guest drill unit tests (33 tests)
-python3 -m unittest discover -s tests -p "test_v4_lifecycle_guest_drills.py" -v
-
-# All guest-harness unit suites together (33 lifecycle + 12 privileged + 19 native-package = 64 tests;
-# see v4-privileged-testing.md and v4-native-package-testing.md)
-python3 -m unittest \
-  tests/test_v4_lifecycle_guest_drills.py \
-  tests/test_v4_privileged_guest_drills.py \
-  tests/test_v4_native_package_guest_drills.py -v
-```
+This harness has no automated tests of its own. Its unit tests were deleted on December 8, 2026, so a change to the script is only checked by running it in a disposable guest. The same is true of the [privileged](./v4-privileged-testing.md), [native-package](./v4-native-package-testing.md), and [clean-host matrix](./v4-clean-host-testing.md) harnesses.
 
 ---
 
