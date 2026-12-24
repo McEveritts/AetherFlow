@@ -144,9 +144,9 @@ fn abort_shell_refresh(revisions: ShellRefreshState) {
 
 /// The connection status already shows a failed request, but not an answer of the
 /// wrong shape.
-fn report_unreadable(context: AppContext, error: ApiError) {
+fn report_unreadable(context: AppContext, error: ApiError, services: bool) {
     if is_decode_error(&error) {
-        context.publish_unreadable(error.message);
+        context.publish_unreadable(error.message, services);
     }
 }
 
@@ -244,14 +244,14 @@ fn refresh_shell(context: AppContext, revisions: ShellRefreshState) {
             if revisions.metrics.try_get_untracked() == Some(metrics_revision) {
                 match metrics {
                     Ok(metrics) => context.publish_metrics(metrics),
-                    Err(error) => report_unreadable(context, error),
+                    Err(error) => report_unreadable(context, error, false),
                 }
             }
             match services {
                 Some(Ok(services)) => {
                     context.finish_services_request(services_request, services);
                 }
-                Some(Err(error)) => report_unreadable(context, error),
+                Some(Err(error)) => report_unreadable(context, error, true),
                 None => {}
             }
             if context.is_admin_untracked()
@@ -377,7 +377,9 @@ fn AuthenticatedShell() -> impl IntoView {
                     TransportEvent::Services(services) => {
                         context.publish_live_services(services);
                     }
-                    TransportEvent::Unreadable(reason) => context.publish_unreadable(reason),
+                    TransportEvent::Unreadable { reason, services } => {
+                        context.publish_unreadable(reason, services);
+                    }
                     TransportEvent::Control(event) => match decode_json(event) {
                         Ok(event) => apply_live_event(context, revisions, event),
                         Err(error) => context.report_mismatch(&error),

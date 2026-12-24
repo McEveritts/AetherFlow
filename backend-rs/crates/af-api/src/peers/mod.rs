@@ -316,6 +316,18 @@ pub(crate) enum PeerDb {
 }
 
 impl PeerDb {
+    /// `None` when commits cannot be observed, so nothing read before may be reused.
+    pub(crate) async fn data_version(&self) -> Option<af_db::DataVersion> {
+        match self {
+            Self::Production => tokio::task::spawn_blocking(af_db::data_version)
+                .await
+                .ok()?
+                .ok(),
+            #[cfg(test)]
+            Self::Isolated(_) => None,
+        }
+    }
+
     pub(crate) async fn read<F, R>(&self, server: &str, step: &str, f: F) -> Result<R, PeerError>
     where
         F: FnOnce(&rusqlite::Connection) -> Result<R, PeerError> + Send + 'static,

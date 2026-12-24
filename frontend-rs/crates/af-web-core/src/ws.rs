@@ -1,11 +1,11 @@
 use crate::api::{ApiError, INVALID_RESPONSE};
 pub use crate::models::api_services::LogStreamFilter;
 use crate::models::api_services::{
-    LiveFrame, LogStreamEntry, ServiceInventory, TelemetryUpdate, LOG_ENTRY_EVENT,
+    LiveFrame, LogStreamEntry, ServiceInventory, ServicesUpdate, TelemetryUpdate, LOG_ENTRY_EVENT,
     METRICS_UPDATE_EVENT,
 };
 use crate::models::{api_session::WsTicket, SystemMetrics};
-use serde::{Deserialize, Serialize};
+use serde::{de::IgnoredAny, Deserialize, Serialize};
 use serde_json::Value;
 
 pub const HEARTBEAT_INTERVAL_MS: u64 = 30_000;
@@ -49,8 +49,12 @@ pub enum TransportEvent {
     State(ConnectionState),
     Metrics(Box<SystemMetrics>),
     Services(ServiceInventory),
-    /// The server sent live data that this dashboard cannot read, for this reason.
-    Unreadable(String),
+    /// The server sent live data that this dashboard cannot read.
+    Unreadable {
+        reason: String,
+        /// It had a services list. The server does not repeat one that did not change.
+        services: bool,
+    },
     Control(Value),
 }
 
@@ -60,8 +64,9 @@ pub enum TransportEvent {
 fn read_telemetry_frame(text: &str, emit: impl Fn(TransportEvent)) {
     let mismatch = match serde_json::from_str::<LiveFrame<TelemetryUpdate>>(text) {
         Ok(frame) if frame.kind == METRICS_UPDATE_EVENT => {
-            // Null means "not known yet", which must not clear a list that is.
-            if let Some(services) = frame.data.services {
+            // Only a list replaces the last one. A server up to 4.1.0 also sends null
+            // when it has not read its services yet, so null must not empty it either.
+            if let ServicesUpdate::List(services) = frame.data.services {
                 emit(TransportEvent::Services(services));
             }
             return emit(TransportEvent::Metrics(Box::new(frame.data.system)));
@@ -74,23 +79,33 @@ fn read_telemetry_frame(text: &str, emit: impl Fn(TransportEvent)) {
     };
     match (frame["type"].as_str(), mismatch) {
         (Some(METRICS_UPDATE_EVENT), Some(error)) => {
-            emit(TransportEvent::Unreadable(error.to_string()));
+            type Outline = LiveFrame<TelemetryUpdate<IgnoredAny, IgnoredAny>>;
+            let services = serde_json::from_str::<Outline>(text)
+                .is_ok_and(|frame| matches!(frame.data.services, ServicesUpdate::List(_)));
+            emit(TransportEvent::Unreadable {
+                reason: error.to_string(),
+                services,
+            });
         }
         (None | Some("PONG"), _) => {}
         _ => emit(TransportEvent::Control(frame)),
     }
 }
 
-/// The event for a polled response. A failed request is not reported here: the
+/// The event for polled metrics or services. A failed request is not reported here: the
 /// connection state already shows it.
 fn polled<T>(
     response: Result<T, ApiError>,
+    services: bool,
     event: impl FnOnce(T) -> TransportEvent,
 ) -> Option<TransportEvent> {
     match response {
         Ok(data) => Some(event(data)),
         Err(error) if error.code.as_deref() == Some(INVALID_RESPONSE) => {
-            Some(TransportEvent::Unreadable(error.message))
+            Some(TransportEvent::Unreadable {
+                reason: error.message,
+                services,
+            })
         }
         Err(_) => None,
     }
@@ -411,10 +426,11 @@ mod browser {
                 && inner.generation.get() == generation
                 && inner.engine.borrow().state != ConnectionState::Connected
             {
-                let metrics = polled(metrics, |metrics| {
+                let metrics = polled(metrics, false, |metrics| {
                     TransportEvent::Metrics(Box::new(metrics))
                 });
-                let services = services.and_then(|body| polled(body, TransportEvent::Services));
+                let services =
+                    services.and_then(|body| polled(body, true, TransportEvent::Services));
                 for event in metrics.into_iter().chain(services) {
                     (inner.callback)(event);
                 }
@@ -904,7 +920,7 @@ mod tests {
     }
 
     #[test]
-    fn services_that_are_not_known_yet_are_left_out() {
+    fn a_frame_without_a_services_list_keeps_the_last_one() {
         for data in [
             json!({"system": {}, "services": null}),
             json!({"system": {}}),
@@ -919,22 +935,25 @@ mod tests {
 
     #[test]
     fn a_metrics_frame_that_does_not_match_is_reported() {
-        for (data, reason) in [
+        for (data, expected, with_services) in [
             (
                 json!({"system": {"cpu_usage": "12.5"}, "services": null}),
                 "expected f64",
+                false,
             ),
-            (json!({"services": null}), "missing field `system`"),
+            (json!({}), "missing field `system`", false),
             (
                 json!({"system": {}, "services": {"Sonarr": {"active_port": "8989"}}}),
                 "expected i32",
+                true,
             ),
         ] {
             let events = events(json!({"type": "METRICS_UPDATE", "data": data}));
-            let [TransportEvent::Unreadable(error)] = &events[..] else {
+            let [TransportEvent::Unreadable { reason, services }] = &events[..] else {
                 panic!("{events:?}");
             };
-            assert!(error.contains(reason), "{error}");
+            assert!(reason.contains(expected), "{reason}");
+            assert_eq!(*services, with_services);
         }
     }
 
@@ -960,8 +979,8 @@ mod tests {
     fn polling_reports_a_mismatch_but_not_a_failed_request() {
         let event = |metrics| TransportEvent::Metrics(Box::new(metrics));
         assert!(matches!(
-            polled(Err(invalid_response("why")), event),
-            Some(TransportEvent::Unreadable(reason)) if reason == "Invalid API response: why"
+            polled(Err(invalid_response("why")), false, event),
+            Some(TransportEvent::Unreadable { reason, .. }) if reason == "Invalid API response: why"
         ));
         for status in [0, 503] {
             let failed = ApiError {
@@ -969,7 +988,7 @@ mod tests {
                 message: "reason".into(),
                 code: None,
             };
-            assert!(polled(Err(failed), event).is_none());
+            assert!(polled(Err(failed), false, event).is_none());
         }
     }
 

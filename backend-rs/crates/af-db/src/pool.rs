@@ -6,6 +6,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -101,6 +102,62 @@ pub fn get_read_conn() -> anyhow::Result<DbConn> {
             .map_err(|e| anyhow::anyhow!("Failed to acquire SQLite connection: {}", e)),
         None => get_conn(),
     }
+}
+
+/// Stands for everything committed to the database so far. Two equal values mean that
+/// nothing was committed in between, by this process or by another one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataVersion {
+    /// SQLite only compares versions that the same connection has read.
+    connection: u64,
+    version: i64,
+}
+
+/// Reads nothing but [`data_version`], and never writes: SQLite does not count a
+/// connection's own commits.
+pub(crate) struct VersionProbe {
+    id: u64,
+    conn: Connection,
+}
+
+pub(crate) static VERSION_PROBE: Mutex<Option<VersionProbe>> = Mutex::new(None);
+
+impl VersionProbe {
+    pub(crate) fn open(db_path: &str) -> anyhow::Result<Self> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let conn = Connection::open_with_flags(
+            db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_millis(750))?;
+        Ok(Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            conn,
+        })
+    }
+
+    fn read(&self) -> rusqlite::Result<DataVersion> {
+        let version = self
+            .conn
+            .prepare_cached("PRAGMA data_version")?
+            .query_row([], |row| row.get(0))?;
+        Ok(DataVersion {
+            connection: self.id,
+            version,
+        })
+    }
+}
+
+/// Costs microseconds, unlike reading again what may have changed. Fails for an
+/// in-memory database, whose commits other connections cannot see.
+pub fn data_version() -> anyhow::Result<DataVersion> {
+    let probe = VERSION_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+    let probe = probe
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("No database file to watch"))?;
+    Ok(probe.read()?)
 }
 
 /// Hot queries use `prepare_cached`. The rusqlite default of 16 statements is
@@ -280,6 +337,21 @@ pub fn has_unexpired_active_session(
         params![jti, user_id, now],
         |row| row.get(0),
     )
+}
+
+/// When the session ends by itself, in Unix seconds. `None` when it is not active.
+pub fn active_session_end(
+    conn: &Connection,
+    jti: &str,
+    user_id: i64,
+) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT unixepoch(expires_at, 'auto') FROM active_sessions WHERE jti = ?1 AND user_id = ?2",
+        params![jti, user_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map(Option::flatten)
 }
 
 pub fn prune_expired_active_sessions(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
@@ -554,6 +626,33 @@ mod tests {
         assert_eq!(count(&conn, "metrics_history"), 2);
         assert_eq!(count(&conn, "login_history"), 1);
         assert_eq!(count(&conn, "notification_delivery_log"), 1);
+    }
+
+    #[test]
+    fn the_data_version_changes_with_every_commit_and_every_connection() {
+        let path = temp_db_path("data-version");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE example (id INTEGER)")
+            .unwrap();
+        let probe = VersionProbe::open(path.to_str().unwrap()).unwrap();
+        let start = probe.read().unwrap();
+        assert_eq!(probe.read().unwrap(), start);
+
+        writer
+            .execute_batch("BEGIN IMMEDIATE; INSERT INTO example VALUES (1);")
+            .unwrap();
+        assert_eq!(probe.read().unwrap(), start);
+        writer.execute_batch("COMMIT").unwrap();
+        let committed = probe.read().unwrap();
+        assert_ne!(committed, start);
+        assert_eq!(probe.read().unwrap(), committed);
+
+        // A replaced connection counts anew, so it must not match by chance.
+        let replaced = VersionProbe::open(path.to_str().unwrap()).unwrap();
+        assert_ne!(replaced.read().unwrap(), committed);
+        drop((writer, probe, replaced));
+        remove_db(&path);
     }
 
     #[test]
