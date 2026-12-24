@@ -90,7 +90,8 @@ fi
 if [[ "${DELETE_DATA:-false}" == true ]]; then
     report_progress 80 "Purging TailRemote settings and the desktop home..."
     safe_rm_rf "$DATA_DIR" "$CONFIG_DIR"
-    purge_system_user "$APP_USER"
+    # Its home was /var/lib/tailremote; /home/tailremote isn't ours to delete.
+    purge_system_user "$APP_USER" --keep-home
 else
     log_info "Keeping ${DATA_DIR} and ${CONFIG_DIR}; set DELETE_DATA=true to remove them."
 fi

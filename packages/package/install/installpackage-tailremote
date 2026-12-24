@@ -103,6 +103,12 @@ APP_PORT="$((10#$APP_PORT))"
 HTTPS_PORT="$((10#$HTTPS_PORT))"
 SERVE_TARGET="http://127.0.0.1:${APP_PORT}"
 
+# The desktop has no password, so it must not run as an account that something else set up.
+if APP_USER_HOME="$(getent passwd "$APP_USER" | cut -d: -f6)" && [[ "$APP_USER_HOME" != "$DATA_DIR" ]]; then
+    print_error "An account named ${APP_USER} already exists with the home ${APP_USER_HOME:-(none)}. AetherFlow didn't create it and won't run the desktop as that account. Rename or remove it, then retry."
+    exit 1
+fi
+
 # TailRemote trusts only loopback requests proxied by root-owned `tailscale serve` that carry a
 # tailnet X-Forwarded-For address, so the AetherFlow Apache gateway cannot publish it. Tailscale
 # must be running and signed in, with HTTPS certificates enabled for the tailnet.
@@ -236,7 +242,7 @@ cleanup_tailremote() {
     status=$?
     # The rollback above stopped the service, so the account this run created can go too.
     if [[ "${INSTALL_COMMITTED:-false}" != true && "$USER_CREATED" == true ]]; then
-        purge_system_user "$APP_USER" --force || print_warn "Could not remove the ${APP_USER} account created by this run."
+        DELETE_DATA=true purge_system_user "$APP_USER" --keep-home || print_warn "Could not remove the ${APP_USER} account created by this run."
     fi
     exit "$status"
 }

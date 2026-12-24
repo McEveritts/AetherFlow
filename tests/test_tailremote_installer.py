@@ -91,13 +91,16 @@ case $name in
     getent)
         case $1 in
             group) [ -e "$S/groups/$2" ] && echo "$2:x:44:" ;;
-            passwd) [ -e "$S/accounts/$2" ] && echo "$2:x:997:997::/var/lib/$2:/usr/sbin/nologin" ;;
+            passwd) [ -e "$S/accounts/$2" ] && read -r home < "$S/accounts/$2" && echo "$2:x:997:997::$home:/usr/sbin/nologin" ;;
             *) exit 2 ;;
         esac || exit 2
         exit 0 ;;
     useradd)
-        for word; do account=$word; done
-        : > "$S/accounts/$account"
+        for word; do
+            [ "${account:-}" != --home-dir ] || home=$word
+            account=$word
+        done
+        echo "$home" > "$S/accounts/$account"
         : > "$S/groups/$account"
         exit 0 ;;
     usermod) exit 0 ;;
@@ -499,6 +502,13 @@ class TailRemoteInstallerTests(unittest.TestCase):
         self.assert_untouched(host)
         self.assertEqual(host.handler(7443), "http://127.0.0.1:3000")
 
+    def test_account_that_something_else_created_is_refused(self):
+        host = FakeHost(self)
+        host.write("state/accounts/tailremote", "/home/tailremote\n")
+        self.failed(host.run(), "already exists with the home /home/tailremote")
+        self.assert_untouched(host)
+        self.assertTrue(host.path("state/accounts/tailremote").exists())
+
     def test_loopback_port_in_use_is_refused(self):
         host = FakeHost(self)
         with socket.socket() as sock:
@@ -532,8 +542,10 @@ class TailRemoteInstallerTests(unittest.TestCase):
 
     def test_host_that_never_answers_is_rolled_back_without_publishing(self):
         host = FakeHost(self)
+        host.write("home/tailremote/keep", "")
         host.flag("start-fails")
         self.failed(host.run(), "TailRemote did not answer")
+        self.assertTrue(host.path("home/tailremote/keep").exists())
         self.assertEqual(host.serve, {})
         self.assertEqual(host.calls("tailscale", "serve", "--bg"), [])
         for package in ("tailremote", "sway", "swaybg", "foot"):
@@ -644,7 +656,9 @@ class TailRemoteInstallerTests(unittest.TestCase):
         self.assertFalse(host.path("state/running").exists())
 
         self.ok(host.run())
+        host.write("home/tailremote/keep", "")
         self.ok(host.run("remove", DELETE_DATA="true"))
+        self.assertTrue(host.path("home/tailremote/keep").exists())
         self.assertIsNone(host.package("tailremote"))
         self.assertFalse(host.path("state/accounts/tailremote").exists())
         for path in ("var/lib/tailremote", "etc/tailremote"):
