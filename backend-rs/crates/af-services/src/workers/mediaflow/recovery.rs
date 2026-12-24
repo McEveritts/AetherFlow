@@ -481,6 +481,8 @@ pub fn start_mediaflow_poller() {
     }
 
     crate::spawn_supervised("mediaflow queue", || async move {
+        // Also right after a crash: jobs run only inside this worker, so none is running here, and
+        // nothing else ends the row of the one that crashed.
         reconcile_mediaflow_startup();
         tracing::info!(
             interval_secs = 10,
