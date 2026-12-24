@@ -5,6 +5,11 @@ use super::scan_cursor::{
     validate_mediaflow_directory, PagedScanOutcome, MAX_SCAN_DEPTH, MAX_SCAN_FILES,
 };
 use crate::auth::api_error;
+use af_models::api_mediaflow::{
+    MediaflowApproveRequest, MediaflowDecisionResponse, MediaflowProgressEvent, MediaflowQueueItem,
+    MediaflowScanRequest, MediaflowScanResponse,
+};
+use af_models::crash::Mutex;
 use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
@@ -12,7 +17,6 @@ use once_cell::sync::Lazy;
 use rusqlite::{params, OptionalExtension as _};
 use std::collections::HashMap;
 use std::path::{Path as StdPath, PathBuf};
-use std::sync::Mutex;
 
 pub(super) static MEDIAFLOW_SCAN_CURSORS: Lazy<Mutex<HashMap<PathBuf, String>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
@@ -29,6 +33,18 @@ struct MediaflowScanGuard;
 impl Drop for MediaflowScanGuard {
     fn drop(&mut self) {
         MEDIAFLOW_SCANNING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn publish_engine_event(
+    sender: &tokio::sync::broadcast::Sender<String>,
+    event: &MediaflowProgressEvent,
+) {
+    match serde_json::to_value(event) {
+        Ok(event) => {
+            crate::storage::publish_deploy_json_event("mediaflow_engine", sender, &event);
+        }
+        Err(error) => tracing::error!(%error, "Failed to encode MediaFlow progress event"),
     }
 }
 
@@ -76,21 +92,21 @@ pub async fn get_mediaflow_queue() -> Response {
             Some(source_fingerprint.as_str()),
         )
         .is_some();
-        Ok(serde_json::json!({
-            "id": r.get::<_, i64>(0)?,
-            "filePath": r.get::<_, String>(1)?,
-            "status": r.get::<_, String>(2)?,
-            "originalCodec": r.get::<_, String>(3)?,
-            "originalSize": r.get::<_, i64>(4)?,
-            "newCodec": r.get::<_, String>(5)?,
-            "newSize": r.get::<_, i64>(6)?,
-            "errorLog": r.get::<_, String>(7)?,
-            "createdAt": r.get::<_, String>(8)?,
-            "sourceFingerprint": source_fingerprint,
-            "sourceSize": source_size.unwrap_or(0),
-            "sourceMtimeSec": source_mtime_sec.unwrap_or(0),
-            "identityBound": identity_bound,
-        }))
+        Ok(MediaflowQueueItem {
+            id: r.get(0)?,
+            file_path: r.get(1)?,
+            status: r.get(2)?,
+            original_codec: r.get(3)?,
+            original_size: r.get(4)?,
+            new_codec: r.get(5)?,
+            new_size: r.get(6)?,
+            error_log: r.get(7)?,
+            created_at: r.get(8)?,
+            source_fingerprint,
+            source_size: source_size.unwrap_or(0),
+            source_mtime_sec: source_mtime_sec.unwrap_or(0),
+            identity_bound,
+        })
     }) {
         Ok(iter) => iter,
         Err(err) => {
@@ -102,7 +118,7 @@ pub async fn get_mediaflow_queue() -> Response {
             );
         }
     };
-    let items: Vec<serde_json::Value> = match rows.collect::<rusqlite::Result<Vec<_>>>() {
+    let items: Vec<MediaflowQueueItem> = match rows.collect::<rusqlite::Result<Vec<_>>>() {
         Ok(v) => v,
         Err(err) => {
             tracing::warn!(%err, "Failed to decode MediaFlow queue row");
@@ -553,24 +569,23 @@ pub(super) async fn scan_directory_for_mediaflow(
 }
 
 pub async fn trigger_mediaflow_scan(Json(req): Json<serde_json::Value>) -> Response {
-    let dir = req
-        .get("directory")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
-    if dir.is_empty() {
+    let req = serde_json::from_value::<MediaflowScanRequest>(req)
+        .ok()
+        .filter(|req| !req.directory.trim().is_empty());
+    let Some(MediaflowScanRequest {
+        directory,
+        cursor: explicit_cursor,
+        reset,
+    }) = req
+    else {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "Invalid payload" })),
         )
             .into_response();
-    }
-    let explicit_cursor = req
-        .get("cursor")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned);
-    let reset_cursor = req.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
-    let directory = PathBuf::from(dir);
+    };
+    let reset_cursor = reset.unwrap_or(false);
+    let directory = PathBuf::from(directory.trim());
     let dir_buf = match tokio::task::spawn_blocking(move || {
         validate_mediaflow_directory(&directory, &mediaflow_library_roots())
     })
@@ -613,14 +628,14 @@ pub async fn trigger_mediaflow_scan(Json(req): Json<serde_json::Value>) -> Respo
     let explicit_cursor_for_task = explicit_cursor.clone();
     let stream_tx = crate::storage::ensure_or_reuse_deploy_stream("mediaflow_engine");
     if let Some(ref tx) = stream_tx {
-        crate::storage::publish_deploy_json_event(
-            "mediaflow_engine",
+        publish_engine_event(
             tx,
-            &serde_json::json!({
-                "status": "running",
-                "progress": 10,
-                "message": format!("Scanning media library {}", response_directory),
-            }),
+            &MediaflowProgressEvent {
+                status: "running".to_string(),
+                progress: 10,
+                message: format!("Scanning media library {response_directory}"),
+                ..Default::default()
+            },
         );
     }
     tokio::spawn(async move {
@@ -633,7 +648,7 @@ pub async fn trigger_mediaflow_scan(Json(req): Json<serde_json::Value>) -> Respo
         )
         .await;
 
-        let terminal_payload = match scan_res {
+        let terminal_event = match scan_res {
             Ok(outcome) => {
                 if outcome.truncated {
                     tracing::info!(
@@ -643,25 +658,30 @@ pub async fn trigger_mediaflow_scan(Json(req): Json<serde_json::Value>) -> Respo
                         "MediaFlow partial scan batch completed; cursor stored for continuation"
                     );
                 }
-                serde_json::json!({
-                    "status": "completed",
-                    "progress": 100,
-                    "message": format!("MediaFlow scan completed ({} files scanned)", outcome.files.len()),
-                    "truncated": outcome.truncated,
-                })
+                MediaflowProgressEvent {
+                    status: "completed".to_string(),
+                    progress: 100,
+                    message: format!(
+                        "MediaFlow scan completed ({} files scanned)",
+                        outcome.files.len()
+                    ),
+                    truncated: Some(outcome.truncated),
+                    ..Default::default()
+                }
             }
             Err(error) => {
                 tracing::error!(%error, directory = %dir_buf.display(), "MediaFlow scan failed");
-                serde_json::json!({
-                    "status": "failed",
-                    "progress": 100,
-                    "message": "MediaFlow scan failed",
-                })
+                MediaflowProgressEvent {
+                    status: "failed".to_string(),
+                    progress: 100,
+                    message: "MediaFlow scan failed".to_string(),
+                    ..Default::default()
+                }
             }
         };
 
         if let Some(tx) = stream_tx {
-            crate::storage::publish_deploy_json_event("mediaflow_engine", &tx, &terminal_payload);
+            publish_engine_event(&tx, &terminal_event);
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             crate::storage::release_deploy_stream_if_matching("mediaflow_engine", &tx);
         }
@@ -669,11 +689,11 @@ pub async fn trigger_mediaflow_scan(Json(req): Json<serde_json::Value>) -> Respo
 
     (
         StatusCode::ACCEPTED,
-        Json(serde_json::json!({
-            "message": "Scan initiated in background",
-            "directory": response_directory,
-            "resuming_from_cursor": explicit_cursor.or(pending_cursor),
-        })),
+        Json(MediaflowScanResponse {
+            message: "Scan initiated in background".to_string(),
+            directory: response_directory,
+            resuming_from_cursor: explicit_cursor.or(pending_cursor),
+        }),
     )
         .into_response()
 }
@@ -689,7 +709,8 @@ pub async fn approve_mediaflow_item(Path(id): Path<String>, body: axum::body::By
     let expected_fingerprint = if body.iter().all(|b| b.is_ascii_whitespace()) {
         None
     } else {
-        let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        // A JSON `null` body is as good as no body.
+        let Ok(payload) = serde_json::from_slice::<Option<MediaflowApproveRequest>>(&body) else {
             return api_error(
                 StatusCode::BAD_REQUEST,
                 "INVALID_PAYLOAD",
@@ -697,12 +718,9 @@ pub async fn approve_mediaflow_item(Path(id): Path<String>, body: axum::body::By
             );
         };
         payload
-            .get("sourceFingerprint")
-            .or_else(|| payload.get("source_fingerprint"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
+            .and_then(|payload| payload.source_fingerprint)
+            .map(|fingerprint| fingerprint.trim().to_owned())
+            .filter(|fingerprint| !fingerprint.is_empty())
     };
 
     let approval_result: Result<String, (StatusCode, &'static str, String)> =
@@ -875,36 +893,28 @@ pub async fn approve_mediaflow_item(Path(id): Path<String>, body: axum::body::By
     };
 
     if let Some(tx) = crate::storage::ensure_or_reuse_deploy_stream("mediaflow_engine") {
-        crate::storage::publish_deploy_json_event(
-            "mediaflow_engine",
+        publish_engine_event(
             &tx,
-            &serde_json::json!({
-                "status": "running",
-                "progress": 25,
-                "message": format!("Transcode job #{} approved and queued.", job_id),
-            }),
+            &MediaflowProgressEvent {
+                status: "running".to_string(),
+                progress: 25,
+                message: format!("Transcode job #{job_id} approved and queued."),
+                ..Default::default()
+            },
         );
+        // The job is only queued here. A final event would close the stream for everyone
+        // watching, so that is left to the worker, which sends one when the job ends.
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-            crate::storage::publish_deploy_json_event(
-                "mediaflow_engine",
-                &tx,
-                &serde_json::json!({
-                    "status": "completed",
-                    "progress": 100,
-                    "message": format!("Transcode job #{} queued for MediaFlow Engine.", job_id),
-                }),
-            );
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             crate::storage::release_deploy_stream_if_matching("mediaflow_engine", &tx);
         });
     }
-    Json(serde_json::json!({
-        "message": "Transcode queued. MediaFlow Engine assumes control.",
-        "id": job_id,
-        "status": "APPROVED",
-        "sourceFingerprint": approved_fingerprint,
-    }))
+    Json(MediaflowDecisionResponse {
+        message: "Transcode queued. MediaFlow Engine assumes control.".to_string(),
+        id: job_id,
+        status: "APPROVED".to_string(),
+        source_fingerprint: Some(approved_fingerprint),
+    })
     .into_response()
 }
 
@@ -1052,11 +1062,12 @@ pub async fn decline_mediaflow_item(Path(id): Path<String>) -> Response {
         };
 
     match outcome {
-        Ok((status, message)) => Json(serde_json::json!({
-            "message": message,
-            "id": job_id,
-            "status": status,
-        }))
+        Ok((status, message)) => Json(MediaflowDecisionResponse {
+            message: message.to_string(),
+            id: job_id,
+            status: status.to_string(),
+            source_fingerprint: None,
+        })
         .into_response(),
         Err((status, code, msg)) => api_error(status, code, msg),
     }

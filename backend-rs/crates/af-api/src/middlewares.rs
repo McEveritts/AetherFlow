@@ -1,3 +1,4 @@
+mod crash_response;
 mod host_resolution;
 mod host_validation;
 mod proxy_helpers;
@@ -10,6 +11,7 @@ mod security_regressions;
 #[cfg(test)]
 mod tests;
 
+pub use crash_response::crash_response_middleware;
 pub use host_resolution::resolve_app_target_for_host;
 pub use host_validation::host_validation_middleware;
 pub(crate) use host_validation::{is_trusted_request_host, ValidatedRequestHost};

@@ -5,7 +5,9 @@ use super::models::{
     JELLYFIN_CLIENT, MAX_ARTWORK_PAYLOAD_SIZE, MAX_UPSTREAM_PAYLOAD_SIZE,
 };
 use crate::auth::api_error;
-use af_services::{ActiveStreamSession, StreamingLibraryCounts, StreamingServerStatus};
+use af_models::api_streaming::{
+    ActiveStreamSession, StreamingLibraryCounts, StreamingServerStatus,
+};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;

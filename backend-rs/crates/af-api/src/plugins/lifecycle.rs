@@ -416,12 +416,10 @@ pub async fn start_plugin_instance_with_port(
             return Err(lifecycle_err);
         }
 
-        let monitor = tokio::spawn(monitor_plugin(
-            manifest.clone(),
-            port,
-            runtime_id,
-            state.token_epoch,
-        ));
+        let monitored = manifest.clone();
+        let monitor = af_services::spawn_supervised("plugin monitor", move || {
+            monitor_plugin(monitored.clone(), port, runtime_id, state.token_epoch)
+        });
         let mut procs = ACTIVE_PROCESSES.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = procs.get_mut(&manifest.id) {
             if entry.runtime_id == runtime_id {

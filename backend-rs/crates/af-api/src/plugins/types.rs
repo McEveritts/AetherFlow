@@ -1,5 +1,6 @@
 use super::PLUGIN_TOKEN_AUDIENCE;
 use crate::auth::api_error;
+use af_models::crash::Mutex;
 use af_runner::PluginRunnerError;
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -7,7 +8,6 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::time::Duration;
 use uuid::Uuid;
 

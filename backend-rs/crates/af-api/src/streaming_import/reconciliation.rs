@@ -8,9 +8,9 @@ use super::validation::{current_history_revision, record_admin_audit};
 use super::RECONCILIATION_TOKEN_TTL_SECS;
 use crate::auth::AuthUser;
 use crate::streaming_history::{
-    inclusion_predicate, query_filters, resolve_query_scope, scope_filters, HistoryCounts,
-    HistoryQuery,
+    inclusion_predicate, query_filters, resolve_query_scope, scope_filters,
 };
+use af_models::api_streaming::history::{HistoryCounts, HistoryQuery};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
@@ -477,7 +477,7 @@ pub fn preview_legacy_reconciliation(
 
     Ok(ReconciliationPreviewResponse {
         preview_hash,
-        approval_token,
+        approval_token: approval_token.into(),
         actor_id: user.user_id,
         history_revision,
         issued_at,
@@ -506,7 +506,7 @@ pub fn apply_legacy_reconciliation_with_db_path(
 ) -> ImportResult<ReconciliationApplyResponse> {
     ensure_admin(user)?;
     let token_payload = verify_approval_token(
-        &request.approval_token,
+        request.approval_token.expose_secret(),
         user.user_id,
         &request.preview_hash,
         now,

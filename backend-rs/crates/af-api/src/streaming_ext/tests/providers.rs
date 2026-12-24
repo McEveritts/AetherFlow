@@ -8,8 +8,9 @@ use crate::streaming_ext::{
     build_streaming_dashboard, fetch_plex_live_sessions, get_stored_emby_config_fail_closed,
     get_streaming_artwork, query_streaming_analytics, save_emby_server_configuration,
     save_plex_server_configuration, sync_jellyfin_watch_history, test_jellyfin_connection,
-    test_streaming_server, TestStreamingServerReq,
+    test_streaming_server,
 };
+use af_models::api_streaming::TestStreamingServerRequest;
 use axum::extract::{Extension, Path, Query};
 use axum::http::StatusCode;
 use axum::response::Json;
@@ -745,10 +746,10 @@ async fn test_plex_live_telemetry_canonical_history_and_server_probe() {
     assert_eq!(saved_url, server_url);
 
     // Test connection endpoint with masked token persists verified machineIdentifier
-    let test_resp = test_streaming_server(Json(TestStreamingServerReq {
+    let test_resp = test_streaming_server(Json(TestStreamingServerRequest {
         provider: "plex".to_string(),
         url: server_url.clone(),
-        api_key: "****7788".to_string(),
+        api_key: "****7788".into(),
     }))
     .await;
     assert_eq!(test_resp.status(), StatusCode::OK);

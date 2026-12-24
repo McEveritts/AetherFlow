@@ -17,7 +17,7 @@ use super::{
     EMBY_DEFAULT_NAME, EMBY_PROVIDER_ID, EMBY_SUPPORT_STAGE, MAX_EMBY_ARTWORK_PAYLOAD_BYTES,
     MAX_EMBY_JSON_PAYLOAD_BYTES,
 };
-use af_services::{
+use af_models::api_streaming::{
     ActiveStreamSession, StreamingLibraryCounts, StreamingScheduledTask, StreamingServerStatus,
 };
 use axum::http::StatusCode;

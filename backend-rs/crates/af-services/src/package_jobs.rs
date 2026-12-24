@@ -1,10 +1,11 @@
 //! Durable API lifecycle receipts. Only identity and outcome are persisted;
 //! installer output can contain credentials and must never enter this journal.
+use af_models::crash::Mutex;
 use chrono::Utc;
 use once_cell::sync::Lazy;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::Path;
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{collections::HashMap, time::Duration};
 
 pub use af_models::{PackageJobOutcomeRecord, PackageLifecycleRecord};
 
@@ -524,7 +525,11 @@ fn outcome_summary(status: &str, category: &str) -> &'static str {
     }
 }
 
-static JOBS: Lazy<Mutex<JobRegistry>> = Lazy::new(|| Mutex::new(JobRegistry::default()));
+/// The registry owns a database connection and the leases of running jobs. A crash while it is
+/// locked can leave a transaction open, which blocks every other write, or a job that never ends.
+/// Startup repairs both, so the process restarts.
+static JOBS: Lazy<Mutex<JobRegistry>> =
+    Lazy::new(|| Mutex::restart_after_crash("package job registry", JobRegistry::default()));
 
 /// Called after database initialization, before routes or background workers start.
 pub fn initialize_package_jobs(conn: Connection) -> anyhow::Result<()> {

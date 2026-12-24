@@ -315,7 +315,7 @@ fn test_heal_auto_approve_false_queues_deduplicated_action_and_notifies_all_admi
     assert_eq!(notified_uids, vec![10, 20]);
 }
 
-fn insert_pinned_mediaflow_approved(
+pub(super) fn insert_pinned_mediaflow_approved(
     conn: &rusqlite::Connection,
     id: Option<i64>,
     file_path: &Path,

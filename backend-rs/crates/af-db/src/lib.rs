@@ -28,8 +28,8 @@ use std::time::Duration;
 
 use crate::auth::TOKEN_BLACKLIST;
 use crate::pool::{
-    apply_pragmas, build_read_pool, migrate, VersionProbe, DB_PATH_RESOLVED, DB_POOL, DB_READ_POOL,
-    VERSION_PROBE,
+    apply_pragmas, build_read_pool, migrate, ConnectionManager, VersionProbe, DB_PATH_RESOLVED,
+    DB_POOL, DB_READ_POOL, VERSION_PROBE,
 };
 use crate::schema::{
     ensure_column, ensure_hot_query_indexes, ensure_pending_actions_schema_invariants,
@@ -246,7 +246,7 @@ pub fn init_db() -> anyhow::Result<()> {
     let pool = Pool::builder()
         .max_size(1)
         .connection_timeout(Duration::from_secs(5))
-        .build(manager)?;
+        .build(ConnectionManager(manager))?;
     let conn = pool.get()?;
     apply_pragmas(&conn);
 

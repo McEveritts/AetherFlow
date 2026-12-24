@@ -6,7 +6,7 @@ use super::jellyfin::fetch_jellyfin_live_sessions_for_server;
 use super::models::{JellyfinSystemInfo, JELLYFIN_CLIENT};
 use super::plex::{fetch_plex_live_sessions_raw, test_plex_connection};
 use super::summary_sync::sync_jellyfin_watch_history;
-use af_services::ActiveStreamSession;
+use af_models::api_streaming::ActiveStreamSession;
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
 use std::collections::{HashMap, HashSet};
@@ -813,8 +813,12 @@ pub fn start_streaming_monitor() {
         return;
     }
 
-    for provider in ["jellyfin", "emby", "plex"] {
-        tokio::spawn(async move {
+    for (provider, worker) in [
+        ("jellyfin", "jellyfin monitor"),
+        ("emby", "emby monitor"),
+        ("plex", "plex monitor"),
+    ] {
+        af_services::spawn_supervised(worker, move || async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(15));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -861,7 +865,7 @@ pub fn start_streaming_monitor() {
             }
         });
     }
-    tokio::spawn(async move {
+    af_services::spawn_supervised("watch history sync", || async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(300));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {

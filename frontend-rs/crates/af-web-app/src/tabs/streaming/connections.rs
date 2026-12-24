@@ -4,7 +4,12 @@ use super::types::*;
 use crate::state::{app, PeerArea};
 use crate::tabs::busy::BusyGuard;
 use crate::tabs::l10n::{fmt_label, tt, Modal};
-use af_web_core::api::ApiClient;
+use crate::tabs::typed_feedback::is_decode_error;
+use af_models::api_streaming::{
+    TestStreamingServerRequest, TestStreamingServerResponse, UpdateStreamingServerRequest,
+    UpdateStreamingServerResponse,
+};
+use af_web_core::api::{json_body, ApiClient};
 use af_web_core::draft::FormDraft;
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
@@ -58,7 +63,7 @@ pub(super) fn StreamingServerSettings(
             open.set(false);
         }
         draft.set(FormDraft::new(if is_open && editable {
-            json!({"name":server.name,"url":server.url,"apiKey":"","enabled":server.enabled.unwrap_or(true)})
+            json!({"name":server.name,"url":server.url,"apiKey":"","enabled":server.enabled})
         } else {
             json!({})
         }));
@@ -72,10 +77,10 @@ pub(super) fn StreamingServerSettings(
             return;
         }
         let provider = server.with_untracked(|s| s.provider.clone());
-        let Ok(mut body) = draft.with_untracked(FormDraft::value) else {
+        let Ok(form) = draft.with_untracked(FormDraft::value) else {
             return;
         };
-        if body["url"].as_str().is_none_or(|s| s.trim().is_empty()) {
+        if text(&form, "url").trim().is_empty() {
             result.set(Some(("A server URL is required.".into(), true)));
             return;
         }
@@ -86,9 +91,20 @@ pub(super) fn StreamingServerSettings(
                 return;
             }
         };
-        if test {
-            body["provider"] = json!(canonical_provider);
-        }
+        let body = if test {
+            json_body(&TestStreamingServerRequest {
+                provider: canonical_provider.to_string(),
+                url: text(&form, "url"),
+                api_key: text(&form, "apiKey").into(),
+            })
+        } else {
+            json_body(&UpdateStreamingServerRequest {
+                name: text(&form, "name"),
+                url: text(&form, "url"),
+                api_key: text(&form, "apiKey").into(),
+                enabled: form["enabled"] == true,
+            })
+        };
         let session_epoch = context.session_epoch.get_untracked();
         let server_epoch = context.server_epoch.get_untracked();
         let grant_epoch = context.area_revocation_epoch_untracked(PeerArea::Settings);
@@ -110,27 +126,33 @@ pub(super) fn StreamingServerSettings(
             if !is_current() {
                 return;
             }
-            let response = ApiClient
-                .request(&path, if test { "POST" } else { "PUT" }, Some(&body))
-                .await;
+            let response = if test {
+                ApiClient
+                    .post_typed::<TestStreamingServerResponse>(&path, Some(&body))
+                    .await
+                    .map(|data| (!data.ok, data.message, Some(data.server)))
+            } else {
+                ApiClient
+                    .put_typed::<UpdateStreamingServerResponse>(&path, Some(&body))
+                    .await
+                    .map(|data| (false, data.message, data.server))
+            };
             if !is_current() {
                 return;
             }
             match response {
-                Ok(data) => {
-                    let failed = data["ok"] == false
-                        || matches!(
-                            data["server"]["status"].as_str(),
-                            Some("unreachable" | "unavailable")
-                        );
-                    let message = data["message"]
-                        .as_str()
-                        .unwrap_or(if test {
-                            "Server identity check completed."
-                        } else {
-                            "Server configuration saved."
-                        })
-                        .to_string();
+                Ok((rejected, message, checked)) => {
+                    let failed = rejected
+                        || checked.is_some_and(|server| {
+                            matches!(server.status.as_str(), "unreachable" | "unavailable")
+                        });
+                    let message = if !message.is_empty() {
+                        message
+                    } else if test {
+                        "Server identity check completed.".to_string()
+                    } else {
+                        "Server configuration saved.".to_string()
+                    };
                     if !test || !failed {
                         on_changed.run(());
                     }
@@ -142,7 +164,13 @@ pub(super) fn StreamingServerSettings(
                     }
                     context.toast(tt(context, &message), failed);
                 }
-                Err(e) => result.set(Some((e.message, true))),
+                Err(e) => {
+                    // The connection is saved even when the answer cannot be read.
+                    if !test && is_decode_error(&e) {
+                        on_changed.run(());
+                    }
+                    result.set(Some((e.message, true)));
+                }
             }
         });
     });
