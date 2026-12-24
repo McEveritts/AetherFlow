@@ -1,4 +1,5 @@
 use super::*;
+use af_web_core::models::api_files::{DiscoverUploadsResponse, MutationSuccessResponse};
 
 impl TransferQueue {
     pub(super) async fn head(self, job: &Rc<RefCell<UploadJob>>) -> Result<(u64, bool), ApiError> {
@@ -136,7 +137,16 @@ impl TransferQueue {
                 return Err(error("Session ended"));
             }
             let result = match result {
-                Ok(response) => response_value(self.context, response).await,
+                Ok(response) => match checked(self.context, response).await {
+                    // The server has the file by now. If its answer cannot be read, the
+                    // outcome is unknown (status 0), not failed.
+                    Ok(response) => {
+                        response_body::<MutationSuccessResponse>(self.context, response)
+                            .await
+                            .map_err(|failure| error(failure.message))
+                    }
+                    Err(failure) => Err(failure),
+                },
                 Err(failure) => Err(failure),
             };
             if !self.job_current(&job) {
@@ -147,13 +157,7 @@ impl TransferQueue {
                     return Ok(end);
                 }
             }
-            let (data, _) = result?;
-            if data["accounting_pending"] == true {
-                self.context.toast(
-                    tt(self.context, "Upload saved; storage accounting is pending."),
-                    false,
-                );
-            }
+            result?;
             job.borrow_mut().row.rate =
                 size as f64 / ((js_sys::Date::now() - start) / 1000.0).max(0.001);
             return Ok(TransferEnd::Completed);
@@ -192,19 +196,16 @@ impl TransferQueue {
             if !self.job_current(&job) {
                 return Err(error("Session ended"));
             }
-            let (sessions, _) = response_value(self.context, discovery?).await?;
+            let (sessions, _) =
+                response_body::<DiscoverUploadsResponse>(self.context, discovery?).await?;
             if !self.job_current(&job) {
                 return Err(error("Session ended"));
             }
-            let uploads = crate::tabs::contracts::rows::<crate::tabs::contracts::TusUploadLookup>(
-                &sessions["uploads"],
-            );
-            if let Some(existing) = uploads.iter().find(|row| {
+            if let Some(existing) = sessions.uploads.iter().find(|row| {
                 row.path == path
-                    && row.length == Some(size)
+                    && row.length == size
                     && row.fingerprint == fp
-                    && row.exists != Some(false)
-                    && !row.upload_id.is_empty()
+                    && !row.id.is_empty()
                     && matches!(
                         row.status.as_str(),
                         "uploading" | "completed" | "publishing"
@@ -212,7 +213,7 @@ impl TransferQueue {
             }) {
                 let candidate = af_web_core::api::api_url_for_server(
                     server_id.as_deref(),
-                    &format!("{BASE}/uploads/{}", existing.upload_id),
+                    &format!("{BASE}/uploads/{}", existing.id),
                 );
                 let session = upload_location(&candidate, server_id.as_deref())?;
                 job.borrow_mut().session = session;
@@ -308,7 +309,7 @@ impl TransferQueue {
                     // before a pause/cancel reconciliation can await another HEAD.
                     Ok(header_u64(self.context, &response, "Upload-Offset"))
                 }
-                Ok(response) => Err(response_value(self.context, response)
+                Ok(response) => Err(checked(self.context, response)
                     .await
                     .err()
                     .unwrap_or_else(|| error("Upload failed"))),

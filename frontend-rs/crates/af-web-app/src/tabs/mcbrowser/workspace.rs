@@ -159,8 +159,8 @@ pub(super) fn WorkspaceSkeleton() -> impl IntoView {
 
 #[component]
 pub(super) fn WorkspaceFooter(
-    sorted: Memo<Vec<Value>>,
-    usage: ApiResource,
+    sorted: Memo<Vec<BrowserEntry>>,
+    usage: ApiResource<Loaded<UsageResponse>>,
     /// False while the folder is loading for the first time or its listing failed: the counts
     /// would claim an empty folder, so the footer shows "—" instead (WO-r3 B1.4).
     counts_known: Signal<bool>,
@@ -171,14 +171,18 @@ pub(super) fn WorkspaceFooter(
             let total = rows.len();
             let folders = rows
                 .iter()
-                .filter(|row| {
-                    row["kind"] == "directory"
-                        || (row["kind"] == "symlink" && row["target_kind"] == "directory")
-                })
+                .filter(|row| row.opens_as() == "directory")
                 .count();
             let files = total.saturating_sub(folders);
             (total, folders, files)
         })
+    });
+    // The last answer, unless it is being replaced or the read failed.
+    let known_usage = Memo::new(move |_| {
+        if usage.loading.get() || usage.error.with(Option::is_some) {
+            return None;
+        }
+        usage.data.with(|usage| (**usage).clone())
     });
     view! {
         <div class="af-fx-foot">
@@ -213,82 +217,75 @@ pub(super) fn WorkspaceFooter(
             <span class="af-mcb-usage af-fx-num">
                 <span>
                     {move || {
-                        let data = usage.data.get();
                         if usage.loading.get() {
-                            tt(context, "Loading quota…")
-                        } else if usage.error.get().is_some() {
-                            tt(context, "Quota unavailable")
-                        } else {
-                            let used = data["used_bytes"].as_u64().unwrap_or(0);
-                            let quota = data["quota_bytes"].as_u64().unwrap_or(0);
-                            let summary = tt_with(
-                                context,
-                                "{used} of {total} used",
-                                &[
-                                    ("used", &bytes(used)),
-                                    (
-                                        "total",
-                                        &if quota == 0 {
-                                            tt(context, "Unlimited")
-                                        } else {
-                                            bytes(quota)
-                                        },
-                                    ),
-                                ],
-                            );
-                            // A non-active account status shares the byte-count text run, so the
-                            // "·" sits with even spacing instead of across a flex gap (WO-r3 B1.5).
-                            match non_active_account_status(&text(&data, "status")) {
-                                Some(status) => format!(
-                                    "{summary} · {}",
-                                    crate::tabs::l10n::fmt_label(&tt(context, &status))
+                            return tt(context, "Loading quota…");
+                        }
+                        let Some(usage) = known_usage.get() else {
+                            return tt(context, "Quota unavailable");
+                        };
+                        let summary = tt_with(
+                            context,
+                            "{used} of {total} used",
+                            &[
+                                ("used", &bytes(usage.used_bytes)),
+                                (
+                                    "total",
+                                    &if usage.quota_bytes == 0 {
+                                        tt(context, "Unlimited")
+                                    } else {
+                                        bytes(usage.quota_bytes)
+                                    },
                                 ),
-                                None => summary,
-                            }
+                            ],
+                        );
+                        // A non-active account status shares the byte-count text run, so the
+                        // "·" sits with even spacing instead of across a flex gap (WO-r3 B1.5).
+                        match non_active_account_status(&usage.status) {
+                            Some(status) => format!(
+                                "{summary} · {}",
+                                crate::tabs::l10n::fmt_label(&tt(context, &status))
+                            ),
+                            None => summary,
                         }
                     }}
                 </span>
                 <Show when=move || {
-                    !usage.loading.get()
-                        && usage.error.get().is_none()
-                        && usage.data.with(|data| {
-                            usage_exceeded(
-                                data["used_bytes"].as_u64().unwrap_or(0),
-                                data["quota_bytes"].as_u64().unwrap_or(0),
-                            )
-                        })
+                    known_usage.with(|usage| {
+                        usage
+                            .as_ref()
+                            .is_some_and(|usage| usage_exceeded(usage.used_bytes, usage.quota_bytes))
+                    })
                 }>
                     <span class="af-mcb-usage-exceeded">
                         {move || tt(context, "Quota exceeded")}
                     </span>
                 </Show>
                 <Show when=move || {
-                    !usage.loading.get()
-                        && usage.error.get().is_none()
-                        && usage.data.with(|data| data["quota_bytes"].as_u64().unwrap_or(0) > 0)
+                    known_usage
+                        .with(|usage| usage.as_ref().is_some_and(|usage| usage.quota_bytes > 0))
                 }>
                     <progress
                         class="af-fx-meter"
                         data-tone=move || {
-                            usage.data.with(|data| {
-                                usage_meter_tone(
-                                    data["used_bytes"].as_u64().unwrap_or(0),
-                                    data["quota_bytes"].as_u64().unwrap_or(0),
-                                )
+                            known_usage.with(|usage| {
+                                usage
+                                    .as_ref()
+                                    .and_then(|usage| {
+                                        usage_meter_tone(usage.used_bytes, usage.quota_bytes)
+                                    })
                             })
                         }
                         aria-label=move || tt(context, "Storage quota used")
                         max="100"
                         value=move || {
-                            usage.data.with(|data| {
-                                let quota = data["quota_bytes"].as_u64().unwrap_or(0);
-                                if quota == 0 {
-                                    0.0
-                                } else {
-                                    (data["used_bytes"].as_u64().unwrap_or(0) as f64 / quota as f64
-                                        * 100.0)
-                                        .min(100.0)
-                                }
+                            known_usage.with(|usage| {
+                                usage
+                                    .as_ref()
+                                    .filter(|usage| usage.quota_bytes > 0)
+                                    .map_or(0.0, |usage| {
+                                        (usage.used_bytes as f64 / usage.quota_bytes as f64 * 100.0)
+                                            .min(100.0)
+                                    })
                             })
                         }
                     />
@@ -342,20 +339,17 @@ pub(super) fn OperationResults(actions: Actions) -> impl IntoView {
                             .get()
                             .into_iter()
                             .map(|result| {
-                                let row_path = text(&result, "path");
-                                let raw_status = text(&result, "status");
-                                let tone = result_dot_tone(&raw_status);
-                                let pretty = serde_json::to_string_pretty(
-                                    result.get("details").unwrap_or(&result),
-                                )
-                                .unwrap_or_default();
+                                let tone = result_dot_tone(result.status());
+                                let pretty = result.details();
+                                let raw_status = result.status();
+                                let row_path = result.path;
                                 view! {
                                     <div class="af-mcb-res-row">
                                         <span class="af-v2-dot" data-tone=tone></span>
                                         <span class="af-mcb-res-path">{row_path}</span>
                                         <span class="af-mcb-res-status">
                                             {move || {
-                                                crate::tabs::l10n::fmt_label(&tt(context, &raw_status))
+                                                crate::tabs::l10n::fmt_label(&tt(context, raw_status))
                                             }}
                                         </span>
                                         <pre class="af-mcb-res-pre af-v2-scroll">{pretty}</pre>

@@ -1,7 +1,7 @@
 //! Public share origin validation, URL construction, and clipboard helpers.
-use super::types::ShareRow;
 use crate::state::{app, is_valid_public_remote_host, PeerArea};
 use crate::tabs::l10n::{tt, tt_with};
+use af_web_core::models::api_shares::ShareRecord;
 use leptos::prelude::*;
 use serde_json::Value;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
@@ -60,12 +60,11 @@ fn valid_share_token(token: &str) -> bool {
 }
 
 pub(crate) fn share_url_for_server(
-    row: &Value,
+    share: &ShareRecord,
     is_remote: bool,
     settings: &Value,
     local_origin: Option<&str>,
 ) -> Option<String> {
-    let share: ShareRow = serde_json::from_value(row.clone()).ok()?;
     let raw = share.url.as_deref()?.trim();
     if raw.is_empty() {
         return None;
@@ -144,31 +143,26 @@ pub(crate) fn share_origin_block_reason(context: crate::state::AppContext) -> Op
 
 pub(crate) fn share_url_for_context(
     context: crate::state::AppContext,
-    row: &Value,
+    share: &ShareRecord,
 ) -> Option<String> {
     let is_remote = context.is_remote();
     if is_remote && !context.can_read_area(PeerArea::Settings) {
         return None;
     }
     let settings = context.settings.get();
-    share_url_for_server(row, is_remote, &settings, browser_origin().as_deref())
+    share_url_for_server(share, is_remote, &settings, browser_origin().as_deref())
 }
 
 pub(crate) fn share_url_for_context_untracked(
     context: crate::state::AppContext,
-    row: &Value,
+    share: &ShareRecord,
 ) -> Option<String> {
     let is_remote = context.is_remote_untracked();
     if is_remote && !context.can_read_area_untracked(PeerArea::Settings) {
         return None;
     }
     let settings = context.settings.get_untracked();
-    share_url_for_server(row, is_remote, &settings, browser_origin().as_deref())
-}
-
-#[allow(dead_code)]
-pub(crate) fn share_url(row: &Value) -> Option<String> {
-    share_url_for_context_untracked(app(), row)
+    share_url_for_server(share, is_remote, &settings, browser_origin().as_deref())
 }
 
 pub(crate) fn copy_url(url: String) {
@@ -245,12 +239,16 @@ mod tests {
         }
     }
 
+    fn share_with_url(url: impl Into<String>) -> ShareRecord {
+        ShareRecord {
+            url: Some(url.into()),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn share_url_for_server_keeps_local_origin_and_never_sends_remote_tokens_locally() {
-        let relative = json!({
-            "id": "s-1",
-            "url": format!("/share?token={SAMPLE_TOKEN}")
-        });
+        let relative = share_with_url(format!("/share?token={SAMPLE_TOKEN}"));
         // Local server resolves relative share URLs against browser origin.
         assert_eq!(
             share_url_for_server(&relative, false, &json!({}), Some("http://127.0.0.1:8080"))
@@ -286,10 +284,9 @@ mod tests {
         );
 
         // Remote server rejects absolute URL pointing to local or foreign origin.
-        let local_spoof = json!({
-            "id": "s-2",
-            "url": format!("https://alpha.example.com/share?token={SAMPLE_TOKEN}")
-        });
+        let local_spoof = share_with_url(format!(
+            "https://alpha.example.com/share?token={SAMPLE_TOKEN}"
+        ));
         assert_eq!(
             share_url_for_server(
                 &local_spoof,
@@ -301,7 +298,7 @@ mod tests {
         );
 
         // Short or malformed tokens are rejected on both local and remote.
-        let bad_token = json!({"id": "s-3", "url": "/share?token=short"});
+        let bad_token = share_with_url("/share?token=short");
         assert_eq!(
             share_url_for_server(&bad_token, false, &json!({}), Some("http://127.0.0.1:8080")),
             None

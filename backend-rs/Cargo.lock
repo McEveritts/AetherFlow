@@ -159,6 +159,7 @@ dependencies = [
 name = "af-files"
 version = "4.1.0"
 dependencies = [
+ "af-models",
  "chrono",
  "libc",
  "rand 0.8.8",

@@ -12,6 +12,11 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::McBrowserError;
+pub(super) use af_models::api_files::{
+    AcknowledgeQueueTaskResponse, AuditEventStatus, AuditEventsListResponse,
+    EventQueueListResponse, EventQueueStatus, EventSettingsDocument, McBrowserAuditEvent,
+    McBrowserAuditRecord, McBrowserEventTrigger, McBrowserQueuedEventTask, UnknownFields,
+};
 
 pub(super) const MAX_EVENTS_BODY_BYTES: usize = 16_384;
 pub(super) const DEFAULT_AUDIT_LIST_LIMIT: usize = 100;
@@ -24,151 +29,69 @@ pub(super) const MAX_USERNAME_BYTES: usize = 255;
 const STAGING_DIR_SEGMENT: &str = ".af-upload-staging";
 const STAGING_TMP_PREFIX: &str = ".af-upload-tmp.";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum McBrowserEventTrigger {
-    UploadCompleted,
-    EntryDeleted,
-    FileSaved,
-    EntryCopied,
-    EntryRenamed,
-    ShareCreated,
-    ShareRevoked,
+fn requires_destination_path(trigger: &McBrowserEventTrigger) -> bool {
+    matches!(
+        trigger,
+        McBrowserEventTrigger::EntryCopied | McBrowserEventTrigger::EntryRenamed
+    )
 }
 
-impl McBrowserEventTrigger {
-    pub(super) const fn as_str(self) -> &'static str {
-        match self {
-            Self::UploadCompleted => "upload_completed",
-            Self::EntryDeleted => "entry_deleted",
-            Self::FileSaved => "file_saved",
-            Self::EntryCopied => "entry_copied",
-            Self::EntryRenamed => "entry_renamed",
-            Self::ShareCreated => "share_created",
-            Self::ShareRevoked => "share_revoked",
-        }
-    }
-
-    pub(super) const fn requires_destination_path(self) -> bool {
-        matches!(self, Self::EntryCopied | Self::EntryRenamed)
-    }
-
-    pub(super) fn parse(raw: &str) -> Result<Self, McBrowserError> {
-        let trimmed = raw.trim();
-        match trimmed {
-            "upload_completed" | "UploadCompleted" => Ok(Self::UploadCompleted),
-            "entry_deleted" | "EntryDeleted" => Ok(Self::EntryDeleted),
-            "file_saved" | "FileSaved" => Ok(Self::FileSaved),
-            "entry_copied" | "EntryCopied" => Ok(Self::EntryCopied),
-            "entry_renamed" | "EntryRenamed" => Ok(Self::EntryRenamed),
-            "share_created" | "ShareCreated" => Ok(Self::ShareCreated),
-            "share_revoked" | "ShareRevoked" => Ok(Self::ShareRevoked),
-            _ => Err(McBrowserError::BadRequest(
-                "Invalid McBrowser event trigger".to_string(),
-            )),
-        }
-    }
-
-    fn from_db_str(raw: &str) -> Result<Self, McBrowserError> {
-        Self::parse(raw).map_err(|_| {
-            McBrowserError::Internal("Persisted McBrowser audit trigger is invalid".to_string())
-        })
-    }
+fn parse_trigger_filter(raw: &str) -> Result<McBrowserEventTrigger, McBrowserError> {
+    McBrowserEventTrigger::known(raw.trim())
+        .ok_or_else(|| McBrowserError::BadRequest("Invalid McBrowser event trigger".to_string()))
 }
 
-impl Serialize for McBrowserEventTrigger {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_str())
-    }
+fn parse_audit_status_filter(raw: &str) -> Result<AuditEventStatus, McBrowserError> {
+    AuditEventStatus::known(&raw.trim().to_ascii_lowercase()).ok_or_else(|| {
+        McBrowserError::BadRequest(
+            "Invalid audit event status: expected 'pending', 'completed', or 'failed'".to_string(),
+        )
+    })
 }
 
-impl<'de> Deserialize<'de> for McBrowserEventTrigger {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(|_| de::Error::custom("invalid McBrowser event trigger"))
-    }
+fn parse_queue_status_filter(raw: &str) -> Result<EventQueueStatus, McBrowserError> {
+    EventQueueStatus::known(&raw.trim().to_ascii_lowercase()).ok_or_else(|| {
+        McBrowserError::BadRequest(
+            "Invalid event queue status: expected 'queued' or 'acknowledged'".to_string(),
+        )
+    })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum AuditEventStatus {
-    Pending,
-    Completed,
-    Failed,
+/// A persisted value this build does not know means the row is damaged.
+fn known_persisted<T>(parsed: Option<T>, what: &str) -> Result<T, McBrowserError> {
+    parsed.ok_or_else(|| McBrowserError::Internal(format!("Persisted {what} is invalid")))
 }
 
-impl AuditEventStatus {
-    pub(super) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
-        }
-    }
-
-    pub(super) fn parse(raw: &str) -> Result<Self, McBrowserError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "pending" => Ok(Self::Pending),
-            "completed" => Ok(Self::Completed),
-            "failed" => Ok(Self::Failed),
-            _ => Err(McBrowserError::BadRequest(
-                "Invalid audit event status: expected 'pending', 'completed', or 'failed'"
-                    .to_string(),
-            )),
-        }
-    }
-
-    fn from_db_str(raw: &str) -> Result<Self, McBrowserError> {
-        Self::parse(raw).map_err(|_| {
-            McBrowserError::Internal("Persisted McBrowser audit status is invalid".to_string())
-        })
-    }
+/// Reads a queued [`McBrowserAuditEvent`] back from the database, where a missing or
+/// unknown field means damage. The shared type itself accepts other releases.
+#[derive(Deserialize)]
+#[serde(remote = "McBrowserAuditEvent", deny_unknown_fields)]
+struct PersistedAuditEvent {
+    event_id: String,
+    timestamp: String,
+    user_id: i64,
+    username: String,
+    #[serde(deserialize_with = "known_trigger")]
+    trigger: McBrowserEventTrigger,
+    relative_path: String,
+    destination_path: Option<String>,
+    byte_delta: i64,
 }
 
-impl Serialize for AuditEventStatus {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_str())
-    }
+fn known_trigger<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<McBrowserEventTrigger, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    McBrowserEventTrigger::known(&raw)
+        .ok_or_else(|| de::Error::custom("invalid McBrowser event trigger"))
 }
 
-impl<'de> Deserialize<'de> for AuditEventStatus {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(|_| de::Error::custom("invalid audit event status"))
-    }
-}
+fn parse_persisted_audit_event(payload_json: &str) -> Result<McBrowserAuditEvent, McBrowserError> {
+    #[derive(Deserialize)]
+    struct Payload(#[serde(with = "PersistedAuditEvent")] McBrowserAuditEvent);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct McBrowserAuditEvent {
-    pub event_id: String,
-    pub timestamp: String,
-    pub user_id: i64,
-    pub username: String,
-    pub trigger: McBrowserEventTrigger,
-    pub relative_path: String,
-    pub destination_path: Option<String>,
-    pub byte_delta: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct McBrowserAuditRecord {
-    #[serde(flatten)]
-    pub event: McBrowserAuditEvent,
-    pub status: AuditEventStatus,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error_code: Option<String>,
-    pub updated_at: String,
+    let payload = serde_json::from_str::<Payload>(payload_json).ok();
+    known_persisted(payload.map(|Payload(event)| event), "queue payload_json")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,115 +101,37 @@ pub(super) struct PendingAuditIntent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum PostPublicationAuditOutcome {
-    Finalized(McBrowserAuditRecord),
+    Finalized(Box<McBrowserAuditRecord>),
     RetainedPending { event_id: String },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum EventQueueStatus {
-    Queued,
-    Acknowledged,
-}
-
-impl EventQueueStatus {
-    pub(super) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Queued => "queued",
-            Self::Acknowledged => "acknowledged",
-        }
+/// Reads a request to switch the event queue. Either name works, but not two answers.
+fn parse_event_settings_request(body: &[u8]) -> Result<EventSettingsDocument, McBrowserError> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Request {
+        enabled: Option<bool>,
+        queue_enabled: Option<bool>,
     }
 
-    pub(super) fn parse(raw: &str) -> Result<Self, McBrowserError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "queued" | "pending" => Ok(Self::Queued),
-            "acknowledged" | "acked" | "completed" => Ok(Self::Acknowledged),
-            _ => Err(McBrowserError::BadRequest(
-                "Invalid event queue status: expected 'queued' or 'acknowledged'".to_string(),
-            )),
-        }
-    }
-
-    fn from_db_str(raw: &str) -> Result<Self, McBrowserError> {
-        match raw {
-            "queued" => Ok(Self::Queued),
-            "acknowledged" => Ok(Self::Acknowledged),
-            _ => Err(McBrowserError::Internal(
-                "Persisted event queue status is invalid".to_string(),
-            )),
-        }
-    }
+    let invalid = || {
+        McBrowserError::BadRequest(
+            "Invalid event settings JSON payload or unsupported fields".to_string(),
+        )
+    };
+    let request: Request = serde_json::from_slice(body).map_err(|_| invalid())?;
+    let enabled = match (request.enabled, request.queue_enabled) {
+        (Some(a), Some(b)) if a != b => return Err(invalid()),
+        (Some(enabled), _) | (None, Some(enabled)) => enabled,
+        (None, None) => return Err(invalid()),
+    };
+    Ok(event_settings(enabled))
 }
 
-impl Serialize for EventQueueStatus {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for EventQueueStatus {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(|_| de::Error::custom("invalid event queue status"))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct McBrowserQueuedEventTask {
-    pub queue_id: i64,
-    pub event_id: String,
-    pub status: EventQueueStatus,
-    pub event: McBrowserAuditEvent,
-    pub enqueued_at: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub acknowledged_at: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) struct EventSettingsDocument {
-    pub enabled: bool,
-}
-
-impl Serialize for EventSettingsDocument {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use serde::ser::SerializeStruct;
-        let mut st = serializer.serialize_struct("EventSettingsDocument", 2)?;
-        st.serialize_field("enabled", &self.enabled)?;
-        st.serialize_field("queue_enabled", &self.enabled)?;
-        st.end()
-    }
-}
-
-impl<'de> Deserialize<'de> for EventSettingsDocument {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct RawSettings {
-            enabled: Option<bool>,
-            queue_enabled: Option<bool>,
-        }
-
-        let raw = RawSettings::deserialize(deserializer)?;
-        match (raw.enabled, raw.queue_enabled) {
-            (Some(a), Some(b)) if a != b => Err(de::Error::custom(
-                "conflicting 'enabled' and 'queue_enabled' boolean values",
-            )),
-            (Some(v), _) | (None, Some(v)) => Ok(Self { enabled: v }),
-            (None, None) => Err(de::Error::custom(
-                "missing required 'enabled' (or 'queue_enabled') boolean field",
-            )),
-        }
+fn event_settings(enabled: bool) -> EventSettingsDocument {
+    EventSettingsDocument {
+        enabled,
+        extra: UnknownFields::new(),
     }
 }
 
@@ -299,31 +144,11 @@ pub(super) struct AuditListQuery {
     pub user_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct AuditEventsListResponse {
-    pub events: Vec<McBrowserAuditRecord>,
-    pub truncated: bool,
-}
-
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct EventQueueListQuery {
     pub limit: Option<String>,
     pub status: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct EventQueueListResponse {
-    pub enabled: bool,
-    pub queue_enabled: bool,
-    pub tasks: Vec<McBrowserQueuedEventTask>,
-    pub truncated: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct AcknowledgeQueueTaskResponse {
-    pub success: bool,
-    pub task: McBrowserQueuedEventTask,
 }
 
 pub(super) fn tracked_router() -> crate::routes::TrackedRouter {
@@ -455,12 +280,12 @@ pub(super) fn validate_event_relative_path(raw: &str) -> Result<String, McBrowse
 }
 
 pub(super) fn validate_event_paths_for_trigger(
-    trigger: McBrowserEventTrigger,
+    trigger: &McBrowserEventTrigger,
     raw_relative_path: &str,
     raw_destination_path: Option<&str>,
 ) -> Result<(String, Option<String>), McBrowserError> {
     let relative_path = validate_event_relative_path(raw_relative_path)?;
-    match (trigger.requires_destination_path(), raw_destination_path) {
+    match (requires_destination_path(trigger), raw_destination_path) {
         (true, Some(dst)) => {
             let destination_path = validate_event_relative_path(dst)?;
             Ok((relative_path, Some(destination_path)))
@@ -537,7 +362,7 @@ fn validate_persisted_audit_event(
     let username = validate_event_username(&event.username)
         .map_err(|_| McBrowserError::Internal("Persisted audit username is invalid".to_string()))?;
     let (relative_path, destination_path) = validate_event_paths_for_trigger(
-        event.trigger,
+        &event.trigger,
         &event.relative_path,
         event.destination_path.as_deref(),
     )
@@ -719,8 +544,14 @@ fn row_to_audit_record(row: &rusqlite::Row<'_>) -> Result<McBrowserAuditRecord, 
         .get(10)
         .map_err(|_| McBrowserError::Internal("Failed to decode audit updated_at".to_string()))?;
 
-    let trigger = McBrowserEventTrigger::from_db_str(&raw_trigger)?;
-    let status = AuditEventStatus::from_db_str(&raw_status)?;
+    let trigger = known_persisted(
+        McBrowserEventTrigger::known(&raw_trigger),
+        "McBrowser audit trigger",
+    )?;
+    let status = known_persisted(
+        AuditEventStatus::known(&raw_status),
+        "McBrowser audit status",
+    )?;
     let (updated_at, _) = validate_event_timestamp(&raw_updated_at).map_err(|_| {
         McBrowserError::Internal("Persisted audit updated_at timestamp is invalid".to_string())
     })?;
@@ -777,7 +608,7 @@ pub(super) fn record_pending_intent_with_conn(
 ) -> Result<PendingAuditIntent, McBrowserError> {
     let (user_id, live_username) = verify_live_actor_with_conn(conn, actor)?;
     let (norm_rel, norm_dst) =
-        validate_event_paths_for_trigger(trigger, relative_path, destination_path)?;
+        validate_event_paths_for_trigger(&trigger, relative_path, destination_path)?;
 
     ensure_events_tables(conn)?;
 
@@ -895,6 +726,7 @@ pub(super) fn finalize_event_completed_with_conn(
                 ));
             }
             AuditEventStatus::Pending => {}
+            AuditEventStatus::Other(_) => return known_persisted(None, "McBrowser audit status"),
         }
 
         let effective_rel = final_relative_path.unwrap_or(&existing.event.relative_path);
@@ -902,8 +734,11 @@ pub(super) fn finalize_event_completed_with_conn(
             Some(dst) => Some(dst),
             None => existing.event.destination_path.as_deref(),
         };
-        let (norm_rel, norm_dst) =
-            validate_event_paths_for_trigger(existing.event.trigger, effective_rel, effective_dst)?;
+        let (norm_rel, norm_dst) = validate_event_paths_for_trigger(
+            &existing.event.trigger,
+            effective_rel,
+            effective_dst,
+        )?;
 
         let now = Utc::now();
         let now_rfc3339 = now.to_rfc3339();
@@ -1033,7 +868,7 @@ pub(super) fn finalize_published_mutation_with_conn(
         final_destination_path,
         final_byte_delta,
     ) {
-        Ok(record) => PostPublicationAuditOutcome::Finalized(record),
+        Ok(record) => PostPublicationAuditOutcome::Finalized(Box::new(record)),
         Err(err) => {
             tracing::warn!(
                 event_id = %pending.event.event_id,
@@ -1077,6 +912,7 @@ pub(super) fn finalize_event_failed_with_conn(
                 ));
             }
             AuditEventStatus::Pending => {}
+            AuditEventStatus::Other(_) => return known_persisted(None, "McBrowser audit status"),
         }
 
         let now = Utc::now();
@@ -1266,7 +1102,7 @@ pub(super) fn list_audit_events_for_admin_with_conn(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(raw) => Some(AuditEventStatus::parse(raw)?),
+        Some(raw) => Some(parse_audit_status_filter(raw)?),
         None => None,
     };
     let trigger_filter = match query
@@ -1275,7 +1111,7 @@ pub(super) fn list_audit_events_for_admin_with_conn(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(raw) => Some(McBrowserEventTrigger::parse(raw)?),
+        Some(raw) => Some(parse_trigger_filter(raw)?),
         None => None,
     };
     let user_id_filter = parse_optional_user_id(query.user_id.as_deref())?;
@@ -1321,7 +1157,7 @@ pub(super) fn list_audit_events_for_admin_with_conn(
     }
 
     Ok(AuditEventsListResponse {
-        events: records,
+        events: records.into(),
         truncated,
     })
 }
@@ -1332,7 +1168,7 @@ pub(super) fn load_event_settings_for_admin_with_conn(
 ) -> Result<EventSettingsDocument, McBrowserError> {
     verify_live_admin_with_conn(conn, caller)?;
     let enabled = is_event_queue_enabled_raw(conn)?;
-    Ok(EventSettingsDocument { enabled })
+    Ok(event_settings(enabled))
 }
 
 pub(super) fn save_event_settings_for_admin_with_conn(
@@ -1416,7 +1252,7 @@ fn row_to_queued_task(row: &rusqlite::Row<'_>) -> Result<McBrowserQueuedEventTas
     let event_id = validate_event_uuid(&raw_event_id).map_err(|_| {
         McBrowserError::Internal("Persisted queued event_id is invalid".to_string())
     })?;
-    let status = EventQueueStatus::from_db_str(&raw_status)?;
+    let status = known_persisted(EventQueueStatus::known(&raw_status), "event queue status")?;
     let (enqueued_at, _) = validate_event_timestamp(&raw_enqueued_at).map_err(|_| {
         McBrowserError::Internal("Persisted queue enqueued_at is invalid".to_string())
     })?;
@@ -1430,10 +1266,8 @@ fn row_to_queued_task(row: &rusqlite::Row<'_>) -> Result<McBrowserQueuedEventTas
         None => None,
     };
 
-    let parsed_event: McBrowserAuditEvent = serde_json::from_str(&payload_json).map_err(|_| {
-        McBrowserError::Internal("Persisted queue payload_json is invalid".to_string())
-    })?;
-    let validated_event = validate_persisted_audit_event(parsed_event)?;
+    let validated_event =
+        validate_persisted_audit_event(parse_persisted_audit_event(&payload_json)?)?;
     if validated_event.event_id != event_id {
         return Err(McBrowserError::Internal(
             "Persisted queue payload event_id mismatch".to_string(),
@@ -1469,7 +1303,7 @@ pub(super) fn list_event_queue_for_admin_with_conn(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(raw) => Some(EventQueueStatus::parse(raw)?),
+        Some(raw) => Some(parse_queue_status_filter(raw)?),
         None => None,
     };
 
@@ -1507,7 +1341,7 @@ pub(super) fn list_event_queue_for_admin_with_conn(
     Ok(EventQueueListResponse {
         enabled,
         queue_enabled: enabled,
-        tasks,
+        tasks: tasks.into(),
         truncated,
     })
 }
@@ -1690,13 +1524,9 @@ async fn put_admin_event_settings(auth_ext: Option<Extension<AuthUser>>, body: B
         ));
     }
 
-    let parsed: EventSettingsDocument = match serde_json::from_slice(&body) {
+    let parsed = match parse_event_settings_request(&body) {
         Ok(doc) => doc,
-        Err(_) => {
-            return no_store_error(McBrowserError::BadRequest(
-                "Invalid event settings JSON payload or unsupported fields".to_string(),
-            ))
-        }
+        Err(e) => return no_store_error(e),
     };
 
     let guard = super::user_mutation_stripe(caller_id).lock_owned().await;

@@ -20,7 +20,7 @@ pub use zip_preflight::{detect_archive_format_from_path, validate_extract_entry_
 
 use super::media::{
     discover_subtitles_in_fs, is_image_content_type, is_video_extension, media_type,
-    read_image_dimensions_from_file, ImageResolution, MediaMetadataResponse, SubtitleTrackInfo,
+    read_image_dimensions_from_file, MediaMetadataResponse,
 };
 use super::operations::{
     compute_checksums_from_reader, parse_checksum_algorithms, validate_archive_entry_name,
@@ -32,8 +32,12 @@ use super::{
     open_configured_user_browser_fs_with_conn, release_user_quota_conn, reserve_user_quota_atomic,
     user_mutation_stripe, validate_mcbrowser_user, McBrowserError, MAX_UPLOAD_BYTES,
 };
-use crate::auth::AuthUser;
+use crate::auth::{api_error, AuthUser};
 use af_files::{BrowserFs, Entry, ResolvedFile};
+pub use af_models::api_files::{
+    Action, ActionResponse, ComputeChecksumsActionResult, CreateArchiveActionResult,
+    ExtractArchiveActionResult,
+};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Extension, Request};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -43,9 +47,8 @@ use axum::Router;
 use flate2::read::GzDecoder;
 use once_cell::sync::Lazy;
 use rusqlite::Connection;
-use serde::de::{self, Deserializer};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use serde::Serialize;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
@@ -73,337 +76,18 @@ const ACTION_IO_BUF_BYTES: usize = 64 * 1024;
 pub(crate) static ACTIONS_SEMAPHORE: Lazy<Arc<Semaphore>> =
     Lazy::new(|| Arc::new(Semaphore::new(ACTIONS_CONCURRENCY_LIMIT)));
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "action")]
-pub enum Action {
-    #[serde(rename = "compute_checksums")]
-    ComputeChecksums {
-        path: String,
-        #[serde(default)]
-        algorithms: Vec<String>,
-    },
-    #[serde(rename = "extract_archive")]
-    ExtractArchive {
-        archive_path: String,
-        destination_dir: String,
-    },
-    #[serde(rename = "create_archive")]
-    CreateArchive {
-        source_paths: Vec<String>,
-        destination_path: String,
-        format: String,
-    },
-    #[serde(rename = "inspect_media_metadata")]
-    InspectMediaMetadata { path: String },
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawComputeChecksumsPayload {
-    path: String,
-    #[serde(default)]
-    algorithms: Option<AlgorithmsSpec>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum AlgorithmsSpec {
-    List(Vec<String>),
-    Csv(String),
-}
-
-impl AlgorithmsSpec {
-    fn into_vec(self) -> Result<Vec<String>, String> {
-        match self {
-            Self::List(list) => {
-                if list.is_empty() {
-                    return Err("At least one checksum algorithm is required".to_string());
-                }
-                Ok(list)
-            }
-            Self::Csv(raw) => {
-                let items: Vec<String> = raw
-                    .split(',')
-                    .map(|part| part.trim().to_string())
-                    .filter(|part| !part.is_empty())
-                    .collect();
-                if items.is_empty() {
-                    return Err("At least one checksum algorithm is required".to_string());
-                }
-                Ok(items)
-            }
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawExtractArchivePayload {
-    archive_path: String,
-    destination_dir: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawCreateArchivePayload {
-    source_paths: Vec<String>,
-    destination_path: String,
-    format: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawInspectMediaMetadataPayload {
-    path: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "action", deny_unknown_fields)]
-enum TaggedActionWire {
-    #[serde(
-        rename = "compute_checksums",
-        alias = "ComputeChecksums",
-        alias = "computeChecksums"
-    )]
-    ComputeChecksums(RawComputeChecksumsPayload),
-    #[serde(
-        rename = "extract_archive",
-        alias = "ExtractArchive",
-        alias = "extractArchive"
-    )]
-    ExtractArchive(RawExtractArchivePayload),
-    #[serde(
-        rename = "create_archive",
-        alias = "CreateArchive",
-        alias = "createArchive"
-    )]
-    CreateArchive(RawCreateArchivePayload),
-    #[serde(
-        rename = "inspect_media_metadata",
-        alias = "InspectMediaMetadata",
-        alias = "inspectMediaMetadata"
-    )]
-    InspectMediaMetadata(RawInspectMediaMetadataPayload),
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-enum ExternalActionWire {
-    #[serde(
-        rename = "ComputeChecksums",
-        alias = "compute_checksums",
-        alias = "computeChecksums"
-    )]
-    ComputeChecksums(RawComputeChecksumsPayload),
-    #[serde(
-        rename = "ExtractArchive",
-        alias = "extract_archive",
-        alias = "extractArchive"
-    )]
-    ExtractArchive(RawExtractArchivePayload),
-    #[serde(
-        rename = "CreateArchive",
-        alias = "create_archive",
-        alias = "createArchive"
-    )]
-    CreateArchive(RawCreateArchivePayload),
-    #[serde(
-        rename = "InspectMediaMetadata",
-        alias = "inspect_media_metadata",
-        alias = "inspectMediaMetadata"
-    )]
-    InspectMediaMetadata(RawInspectMediaMetadataPayload),
-}
-
-impl Action {
-    fn from_tagged(wire: TaggedActionWire) -> Result<Self, String> {
-        match wire {
-            TaggedActionWire::ComputeChecksums(payload) => {
-                let algorithms = match payload.algorithms {
-                    Some(spec) => spec.into_vec()?,
-                    None => Vec::new(),
-                };
-                if algorithms.is_empty() {
-                    return Err("At least one checksum algorithm is required".to_string());
-                }
-                Ok(Self::ComputeChecksums {
-                    path: payload.path,
-                    algorithms,
-                })
-            }
-            TaggedActionWire::ExtractArchive(payload) => Ok(Self::ExtractArchive {
-                archive_path: payload.archive_path,
-                destination_dir: payload.destination_dir,
-            }),
-            TaggedActionWire::CreateArchive(payload) => Ok(Self::CreateArchive {
-                source_paths: payload.source_paths,
-                destination_path: payload.destination_path,
-                format: payload.format,
-            }),
-            TaggedActionWire::InspectMediaMetadata(payload) => {
-                Ok(Self::InspectMediaMetadata { path: payload.path })
-            }
-        }
-    }
-
-    fn from_external(wire: ExternalActionWire) -> Result<Self, String> {
-        match wire {
-            ExternalActionWire::ComputeChecksums(payload) => {
-                let algorithms = match payload.algorithms {
-                    Some(spec) => spec.into_vec()?,
-                    None => Vec::new(),
-                };
-                if algorithms.is_empty() {
-                    return Err("At least one checksum algorithm is required".to_string());
-                }
-                Ok(Self::ComputeChecksums {
-                    path: payload.path,
-                    algorithms,
-                })
-            }
-            ExternalActionWire::ExtractArchive(payload) => Ok(Self::ExtractArchive {
-                archive_path: payload.archive_path,
-                destination_dir: payload.destination_dir,
-            }),
-            ExternalActionWire::CreateArchive(payload) => Ok(Self::CreateArchive {
-                source_paths: payload.source_paths,
-                destination_path: payload.destination_path,
-                format: payload.format,
-            }),
-            ExternalActionWire::InspectMediaMetadata(payload) => {
-                Ok(Self::InspectMediaMetadata { path: payload.path })
-            }
-        }
-    }
-
-    pub const fn is_mutating(&self) -> bool {
-        matches!(
-            self,
-            Self::ExtractArchive { .. } | Self::CreateArchive { .. }
-        )
-    }
-}
-
-impl<'de> Deserialize<'de> for Action {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        let Some(obj) = value.as_object() else {
-            return Err(de::Error::custom(
-                "Action request payload must be a JSON object",
-            ));
-        };
-        if obj.contains_key("action") {
-            let wire: TaggedActionWire =
-                serde_json::from_value(value).map_err(de::Error::custom)?;
-            Self::from_tagged(wire).map_err(de::Error::custom)
-        } else if obj.len() == 1 {
-            let wire: ExternalActionWire =
-                serde_json::from_value(value).map_err(de::Error::custom)?;
-            Self::from_external(wire).map_err(de::Error::custom)
-        } else {
-            Err(de::Error::custom(
-                "Action payload must specify a closed 'action' tag or single enum variant with no unknown fields",
-            ))
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ComputeChecksumsActionResult {
-    pub path: String,
-    pub size: u64,
-    pub checksums: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExtractArchiveActionResult {
-    pub archive_path: String,
-    pub destination_dir: String,
-    pub format: String,
-    pub extracted_files: usize,
-    pub extracted_directories: usize,
-    pub extracted_bytes: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CreateArchiveActionResult {
-    pub destination_path: String,
-    pub format: String,
-    pub entry_count: usize,
-    pub archive_bytes: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InspectMediaMetadataActionResult {
-    pub path: String,
-    pub name: String,
-    pub kind: String,
-    pub content_type: Option<String>,
-    pub size: u64,
-    pub modified: Option<String>,
-    pub resolution: Option<ImageResolution>,
-    pub subtitles: Vec<SubtitleTrackInfo>,
-}
-
-impl From<MediaMetadataResponse> for InspectMediaMetadataActionResult {
-    fn from(value: MediaMetadataResponse) -> Self {
-        Self {
-            path: value.path,
-            name: value.name,
-            kind: value.kind,
-            content_type: value.content_type,
-            size: value.size,
-            modified: value.modified,
-            resolution: value.resolution,
-            subtitles: value.subtitles,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action")]
-pub enum ActionResponse {
-    #[serde(rename = "compute_checksums")]
-    ComputeChecksums {
-        success: bool,
-        #[serde(flatten)]
-        result: ComputeChecksumsActionResult,
-    },
-    #[serde(rename = "extract_archive")]
-    ExtractArchive {
-        success: bool,
-        #[serde(flatten)]
-        result: ExtractArchiveActionResult,
-    },
-    #[serde(rename = "create_archive")]
-    CreateArchive {
-        success: bool,
-        #[serde(flatten)]
-        result: CreateArchiveActionResult,
-    },
-    #[serde(rename = "inspect_media_metadata")]
-    InspectMediaMetadata {
-        success: bool,
-        #[serde(flatten)]
-        result: InspectMediaMetadataActionResult,
-    },
-}
-
 async fn limit_action_requests(request: Request, next: Next) -> Response {
     let Ok(_permit) = ACTIONS_SEMAPHORE.try_acquire() else {
         return (
-            StatusCode::TOO_MANY_REQUESTS,
             [
                 (header::CACHE_CONTROL, "no-store"),
                 (header::RETRY_AFTER, "1"),
             ],
-            Json(serde_json::json!({
-                "code": "ACTIONS_BUSY",
-                "message": "Action runner capacity is busy; retry shortly"
-            })),
+            api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "ACTIONS_BUSY",
+                "Action runner capacity is busy; retry shortly",
+            ),
         )
             .into_response();
     };

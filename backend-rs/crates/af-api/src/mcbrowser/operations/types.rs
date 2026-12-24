@@ -1,7 +1,10 @@
 use crate::mcbrowser::McBrowserError;
-use af_files::Entry;
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+pub use af_models::api_files::{
+    ArchiveRequest, ArchiveTicketResponse, ContentResponse, CopyMoveRequest, CopyMoveResponse,
+    CreateFileRequest, DeleteRecursiveRequest, InfoResponse, OperationConflictPolicy,
+    PutContentRequest, PutContentResponse, SearchResponse,
+};
+use serde::Deserialize;
 
 #[derive(Debug, Deserialize, Default)]
 pub struct SearchQuery {
@@ -13,69 +16,6 @@ pub struct SearchQuery {
     pub entry_type: Option<String>,
     #[serde(default)]
     pub ai: Option<bool>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct SearchResponse {
-    pub entries: Vec<Entry>,
-    pub truncated: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ai_interpretation: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ai_powered: Option<bool>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum OperationConflictPolicy {
-    #[default]
-    Error,
-    Overwrite,
-    KeepBoth,
-}
-
-impl OperationConflictPolicy {
-    pub fn parse(raw: &str) -> Result<Self, McBrowserError> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "error" | "fail" | "none" => Ok(Self::Error),
-            "overwrite" | "override" | "replace" => Ok(Self::Overwrite),
-            "keep-both" | "keep_both" | "keepboth" | "rename" => Ok(Self::KeepBoth),
-            _ => Err(McBrowserError::BadRequest(
-                "Invalid conflict resolution policy: expected 'error', 'overwrite' ('override'), or 'keep-both' ('rename')".to_string(),
-            )),
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Error => "error",
-            Self::Overwrite => "overwrite",
-            Self::KeepBoth => "keep-both",
-        }
-    }
-}
-
-impl Serialize for OperationConflictPolicy {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(self.as_str())
-    }
-}
-
-impl<'de> Deserialize<'de> for OperationConflictPolicy {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
-        Self::parse(&raw).map_err(|error| {
-            serde::de::Error::custom(match error {
-                McBrowserError::BadRequest(message) => message,
-                other => format!("{other:?}"),
-            })
-        })
-    }
 }
 
 pub fn resolve_operation_conflict_policy(
@@ -110,84 +50,10 @@ pub fn resolve_operation_conflict_policy(
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct CopyRequest {
-    pub from: String,
-    pub to: String,
-    #[serde(default, alias = "policy", alias = "on_conflict", alias = "onConflict")]
-    pub conflict: Option<OperationConflictPolicy>,
-    #[serde(default, rename = "override", alias = "overwrite", alias = "replace")]
-    pub overwrite_existing: Option<bool>,
-    #[serde(default, alias = "keep_both", alias = "keepBoth")]
-    pub rename: Option<bool>,
-}
-
-impl CopyRequest {
-    pub fn resolved_conflict_policy(&self) -> Result<OperationConflictPolicy, McBrowserError> {
-        resolve_operation_conflict_policy(self.conflict, self.overwrite_existing, self.rename)
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct RenameMoveRequest {
-    pub from: String,
-    pub to: String,
-    #[serde(default, alias = "policy", alias = "on_conflict", alias = "onConflict")]
-    pub conflict: Option<OperationConflictPolicy>,
-    #[serde(default, rename = "override", alias = "overwrite", alias = "replace")]
-    pub overwrite_existing: Option<bool>,
-    #[serde(default, alias = "keep_both", alias = "keepBoth")]
-    pub rename: Option<bool>,
-}
-
-impl RenameMoveRequest {
-    pub(crate) fn resolved_conflict_policy(
-        &self,
-    ) -> Result<OperationConflictPolicy, McBrowserError> {
-        resolve_operation_conflict_policy(self.conflict, self.overwrite_existing, self.rename)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CopyMoveResponse {
-    pub success: bool,
-    pub path: String,
-    pub from: String,
-    pub to: String,
-    #[serde(default)]
-    pub accounting_pending: bool,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct DeleteRecursiveRequest {
-    pub path: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ContentResponse {
-    pub path: String,
-    pub content: String,
-    pub etag: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct PutContentRequest {
-    pub content: String,
-    pub etag: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct PutContentResponse {
-    pub success: bool,
-    pub etag: String,
-    pub accounting_pending: bool,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CreateFileRequest {
-    pub path: String,
-    #[serde(default)]
-    pub content: Option<String>,
+pub fn requested_conflict_policy(
+    request: &CopyMoveRequest,
+) -> Result<OperationConflictPolicy, McBrowserError> {
+    resolve_operation_conflict_policy(request.conflict, request.overwrite_existing, request.rename)
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -196,28 +62,6 @@ pub struct InfoQuery {
     pub path: String,
     #[serde(default)]
     pub checksum: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct InfoResponse {
-    pub entry: Entry,
-    pub checksums: BTreeMap<String, String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub num_files: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub num_dirs: Option<usize>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ArchiveRequest {
-    pub paths: Vec<String>,
-    pub format: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ArchiveTicketResponse {
-    pub url: String,
-    pub filename: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

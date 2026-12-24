@@ -207,8 +207,8 @@ where
             Ok(listing) => {
                 authorize_resolution(&listing.resolution_paths, &listing.resolved_path)?;
                 entry = listing.entry;
-                let mut files = 0usize;
-                let mut dirs = 0usize;
+                let mut files = 0u64;
+                let mut dirs = 0u64;
                 for child in listing.entries {
                     let is_dir = child.kind == "directory";
                     let visible_at_all_hops = listing

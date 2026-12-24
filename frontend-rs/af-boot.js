@@ -42,9 +42,19 @@
     failed.hidden = false;
     failed.querySelector('a').addEventListener('click', reload);
   };
+  // Extensions can fail on this page too. Ignore an error only if it names one
+  // and nothing of ours: a cut-off download may name no file at all.
+  const fromExtension = ({ filename, error, reason }) => {
+    const source = `${filename} ${(reason ?? error)?.stack}`;
+    return /-extension:|webkit-masked-url:/.test(source) && !source.includes(location.origin);
+  };
+  const isAppScript = (element) => element instanceof HTMLScriptElement
+    && element.type === 'module' && element.src.startsWith(`${location.origin}/`);
   // Capturing also sees a script that fails to download, which does not bubble.
   addEventListener('error', (event) => {
-    if (event.target === window || event.target instanceof HTMLScriptElement) showFailure();
+    if (event.target === window ? !fromExtension(event) : isAppScript(event.target)) showFailure();
   }, true);
-  addEventListener('unhandledrejection', showFailure);
+  addEventListener('unhandledrejection', (event) => {
+    if (!fromExtension(event)) showFailure();
+  });
 })();

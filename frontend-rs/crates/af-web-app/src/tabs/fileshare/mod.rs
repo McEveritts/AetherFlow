@@ -2,9 +2,9 @@
 use crate::state::app;
 use crate::tabs::l10n::{tt, TabPanel, TabsBar};
 use crate::tabs::mcbrowser::fx_icons::FxIconName;
+use af_web_core::models::api_shares::ShareRecord;
 use af_web_ui::IconName;
 use leptos::prelude::*;
-use serde_json::Value;
 use std::collections::BTreeMap;
 mod directory_picker;
 mod local_storage;
@@ -14,12 +14,12 @@ mod share_create;
 mod share_links;
 mod shares;
 mod storage;
-mod types;
+mod typed;
 mod upload;
 pub(crate) use directory_picker::DirectoryPicker;
 use local_storage::LocalStorage;
 pub(crate) use paths::parent_path;
-pub(super) use paths::{encode, relative_path, text};
+pub(super) use paths::{encode, relative_path};
 use policy_audit::{ShareAuditView, SharePolicyView};
 pub(super) use share_create::{ShareCreateModal, ShareLinkDetails};
 pub(super) use share_links::{
@@ -27,6 +27,7 @@ pub(super) use share_links::{
     share_url_for_context_untracked,
 };
 use shares::PublicShareLinks;
+pub(crate) use typed::{unreadable_rows, Loaded, UnreadableRows};
 pub(crate) use upload::upload_id;
 const SHARES: &str = "/api/v1/auth/mcbrowser/shares";
 const SHARES_CHANGED: &str = "af:mcbrowser-shares-changed";
@@ -64,14 +65,14 @@ fn remember_url(
     auth: u64,
     server: u64,
     grant: u64,
-    row: &Value,
+    share: &ShareRecord,
 ) {
     if !context.can_read_area_untracked(crate::state::PeerArea::Files)
         || !share_origin_available_untracked(context)
     {
         return;
     }
-    let Some(url) = share_url_for_context_untracked(context, row) else {
+    let Some(url) = share_url_for_context_untracked(context, share) else {
         return;
     };
     if let Some(cache) = cache {
@@ -79,9 +80,14 @@ fn remember_url(
             if cache.0 != auth || cache.1 != server || cache.2 != grant {
                 *cache = (auth, server, grant, BTreeMap::new());
             }
-            cache.3.insert(text(row, "id"), url);
+            cache.3.insert(share.id.clone(), url);
         });
     }
+    announce_shares_changed();
+}
+
+/// Makes a mounted share list load again.
+fn announce_shares_changed() {
     if let (Some(window), Ok(event)) = (web_sys::window(), web_sys::Event::new(SHARES_CHANGED)) {
         let _ = window.dispatch_event(&event);
     }

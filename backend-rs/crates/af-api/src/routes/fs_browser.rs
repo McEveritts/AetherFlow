@@ -1,4 +1,5 @@
 use crate::auth::{api_error, AuthUser};
+use af_models::api_files::{HostDirectoryEntry, HostDirectoryListing};
 use axum::extract::{Extension, Query};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
@@ -229,21 +230,17 @@ pub(super) fn browse_host_directories(q: FsQuery) -> Response {
         if is_dir {
             directories.push(name.clone());
         }
-        entries.push(serde_json::json!({
-            "name": name,
-            "path": full,
-            "is_dir": is_dir,
-            "size": size,
-            "mod_time": mod_time,
-        }));
+        entries.push(HostDirectoryEntry {
+            name,
+            path: full,
+            is_dir,
+            size,
+            mod_time,
+        });
     }
 
     directories.sort();
-    entries.sort_by(|a, b| {
-        let na = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let nb = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        na.cmp(nb)
-    });
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
 
     let parent = resolved_path
         .parent()
@@ -251,11 +248,46 @@ pub(super) fn browse_host_directories(q: FsQuery) -> Response {
         .map(|par| par.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    Json(serde_json::json!({
-        "current_path": resolved_path.to_string_lossy().into_owned(),
-        "parent_path": parent,
-        "directories": directories,
-        "entries": entries,
-    }))
+    Json(HostDirectoryListing {
+        current_path: resolved_path.to_string_lossy().into_owned(),
+        parent_path: parent,
+        directories,
+        entries: entries.into(),
+    })
     .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn host_listing_keeps_its_wire_format() {
+        let here = env::current_dir().unwrap().canonicalize().unwrap();
+        let response = browse_host_directories(FsQuery {
+            path: here.to_string_lossy().into_owned(),
+        });
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+
+        let keys = |value: &serde_json::Value| -> Vec<String> {
+            value.as_object().unwrap().keys().cloned().collect()
+        };
+        assert_eq!(
+            keys(&body),
+            ["current_path", "directories", "entries", "parent_path"]
+        );
+        assert_eq!(body["current_path"], here.to_string_lossy().as_ref());
+        let names = |list: &serde_json::Value| list.as_array().unwrap().clone();
+        assert!(names(&body["directories"]).contains(&"src".into()));
+        let entries = names(&body["entries"]);
+        let src = entries.iter().find(|entry| entry["name"] == "src").unwrap();
+        assert_eq!(keys(src), ["is_dir", "mod_time", "name", "path", "size"]);
+        assert_eq!(src["path"], here.join("src").to_string_lossy().as_ref());
+        assert_eq!(src["is_dir"], true);
+        assert!(src["size"].is_i64());
+        chrono::DateTime::parse_from_rfc3339(src["mod_time"].as_str().unwrap()).unwrap();
+    }
 }
