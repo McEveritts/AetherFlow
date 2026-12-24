@@ -4,6 +4,9 @@ use super::token_endpoint::{
     authenticate_oidc_client, extract_oidc_client_credentials, invalid_oidc_client_response,
 };
 use crate::auth::{blocking_response, AuthUser, SubjectStatusError};
+use af_models::api_session::{
+    DeviceConsentRequest, DeviceDecision, DeviceGrant, DeviceGrantStatus, DeviceVerifyRequest,
+};
 use axum::extract::{Form, Request};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
@@ -139,7 +142,7 @@ pub async fn oidc_device_verify(req: Request) -> Response {
         )
             .into_response();
     };
-    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+    let Ok(body) = serde_json::from_slice::<DeviceVerifyRequest>(&bytes) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "Invalid JSON" })),
@@ -149,9 +152,8 @@ pub async fn oidc_device_verify(req: Request) -> Response {
     blocking_response(move || oidc_device_verify_blocking(user, body)).await
 }
 
-fn oidc_device_verify_blocking(user: AuthUser, req: serde_json::Value) -> Response {
-    let raw_code = req.get("user_code").and_then(|v| v.as_str()).unwrap_or("");
-    let user_code = match normalize_device_user_code(raw_code) {
+fn oidc_device_verify_blocking(user: AuthUser, req: DeviceVerifyRequest) -> Response {
+    let user_code = match normalize_device_user_code(&req.user_code) {
         Ok(code) => code,
         Err(err) => {
             return (
@@ -250,14 +252,15 @@ fn oidc_device_verify_blocking(user: AuthUser, req: serde_json::Value) -> Respon
 
     let validated_scope = validate_oidc_scopes(&scope);
 
-    Json(serde_json::json!({
-        "status": status,
-        "user_code": user_code,
-        "scope": validated_scope,
-        "client_id": client_id,
-        "client_name": client_name,
-        "expires_at": expires_at,
-    }))
+    // Only a pending grant gets this far.
+    Json(DeviceGrant {
+        status: DeviceGrantStatus::Pending,
+        user_code,
+        scope: validated_scope,
+        client_id,
+        client_name,
+        expires_at,
+    })
     .into_response()
 }
 
@@ -287,7 +290,7 @@ pub async fn oidc_device_consent(req: Request) -> Response {
         )
             .into_response();
     };
-    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+    let Ok(body) = serde_json::from_slice::<DeviceConsentRequest>(&bytes) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "Invalid JSON" })),
@@ -299,12 +302,11 @@ pub async fn oidc_device_consent(req: Request) -> Response {
 
 fn oidc_device_consent_blocking(
     user: AuthUser,
-    body: serde_json::Value,
+    body: DeviceConsentRequest,
     ip: String,
     ua: String,
 ) -> Response {
-    let raw_code = body.get("user_code").and_then(|v| v.as_str()).unwrap_or("");
-    let user_code = match normalize_device_user_code(raw_code) {
+    let user_code = match normalize_device_user_code(&body.user_code) {
         Ok(code) => code,
         Err(err) => {
             return (
@@ -314,7 +316,7 @@ fn oidc_device_consent_blocking(
                 .into_response();
         }
     };
-    let Some(approved) = body.get("approved").and_then(|v| v.as_bool()) else {
+    let Some(approved) = body.approved else {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "approved boolean is required" })),
@@ -413,33 +415,16 @@ fn oidc_device_consent_blocking(
     }
 
     let validated_scope = validate_oidc_scopes(&scope);
-    if let Some(expected_client) = body
-        .get("client_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let expected_client = body.client_id.trim();
+    let expected_scope = body.scope.trim();
+    if (!expected_client.is_empty() && expected_client != client_id)
+        || (!expected_scope.is_empty() && validate_oidc_scopes(expected_scope) != validated_scope)
     {
-        if expected_client != client_id {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "invalid_request" })),
-            )
-                .into_response();
-        }
-    }
-    if let Some(expected_scope) = body
-        .get("scope")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if validate_oidc_scopes(expected_scope) != validated_scope {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "invalid_request" })),
-            )
-                .into_response();
-        }
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid_request" })),
+        )
+            .into_response();
     }
 
     let now_rfc3339 = Utc::now().to_rfc3339();
@@ -479,11 +464,15 @@ fn oidc_device_consent_blocking(
         &ua,
     );
 
-    Json(serde_json::json!({
-        "status": status,
-        "client_id": client_id,
-        "client_name": client_name,
-        "scope": validated_scope,
-    }))
+    Json(DeviceDecision {
+        status: if approved {
+            DeviceGrantStatus::Approved
+        } else {
+            DeviceGrantStatus::Denied
+        },
+        client_id,
+        client_name,
+        scope: validated_scope,
+    })
     .into_response()
 }

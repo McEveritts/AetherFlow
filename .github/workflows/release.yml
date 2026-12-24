@@ -346,6 +346,9 @@ jobs:
       - name: Stage External WASM Frontend Assets
         run: bash scripts/build_wasm_frontend.sh --stage
 
+      - name: Check WASM Size Against the Recorded Limit
+        run: python3 scripts/check_wasm_size.py web/dist
+
       - name: Upload Staged WASM Frontend Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -620,7 +623,7 @@ jobs:
             git archive --format=tar.gz --prefix=AetherFlow/ HEAD -- \
               . ':!.github' ':!apps' ':!docs' ':!e2e' ':!tests' \
               ':!scripts/v4_*.py' ':!scripts/lib' ':!scripts/run_embedded_e2e.sh' ':!scripts/smoke_v4_release_lifecycle.sh' \
-              ':!scripts/verify_wasm_reproducibility.py' ':!scripts/validate-streaming.sh' \
+              ':!scripts/verify_wasm_reproducibility.py' ':!scripts/check_wasm_size.py' ':!scripts/validate-streaming.sh' \
               ':!scripts/build_wsl.ps1' ':!scripts/setup_wsl_dev.sh' ':!scripts/create-plugin-sdk.sh' \
               ':!package.json' ':!package-lock.json' ':!.nvmrc' ':!.gitleaks.toml' \
               ':!plugins/sdk-template-rust' \

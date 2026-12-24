@@ -5,28 +5,15 @@ use crate::tabs::l10n::{tt, tt_with, EmptyState};
 use crate::tabs::overview::telemetry::*;
 use af_web_core::models::{DiskPartition, GpuMetric};
 use leptos::prelude::*;
-use serde_json::Value;
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct StoragePartitionSummary {
-    pub(super) row: Value,
-    pub(super) mount: String,
-    pub(super) total_gb: Option<f64>,
-    pub(super) used_gb: Option<f64>,
-    pub(super) usage_pct: Option<f64>,
+struct StoragePoolSummary {
+    mounts: Vec<String>,
+    visible: Vec<DiskPartition>,
+    total_gb: Option<f64>,
+    used_gb: Option<f64>,
+    usage_pct: Option<f64>,
 }
-
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct StoragePoolSummary {
-    pub(super) mounts: Vec<String>,
-    pub(super) visible: Vec<StoragePartitionSummary>,
-    pub(super) total_gb: Option<f64>,
-    pub(super) used_gb: Option<f64>,
-    pub(super) usage_pct: Option<f64>,
-}
-
-// The hardware collector's *_gb fields are bytes divided by 1024³.
-const BYTES_PER_GIB: f64 = 1_073_741_824.0;
 
 pub(super) fn storage_usage_tone(usage_pct: Option<f64>) -> Option<&'static str> {
     match usage_pct.filter(|n| n.is_finite()) {
@@ -55,41 +42,14 @@ fn format_temperature_c(temp: f64) -> Option<String> {
     }
 }
 
-pub(super) fn gpu_temperature_label(gpu: &Value) -> Option<String> {
-    if let Some(temp) = number(gpu, &["/temp", "/temperature", "/temperature_c"]) {
-        return format_temperature_c(temp);
-    }
-    let raw = raw_text(gpu, &["/temp", "/temperature", "/temperature_c"])?;
-    let stripped = raw
-        .trim()
-        .trim_end_matches("°C")
-        .trim_end_matches("°c")
-        .trim_end_matches('C')
-        .trim_end_matches('c')
-        .trim();
-    let parsed = stripped.parse::<f64>().ok()?;
-    format_temperature_c(parsed)
-}
-
-pub(super) fn gpu_vram_ratio(gpu: &Value) -> Option<f64> {
-    let used = number(gpu, &["/memory_used", "/vram_used_mb"]);
-    let total = number(gpu, &["/memory_total", "/vram_total_mb"]);
-    ratio(used, total)
-}
-
-pub(super) fn gpu_vram_values(locale: &str, gpu: &Value) -> (String, String) {
-    (
-        text(locale, gpu, &["/memory_used", "/vram_used_mb"]),
-        text(locale, gpu, &["/memory_total", "/vram_total_mb"]),
-    )
-}
-
-fn gpu_vram_text(context: crate::state::AppContext, gpu: &Value) -> String {
-    let (used, total) = gpu_vram_values(&crate::tabs::l10n::locale(context), gpu);
+fn gpu_vram_text(context: crate::state::AppContext, gpu: &GpuMetric) -> String {
     tt_with(
         context,
         "{used} / {total} MiB",
-        &[("used", &used), ("total", &total)],
+        &[
+            ("used", &format!("{:.0}", gpu.memory_used)),
+            ("total", &format!("{:.0}", gpu.memory_total)),
+        ],
     )
 }
 
@@ -113,33 +73,14 @@ fn storage_capacity_text(locale: &str, used_gib: Option<f64>, total_gib: Option<
     )
 }
 
-pub(super) fn summarize_storage_pool(
-    partitions: &[Value],
+fn summarize_storage_pool(
+    partitions: &[DiskPartition],
     selected_mount: &str,
 ) -> StoragePoolSummary {
-    let parsed: Vec<StoragePartitionSummary> = partitions
-        .iter()
-        .map(|disk| {
-            let mount = raw_text(disk, &["/mount_point", "/mount", "/path"]).unwrap_or_default();
-            let total_gb = number(disk, &["/total_gb", "/totalGb"])
-                .or_else(|| number(disk, &["/total", "/total_bytes"]).map(|n| n / BYTES_PER_GIB));
-            let used_gb = number(disk, &["/used_gb", "/usedGb"])
-                .or_else(|| number(disk, &["/used", "/used_bytes"]).map(|n| n / BYTES_PER_GIB));
-            let usage_pct =
-                number(disk, &["/used_pct", "/usage_pct"]).or_else(|| ratio(used_gb, total_gb));
-            StoragePartitionSummary {
-                row: disk.clone(),
-                mount,
-                total_gb,
-                used_gb,
-                usage_pct,
-            }
-        })
-        .collect();
     let mut mounts: Vec<String> = Vec::new();
-    for item in &parsed {
-        if !item.mount.is_empty() && !mounts.iter().any(|existing| existing == &item.mount) {
-            mounts.push(item.mount.clone());
+    for disk in partitions {
+        if !disk.mount_point.is_empty() && !mounts.contains(&disk.mount_point) {
+            mounts.push(disk.mount_point.clone());
         }
     }
     let effective_mount =
@@ -148,28 +89,19 @@ pub(super) fn summarize_storage_pool(
         } else {
             ""
         };
-    let visible: Vec<StoragePartitionSummary> = if effective_mount.is_empty() {
-        parsed
-    } else {
-        parsed
-            .into_iter()
-            .filter(|item| item.mount == effective_mount)
-            .collect()
-    };
+    let visible: Vec<DiskPartition> = partitions
+        .iter()
+        .filter(|disk| effective_mount.is_empty() || disk.mount_point == effective_mount)
+        .cloned()
+        .collect();
     let mut total_acc = 0.0;
     let mut used_acc = 0.0;
-    let mut has_capacity = false;
-    for item in &visible {
-        if let (Some(used), Some(total)) = (item.used_gb, item.total_gb) {
-            if total.is_finite() && used.is_finite() && total > 0.0 && used >= 0.0 {
-                total_acc += total;
-                used_acc += used;
-                has_capacity = true;
-            }
-        }
+    for disk in visible.iter().filter(|disk| disk.total_gb > 0.0) {
+        total_acc += disk.total_gb;
+        used_acc += disk.used_gb;
     }
-    let total_gb = has_capacity.then_some(total_acc);
-    let used_gb = has_capacity.then_some(used_acc);
+    let total_gb = (total_acc > 0.0).then_some(total_acc);
+    let used_gb = total_gb.map(|_| used_acc);
     StoragePoolSummary {
         mounts,
         visible,
@@ -184,22 +116,22 @@ pub(in crate::tabs::overview) fn StorageGpuTelemetry() -> impl IntoView {
     let context = app();
     let selected_mount = RwSignal::new(String::new());
     let partitions = Memo::new(move |_| {
-        context.metrics.with(|v| {
-            list(v, &["/disk_partitions", "/disks", "/disk_space"])
-                .into_iter()
-                .map(telemetry_row::<DiskPartition>)
-                .collect::<Vec<_>>()
+        context.metrics.with(|metrics| {
+            metrics
+                .as_ref()
+                .map(|metrics| metrics.disks.clone())
+                .unwrap_or_default()
         })
     });
     let pool = Memo::new(move |_| {
         partitions.with(|rows| summarize_storage_pool(rows, &selected_mount.get()))
     });
     let gpus = Memo::new(move |_| {
-        context.metrics.with(|v| {
-            list(v, &["/gpus"])
-                .into_iter()
-                .map(telemetry_row::<GpuMetric>)
-                .collect::<Vec<_>>()
+        context.metrics.with(|metrics| {
+            metrics
+                .as_ref()
+                .map(|metrics| metrics.gpus.clone())
+                .unwrap_or_default()
         })
     });
     view! {
@@ -299,12 +231,12 @@ pub(in crate::tabs::overview) fn StorageGpuTelemetry() -> impl IntoView {
                             summary
                                 .visible
                                 .iter()
-                                .map(|entry| {
-                                    let disk = entry.row.clone();
-                                    let disk_heading = disk.clone();
-                                    let used = entry.used_gb;
-                                    let total = entry.total_gb;
-                                    let usage = entry.usage_pct;
+                                .cloned()
+                                .map(|disk| {
+                                    let mount = disk.mount_point;
+                                    let used = Some(disk.used_gb);
+                                    let total = Some(disk.total_gb);
+                                    let usage = Some(disk.used_pct);
                                     let tone = storage_usage_tone(usage);
                                     view! {
                                         <article
@@ -315,31 +247,20 @@ pub(in crate::tabs::overview) fn StorageGpuTelemetry() -> impl IntoView {
                                                 <div class="af-ov-prow-ident">
                                                     <h4 class="af-ov-prow-mount">
                                                         {move || {
-                                                            text(
+                                                            label(
                                                                 &crate::tabs::l10n::locale(context),
-                                                                &disk_heading,
-                                                                &["/mount_point", "/mount", "/path"],
+                                                                &mount,
                                                             )
                                                         }}
                                                     </h4>
                                                     <span class="af-ov-prow-dev">
                                                         {move || {
+                                                            let locale =
+                                                                crate::tabs::l10n::locale(context);
                                                             format!(
                                                                 "{} · {}",
-                                                                text(
-                                                                    &crate::tabs::l10n::locale(context),
-                                                                    &disk,
-                                                                    &["/device", "/name"],
-                                                                ),
-                                                                text(
-                                                                    &crate::tabs::l10n::locale(context),
-                                                                    &disk,
-                                                                    &[
-                                                                        "/fs_type",
-                                                                        "/filesystem",
-                                                                        "/file_system",
-                                                                    ],
-                                                                ),
+                                                                label(&locale, &disk.device),
+                                                                label(&locale, &disk.fs_type),
                                                             )
                                                         }}
                                                     </span>
@@ -407,26 +328,22 @@ pub(in crate::tabs::overview) fn StorageGpuTelemetry() -> impl IntoView {
                         {move || {
                             gpus.with(|rows| {
                                 rows.iter()
+                                    .cloned()
                                     .map(|gpu| {
-                                        let usage = number(gpu, &["/usage_pct", "/utilization"]);
-                                        let total = number(
-                                            gpu,
-                                            &["/memory_total", "/vram_total_mb"],
-                                        );
-                                        let has_vram = total.is_some_and(|n| n > 0.0);
-                                        let vram_pct = gpu_vram_ratio(gpu);
-                                        let temp_label = gpu_temperature_label(gpu);
-                                        let gpu_heading = gpu.clone();
-                                        let gpu_vram = gpu.clone();
+                                        let usage = Some(gpu.usage_pct);
+                                        let has_vram = gpu.memory_total > 0.0;
+                                        let vram_pct =
+                                            ratio(Some(gpu.memory_used), Some(gpu.memory_total));
+                                        let temp_label = format_temperature_c(gpu.temp);
+                                        let name = gpu.name.clone();
                                         view! {
                                             <article class="af-v2-row af-ov-prow af-ov-gpu-row">
                                                 <div class="af-ov-prow-top">
                                                     <h4 class="af-ov-prow-mount">
                                                         {move || {
-                                                            text(
+                                                            label(
                                                                 &crate::tabs::l10n::locale(context),
-                                                                &gpu_heading,
-                                                                &["/name", "/product"],
+                                                                &name,
                                                             )
                                                         }}
                                                     </h4>
@@ -457,7 +374,7 @@ pub(in crate::tabs::overview) fn StorageGpuTelemetry() -> impl IntoView {
                                                                 <div class="af-ov-gpu-meter-head">
                                                                     <span>{move || tt(context, "VRAM")}</span>
                                                                     <b class="af-ov-num">
-                                                                        {move || gpu_vram_text(context, &gpu_vram)}
+                                                                        {move || gpu_vram_text(context, &gpu)}
                                                                     </b>
                                                                 </div>
                                                                 <Gauge
@@ -498,5 +415,32 @@ pub(in crate::tabs::overview) fn StorageGpuTelemetry() -> impl IntoView {
                 </Show>
             </section>
         </Show>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pool_adds_up_the_selected_partitions() {
+        let disk = |mount: &str, total_gb, used_gb| DiskPartition {
+            mount_point: mount.into(),
+            total_gb,
+            used_gb,
+            ..Default::default()
+        };
+        let disks = [disk("/", 100.0, 40.0), disk("/mnt", 300.0, 60.0)];
+        let pool = summarize_storage_pool(&disks, "");
+        assert_eq!(pool.mounts, ["/", "/mnt"]);
+        assert_eq!((pool.total_gb, pool.usage_pct), (Some(400.0), Some(25.0)));
+
+        let one = summarize_storage_pool(&disks, "/mnt");
+        assert_eq!((one.visible.len(), one.usage_pct), (1, Some(20.0)));
+        // A drive that is gone selects all of them again.
+        assert_eq!(summarize_storage_pool(&disks, "/gone"), pool);
+
+        let unread = summarize_storage_pool(&[disk("/", 0.0, 0.0)], "");
+        assert_eq!((unread.total_gb, unread.usage_pct), (None, None));
     }
 }

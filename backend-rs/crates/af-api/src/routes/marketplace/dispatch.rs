@@ -2,6 +2,7 @@ use super::job_runner::{spawn_package_lifecycle_job, PackageLifecycleJobContext}
 use super::lifecycle::{emit_package_progress, system_update_lifecycle_block};
 use crate::auth::{api_error, AuthUser};
 use crate::ws::extract_client_ip;
+use af_models::PackageLifecycleReceipt;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use chrono::Utc;
@@ -703,14 +704,14 @@ pub(in crate::routes) async fn dispatch_package_lifecycle_with_target(
         _ => "Update started successfully",
     };
 
-    Json(serde_json::json!({
-        "message": msg,
-        "package": pkg_id,
-        "status": status_label,
-        "action": action,
-        "started_at": response_started_at,
-        "job_id": response_job_id,
-        "purge": delete_data,
-    }))
+    Json(PackageLifecycleReceipt {
+        message: msg.to_string(),
+        package: pkg_id,
+        status: status_label.to_string(),
+        action: action.to_string(),
+        started_at: response_started_at,
+        job_id: response_job_id,
+        purge: delete_data,
+    })
     .into_response()
 }

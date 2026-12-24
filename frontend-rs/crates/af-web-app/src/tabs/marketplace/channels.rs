@@ -1,12 +1,12 @@
 use super::*;
 use af_web_core::models::{
-    is_channel_switch, normalize_selected_channel, PackageChannelOption,
+    is_channel_switch, normalize_selected_channel, PackageChannelOption, PackageChannelRequest,
     INVENTORY_MODE_PUBLIC_REDACTED, UPDATE_CHANNEL_NIGHTLY, UPDATE_CHANNEL_STABLE,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PendingChannelSwitch {
-    pub(super) package: Value,
+    pub(super) package: MarketplaceApp,
     pub(super) target_channel: String,
 }
 
@@ -32,30 +32,29 @@ pub(super) fn channel_path(encoded_id: &str) -> String {
 }
 
 pub(super) fn channel_request_body(channel: &str) -> Result<Value, String> {
-    let normalized = normalize_selected_channel(channel)?;
-    Ok(json!({ "channel": normalized }))
+    let channel = normalize_selected_channel(channel)?.to_string();
+    Ok(json!(PackageChannelRequest { channel }))
 }
 
 /// Authenticated inventory is required before exposing admin channel state or
 /// controls. Public/redacted inventory fails closed.
-pub(super) fn is_authenticated_inventory(package: &Value) -> bool {
-    package["inventory_authenticated"] == true
-        && package["inventory_known"] == true
-        && package["inventory_mode"].as_str() != Some(INVENTORY_MODE_PUBLIC_REDACTED)
+pub(super) fn is_authenticated_inventory(package: &MarketplaceApp) -> bool {
+    managed_inventory(package) && package.inventory_mode != INVENTORY_MODE_PUBLIC_REDACTED
 }
 
-pub(super) fn package_channel_options(package: &Value) -> Vec<PackageChannelOption> {
-    package
-        .get("update_channels")
-        .and_then(|value| serde_json::from_value::<Vec<PackageChannelOption>>(value.clone()).ok())
-        .unwrap_or_default()
-        .into_iter()
+/// The channels that can be shown: those with an ID and a label.
+pub(super) fn channel_options(channels: &[PackageChannelOption]) -> Vec<PackageChannelOption> {
+    channels
+        .iter()
         .filter(|option| !option.id.trim().is_empty() && !option.label.trim().is_empty())
+        .cloned()
         .collect()
 }
 
-pub(super) fn can_show_channel_selector(is_admin: bool, package: &Value) -> bool {
-    is_admin && is_authenticated_inventory(package) && !package_channel_options(package).is_empty()
+pub(super) fn can_show_channel_selector(is_admin: bool, package: &MarketplaceApp) -> bool {
+    is_admin
+        && is_authenticated_inventory(package)
+        && !channel_options(&package.update_channels).is_empty()
 }
 
 pub(super) fn normalized_channel(raw: &str) -> &'static str {
@@ -63,27 +62,27 @@ pub(super) fn normalized_channel(raw: &str) -> &'static str {
 }
 
 pub(super) fn selected_channel_for(
-    package: &Value,
+    package: &MarketplaceApp,
     confirmed_override: Option<&str>,
 ) -> &'static str {
     match confirmed_override {
         Some(channel) => normalized_channel(channel),
-        None => normalized_channel(&field(package, &["selected_channel"])),
+        None => normalized_channel(&package.selected_channel),
     }
 }
 
-pub(super) fn installed_channel_for(package: &Value) -> &'static str {
-    normalized_channel(&field(package, &["installed_channel"]))
+pub(super) fn installed_channel_for(package: &MarketplaceApp) -> &'static str {
+    normalized_channel(&package.installed_channel)
 }
 
-pub(super) fn is_nightly_installed(package: &Value) -> bool {
+pub(super) fn is_nightly_installed(package: &MarketplaceApp) -> bool {
     is_authenticated_inventory(package)
         && installed(package)
         && installed_channel_for(package) == UPDATE_CHANNEL_NIGHTLY
 }
 
 pub(super) fn has_pending_channel_switch(
-    package: &Value,
+    package: &MarketplaceApp,
     confirmed_override: Option<&str>,
 ) -> bool {
     is_authenticated_inventory(package)
@@ -104,7 +103,7 @@ pub(super) fn has_active_lifecycle_status(status: &str) -> bool {
 }
 
 pub(super) fn channel_selector_disabled(
-    package: &Value,
+    package: &MarketplaceApp,
     job_active: bool,
     submitting: bool,
     saving_channel: bool,
@@ -114,7 +113,7 @@ pub(super) fn channel_selector_disabled(
         || job_active
         || submitting
         || saving_channel
-        || has_active_lifecycle_status(package["status"].as_str().unwrap_or_default())
+        || has_active_lifecycle_status(&package.status)
 }
 
 pub(super) fn channel_option_for<'a>(
@@ -159,7 +158,7 @@ pub(super) fn localized_channel_label(
 }
 
 pub(super) fn channel_switch_prompt(
-    package: &Value,
+    package: &MarketplaceApp,
     target_channel: &str,
 ) -> Option<ChannelSwitchPrompt> {
     let target = match target_channel.trim() {
@@ -220,7 +219,7 @@ fn channel_dom_stem(package_id: &str) -> String {
 }
 
 #[component]
-pub(super) fn ChannelNightlyBadge(package: Signal<Value>) -> impl IntoView {
+pub(super) fn ChannelNightlyBadge(package: Signal<MarketplaceApp>) -> impl IntoView {
     let context = app();
     view! {
         <Show when=move || package.with(is_nightly_installed)>
@@ -238,7 +237,7 @@ pub(super) fn ChannelNightlyBadge(package: Signal<Value>) -> impl IntoView {
 #[component]
 pub(super) fn ChannelSelector(
     id: StoredValue<String>,
-    package: Signal<Value>,
+    package: Signal<MarketplaceApp>,
     ops: MarketplaceOps,
     busy: Signal<bool>,
     channel_pending: RwSignal<Option<PendingChannelSwitch>>,
@@ -250,7 +249,7 @@ pub(super) fn ChannelSelector(
     let hint_id = StoredValue::new(format!("mkt-channel-hint-{}", stem.get_value()));
     let desc_id = StoredValue::new(format!("mkt-channel-desc-{}", stem.get_value()));
 
-    let options = Memo::new(move |_| package.with(package_channel_options));
+    let options = Memo::new(move |_| package.with(|pkg| channel_options(&pkg.update_channels)));
     let confirmed_override = Memo::new(move |_| {
         let pkg_id = id.get_value();
         ops.confirmed_channels
@@ -316,7 +315,7 @@ pub(super) fn ChannelSelector(
         }
         (!ids.is_empty()).then(|| ids.join(" "))
     };
-    let package_name = move || package.with(|p| field(p, &["name", "id"]));
+    let package_name = move || package.with(|p| app_name(p).to_string());
 
     view! {
         <Show when=move || show_selector.get() || pending_switch.get()>
@@ -420,7 +419,7 @@ pub(super) fn ChannelSelector(
 
 #[component]
 pub(super) fn ChannelSwitchModal(
-    rows: Signal<Vec<Value>>,
+    rows: Signal<Vec<MarketplaceApp>>,
     ops: MarketplaceOps,
     channel_pending: RwSignal<Option<PendingChannelSwitch>>,
     channel_confirm: RwSignal<bool>,
@@ -431,10 +430,9 @@ pub(super) fn ChannelSwitchModal(
     let live_package = move || {
         channel_pending.with(|pending| {
             let pending = pending.as_ref()?;
-            let id = field(&pending.package, &["id"]);
             let current = rows.with(|rows| {
                 rows.iter()
-                    .find(|v| v["id"].as_str() == Some(id.as_str()))
+                    .find(|app| app.id == pending.package.id)
                     .cloned()
                     .unwrap_or_else(|| pending.package.clone())
             });
@@ -445,10 +443,9 @@ pub(super) fn ChannelSwitchModal(
     let live_package_untracked = move || {
         channel_pending.with_untracked(|pending| {
             let pending = pending.as_ref()?;
-            let id = field(&pending.package, &["id"]);
             let current = rows.with_untracked(|rows| {
                 rows.iter()
-                    .find(|v| v["id"].as_str() == Some(id.as_str()))
+                    .find(|app| app.id == pending.package.id)
                     .cloned()
                     .unwrap_or_else(|| pending.package.clone())
             });
@@ -459,8 +456,8 @@ pub(super) fn ChannelSwitchModal(
     let prompt_state = Signal::derive(move || {
         let (pkg, target) = live_package()?;
         let prompt = channel_switch_prompt(&pkg, &target)?;
-        let options = package_channel_options(&pkg);
-        let name = field(&pkg, &["name", "id"]);
+        let options = channel_options(&pkg.update_channels);
+        let name = app_name(&pkg).to_string();
         let channel_label = localized_channel_label(context, &options, &target);
         let target_description = channel_option_for(&options, &target)
             .map(|opt| opt.description.trim().to_string())
@@ -493,12 +490,11 @@ pub(super) fn ChannelSwitchModal(
         let Some((pkg, _, _, _, _, _)) = prompt_state.get() else {
             return true;
         };
-        let id = field(&pkg, &["id"]);
         let job_active = ops
             .jobs
-            .with(|jobs| jobs.get(&id).is_some_and(|job| job.active));
-        let submitting = ops.submitting.with(|set| set.contains(&id));
-        let saving = ops.saving_channel.with(|set| set.contains(&id));
+            .with(|jobs| jobs.get(&pkg.id).is_some_and(|job| job.active));
+        let submitting = ops.submitting.with(|set| set.contains(&pkg.id));
+        let saving = ops.saving_channel.with(|set| set.contains(&pkg.id));
         !context.is_admin()
             || !is_authenticated_inventory(&pkg)
             || channel_selector_disabled(

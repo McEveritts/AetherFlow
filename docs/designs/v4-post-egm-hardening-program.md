@@ -4,6 +4,9 @@
 *   **Status**: Proposed (Post-EGM Review Revision)
 *   **Date**: 2026-11-23
 
+> [!NOTE]
+> **This is a historical plan, not current instructions.** The static contract suite it extends (`run_e2e.py --mode contract`, 387 checks) and several test files it names were deleted in December 2026. For the current tests, see [Testing AetherFlow](../testing.md).
+
 ---
 
 ## Overview

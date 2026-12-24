@@ -86,3 +86,108 @@ fn attached_service_health_excludes_credentials_and_private_configuration() {
     assert!(array[0].get("token").is_none());
     assert_eq!(service_health(&Value::Null), json!([]));
 }
+
+#[test]
+fn chat_history_sends_only_what_the_server_reads() {
+    let stored = [
+        json!({"role":"user","text":"Why is Plex slow?","at":"2026-12-03T06:00:00.000Z"}),
+        json!({
+            "role":"assistant", "text":"It is transcoding.", "at":"2026-12-03T06:00:02.000Z",
+            "model":"qwen3:14b", "provider":"ollama", "payload":{"type":"restart_service"},
+        }),
+    ];
+    assert_eq!(
+        json!(chat_history(&stored)),
+        json!([
+            {"role":"user","text":"Why is Plex slow?"},
+            {"role":"assistant","text":"It is transcoding."},
+        ])
+    );
+}
+
+#[test]
+fn an_answer_is_stored_with_its_proposal() {
+    let reply: AiChatReply = serde_json::from_value(json!({
+        "reply": "Restarting Plex would help.",
+        "proposed_action": {
+            "type": "restart_service", "action_id": 41, "title": "Restart plex",
+            "description": "", "danger_level": "warn", "impact": "",
+        },
+    }))
+    .unwrap();
+    let turn = assistant_turn(&reply, "2026-12-03T06:00:02.000Z", "qwen3:14b", "ollama");
+    assert_eq!(turn["text"], "Restarting Plex would help.");
+    assert_eq!(turn["payload"]["action_id"], 41);
+
+    let plain = AiChatReply {
+        reply: " ".into(),
+        proposed_action: None,
+    };
+    let turn = assistant_turn(&plain, "", "qwen3:14b", "ollama");
+    assert_eq!(turn["text"], "The provider returned no response text.");
+    assert!(turn["payload"].is_null());
+}
+
+#[test]
+fn proposal_facts_leave_out_what_the_server_did_not_send() {
+    use super::message::{proposal_facts, FactValue, RiskLevel};
+    use af_models::api_assistant::ProposedAction;
+
+    let facts = proposal_facts(&ProposedAction {
+        action_type: "restart_service".into(),
+        action_id: 41,
+        title: "Restart plex".into(),
+        danger_level: "critical".into(),
+        ..Default::default()
+    });
+    assert_eq!(
+        facts.iter().map(|fact| fact.label_key).collect::<Vec<_>>(),
+        ["Action", "AiChat.factRisk", "AiChat.factPendingAction"]
+    );
+    assert_eq!(facts[1].value, FactValue::Risk(RiskLevel::Critical));
+    assert_eq!(facts[2].value, FactValue::Text("#41".into()));
+    // Zero means the server sent no inbox record id.
+    assert!(proposal_facts(&ProposedAction::default()).is_empty());
+}
+
+#[test]
+fn a_catalog_skips_unknown_providers_and_names_unlabelled_models() {
+    let catalog: AiCatalog = serde_json::from_value(json!({
+        "defaultProvider": "ollama",
+        "defaultModel": "qwen3:14b",
+        "providers": [
+            {"id": "ollama", "kind": "local", "selectable": true,
+             "models": [{"id": "qwen3:14b", "default": true, "discovered": true}, {"id": " "}]},
+            {"id": "claude-cli", "kind": "cli", "selectable": false, "models": []},
+            {"id": "from-a-newer-server", "kind": "quantum", "selectable": true},
+        ],
+    }))
+    .unwrap();
+    let catalog = Catalog::from_api(&catalog);
+    assert_eq!(
+        catalog
+            .providers
+            .iter()
+            .map(|provider| (provider.id, provider.selectable))
+            .collect::<Vec<_>>(),
+        [("ollama", true), ("claude-cli", false)]
+    );
+    assert_eq!(catalog.models("ollama").len(), 1);
+    assert_eq!(catalog.models("ollama")[0].label, "qwen3:14b");
+    // A CLI that hasn't been probed offers its presets.
+    assert!(!catalog.models("claude-cli").is_empty());
+}
+
+#[test]
+fn a_snapshot_without_a_sample_is_not_an_idle_server() {
+    let empty = metrics_snapshot(&SystemMetrics::default(), json!([]));
+    assert_eq!(empty, json!({"telemetry": null, "service_health": []}));
+
+    let sample = SystemMetrics {
+        cpu_usage: 12.5,
+        ..Default::default()
+    };
+    let snapshot = metrics_snapshot(&sample, json!([{"name": "plex"}]));
+    assert_eq!(snapshot["cpu_usage"], 12.5);
+    assert_eq!(snapshot["service_health"][0]["name"], "plex");
+}

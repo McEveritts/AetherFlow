@@ -4,80 +4,7 @@ use super::*;
 // App Blueprints & Port / Domain Resolution
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AppBlueprint {
-    pub app_name: String,
-    #[serde(skip_serializing_if = "String::is_empty", default)]
-    pub service_name: String,
-    #[serde(skip_serializing_if = "String::is_empty", default)]
-    pub category: String,
-    pub default_port: i32,
-    #[serde(default = "default_true_bool")]
-    pub supports_dynamic_port: bool,
-    #[serde(default = "default_port_range")]
-    pub fallback_port_range: [i32; 2],
-    #[serde(skip_serializing_if = "String::is_empty", default)]
-    pub port_env_var: String,
-    #[serde(skip_serializing_if = "String::is_empty", default)]
-    pub port_config_key: String,
-    #[serde(skip_serializing_if = "String::is_empty", default)]
-    pub web_path: String,
-    #[serde(skip_serializing_if = "String::is_empty", default)]
-    pub health_check_path: String,
-    #[serde(skip_serializing_if = "String::is_empty", default)]
-    pub mutator_type: String,
-    #[serde(skip_serializing_if = "String::is_empty", default)]
-    pub config_file_path: String,
-    #[serde(skip_serializing_if = "String::is_empty", default)]
-    pub internal_domain: String,
-    #[serde(default)]
-    pub is_network_app: bool,
-    #[serde(default)]
-    pub dependencies: Vec<String>,
-}
-
-pub(crate) fn default_true_bool() -> bool {
-    true
-}
-
-pub(crate) fn default_port_range() -> [i32; 2] {
-    af_models::MARKETPLACE_FALLBACK_PORT_RANGE
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BlueprintStatusView {
-    #[serde(flatten)]
-    pub blueprint: AppBlueprint,
-    pub active_port: i32,
-    pub port_reassigned: bool,
-    #[serde(skip_serializing_if = "String::is_empty", default)]
-    pub public_domain: String,
-    pub external_access_enabled: bool,
-    pub tls_enabled: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BlueprintSetupResult {
-    pub app_name: String,
-    pub service_name: String,
-    pub allocated_port: i32,
-    pub default_port: i32,
-    pub port_reassigned: bool,
-    pub internal_domain: String,
-    #[serde(skip_serializing_if = "String::is_empty", default)]
-    pub public_domain: String,
-    pub external_access_enabled: bool,
-    pub config_applied: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mutated_files: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unprivileged_skips: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
-    pub ingress_synced: bool,
-    pub hosts_synced: bool,
-    pub network_dns_synced: bool,
-}
+pub use af_models::api_services::{AppBlueprint, BlueprintSetupResult, BlueprintStatusView};
 
 pub(crate) fn default_blueprint_mutator_meta(
     app_name: &str,
@@ -167,7 +94,7 @@ pub fn get_blueprint(app_name: &str) -> Option<AppBlueprint> {
         default_port: p.default_port,
         supports_dynamic_port,
         fallback_port_range: if supports_dynamic_port {
-            default_port_range()
+            af_models::MARKETPLACE_FALLBACK_PORT_RANGE
         } else {
             [0, 0]
         },

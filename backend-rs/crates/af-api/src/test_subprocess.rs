@@ -12,6 +12,7 @@ use std::ffi::OsString;
 use std::io::Read as _;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub(crate) const DEFAULT_CHILD_TEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -106,6 +107,25 @@ fn every_test_process_starts_isolated_from_the_live_host() {
     for (key, value) in &entries {
         assert_eq!(std::env::var(key).as_deref(), Ok(value.as_str()), "{key}");
     }
+}
+
+/// Deletes `dir` when this test process exits, whether its tests passed or failed.
+///
+/// `/tmp` is often kept in memory, so leftovers from every test process add up. Only a process
+/// that is killed leaves its folder behind.
+pub(crate) fn remove_dir_at_exit(dir: PathBuf) {
+    static DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    extern "C" fn remove_dirs() {
+        for dir in DIRS.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+    let mut dirs = DIRS.lock().unwrap_or_else(|e| e.into_inner());
+    if dirs.is_empty() {
+        // SAFETY: `remove_dirs` is a plain function that does not unwind.
+        unsafe { libc::atexit(remove_dirs) };
+    }
+    dirs.push(dir);
 }
 
 struct StableProcessEnv {

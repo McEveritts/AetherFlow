@@ -1,16 +1,38 @@
 //! Typed compatibility boundary for partial snapshots and versioned domain APIs.
 //! Unknown fields survive round trips; presentation grids alone use JSON rows.
-use af_web_core::models::{DiskPartition, HardwareReport, SystemMetrics};
+use af_web_core::api::{decode_json, invalid_response, ApiError};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+mod helper_tests;
 mod read;
 pub use read::*;
 
+/// Reads `value` as `T`, or says which field did not match. Show the error: it means the
+/// server and this page disagree about the shape of the data.
+pub fn try_decode<T: DeserializeOwned>(value: &Value) -> Result<T, ApiError> {
+    decode_json(value.clone())
+}
+/// Reads every row of a list payload. One bad row fails the whole list, since a list that
+/// is silently shorter looks correct.
+pub fn try_rows<T: DeserializeOwned>(value: &Value) -> Result<Vec<T>, ApiError> {
+    let rows = crate::state::try_json_rows_ref(value)?;
+    rows.iter()
+        .enumerate()
+        .map(|(index, row)| {
+            serde_json::from_value(row.clone()).map_err(|error| {
+                invalid_response(format!("row {} of {}: {error}", index + 1, rows.len()))
+            })
+        })
+        .collect()
+}
+/// Hides a mismatch: every field reads as its default. Use [`try_decode`] in new code.
 pub fn decode<T: DeserializeOwned + Default>(value: &Value) -> T {
     serde_json::from_value(value.clone()).unwrap_or_default()
 }
+/// Hides a mismatch: rows that do not parse are dropped. Use [`try_rows`] in new code.
 pub fn rows<T: DeserializeOwned>(value: &Value) -> Vec<T> {
     crate::state::json_rows(value)
         .into_iter()
@@ -157,277 +179,6 @@ pub fn string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::E
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
-pub struct DiskTelemetry {
-    #[serde(alias = "mount", alias = "path", alias = "mountPoint")]
-    pub mount_point: String,
-    pub device: String,
-    #[serde(alias = "filesystem", alias = "fsType")]
-    pub fs_type: String,
-    #[serde(deserialize_with = "number", alias = "totalGb")]
-    pub total_gb: Option<f64>,
-    #[serde(deserialize_with = "number", alias = "usedGb")]
-    pub used_gb: Option<f64>,
-    #[serde(deserialize_with = "number", alias = "freeGb")]
-    pub free_gb: Option<f64>,
-    #[serde(deserialize_with = "number", alias = "usage_pct", alias = "usedPct")]
-    pub used_pct: Option<f64>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-impl DiskTelemetry {
-    pub fn partition(&self) -> DiskPartition {
-        DiskPartition {
-            mount_point: self.mount_point.clone(),
-            device: self.device.clone(),
-            fs_type: self.fs_type.clone(),
-            total_gb: self.total_gb.unwrap_or_default(),
-            used_gb: self.used_gb.unwrap_or_default(),
-            free_gb: self.free_gb.unwrap_or_default(),
-            used_pct: self.used_pct.unwrap_or_default(),
-        }
-    }
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct Telemetry {
-    #[serde(deserialize_with = "number", alias = "cpu_avg")]
-    pub cpu_usage: Option<f64>,
-    pub per_core_cpu: Vec<f64>,
-    pub cpu_freq_mhz: f64,
-    pub memory: BTreeMap<String, f64>,
-    pub swap: BTreeMap<String, f64>,
-    pub disk_space: BTreeMap<String, f64>,
-    #[serde(alias = "disk_partitions")]
-    #[serde(deserialize_with = "nullable")]
-    pub disks: Vec<DiskTelemetry>,
-    pub disk_io: BTreeMap<String, Value>,
-    pub network: BTreeMap<String, Value>,
-    pub total_net_bytes: BTreeMap<String, u64>,
-    pub uptime: String,
-    pub load_average: Vec<f64>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-impl Telemetry {
-    pub fn metrics(&self) -> SystemMetrics {
-        SystemMetrics {
-            cpu_usage: self.cpu_usage.unwrap_or_default(),
-            per_core_cpu: self.per_core_cpu.clone(),
-            cpu_freq_mhz: self.cpu_freq_mhz,
-            memory: self.memory.clone().into_iter().collect(),
-            swap: self.swap.clone().into_iter().collect(),
-            disk_space: self.disk_space.clone().into_iter().collect(),
-            disks: self.disks.iter().map(DiskTelemetry::partition).collect(),
-            uptime: self.uptime.clone(),
-            load_average: self.load_average.clone(),
-            network: self.network.clone().into_iter().collect(),
-            total_net_bytes: self.total_net_bytes.clone().into_iter().collect(),
-            ..Default::default()
-        }
-    }
-}
-/// Fill absent fields before deserializing a shared model, including nested
-/// hardware records. Explicit server values always win over defaults.
-pub fn shared_model<T: DeserializeOwned + Serialize + Default>(value: &Value) -> Option<T> {
-    fn merge(target: &mut Value, source: &Value) {
-        if let (Value::Object(target), Value::Object(source)) = (&mut *target, source) {
-            for (key, value) in source {
-                if let Some(previous) = target.get_mut(key) {
-                    merge(previous, value);
-                } else {
-                    target.insert(key.clone(), value.clone());
-                }
-            }
-        } else {
-            *target = source.clone();
-        }
-    }
-    let mut baseline = serde_json::to_value(T::default()).ok()?;
-    merge(&mut baseline, value);
-    serde_json::from_value(baseline).ok()
-}
-pub fn hardware(value: &Value) -> HardwareReport {
-    let mut normalized = value.clone();
-    for key in ["cpu", "memory"] {
-        if let Some(fields) = normalized.get_mut(key).and_then(Value::as_object_mut) {
-            let defaults = if key == "cpu" {
-                serde_json::to_value(af_web_core::models::CpuInfo::default())
-            } else {
-                serde_json::to_value(af_web_core::models::MemoryInfo::default())
-            }
-            .unwrap_or_default();
-            if let Some(defaults) = defaults.as_object() {
-                for (field, value) in defaults {
-                    fields.entry(field).or_insert_with(|| value.clone());
-                }
-            }
-        }
-    }
-    if let Some(banks) = normalized.pointer_mut("/memory/banks") {
-        if let Some(items) = banks.as_array() {
-            *banks = serde_json::json!(items.len());
-        }
-    }
-    // Hardware peripherals are partial on older hosts as well.
-    for (key, default) in [
-        (
-            "storage",
-            serde_json::to_value(af_web_core::models::StorageInfo::default()).unwrap_or_default(),
-        ),
-        (
-            "network",
-            serde_json::to_value(af_web_core::models::NetworkInfo::default()).unwrap_or_default(),
-        ),
-        (
-            "gpus",
-            serde_json::to_value(af_web_core::models::GpuInfo::default()).unwrap_or_default(),
-        ),
-    ] {
-        if let Some(items) = normalized.get_mut(key).and_then(Value::as_array_mut) {
-            for item in items {
-                let mut full = default.clone();
-                if let (Some(target), Some(fields)) = (full.as_object_mut(), item.as_object()) {
-                    target.extend(fields.clone());
-                }
-                *item = full;
-            }
-        }
-    }
-    shared_model(&normalized).unwrap_or_default()
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct UserRecord {
-    pub id: i64,
-    pub username: String,
-    pub email: String,
-    #[serde(alias = "avatarUrl")]
-    pub avatar_url: String,
-    pub role: String,
-    #[serde(alias = "isOauth", deserialize_with = "boolean")]
-    pub is_oauth: bool,
-    #[serde(alias = "totpEnabled", deserialize_with = "boolean")]
-    pub totp_enabled: bool,
-    pub google_id: String,
-    #[serde(alias = "createdAt")]
-    pub created_at: String,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-impl UserRecord {
-    pub fn user(&self) -> af_web_core::models::User {
-        af_web_core::models::User {
-            id: self.id,
-            username: self.username.clone(),
-            email: self.email.clone(),
-            avatar_url: self.avatar_url.clone(),
-            role: self.role.clone(),
-            is_oauth: self.is_oauth,
-            totp_enabled: self.totp_enabled,
-            ..Default::default()
-        }
-    }
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct AuditLog {
-    pub id: i64,
-    pub username: String,
-    pub action: String,
-    #[serde(alias = "targetType")]
-    pub target_type: String,
-    #[serde(alias = "targetId", deserialize_with = "string")]
-    pub target_id: String,
-    #[serde(deserialize_with = "string")]
-    pub detail: String,
-    #[serde(alias = "ipAddress")]
-    pub ip_address: String,
-    #[serde(alias = "createdAt")]
-    pub created_at: String,
-    pub severity: Option<String>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct UserQuota {
-    #[serde(alias = "userId")]
-    pub user_id: i64,
-    pub username: String,
-    #[serde(alias = "quotaBytes", deserialize_with = "integer_opt")]
-    pub quota_bytes: Option<i64>,
-    #[serde(alias = "usedBytes", deserialize_with = "integer_opt")]
-    pub used_bytes: Option<i64>,
-    pub soft_limit_bytes: Option<f64>,
-    pub configured: bool,
-    pub status: String,
-    pub source: String,
-    pub grace_status: Option<String>,
-    pub updated_at: String,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct ActionApprovalRequest {
-    pub id: i64,
-    pub action: String,
-    pub status: String,
-    pub source: String,
-    pub reason: String,
-    #[serde(alias = "riskLevel")]
-    pub risk_level: String,
-    pub classification: String,
-    pub created_at: String,
-    pub job_unit: Option<String>,
-    pub target: Option<Value>,
-    pub resource: Option<Value>,
-    pub service: Option<Value>,
-    pub targets: Option<Value>,
-    pub payload: Value,
-    pub parameters: Value,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct ActionScope {
-    pub target: Option<Value>,
-    pub resource: Option<Value>,
-    pub service: Option<Value>,
-    pub targets: Option<Value>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct NotificationChannel {
-    pub id: i64,
-    pub name: String,
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub enabled: bool,
-    pub config: BTreeMap<String, Value>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct NotificationRule {
-    pub id: i64,
-    pub name: String,
-    #[serde(alias = "conditionType")]
-    pub condition_type: String,
-    #[serde(alias = "conditionValue", deserialize_with = "string")]
-    pub condition_value: String,
-    pub level: String,
-    pub enabled: bool,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
 pub struct SharePolicyRecord {
     #[serde(deserialize_with = "string")]
     pub id: String,
@@ -445,211 +196,6 @@ pub struct SharePolicyRecord {
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
 }
-fn lenient_network_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    Ok(match Value::deserialize(deserializer)? {
-        Value::String(s) => s,
-        Value::Number(n) => n.to_string(),
-        _ => String::new(),
-    })
-}
-fn lenient_address_list<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<AddressList, D::Error> {
-    Ok(match Value::deserialize(deserializer)? {
-        Value::Array(items) => AddressList::List(
-            items
-                .into_iter()
-                .filter_map(|item| match item {
-                    Value::String(s) => {
-                        let trimmed = s.trim();
-                        (!trimmed.is_empty()).then(|| trimmed.to_string())
-                    }
-                    Value::Number(n) => Some(n.to_string()),
-                    _ => None,
-                })
-                .collect(),
-        ),
-        Value::String(s) => AddressList::Text(s),
-        _ => AddressList::default(),
-    })
-}
-fn optional_string_list<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Vec<String>>, D::Error> {
-    Ok(match Value::deserialize(deserializer)? {
-        Value::Array(items) => Some(
-            items
-                .into_iter()
-                .filter_map(|item| match item {
-                    Value::String(s) => {
-                        let trimmed = s.trim();
-                        (!trimmed.is_empty()).then(|| trimmed.to_string())
-                    }
-                    Value::Number(n) => Some(n.to_string()),
-                    _ => None,
-                })
-                .collect(),
-        ),
-        Value::String(s) => Some(
-            s.split(',')
-                .map(str::trim)
-                .filter(|part| !part.is_empty())
-                .map(str::to_string)
-                .collect(),
-        ),
-        _ => None,
-    })
-}
-fn lenient_i32<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
-    Ok(integer_opt(deserializer)?
-        .and_then(|value| i32::try_from(value).ok())
-        .unwrap_or_default())
-}
-
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct NetworkStatus {
-    #[serde(deserialize_with = "optional_boolean")]
-    pub runner_available: Option<bool>,
-    #[serde(deserialize_with = "optional_boolean")]
-    pub wireguard_available: Option<bool>,
-    #[serde(deserialize_with = "optional_boolean")]
-    pub tailscale_available: Option<bool>,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub platform: String,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub checked_at: String,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct WireGuardStatus {
-    #[serde(deserialize_with = "lenient_boolean")]
-    pub installed: bool,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub state: String,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub interface: String,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub service_state: String,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub listen_port: String,
-    #[serde(alias = "address", deserialize_with = "lenient_address_list")]
-    pub addresses: AddressList,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub public_key: String,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub next_ip: String,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub error: String,
-    #[serde(deserialize_with = "lenient_boolean")]
-    pub config_available: bool,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct TailscaleStatus {
-    #[serde(deserialize_with = "lenient_boolean")]
-    pub installed: bool,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub state: String,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub backend_state: String,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub service_state: String,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub tailnet_name: String,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub version: String,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub magic_dns_suffix: String,
-    #[serde(deserialize_with = "lenient_boolean")]
-    pub magic_dns: bool,
-    #[serde(deserialize_with = "lenient_boolean")]
-    pub accept_routes: bool,
-    #[serde(deserialize_with = "lenient_boolean")]
-    pub advertise_exit_node: bool,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub exit_node: String,
-    #[serde(deserialize_with = "lenient_boolean")]
-    pub exit_node_allow_lan_access: bool,
-    #[serde(deserialize_with = "lenient_network_text")]
-    pub error: String,
-    #[serde(deserialize_with = "string_list")]
-    pub advertised_routes: Vec<String>,
-    #[serde(default, deserialize_with = "optional_string_list")]
-    pub approved_routes: Option<Vec<String>>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum AddressList {
-    List(Vec<String>),
-    Text(String),
-}
-impl Default for AddressList {
-    fn default() -> Self {
-        Self::List(Vec::new())
-    }
-}
-impl AddressList {
-    pub fn items(&self) -> Vec<String> {
-        match self {
-            Self::List(items) => items
-                .iter()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect(),
-            Self::Text(s) if s.trim() != "[]" => s
-                .split(',')
-                .map(str::trim)
-                .filter(|item| !item.is_empty())
-                .map(str::to_string)
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-
-    pub fn joined(&self) -> String {
-        self.items().join(", ")
-    }
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct IngressConfig {
-    #[serde(alias = "app_name", deserialize_with = "lenient_network_text")]
-    pub app_name: String,
-    #[serde(alias = "public_domain", deserialize_with = "lenient_network_text")]
-    pub public_domain: String,
-    #[serde(
-        alias = "external_access_enabled",
-        deserialize_with = "lenient_boolean"
-    )]
-    pub external_access_enabled: bool,
-    #[serde(alias = "tls_enabled", deserialize_with = "lenient_boolean")]
-    pub tls_enabled: bool,
-    #[serde(alias = "listen_port", deserialize_with = "lenient_i32")]
-    pub listen_port: i32,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-impl IngressConfig {
-    pub fn config(&self) -> af_web_core::models::AppIngressConfig {
-        af_web_core::models::AppIngressConfig {
-            app_name: self.app_name.clone(),
-            public_domain: self.public_domain.clone(),
-            external_access_enabled: self.external_access_enabled,
-            tls_enabled: self.tls_enabled,
-            listen_port: self.listen_port,
-            ..Default::default()
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct McBrowserPolicy {

@@ -384,3 +384,91 @@ async fn keygen_errors_logs_and_oversized_outputs_do_not_expose_secrets() {
         .to_string()
         .contains("size limit"));
 }
+
+/// The API reads these answers into the shared types and sends those on, so a
+/// field that the types lack would never reach the dashboard.
+#[tokio::test]
+async fn the_shared_api_types_keep_everything_the_runner_sends() {
+    use af_models::api_network as api;
+
+    fn assert_kept<T: serde::de::DeserializeOwned + serde::Serialize>(answer: Value) {
+        let typed: T = serde_json::from_value(answer.clone()).unwrap();
+        assert_eq!(serde_json::to_value(typed).unwrap(), answer);
+    }
+
+    let f = Fixture::new();
+    let status = || async {
+        let answer = f.manager.execute(&f.req("network_status")).await.unwrap();
+        assert_kept::<api::NetworkStatus>(answer.clone());
+        answer
+    };
+    let running = status().await;
+    assert_eq!(running["wireguard"]["state"], "running");
+    assert_eq!(running["wireguard"]["next_ip"], "10.66.66.3/32");
+    assert_eq!(running["tailscale"]["state"], "running");
+
+    let mut peer = f.req("wg_add_peer");
+    peer.options = json!({"name":"Phone"});
+    for action in ["wg_add_peer", "wg_update_peer", "wg_remove_peer"] {
+        peer.action = action.into();
+        assert_kept::<api::WireGuardPeerChange>(f.manager.execute(&peer).await.unwrap());
+        // Only a new peer gets its address from the server.
+        peer.allowed_ips = "10.66.66.3/32".into();
+    }
+    assert_kept::<api::WireGuardKeyPair>(f.manager.execute(&f.req("wg_keygen")).await.unwrap());
+
+    let mut routes = f.req("tailscale_set_routes");
+    for list in [vec!["192.168.1.0/24".to_string()], Vec::new()] {
+        routes.routes = list;
+        assert_kept::<api::TailscaleRoutesResponse>(f.manager.execute(&routes).await.unwrap());
+    }
+    let mut settings = f.req("tailscale_settings");
+    settings.options = json!({"accept_routes":true});
+    assert_kept::<api::NetworkMessage>(f.manager.execute(&settings).await.unwrap());
+
+    for provider in ["wireguard", "tailscale"] {
+        let mut diagnostics = f.req("network_diagnostics");
+        diagnostics.subsystem = provider.into();
+        assert_kept::<api::NetworkDiagnostics>(f.manager.execute(&diagnostics).await.unwrap());
+        let mut service = f.req("network_service");
+        service.subsystem = provider.into();
+        service.options = json!({"service_action":"restart"});
+        assert_kept::<api::NetworkServiceResponse>(f.manager.execute(&service).await.unwrap());
+    }
+
+    let mut connect = f.req("tailscale_connect");
+    assert_kept::<api::TailscaleConnectResponse>(f.manager.execute(&connect).await.unwrap());
+    connect.options = json!({"reauth":true});
+    let login = f.manager.execute(&connect).await.unwrap();
+    assert!(login["auth_url"].is_string());
+    assert_kept::<api::TailscaleConnectResponse>(login);
+    let waiting = status().await;
+    assert_eq!(waiting["tailscale"]["state"], "needs_login");
+    assert!(waiting["tailscale"]["auth_url"].is_string());
+    for action in ["tailscale_disconnect", "tailscale_logout"] {
+        assert_kept::<api::NetworkMessage>(f.manager.execute(&f.req(action)).await.unwrap());
+    }
+
+    // A node outside a tailnet, and the providers in their other states.
+    fs::write(
+        f.root.join("ts-status"),
+        json!({"BackendState":"NeedsMachineAuth","CurrentTailnet":null}).to_string(),
+    )
+    .unwrap();
+    f.mark("link-down");
+    let outside = status().await;
+    assert_eq!(outside["tailscale"]["state"], "needs_approval");
+    assert!(outside["tailscale"]["tailnet_name"].is_null());
+    assert_eq!(outside["wireguard"]["state"], "stopped");
+    f.mark("prefs-failure");
+    fs::remove_file(f.manager.config_path()).unwrap();
+    fs::remove_file(f.root.join("wg-running")).unwrap();
+    let broken = status().await;
+    assert_eq!(broken["tailscale"]["state"], "error");
+    assert_eq!(broken["wireguard"]["state"], "unconfigured");
+    fs::remove_file(f.root.join("ts-running")).unwrap();
+    f.mark("wg-missing");
+    let stopped = status().await;
+    assert_eq!(stopped["tailscale"]["state"], "stopped");
+    assert_eq!(stopped["wireguard"]["state"], "not_installed");
+}

@@ -1,32 +1,12 @@
 use super::accounting;
 use crate::auth::{api_error, AuthUser};
+use af_models::api_quotas::{QuotaList, UpdateQuotaRequest, UserQuota};
 use axum::extract::{Path, Request};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use rusqlite::params;
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UserQuotaRecord {
-    pub user_id: i64,
-    pub username: String,
-    pub quota_bytes: i64,
-    pub used_bytes: i64,
-    pub available_bytes: i64,
-    pub usage_pct: f64,
-    pub configured: bool,
-    pub status: String,
-    pub source: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub updated_at: String,
-    #[serde(rename = "usedGB")]
-    pub used_gb: f64,
-    #[serde(rename = "totalGB")]
-    pub total_gb: f64,
-    pub percentage: f64,
-}
 
 static HUMAN_SIZE_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)^\s*([0-9]+(?:\.[0-9]+)?)\s*([kmgtp]?b)\s*$").unwrap());
@@ -52,7 +32,7 @@ pub fn parse_human_size(input: &str) -> anyhow::Result<i64> {
     Ok(scaled as i64)
 }
 
-pub(super) fn normalize_quota_record(mut rec: UserQuotaRecord) -> UserQuotaRecord {
+pub(super) fn normalize_quota_record(mut rec: UserQuota) -> UserQuota {
     rec.configured = rec.quota_bytes > 0;
     rec.available_bytes = if rec.quota_bytes > 0 {
         (rec.quota_bytes - rec.used_bytes).max(0)
@@ -77,7 +57,7 @@ pub(super) fn normalize_quota_record(mut rec: UserQuotaRecord) -> UserQuotaRecor
     rec
 }
 
-pub fn query_user_quota_record(user_id: i64) -> anyhow::Result<UserQuotaRecord> {
+pub fn query_user_quota_record(user_id: i64) -> anyhow::Result<UserQuota> {
     let conn = af_db::get_conn()?;
     query_user_quota_record_conn(&conn, user_id)
 }
@@ -85,7 +65,7 @@ pub fn query_user_quota_record(user_id: i64) -> anyhow::Result<UserQuotaRecord> 
 pub(super) fn query_user_quota_record_conn(
     conn: &rusqlite::Connection,
     user_id: i64,
-) -> anyhow::Result<UserQuotaRecord> {
+) -> anyhow::Result<UserQuota> {
     let username: String = conn.query_row(
         "SELECT username FROM users WHERE id = ?1",
         params![user_id],
@@ -98,7 +78,7 @@ pub(super) fn query_user_quota_record_conn(
          FROM user_quotas WHERE user_id = ?1",
         params![user_id],
         |r| {
-            Ok(UserQuotaRecord {
+            Ok(UserQuota {
                 user_id,
                 username: username.clone(),
                 quota_bytes: r.get(0)?,
@@ -112,13 +92,15 @@ pub(super) fn query_user_quota_record_conn(
                 used_gb: 0.0,
                 total_gb: 0.0,
                 percentage: 0.0,
+                soft_limit_bytes: None,
+                grace_status: None,
             })
         },
     );
 
     match row {
         Ok(rec) => Ok(normalize_quota_record(rec)),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(normalize_quota_record(UserQuotaRecord {
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(normalize_quota_record(UserQuota {
             user_id,
             username,
             quota_bytes: 0,
@@ -132,6 +114,8 @@ pub(super) fn query_user_quota_record_conn(
             used_gb: 0.0,
             total_gb: 0.0,
             percentage: 0.0,
+            soft_limit_bytes: None,
+            grace_status: None,
         })),
         Err(error) => Err(error.into()),
     }
@@ -139,7 +123,7 @@ pub(super) fn query_user_quota_record_conn(
 
 pub(super) fn list_user_quota_records_conn(
     conn: &rusqlite::Connection,
-) -> rusqlite::Result<Vec<UserQuotaRecord>> {
+) -> rusqlite::Result<Vec<UserQuota>> {
     let sql = if crate::auth::column_exists(conn, "users", "account_type")? {
         "SELECT u.id, u.username, COALESCE(q.quota_bytes, 0), COALESCE(q.used_bytes, 0), \
          COALESCE(q.status, 'active'), COALESCE(q.source, 'manual'), \
@@ -155,7 +139,7 @@ pub(super) fn list_user_quota_records_conn(
     };
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt.query_map([], |r| {
-        Ok(normalize_quota_record(UserQuotaRecord {
+        Ok(normalize_quota_record(UserQuota {
             user_id: r.get(0)?,
             username: r.get(1)?,
             quota_bytes: r.get(2)?,
@@ -169,6 +153,8 @@ pub(super) fn list_user_quota_records_conn(
             used_gb: 0.0,
             total_gb: 0.0,
             percentage: 0.0,
+            soft_limit_bytes: None,
+            grace_status: None,
         }))
     })?;
     rows.collect()
@@ -214,13 +200,13 @@ pub async fn get_own_quota(req: Request) -> Response {
 }
 
 pub async fn list_user_quotas() -> Response {
-    let result = tokio::task::spawn_blocking(|| -> anyhow::Result<Vec<UserQuotaRecord>> {
+    let result = tokio::task::spawn_blocking(|| -> anyhow::Result<Vec<UserQuota>> {
         let conn = af_db::get_conn()?;
         Ok(list_user_quota_records_conn(&conn)?)
     })
     .await;
     match result {
-        Ok(Ok(records)) => Json(serde_json::json!({ "quotas": records })).into_response(),
+        Ok(Ok(quotas)) => Json(QuotaList { quotas }).into_response(),
         Ok(Err(error)) => {
             tracing::warn!(%error, "Failed to query user quota records");
             api_error(
@@ -242,9 +228,9 @@ pub async fn list_user_quotas() -> Response {
 
 pub async fn update_user_quota(
     Path(user_id): Path<i64>,
-    Json(req): Json<serde_json::Value>,
+    Json(req): Json<UpdateQuotaRequest>,
 ) -> Response {
-    let mut quota_bytes = if let Some(raw_bytes) = req.get("quota_bytes") {
+    let mut quota_bytes = if let Some(raw_bytes) = &req.quota_bytes {
         if let Some(val) = raw_bytes.as_i64() {
             val
         } else if raw_bytes.as_u64().is_some() {
@@ -256,7 +242,7 @@ pub async fn update_user_quota(
         0
     };
     if quota_bytes <= 0 {
-        if let Some(q_str) = req.get("quota").and_then(|v| v.as_str()) {
+        if let Some(q_str) = req.quota.as_deref() {
             if !q_str.trim().is_empty() {
                 match parse_human_size(q_str) {
                     Ok(parsed) => quota_bytes = parsed,

@@ -3,93 +3,31 @@
 **Document Version**: 4.0.3  
 **Status**: ACTIVE (Pure-Rust Control Plane & Leptos WASM Frontend)  
 
-See [Testing AetherFlow](../docs/testing.md) for the broader Rust, Python, Playwright, and KVM verification suite, and [Static Contract Verification Report](./TEST_READY.md) for the latest contract breakdown.
+See [Testing AetherFlow](../docs/testing.md) for the broader Rust, Python, Playwright, and KVM verification suite.
 
 ---
 
-## 1. E2E Testing Track Principles & Execution Modes
+## 1. What the Suite Does
 
-The `tests/e2e/` Python harness (`tests/run_e2e.py`) provides a 387-case requirement and source-contract check suite across AetherFlow's pure-Rust control plane (`backend-rs/`), Leptos WASM frontend (`frontend-rs/`), Playwright harness (`e2e/`, see [Playwright E2E Suite](../e2e/tests/e2e/README.md)), and Debian/Ubuntu packaging (`setup/`, `packages/`, `deploy/`).
+The `tests/e2e/` Python harness (`tests/run_e2e.py`) sends HTTP requests to a running AetherFlow API and checks the responses. It confirms that a built API and WASM bundle work together before the [Playwright E2E Suite](../e2e/tests/e2e/README.md) runs.
 
-### Core Principles
+- **Live only.** `--mode live` is the default and the only mode. The runner stops with an error if the API does not answer or it cannot sign in. The static `--mode contract` and `--mode mock` were removed in December 2026, along with most of the checks they ran.
+- **Creates an administrator on an empty server.** If the server has no accounts yet, the runner creates the first administrator with the credentials you pass, or `admin` / `password` if you pass none. After that, the checks only sign in, refresh the session, and read. Privileged runner socket drills run separately; see [Privileged Guest Drills](../docs/v4-privileged-testing.md).
+- **Failure output.** A failing check reports its ID, feature, and what it expected.
 
-1. **Contract-Driven Checks**: Test cases map 37 core platform features (`F01`–`F37`) to explicit source, route, token, and API contracts across the repository.
-2. **Execution Modes (`--mode`)**:
-   - **Static Contract Inspection Mode (`--mode contract`, default)**: Evaluates repository files, route registrations, CSS design tokens, shell LF line endings, `bash -n` syntax, and SQL migrations without starting daemons (all 387 checks run offline).
-   - **Live HTTP Mode (`--mode live`)**: Targets a running API via `--url` (default `http://localhost:8080`, optionally authenticated with `AETHERFLOW_E2E_USER` and `AETHERFLOW_E2E_PASS`), executing live HTTP probes alongside static contract checks. Privileged runner socket drills are executed separately via [Privileged Guest Drills](../docs/v4-privileged-testing.md) (`scripts/v4_privileged_guest_drills.py`).
-   - **Mock Mode (`--mode mock`)**: Accepted by the CLI for compatibility; no in-process mock HTTP server is implemented, so `--mode mock` currently executes the same static contract branch as `--mode contract`.
-3. **Zero Placeholder Assertions (`T1_F37_04`)**: Every one of the **387** checks asserts concrete AST, source-symbol, syntax, or live HTTP predicates; `T1_F37_04` parses all `tests/e2e/**/*.py` ASTs and fails if any unconditional `self.assert_true(True, ...)` placeholder stub is introduced. Static contract checks still supplement—and do not substitute for—Rust workspace tests (`cargo test`), Playwright browser runs (`e2e/`), or KVM guest drills.
-4. **Actionable Diagnostics**: Failing assertions report the feature ID, tier, expected contract, and observed mismatch.
+These checks do not replace Rust workspace tests (`cargo test`), Playwright browser runs (`e2e/`), or KVM guest drills.
 
 ---
 
-## 2. 4-Tier Test Suite Architecture
+## 2. Tiers
 
-The 4-tier contract harness covers 37 platform features (`F01`–`F37`):
+| Tier | Location | What it checks |
+| :--- | :--- | :--- |
+| 1 — Features | `tests/e2e/tier1_features/` | Directory browser (`F01`), session refresh (`F02`), and system topology (`F06`). |
+| 2 — Boundaries | `tests/e2e/tier2_boundaries/` | Path traversal, NUL bytes, and disallowed, empty, or missing paths (`F01`); refresh without a valid session (`F02`); and SPA deep links and missing assets (`F32`). |
+| 4 — Scenarios | `tests/e2e/tier4_realworld/` | Ingress, quota, network, prediction history, and notification rule endpoints answer an administrator. |
 
-```text
-========================================================================================
-                                4-TIER CONTRACT ARCHITECTURE
-========================================================================================
- Tier 1: Feature Coverage (Category-Partition)
-   └─ 5 test cases per feature (F01–F37) = 185 tests
-   └─ Primary routes, components, CSS tokens, and packaging invariants.
-----------------------------------------------------------------------------------------
- Tier 2: Boundary & Corner Cases (Adversarial Checks)
-   └─ 5 test cases per feature (F01–F37) = 185 tests
-   └─ Traversal rejection, auth/CSRF guards, port/size limits, privilege units, LF/apt-key.
-----------------------------------------------------------------------------------------
- Tier 3: Cross-Feature Combinations (Pairwise Checks)
-   └─ 12 multi-feature interoperability contract suites
-   └─ Ingress + Gateway + Hosts, Auth Refresh + Profile, PathSelector + FS + MediaFlow.
-----------------------------------------------------------------------------------------
- Tier 4: Scenario Checks (Static & Read-Only Live Probes)
-   └─ 5 multi-step operator scenario checklists
-   └─ Bootstrap, App Ingress, Quotas, Mesh VPN, AI Anomaly & Notifications.
-========================================================================================
- Total Contract Harness: 387 Tests (supplemented by Rust, unittest, Playwright & VM suites)
-========================================================================================
-```
-
-### Tier 1: Feature Coverage
-
-- **Rule**: 5 test cases per feature (`F01`–`F37`).
-- **Scope**: Route presence and expected status/schema contracts, Leptos WASM component mounting, One-Surface Design System CSS rules and token checks in `frontend-rs/styles/input.css`, and Debian 13+ packaging conventions.
-
-### Tier 2: Boundary & Corner Cases
-
-- **Rule**: 5 test cases per feature (`F01`–`F37`).
-- **Scope**:
-  - **Encoding & Path Traversal**: `../../etc/passwd`, NUL-byte, and URL-encoded path rejection.
-  - **Authentication & CSRF**: Missing/expired/tampered tokens, CSRF validation on state-mutating cookie requests, and admin RBAC enforcement.
-  - **Resource Limits & Overflows**: Avatar upload bounds (`> 2 MiB`), Axum default `2 MiB` request body limit on `runner.sock`, and TCP/UDP port range checks (`1..=65535`).
-  - **Privilege Separation**: Unprivileged `aetherflow-api.service` under `ProtectSystem=strict` and `NoNewPrivileges=yes`, zero blanket `NOPASSWD: ALL` sudoers.
-  - **Syntax & Portability**: LF line endings and absence of deprecated `apt-key` invocations (and `software-properties-common` gated to Ubuntu rather than Debian in Tier 1 `F30`).
-
-### Tier 3: Cross-Feature Combinations (`tests/e2e/tier3_pairwise/test_pairwise_combos.py`)
-
-1. `T3_COMBO_01` (`TestComboIngressDnsProxyTopology`, `feature_id="F05+F07+F06+F09"`): Ingress CRUD (`F05`) + Hosts Runner (`F07`) + Reverse Proxy Topology (`F06`) + Migration 17 (`F09`).
-2. `T3_COMBO_02` (`TestComboAuthSessionPasswordLifecycle`): Auth Refresh (`F02`) + Profile Password (`F03`) + Profile Security UI (`F22`).
-3. `T3_COMBO_03` (`TestComboPathSelectorFsMediaflow`): DirectoryPicker (`F01`, `F20`) + FS Handler (`F01`) + MediaFlow `ApiClient` auth (`F20`).
-4. `T3_COMBO_04` (`TestComboQuotasRunner`): Quotas Panel (`F26`) + Runner Quota Socket (`F07`, `F08`).
-5. `T3_COMBO_05` (`TestComboNetworkVpnRunner`): Network Panel (`F24`) + Runner Network Socket (`F07`, `F08`).
-6. `T3_COMBO_06` (`TestComboPeerClusterManagement`, `feature_id="F10+F27"`): Peer runtime (`F10`), Cluster tab (`F27`), and peer admin routes.
-7. `T3_COMBO_07` (`TestComboExternalWasmSpaAtmosphere`): External WASM Build (`F32`) + `web/dist` Serving (`F32`) + One-Surface Design System CSS (`F13`, `F14`) + Legacy Purge (`F11`).
-8. `T3_COMBO_08` (`TestComboPrivilegeBoundarySandbox`): Systemd Privilege Units (`F33`) + Sudoers Purge (`F34`) + Runner Sandboxing (`F07`, `F08`).
-9. `T3_COMBO_09` (`TestComboDebian13AptPackaging`): APT Template (`F28`) + Core OS Detection (`F29`) + Package Modernization (`F30`) + Keyrings (`F31`).
-10. `T3_COMBO_10` (`TestComboAiTelemetryPredictions`): Predictions History (`F19`) + Bandwidth Card + Overview Mounting (`F19`).
-11. `T3_COMBO_11` (`TestComboDeploySseGateway`, `feature_id="F21+Deploy"`): Deployment SSE Stream (`/api/v1/auth/deploy/stream` + `EventSource` in `tabs/mediaflow.rs` and `af-api/src/storage.rs`, `F21`).
-12. `T3_COMBO_12` (`TestComboResponsiveDockScrollerContainment`): Responsive Navigation Shell (`F15` sidebar rail, mobile dock, and hamburger drawer) + Scroller Containment (`F16`) + One-Surface Primitives (`F18`).
-
-### Tier 4: Scenario Verification (`tests/e2e/tier4_realworld/test_realworld_scenarios.py`)
-
-In `--mode contract`, Tier 4 verifies static file/route/symbol presence; in `--mode live`, `T4_SCENARIO_01` authenticates via `POST /api/v1/public/auth/login` and Tier 4 scenarios issue read-only HTTP `GET` checks against the running API without mutating host packages, quotas, or VPN interfaces:
-
-1. `T4_SCENARIO_01` (`TestScenarioOperatorBootstrap`): Contract mode checks `af-api/src/main.rs` and `af-runner/src/lib.rs` existence, `/profile/password` and `/system/topology` routes in `routes.rs`, and `--af-bg-canvas` (alongside historic `--obs-bg-base` alias) in `input.css`; live mode probes `GET /health/ready`, `POST /api/v1/public/auth/login`, and `GET /api/v1/auth/system/topology`.
-2. `T4_SCENARIO_02` (`TestScenarioAppIngressProvisioning`): Contract mode checks `/ingress`, `app_subdomain_proxy_middleware`, `/deploy/stream`, and `tailscale_ingress.rs`; live mode probes `GET /api/v1/admin/ingress/configs`.
-3. `T4_SCENARIO_03` (`TestScenarioMultitenantQuotaEnforcement`): Contract mode checks `/quotas`, runner `/v1/quota`, and `tabs/quotas.rs`; live mode probes `GET /api/v1/admin/quotas`.
-4. `T4_SCENARIO_04` (`TestScenarioMeshVpnOrchestration`): Contract mode checks `/network`, runner `/v1/network`, and `tabs/network/mod.rs`; live mode probes `GET /api/v1/admin/network/status`.
-5. `T4_SCENARIO_05` (`TestScenarioAiAnomalyHealing`): Contract mode checks `/predictions` and `/notifications` in `routes.rs` and `start_heal_worker` in `af-services/src/workers.rs`; live mode probes `GET /api/v1/admin/ai/predictions/history` and `GET /api/v1/admin/notifications/rules`.
+There is no Tier 3. Each suite file ends with a function that lists its checks. To see them run one by one, use `--verbose`.
 
 ---
 
@@ -100,68 +38,42 @@ In `--mode contract`, Tier 4 verifies static file/route/symbol presence; in `--m
 ```text
 tests/
 ├── e2e/
-│   ├── __init__.py
 │   ├── runner.py                                # Discovery, CLI options, and execution engine
-│   ├── framework.py                             # Assertions, static contract inspector, live HTTP client
-│   ├── tier1_features/                          # Tier 1: 37 feature suites (185 tests)
-│   │   ├── __init__.py
-│   │   ├── test_f01_to_f06_backend_api.py
-│   │   ├── test_f07_to_f12_backend_core.py
-│   │   ├── test_f13_to_f18_obsidian_design.py   # F13–F18 One-Surface Design System checks (historic filename)
-│   │   ├── test_f19_to_f23_component_mounting.py
-│   │   ├── test_f24_to_f27_operator_panels.py
-│   │   ├── test_f28_to_f31_debian_packaging.py
-│   │   └── test_f32_to_f37_system_pipeline.py
-│   ├── tier2_boundaries/                        # Tier 2: 37 boundary suites (185 tests)
-│   │   ├── __init__.py
-│   │   ├── test_boundaries_api.py
-│   │   ├── test_boundaries_backend_core.py
-│   │   ├── test_boundaries_components.py
-│   │   ├── test_boundaries_debian.py
-│   │   ├── test_boundaries_obsidian.py          # F13–F18 One-Surface UI boundary checks (historic filename)
-│   │   ├── test_boundaries_operator_panels.py
-│   │   └── test_boundaries_pipeline.py
-│   ├── tier3_pairwise/                          # Tier 3: 12 cross-feature suites
-│   │   ├── __init__.py
-│   │   └── test_pairwise_combos.py
-│   └── tier4_realworld/                         # Tier 4: 5 scenario suites
-│       ├── __init__.py
-│       └── test_realworld_scenarios.py
+│   ├── framework.py                             # Assertions and live HTTP client
+│   ├── tier1_features/                          # Tier 1 suites
+│   ├── tier2_boundaries/                        # Tier 2 suites
+│   └── tier4_realworld/                         # Tier 4 scenarios
 ├── fixtures/                                    # Shared regression test fixtures
 ├── check_shell_hygiene.py                       # Shell hygiene and syntax gate
 ├── run_e2e.py                                   # Root entrypoint (`python3 tests/run_e2e.py`)
 ├── run_e2e.sh                                   # Linux / WSL bash wrapper
 ├── run_parallel_tests.py                        # Parallel unittest runner for `tests/test_*.py`
 ├── TEST_INFRA.md                                # This specification
-├── TEST_READY.md                                # Static contract baseline summary
+├── TEST_READY.md                                # Historical v4.0.3 static contract report
 └── test_*.py                                    # Python unittest regression suites
 ```
 
 ### CLI Flags & Invocation
 
-`tests/e2e/runner.py` supports `--tier`, `--feature`, `--mode {contract,live,mock}`, `--url`, `--verbose` (`-v`), `--fail-fast`, `--json-out`, and `--report-out` (plus `AETHERFLOW_E2E_USER` / `AETHERFLOW_E2E_PASS` in live mode):
+`tests/e2e/runner.py` supports `--tier {1,2,4}`, `--feature`, `--mode live`, `--url` (default `http://localhost:8080`), `--verbose` (`-v`), `--fail-fast`, `--json-out`, and `--report-out`. It signs in with `AETHERFLOW_E2E_USER` and `AETHERFLOW_E2E_PASS`.
+
+`scripts/run_embedded_e2e.sh` is the simplest way to run it. The script starts an isolated API, creates the administrator, and sets `AETHERFLOW_E2E_FS_FIXTURE`, a fixture directory that `T1_F01_03` needs. Against any other server, that check fails unless you set the variable yourself.
 
 ```bash
-# Run all 4 tiers in static contract verification mode
-python3 tests/run_e2e.py --mode contract
-
-# Run with bash wrapper
-./tests/run_e2e.sh
+# Run every tier against a running AetherFlow daemon (./tests/run_e2e.sh takes the same options)
+export AETHERFLOW_E2E_USER=admin AETHERFLOW_E2E_PASS=<password>
+python3 tests/run_e2e.py --url http://127.0.0.1:8080
 
 # Filter by tier or feature ID with verbose/fail-fast output
 python3 tests/run_e2e.py --tier 1 --verbose --fail-fast
-python3 tests/run_e2e.py --feature F05 --json-out /tmp/f05.json --report-out /tmp/f05.md
-
-# Run in live mode against a running AetherFlow daemon
-AETHERFLOW_E2E_USER=admin AETHERFLOW_E2E_PASS=<password> \
-  python3 tests/run_e2e.py --mode live --url http://127.0.0.1:8080
+python3 tests/run_e2e.py --feature F02 --json-out /tmp/f02.json --report-out /tmp/f02.md
 
 # Run all Python unittest regression suites in parallel
 AETHERFLOW_SKIP_ENV_FILES=1 python3 tests/run_parallel_tests.py
 
-# Build the release binary & stage WASM assets first, then run Playwright live & mixed-stream WASM E2E
-# (default E2E_PLAYWRIGHT_SPECS=[.]live[.]spec[.]ts$ executes all 8 *.live.spec.ts specs;
-#  pass E2E_PLAYWRIGHT_SPECS="tests/e2e" or explicit spec paths relative to e2e/ for all 41 specs)
+# Build the release binary & stage WASM assets, then run this suite and the live Playwright specs
+# against an isolated API (leave out --playwright to run only this suite; to choose other specs, set
+# E2E_PLAYWRIGHT_SPECS="tests/e2e" for every spec, or list spec paths relative to e2e/)
 cargo build --release --manifest-path backend-rs/Cargo.toml --locked --bin aetherflow-api
 bash scripts/build_wasm_frontend.sh --stage
 bash scripts/run_embedded_e2e.sh \
@@ -172,12 +84,14 @@ bash scripts/run_embedded_e2e.sh \
 ### Exit Codes
 
 - `0`: All executed tests passed.
-- `1`: One or more tests failed, or a runtime/live-mode initialization error occurred (`RuntimeError`).
+- `1`: One or more tests failed, or the runner could not reach the API or sign in (`RuntimeError`).
 - `2`: Invalid CLI arguments (`argparse`).
 
 ---
 
-## 4. Feature Expected Output Derivation Matrix
+## 4. Feature Expected Output Reference
+
+This table records the expected behavior of each platform feature. It is a reference, not a list of tests: this suite checks parts of `F01`, `F02`, `F06`, and `F32`, and that the Tier 4 endpoints answer. Rust, Python, and Playwright tests cover some of the rest. Nothing automated checks the design rows `F13`–`F18`; see [Design System: Enforcement](../docs/design-system.md#enforcement).
 
 | Feature | Primary Contract / Interface | Authoritative Expected Output |
 | :--- | :--- | :--- |
@@ -216,5 +130,5 @@ bash scripts/run_embedded_e2e.sh \
 | **F33** | Systemd Privilege Units | `deploy/systemd/` contains `aetherflow-api.service` (`ProtectSystem=strict`, `ProtectHome=read-only`, `NoNewPrivileges=yes`, `User=aetherflow`) and `aetherflow-runner.service` (`User=root`). |
 | **F34** | Sudoers & PM2 Purge | No `/etc/sudoers.d/aetherflow` with `NOPASSWD: ALL`; no root PM2 commands. |
 | **F35** | Shell Script Line Endings & Syntax | Shell scripts in `setup/`, `deploy/`, and `packages/` use LF line endings and pass `bash -n`. |
-| **F36** | Automated Contract Test Suite | 4-tier automated contract suite covering `F01`–`F37`. |
+| **F36** | Automated Live API Suite | `tests/run_e2e.py` passes against a running API. |
 | **F37** | Full Verification & Hardening | Combined verification across `tests/run_e2e.py`, `tests/run_parallel_tests.py`, Rust workspace tests (`backend-rs`, `frontend-rs`, `plugins/sdk-template-rust/backend`), Playwright (`e2e/`), and VM guest drills. |

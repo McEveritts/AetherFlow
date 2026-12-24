@@ -1,5 +1,11 @@
 use super::*;
 use crate::tabs::l10n::{fmt_or_dash, fmt_time};
+use af_models::{
+    api_network::NetworkStatus,
+    api_session::{HealthState, ReadinessReport, ServiceReadiness},
+    api_updates::{UpdateCheckResponse, UpdateRunResponse, UpdateState, UpdateStatusResponse},
+};
+use af_web_core::api::decode_json;
 use af_web_ui::{Icon, IconName};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,41 +22,51 @@ fn update_hero_state(
     loading: bool,
     has_transport_error: bool,
     check_failed: bool,
-    data: &Value,
+    check: Option<&UpdateCheckResponse>,
 ) -> UpdateHeroState {
-    if loading && !data.is_object() {
+    if loading && check.is_none() {
         return UpdateHeroState::Checking;
     }
     if has_transport_error || check_failed {
         return UpdateHeroState::Unavailable;
     }
-    if data["updateAvailable"] == true {
-        return UpdateHeroState::Available;
+    match check.and_then(|check| check.update_available) {
+        Some(true) => UpdateHeroState::Available,
+        Some(false) => UpdateHeroState::UpToDate,
+        None if loading => UpdateHeroState::Checking,
+        None => UpdateHeroState::NotChecked,
     }
-    if data["updateAvailable"] == false {
-        return UpdateHeroState::UpToDate;
-    }
-    if loading {
-        UpdateHeroState::Checking
-    } else {
-        UpdateHeroState::NotChecked
-    }
+}
+
+fn update_check_failed(check: &UpdateCheckResponse) -> bool {
+    check
+        .error
+        .as_deref()
+        .is_some_and(|error| !error.is_empty())
+}
+
+fn update_active(state: Option<&UpdateState>) -> bool {
+    matches!(state, Some(UpdateState::Running | UpdateState::Queued))
 }
 
 /// Whether the hero should say an install is under way: the job is queued or
 /// running, or this view launched one and has not seen it finish. A launch whose
 /// outcome stayed unverified too long is no longer claimed as installing.
-fn update_installing(state: &str, launching: bool, uncertain: bool, unverified: bool) -> bool {
-    !unverified && (matches!(state, "running" | "queued") || launching || uncertain)
+fn update_installing(
+    state: Option<&UpdateState>,
+    launching: bool,
+    uncertain: bool,
+    unverified: bool,
+) -> bool {
+    !unverified && (update_active(state) || launching || uncertain)
 }
 
 /// The state word the details line shows: "idle" is the absence of an
 /// operation, so it says nothing.
-fn reported_state(state: &str) -> &str {
-    if state == "idle" {
-        ""
-    } else {
-        state
+fn reported_state(state: Option<&UpdateState>) -> &str {
+    match state {
+        None | Some(UpdateState::Idle) => "",
+        Some(state) => state.as_str(),
     }
 }
 
@@ -160,6 +176,13 @@ fn missing_update_receipt(job: &str, status: u16, code: Option<&str>) -> bool {
     !job.is_empty() && status == 404 && code == Some("UPDATE_STATUS_ERROR")
 }
 
+/// Whether the server certainly did not start the update. A lost connection, a
+/// server error and an accepted launch whose answer cannot be read all leave
+/// that open, and the update must not be offered a second time.
+fn launch_was_refused(error: &ApiError) -> bool {
+    (300..500).contains(&error.status)
+}
+
 pub(super) fn update_readiness_endpoint(is_remote: bool) -> &'static str {
     if is_remote {
         "/api/v1/auth/ready"
@@ -168,46 +191,54 @@ pub(super) fn update_readiness_endpoint(is_remote: bool) -> &'static str {
     }
 }
 
-pub(super) fn update_status(value: &Value) -> Value {
-    let mut normalized = value.clone();
-    if let Ok(status) = serde_json::from_value::<SelfUpdateJobStatus>(value.clone()) {
-        // Current APIs also report state/operationId. Older runner-shaped
-        // responses can be displayed through the same view without losing extras.
-        if normalized["state"].is_null() {
-            normalized["state"] = json!(match status.status.as_str() {
-                "succeeded" if status.completed && status.success => "complete",
-                "failed" => "failed",
-                "recovery_required" => "interrupted",
-                "idle" => "idle",
-                _ => "running",
-            });
-        }
-        if normalized["operationId"].is_null() && !status.job_unit.is_empty() {
-            normalized["operationId"] = json!(status.job_unit);
-        }
+/// Fills in `state` and `operation_id` for a server that answers only with the
+/// runner's own report.
+fn update_status(mut status: UpdateStatusResponse) -> UpdateStatusResponse {
+    if status.state.is_none() && !status.status.is_empty() {
+        status.state = Some(match status.status.as_str() {
+            "succeeded" if status.completed && status.success => UpdateState::Complete,
+            "failed" => UpdateState::Failed,
+            "recovery_required" => UpdateState::Interrupted,
+            "idle" => UpdateState::Idle,
+            _ => UpdateState::Running,
+        });
     }
-    normalized
+    if status.operation_id.is_none() && !status.job_unit.is_empty() {
+        status.operation_id = Some(status.job_unit.clone());
+    }
+    status
+}
+
+fn state_of(status: &Option<UpdateStatusResponse>) -> Option<&UpdateState> {
+    status.as_ref().and_then(|status| status.state.as_ref())
+}
+
+fn operation_of(status: &Option<UpdateStatusResponse>) -> String {
+    status
+        .as_ref()
+        .and_then(|status| status.operation_id.clone())
+        .unwrap_or_default()
 }
 
 pub(super) async fn api_is_ready_for_server(is_remote: bool) -> bool {
+    let path = update_readiness_endpoint(is_remote);
+    // An answer that cannot be read is expected here: a proxy may stand in while
+    // the server restarts. It counts as not ready.
+    let request = Box::pin(async move {
+        let (status, database) = if is_remote {
+            let report: ServiceReadiness = ApiClient.get_typed(path).await?;
+            (report.status, report.database)
+        } else {
+            let report: ReadinessReport =
+                decode_json(ApiClient.public_request(path, "GET", None).await?)?;
+            (report.status, report.database)
+        };
+        Ok::<_, ApiError>(status == HealthState::Ready && database == HealthState::Ok)
+    });
     let deadline = Box::pin(gloo_timers::future::TimeoutFuture::new(8000));
-    if is_remote {
-        let request = Box::pin(ApiClient.get(update_readiness_endpoint(true)));
-        match select(request, deadline).await {
-            Either::Left((result, _)) => {
-                result.is_ok_and(|value| value["status"] == "ready" && value["database"] == "ok")
-            }
-            Either::Right(_) => false,
-        }
-    } else {
-        let request =
-            Box::pin(ApiClient.public_request(update_readiness_endpoint(false), "GET", None));
-        match select(request, deadline).await {
-            Either::Left((result, _)) => {
-                result.is_ok_and(|value| value["status"] == "ready" && value["database"] == "ok")
-            }
-            Either::Right(_) => false,
-        }
+    match select(request, deadline).await {
+        Either::Left((ready, _)) => ready.unwrap_or(false),
+        Either::Right(_) => false,
     }
 }
 #[component]
@@ -218,10 +249,19 @@ pub(super) fn SystemUpdates(
 ) -> impl IntoView {
     let context = app();
     let can_read_updates = Signal::derive(move || context.can_read_area(PeerArea::Updates));
-    let check = use_api_when(
+    let check = use_api_typed_when::<Option<UpdateCheckResponse>>(
         can_read_updates,
-        "/api/v1/auth/system/update/check".to_string(),
+        Signal::stored("/api/v1/auth/system/update/check".to_string()),
     );
+    // One field of the last check, or its default before there is one.
+    fn checked<T: Default>(
+        check: ApiResource<Option<UpdateCheckResponse>>,
+        read: impl FnOnce(&UpdateCheckResponse) -> T,
+    ) -> T {
+        check
+            .data
+            .with(|check| check.as_ref().map(read).unwrap_or_default())
+    }
     let job = RwSignal::new(if context.can_read_area_untracked(PeerArea::Updates) {
         storage_get(&update_operation_storage_key(
             context.active_server_id.get_untracked().as_deref(),
@@ -230,7 +270,7 @@ pub(super) fn SystemUpdates(
     } else {
         String::new()
     });
-    let runner_probe_data = RwSignal::new(Value::Null);
+    let runner_available = RwSignal::new(None::<bool>);
     let runner_probe_generation = RwSignal::new(0u64);
     Effect::new(move |_| {
         let auth = context.session_epoch.get();
@@ -243,11 +283,11 @@ pub(super) fn SystemUpdates(
         runner_probe_generation.update(|ticket| *ticket += 1);
         let ticket = runner_probe_generation.get_untracked();
         let Some(path) = path else {
-            runner_probe_data.set(Value::Null);
+            runner_available.set(None);
             return;
         };
         spawn_local(async move {
-            let result = ApiClient.get(path).await;
+            let result = ApiClient.get_typed::<NetworkStatus>(path).await;
             if runner_probe_generation.try_get_untracked() != Some(ticket)
                 || context.session_epoch.try_get_untracked() != Some(auth)
                 || context.server_epoch.try_get_untracked() != Some(server_epoch)
@@ -259,19 +299,16 @@ pub(super) fn SystemUpdates(
                 return;
             }
             match result {
-                Ok(data) => runner_probe_data.set(data),
-                Err(_) => runner_probe_data.set(Value::Null),
+                Ok(network) => runner_available.set(network.runner_available),
+                Err(error) => {
+                    context.report_mismatch(&error);
+                    runner_available.set(None);
+                }
             }
         });
     });
-    let runner_available = Signal::derive(move || {
-        crate::tabs::contracts::decode::<crate::tabs::contracts::NetworkStatus>(
-            &runner_probe_data.get(),
-        )
-        .runner_available
-    });
     let status = ApiResource {
-        data: RwSignal::new(Value::Null),
+        data: RwSignal::new(None::<UpdateStatusResponse>),
         loading: RwSignal::new(false),
         error: RwSignal::new(None),
         revision: RwSignal::new(0),
@@ -291,7 +328,7 @@ pub(super) fn SystemUpdates(
         generation.update(|ticket| *ticket += 1);
         let ticket = generation.get_untracked();
         if !can_read_updates_now {
-            status.data.set(Value::Null);
+            status.data.set(None);
             status.loading.set(false);
             status.error.set(None);
             return;
@@ -321,7 +358,7 @@ pub(super) fn SystemUpdates(
         let mut busy_guard =
             crate::tabs::busy::BusyGuard::for_generation(status.loading, generation, ticket);
         spawn_local(async move {
-            let result = ApiClient.get(&path).await;
+            let result = ApiClient.get_typed(&path).await;
             if generation.try_get_untracked() != Some(ticket)
                 || context.session_epoch.try_get_untracked() != Some(auth)
                 || context.server_epoch.try_get_untracked() != Some(server_epoch)
@@ -333,7 +370,7 @@ pub(super) fn SystemUpdates(
             }
             match result {
                 Ok(data) => {
-                    status.data.set(data);
+                    status.data.set(Some(data));
                     status.error.set(None);
                 }
                 Err(error) => status.error.set(Some(error)),
@@ -341,7 +378,7 @@ pub(super) fn SystemUpdates(
             busy_guard.release();
         });
     });
-    let status_value = Signal::derive(move || update_status(&status.data.get()));
+    let status_value = Signal::derive(move || status.data.get().map(update_status));
     let confirm = RwSignal::new(false);
     let launching = RwSignal::new(false);
     let uncertain = RwSignal::new(false);
@@ -368,7 +405,7 @@ pub(super) fn SystemUpdates(
         } else {
             String::new()
         });
-        status.data.set(Value::Null);
+        status.data.set(None);
         status.error.set(None);
         status.loading.set(false);
         confirm.set(false);
@@ -387,8 +424,7 @@ pub(super) fn SystemUpdates(
             && !unverified.get()
             && (launching.get()
                 || uncertain.get()
-                || status_value
-                    .with(|value| matches!(value["state"].as_str(), Some("running" | "queued"))));
+                || status_value.with(|status| update_active(state_of(status))));
         if !active {
             tick.set_value(None);
             return;
@@ -434,24 +470,24 @@ pub(super) fn SystemUpdates(
     });
     on_cleanup(move || tick.set_value(None));
     Effect::new(move |_| {
-        let value = check.data.get();
-        if value.is_object() && check.error.get().is_none() {
+        if check.data.with(Option::is_some) && check.error.get().is_none() {
             last_check.set(js_sys::Date::now());
         }
     });
     Effect::new(move |_| {
-        let value = status_value.get();
-        if value.is_object() && status.error.get().is_none() {
+        let current = status_value.get();
+        if current.is_some() && status.error.get().is_none() {
             let storage_key =
                 update_operation_storage_key(context.active_server_id.get_untracked().as_deref());
             last_status.set(js_sys::Date::now());
             last_retry.set(js_sys::Date::now());
-            let operation = text(&value, "operationId");
+            let state = state_of(&current);
+            let operation = operation_of(&current);
             clock.set(js_sys::Date::now());
-            if matches!(value["state"].as_str(), Some("running" | "queued")) {
+            if update_active(state) {
                 launching.set(true);
             }
-            if value["state"] == "running"
+            if state == Some(&UpdateState::Running)
                 && job.get_untracked().is_empty()
                 && !operation.is_empty()
             {
@@ -469,24 +505,25 @@ pub(super) fn SystemUpdates(
         }
     });
     Effect::new(move |_| {
-        let value = status_value.get();
+        let current = status_value.get();
+        let state = state_of(&current);
         let unit = job.get();
         if !unit.is_empty()
             && (launching.get() || uncertain.get())
-            && text(&value, "operationId") == unit
+            && operation_of(&current) == unit
             && matches!(
-                value["state"].as_str(),
-                Some("complete" | "failed" | "interrupted")
+                state,
+                Some(UpdateState::Complete | UpdateState::Failed | UpdateState::Interrupted)
             )
             && observed_terminal.get_untracked() != unit
             && status.error.get().is_none()
             && clock.get() - last_status.get() < 15_000.0
-            && (value["state"] != "complete" || ready.get())
+            && (state != Some(&UpdateState::Complete) || ready.get())
         {
             observed_terminal.set(unit);
             launching.set(false);
             uncertain.set(false);
-            if value["state"] == "complete" {
+            if state == Some(&UpdateState::Complete) {
                 check.refresh();
                 context.toast(
                     tt(
@@ -502,8 +539,10 @@ pub(super) fn SystemUpdates(
                 context.toast(
                     tt(
                         context,
-                        value["error"]
-                            .as_str()
+                        current
+                            .as_ref()
+                            .map(|status| status.error.as_str())
+                            .filter(|error| !error.is_empty())
                             .unwrap_or("Update failed; inspect updater logs"),
                     ),
                     true,
@@ -537,7 +576,7 @@ pub(super) fn SystemUpdates(
         } else {
             saved
         };
-        status.data.set(Value::Null);
+        status.data.set(None);
         last_status.set(0.0);
         status.error.set(None);
         job.set(next);
@@ -545,8 +584,9 @@ pub(super) fn SystemUpdates(
         check.refresh();
     };
     let can_launch = Signal::derive(move || {
-        let value = status_value.get();
-        let release = check.data.get();
+        let Some(release) = check.data.get() else {
+            return false;
+        };
         let now = js_sys::Date::now();
         context.is_admin()
             && context.can_write_area(crate::state::PeerArea::Updates)
@@ -557,21 +597,21 @@ pub(super) fn SystemUpdates(
             && check.error.get().is_none()
             && now - last_status.get() < 15_000.0
             && now - last_check.get() < 90_000.0
-            && matches!(
-                value["state"].as_str(),
-                Some("idle" | "failed" | "complete")
-            )
-            && release["updateAvailable"] == true
-            && release["error"].as_str().unwrap_or("").is_empty()
-            && !text(&release, "currentVersion").is_empty()
-            && !text(&release, "latestVersion").is_empty()
-            && release["currentVersion"] != release["latestVersion"]
+            && status_value.with(|status| {
+                matches!(
+                    state_of(status),
+                    Some(UpdateState::Idle | UpdateState::Failed | UpdateState::Complete)
+                )
+            })
+            && release.update_available == Some(true)
+            && !update_check_failed(&release)
+            && !release.current_version.is_empty()
+            && !release.latest_version.is_empty()
+            && release.current_version != release.latest_version
             && draft.with(|d| {
-                d.value().ok().is_some_and(|v| {
-                    v["updateChannel"] == d.baseline()["updateChannel"]
-                        && (release["channel"].is_null()
-                            || release["channel"] == d.baseline()["updateChannel"])
-                })
+                d.value()
+                    .ok()
+                    .is_some_and(|v| v["updateChannel"] == d.baseline()["updateChannel"])
             })
     });
     let launch = Callback::new(move |()| {
@@ -585,7 +625,7 @@ pub(super) fn SystemUpdates(
             update_operation_storage_key(context.active_server_id.get_untracked().as_deref());
         launching.set(true);
         uncertain.set(true);
-        previous.set(status_value.with_untracked(|v| text(v, "operationId")));
+        previous.set(status_value.with_untracked(operation_of));
         // An uncertain launch must observe the global journal, not a prior
         // completed receipt left over from an earlier update.
         job.set(String::new());
@@ -594,7 +634,7 @@ pub(super) fn SystemUpdates(
         ready.set(false);
         spawn_local(async move {
             let result = ApiClient
-                .post("/api/v1/admin/system/update/run", None)
+                .post_typed::<UpdateRunResponse>("/api/v1/admin/system/update/run", None)
                 .await;
             if launching.try_get_untracked().is_none()
                 || context.session_epoch.try_get_untracked() != Some(session_epoch)
@@ -606,8 +646,8 @@ pub(super) fn SystemUpdates(
                 return;
             }
             match result {
-                Ok(value) => {
-                    let unit = text(&value, "job_unit");
+                Ok(run) => {
+                    let unit = run.job_unit;
                     if unit.starts_with("aetherflow-self-update-deploy-") {
                         job.set(unit.clone());
                         storage_set(&storage_key, &unit);
@@ -616,7 +656,11 @@ pub(super) fn SystemUpdates(
                         context.toast(
                             tt(
                                 context,
-                                value["message"].as_str().unwrap_or("Update accepted"),
+                                if run.message.is_empty() {
+                                    "Update accepted"
+                                } else {
+                                    &run.message
+                                },
                             ),
                             false,
                         );
@@ -625,7 +669,7 @@ pub(super) fn SystemUpdates(
                     }
                 }
                 Err(error) => {
-                    if error.status != 0 && error.status < 500 {
+                    if launch_was_refused(&error) {
                         launching.set(false);
                         uncertain.set(false);
                     }
@@ -651,11 +695,7 @@ pub(super) fn SystemUpdates(
         }
         current
     });
-    let check_failed = Signal::derive(move || {
-        check
-            .data
-            .with(|value| !value["error"].as_str().unwrap_or_default().is_empty())
-    });
+    let check_failed = Signal::derive(move || checked(check, update_check_failed));
     let saved_channel = Signal::derive(move || {
         draft.with(|draft| {
             channel_label_key(
@@ -674,7 +714,7 @@ pub(super) fn SystemUpdates(
     let in_progress = Signal::derive(move || {
         status_value.with(|v| {
             update_installing(
-                v["state"].as_str().unwrap_or_default(),
+                state_of(v),
                 launching.get(),
                 uncertain.get(),
                 unverified.get(),
@@ -684,7 +724,7 @@ pub(super) fn SystemUpdates(
     let hero_state = Signal::derive(move || {
         let installing = status_value.with(|v| {
             update_installing(
-                v["state"].as_str().unwrap_or_default(),
+                state_of(v),
                 launching.get(),
                 uncertain.get(),
                 unverified.get(),
@@ -698,7 +738,7 @@ pub(super) fn SystemUpdates(
                 check.loading.get(),
                 check.error.get().is_some(),
                 check_failed.get(),
-                data,
+                data.as_ref(),
             )
         })
     });
@@ -736,7 +776,7 @@ pub(super) fn SystemUpdates(
                             <span>
                                 {move || match hero_state.get() {
                                     UpdateHeroState::Installing => {
-                                        let latest = check.data.with(|v| text(v, "latestVersion"));
+                                        let latest = checked(check, |v| v.latest_version.clone());
                                         if latest.is_empty() {
                                             tt(context, "SettingsUpdates.heroInstallingUpdate")
                                         } else {
@@ -748,7 +788,7 @@ pub(super) fn SystemUpdates(
                                         }
                                     }
                                     UpdateHeroState::Available => {
-                                        let latest = check.data.with(|v| text(v, "latestVersion"));
+                                        let latest = checked(check, |v| v.latest_version.clone());
                                         if latest.is_empty() {
                                             tt(context, "Settings.updateAvailable")
                                         } else {
@@ -760,7 +800,7 @@ pub(super) fn SystemUpdates(
                                         }
                                     }
                                     UpdateHeroState::UpToDate => {
-                                        let current = check.data.with(|v| text(v, "currentVersion"));
+                                        let current = checked(check, |v| v.current_version.clone());
                                         if current.is_empty() {
                                             tt(context, "Settings.upToDate")
                                         } else {
@@ -797,7 +837,7 @@ pub(super) fn SystemUpdates(
                             // The up-to-date title already says it all.
                             let sub = match hero_state.get() {
                                 UpdateHeroState::Installing | UpdateHeroState::Available => {
-                                    let current = check.data.with(|v| text(v, "currentVersion"));
+                                    let current = checked(check, |v| v.current_version.clone());
                                     if current.is_empty() {
                                         String::new()
                                     } else {
@@ -816,8 +856,8 @@ pub(super) fn SystemUpdates(
                         }}
                     </div>
                     <div class="af-actions af-set-hero-actions">
-                        {move || check.data.with(|v| {
-                            let url = text(v, "url");
+                        {move || {
+                            let url = checked(check, |v| v.url.clone().unwrap_or_default());
                             url.starts_with("https://github.com/McEveritts/AetherFlow/").then(|| {
                                 view! {
                                     <a
@@ -832,7 +872,7 @@ pub(super) fn SystemUpdates(
                                     </a>
                                 }
                             })
-                        })}
+                        }}
                         <button
                             type="button"
                             class="af-btn af-v2-btn"
@@ -863,7 +903,7 @@ pub(super) fn SystemUpdates(
                                 }}
                             </span>
                         </button>
-                        <Show when=move || check.data.with(|v| v["updateAvailable"] == true)>
+                        <Show when=move || checked(check, |v| v.update_available == Some(true))>
                             <button
                                 type="button"
                                 class="af-btn-primary af-v2-btn-primary"
@@ -895,10 +935,10 @@ pub(super) fn SystemUpdates(
                     <Show when=move || check_failed.get()>
                         <SettingsCallout tone="warn" class="af-notice af-notice-warn af-set-hero-callout">
                             <p class="whitespace-pre-wrap break-words">
-                                {move || check.data.with(|v| text(v, "message"))}
+                                {move || checked(check, |v| v.message.clone())}
                             </p>
                             {move || {
-                                let retry = check.data.with(|v| text(v, "retryAt"));
+                                let retry = checked(check, |v| v.retry_at.clone().unwrap_or_default());
                                 (!retry.is_empty()).then(|| {
                                     view! {
                                         <p>
@@ -923,10 +963,14 @@ pub(super) fn SystemUpdates(
                     </Show>
                     <Show when=move || {
                         status.error.get().is_none()
-                            && !status_value.with(|v| text(v, "error")).is_empty()
+                            && status_value.with(|v| {
+                                v.as_ref().is_some_and(|status| !status.error.is_empty())
+                            })
                     }>
                         <SettingsCallout tone="bad" role="alert" class="af-notice af-notice-danger af-set-hero-callout">
-                            {move || status_value.with(|v| text(v, "error"))}
+                            {move || status_value.with(|v| {
+                                v.as_ref().map(|status| status.error.clone())
+                            })}
                         </SettingsCallout>
                     </Show>
                     <Show when=move || can_clear_receipt.get()>
@@ -966,26 +1010,7 @@ pub(super) fn SystemUpdates(
                     <div>
                         <dt>{move || tt(context, "SettingsUpdates.currentVersion")}</dt>
                         <dd class="tabular-nums">
-                            {move || check.data.with(|v| fmt_or_dash(&text(v, "currentVersion")))}
-                            {move || {
-                                let commit = check.data.with(|v| {
-                                    v["currentCommit"]
-                                        .as_str()
-                                        .or_else(|| v["commit"].as_str())
-                                        .filter(|commit| !commit.is_empty())
-                                        .map(|commit| {
-                                            tt_with(
-                                                context,
-                                                "Commit: {commit}",
-                                                &[("commit", commit)],
-                                            )
-                                        })
-                                        .unwrap_or_default()
-                                });
-                                (!commit.is_empty()).then(|| {
-                                    view! { <small class="af-set-mono">{commit}</small> }
-                                })
-                            }}
+                            {move || fmt_or_dash(&checked(check, |v| v.current_version.clone()))}
                         </dd>
                     </div>
                     <div>
@@ -995,7 +1020,7 @@ pub(super) fn SystemUpdates(
                                 if check_failed.get() {
                                     tt(context, "SettingsUpdates.unavailable")
                                 } else {
-                                    check.data.with(|v| fmt_or_dash(&text(v, "latestVersion")))
+                                    fmt_or_dash(&checked(check, |v| v.latest_version.clone()))
                                 }
                             }}
                         </dd>
@@ -1027,9 +1052,7 @@ pub(super) fn SystemUpdates(
                 <Show when=move || {
                     status.error.get().is_none()
                         && status_value.with(|v| {
-                            !reported_state(&text(v, "state")).is_empty()
-                                || !text(v, "phase").is_empty()
-                                || !text(v, "operationId").is_empty()
+                            !reported_state(state_of(v)).is_empty() || !operation_of(v).is_empty()
                         })
                 }>
                     <div class="af-set-updates-diag">
@@ -1040,16 +1063,7 @@ pub(super) fn SystemUpdates(
                                     "State: {state} · Phase: {phase} · Receipt: {receipt}",
                                 );
                                 status_value.with(|v| {
-                                    let word = |key: &str| {
-                                        let value = text(v, key);
-                                        if value.is_empty() {
-                                            value
-                                        } else {
-                                            tt(context, &value)
-                                        }
-                                    };
-                                    let state = text(v, "state");
-                                    let state = reported_state(&state);
+                                    let state = reported_state(state_of(v));
                                     let line = diag_line(
                                         &template,
                                         &[
@@ -1061,8 +1075,9 @@ pub(super) fn SystemUpdates(
                                                     tt(context, state)
                                                 },
                                             ),
-                                            ("phase", word("phase")),
-                                            ("receipt", text(v, "operationId")),
+                                            // No server reports a phase.
+                                            ("phase", String::new()),
+                                            ("receipt", operation_of(v)),
                                         ],
                                     );
                                     wrapped_value(&line)
@@ -1074,7 +1089,7 @@ pub(super) fn SystemUpdates(
             </div>
             <Show when=move || {
                 !check_failed.get()
-                    && check.data.with(|v| !text(v, "message").trim().is_empty())
+                    && checked(check, |v| !v.message.trim().is_empty())
             }>
                 <details class="af-disclosure af-v2-disclosure af-v2-panel af-set-notes-panel">
                     <summary class="af-set-notes-summary">
@@ -1083,7 +1098,7 @@ pub(super) fn SystemUpdates(
                     </summary>
                     <div class="af-set-notes-body">
                         <p class="whitespace-pre-wrap break-words">
-                            {move || check.data.with(|v| text(v, "message"))}
+                            {move || checked(check, |v| v.message.clone())}
                         </p>
                     </div>
                 </details>
@@ -1188,5 +1203,105 @@ pub(super) fn SystemUpdates(
             </div>
         </SettingsGroup>
         </Show>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use af_web_core::api::invalid_response;
+
+    fn status(body: Value) -> UpdateStatusResponse {
+        update_status(serde_json::from_value(body).unwrap())
+    }
+
+    #[test]
+    fn a_status_without_a_state_is_read_from_the_runner_report() {
+        for (word, completed, success, state) in [
+            ("succeeded", true, true, UpdateState::Complete),
+            ("succeeded", true, false, UpdateState::Running),
+            ("failed", true, false, UpdateState::Failed),
+            ("recovery_required", true, false, UpdateState::Interrupted),
+            ("idle", true, false, UpdateState::Idle),
+            ("activating", false, false, UpdateState::Running),
+        ] {
+            let status = status(json!({
+                "job_unit": "unit", "status": word, "completed": completed,
+                "success": success, "error": "", "exit_code": null,
+            }));
+            assert_eq!(status.state, Some(state), "{word}");
+            assert_eq!(status.operation_id.as_deref(), Some("unit"), "{word}");
+        }
+    }
+
+    #[test]
+    fn a_reported_state_wins_and_an_empty_answer_claims_nothing() {
+        let current = status(json!({
+            "state": "interrupted", "operationId": "op", "job_unit": "unit", "status": "running",
+        }));
+        assert_eq!(current.state, Some(UpdateState::Interrupted));
+        assert_eq!(current.operation_id.as_deref(), Some("op"));
+
+        let empty = Some(status(json!({})));
+        assert_eq!(state_of(&empty), None);
+        assert_eq!(operation_of(&empty), "");
+        assert_eq!(reported_state(state_of(&empty)), "");
+    }
+
+    #[test]
+    fn a_state_from_a_newer_server_is_shown_and_never_counts_as_installing() {
+        let paused = Some(status(json!({"state": "paused", "status": "running"})));
+        assert_eq!(reported_state(state_of(&paused)), "paused");
+        assert!(!update_installing(state_of(&paused), false, false, false));
+    }
+
+    #[test]
+    fn a_launch_with_an_unreadable_answer_stays_uncertain() {
+        let failed = |status| ApiError {
+            status,
+            message: "why".into(),
+            code: None,
+        };
+        // An accepted launch answered with an HTML page, and one with other JSON.
+        let page = serde_json::from_str::<Value>("<html>").unwrap_err();
+        assert!(!launch_was_refused(&invalid_response(page)));
+        let list = decode_json::<UpdateRunResponse>(json!("started")).unwrap_err();
+        assert!(!launch_was_refused(&list));
+        for status in [0, 200, 202, 500, 502, 504] {
+            assert!(!launch_was_refused(&failed(status)), "{status}");
+        }
+        for status in [401, 403, 409, 422] {
+            assert!(launch_was_refused(&failed(status)), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_check_that_does_not_say_is_not_reported_as_up_to_date() {
+        let hero = |body: Value| {
+            let check: UpdateCheckResponse = serde_json::from_value(body).unwrap();
+            update_hero_state(false, false, update_check_failed(&check), Some(&check))
+        };
+        assert_eq!(hero(json!({})), UpdateHeroState::NotChecked);
+        assert_eq!(
+            hero(json!({"updateAvailable": false})),
+            UpdateHeroState::UpToDate
+        );
+        assert_eq!(
+            hero(json!({"updateAvailable": true})),
+            UpdateHeroState::Available
+        );
+        assert_eq!(
+            hero(json!({"updateAvailable": false, "error": "github_rate_limited"})),
+            UpdateHeroState::Unavailable
+        );
+        // A check that did not decode is an error, not a result.
+        assert_eq!(
+            update_hero_state(false, true, false, None),
+            UpdateHeroState::Unavailable
+        );
+        assert_eq!(
+            update_hero_state(true, false, false, None),
+            UpdateHeroState::Checking
+        );
     }
 }

@@ -124,7 +124,7 @@ use account::{
 };
 #[cfg(test)]
 #[allow(unused_imports)]
-use account::{read_users, update_password_blocking, validate_avatar_uri, ChangePasswordReq};
+use account::{read_users, update_password_blocking, validate_avatar_uri};
 use actions::{approve_action, list_pending_actions, reject_action};
 use blueprints_ingress::{
     get_app_blueprint, get_blueprints, get_ingress_configs, sync_app_blueprint,
@@ -133,7 +133,7 @@ use blueprints_ingress::{
 #[cfg(test)]
 #[allow(unused_imports)]
 use blueprints_ingress::{
-    resolve_patched_ingress_config, sync_ingress_vhost, upsert_app_ingress_config, UpdateIngressReq,
+    resolve_patched_ingress_config, sync_ingress_vhost, upsert_app_ingress_config,
 };
 use fs_browser::browse_directories;
 pub(crate) use fs_browser::{get_allowed_fs_roots, is_fs_path_allowed};
@@ -164,7 +164,6 @@ use services::{
 };
 #[allow(unused_imports)]
 pub(crate) use settings::is_generated_public_domain;
-pub use settings::SettingsPayload;
 use settings::{get_settings, update_settings};
 #[cfg(test)]
 #[allow(unused_imports)]

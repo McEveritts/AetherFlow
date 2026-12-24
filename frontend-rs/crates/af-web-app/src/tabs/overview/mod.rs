@@ -13,12 +13,13 @@ use self::service_health::ServiceHealth;
 pub(crate) use self::telemetry::Sample;
 use self::telemetry::*;
 use self::widgets::{CapacityPredictions, DataUsageHistory, StorageGpuTelemetry, TelemetrySummary};
-use super::contracts::{grid_resource, use_api_typed, HardwareEnvelope, TopologyEnvelope};
-use crate::state::{app, json_rows, use_api, TabId};
+use super::contracts::{grid_resource, TopologyEnvelope};
+use crate::state::{app, use_api_typed, TabId};
 use crate::tabs::l10n::{tt, tt_with};
 use af_web_core::{
     charts::{lttb, Point},
-    topology::is_service_exception,
+    models::{HardwareReport, MetricsHistoryRow},
+    topology::{is_failing_service, is_service_exception},
     ws::ConnectionState,
 };
 use af_web_ui::{Icon, IconName};
@@ -73,14 +74,13 @@ fn append_topology_nodes(services: &mut Vec<(String, Value)>, topology: &Value) 
 pub fn OverviewTab() -> impl IntoView {
     let context = app();
     let window = RwSignal::new(TelemetryWindow::from_url_or_default());
-    let hardware = grid_resource(use_api_typed::<HardwareEnvelope>(Signal::derive(|| {
+    let hardware = use_api_typed::<HardwareReport>(Signal::derive(|| {
         "/api/v1/auth/system/hardware".to_string()
-    })));
-    let hardware_view = Memo::new(move |_| hardware_profile(&hardware.data.get()));
+    }));
     let topology = grid_resource(use_api_typed::<TopologyEnvelope>(Signal::derive(|| {
         "/api/v1/auth/system/topology".to_string()
     })));
-    let history = use_api(Signal::derive(move || {
+    let history = use_api_typed::<Vec<MetricsHistoryRow>>(Signal::derive(move || {
         context.history_revision.track();
         window.get().history_url()
     }));
@@ -89,11 +89,9 @@ pub fn OverviewTab() -> impl IntoView {
         topology.refresh();
     });
     let samples = Memo::new(move |_| {
-        let data = history.data.get();
-        let persisted: Vec<_> = json_rows(&data)
-            .iter()
-            .filter_map(|v| Sample::parse(v, false))
-            .collect();
+        let persisted = history
+            .data
+            .with(|rows| rows.iter().filter_map(Sample::stored).collect());
         merge_samples(persisted, context.live_samples.get(), window.get())
     });
     let points = move |key: &str| {
@@ -111,33 +109,40 @@ pub fn OverviewTab() -> impl IntoView {
     let tx_points = Signal::from(Memo::new(move |_| points("tx")));
     let read_points = Signal::from(Memo::new(move |_| points("read")));
     let write_points = Signal::from(Memo::new(move |_| points("write")));
-    let cpu = Signal::derive(move || context.metrics.with(metrics_cpu));
-    let memory = Signal::derive(move || context.metrics.with(metrics_memory));
+    let cpu = Signal::derive(move || {
+        context
+            .metrics
+            .with(|metrics| Some(metrics.as_ref()?.cpu_usage))
+    });
+    let memory = Signal::derive(move || {
+        context
+            .metrics
+            .with(|metrics| metrics.as_ref()?.memory.used_pct())
+    });
     let services = Memo::new(move |_| {
-        let live = context.services.get();
-        let source = if live.is_null() {
-            context.metrics.get()["services"].clone()
-        } else {
-            live
-        };
-        let mut services: Vec<(String, Value)> = if let Some(object) = source.as_object() {
-            object
+        // The topology map takes JSON, and its inspector prints it: pass only public
+        // operational fields.
+        let mut services = context.services.with(|inventory| {
+            inventory
                 .iter()
-                .map(|(id, v)| (id.clone(), v.clone()))
-                .collect()
-        } else {
-            json_rows(&source)
-                .into_iter()
-                .map(|v| {
-                    (
-                        text(&crate::tabs::l10n::locale(context), &v, &["/id", "/name"]),
-                        v,
-                    )
+                .flatten()
+                .map(|(name, service)| {
+                    let job_status = if is_failing_service(service) {
+                        "failed"
+                    } else {
+                        service.job_status.as_str()
+                    };
+                    let node = json!({
+                        "status": service.status,
+                        "version": service.version,
+                        "uptime": service.uptime,
+                        "job_status": job_status,
+                    });
+                    (name.clone(), node)
                 })
-                .collect()
-        };
+                .collect::<Vec<_>>()
+        });
         append_topology_nodes(&mut services, &topology.data.get());
-        // The topology inspector prints its input: pass only public operational fields.
         services.into_iter().map(|(id,v)| {
             let job_status = if is_service_exception(&v) { json!("failed") } else { v["job_status"].clone() };
             let info = json!({"service_id":v["service_id"],"details":v["details"],"status":v["status"],"version":v["version"],"uptime":v["uptime"],"health":v["health"],"job_status":job_status,"degraded_components":v["degraded_components"]});
@@ -153,18 +158,12 @@ pub fn OverviewTab() -> impl IntoView {
         })
     });
     let processes = Signal::derive(move || {
-        let mut rows = context.metrics.with(|v| {
-            list(v, &["/processes"])
-                .into_iter()
-                .map(process_row)
-                .collect::<Vec<_>>()
-        });
-        rows.sort_by(|a, b| {
-            number(b, &["/cpu"])
+        context.metrics.with(|metrics| {
+            metrics
+                .as_ref()
+                .map(|metrics| process_rows(&metrics.processes))
                 .unwrap_or_default()
-                .total_cmp(&number(a, &["/cpu"]).unwrap_or_default())
-        });
-        rows
+        })
     });
     view! {
         <section class="af-page af-overview" data-ui="v2">
@@ -177,7 +176,11 @@ pub fn OverviewTab() -> impl IntoView {
                         {move || tt(context, "Tabs.overviewHeading")}
                     </h2>
                     <p class="af-ov-lede">
-                        {move || hardware_view.with(|v| text(&crate::tabs::l10n::locale(context), v, &["/cpu/model"]))}
+                        {move || {
+                            hardware.data.with(|report| {
+                                label(&crate::tabs::l10n::locale(context), cpu_model(report))
+                            })
+                        }}
                     </p>
                 </div>
                 <div class="af-ov-intro-actions">
@@ -239,7 +242,24 @@ pub fn OverviewTab() -> impl IntoView {
                     </button>
                 </div>
             </Show>
-            <Show when=move || !context.metrics.with(Value::is_object)>
+            <Show when=move || context.live_error.with(Option::is_some)>
+                <div
+                    role="alert"
+                    class="af-v2-callout"
+                    data-tone="warn"
+                    data-testid="overview-live-error"
+                >
+                    <div class="af-v2-callout-main">
+                        <Icon name=IconName::CircleAlert />
+                        <span>
+                            {move || context.live_error.get().map(|reason| {
+                                tt_with(context, "Live updates could not be read: {reason}", &[("reason", &reason)])
+                            })}
+                        </span>
+                    </div>
+                </div>
+            </Show>
+            <Show when=move || context.metrics.with(Option::is_none)>
                 <div role="status" class="af-v2-callout" data-tone="warn">
                     <div class="af-v2-callout-main">
                         <Icon name=IconName::CircleAlert />
@@ -265,7 +285,7 @@ pub fn OverviewTab() -> impl IntoView {
                     </div>
                 </div>
             </Show>
-            <HardwareProfile hardware hardware_view />
+            <HardwareProfile hardware />
             <TelemetrySummary
                 cpu
                 memory
@@ -277,7 +297,7 @@ pub fn OverviewTab() -> impl IntoView {
                 write_points
                 samples
                 window
-                hardware_view
+                hardware
             />
             <LiveTelemetry samples window history />
             <div class="af-ov-row">

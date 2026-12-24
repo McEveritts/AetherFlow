@@ -1,5 +1,6 @@
 //! Services diagnostics stay bounded and never run blocking commands on Tokio workers.
 use crate::intelligence::{filter_log_entries, infer_log_level, AUDIT_LOG_FALLBACK_SQL};
+use af_models::api_services::{DiagnosticFailure, ServiceLogEntry, ServiceLogs};
 use axum::{
     extract::Query,
     http::StatusCode,
@@ -7,7 +8,6 @@ use axum::{
     Json,
 };
 use once_cell::sync::Lazy;
-use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     fs::OpenOptions,
@@ -111,7 +111,12 @@ pub async fn get_logs(Query(q): Query<HashMap<String, String>>) -> Response {
                     let rest = parts.next().unwrap_or(line);
                     let (service, message) = rest.split_once(": ").unwrap_or(("journald", rest));
                     let safe_message = af_services::redact_secrets(message.trim());
-                    raw.push(json!({"timestamp":timestamp,"source":"journald","service":service.trim(),"level":infer_log_level(&safe_message),"message":safe_message}));
+                    raw.push(log_entry(
+                        timestamp,
+                        "journald",
+                        service.trim(),
+                        safe_message,
+                    ));
                 }
             }
             Ok(output) => {
@@ -139,8 +144,23 @@ pub async fn get_logs(Query(q): Query<HashMap<String, String>>) -> Response {
             Err(error) => return diagnostic_failure(error, false),
         }
     }
-    let filtered = filter_log_entries(raw, &unit, &level, &search, offset, limit);
-    Json(json!({"count":filtered.len(),"logs":filtered})).into_response()
+    let logs = filter_log_entries(raw, &unit, &level, &search, offset, limit);
+    Json(ServiceLogs {
+        count: logs.len(),
+        logs,
+    })
+    .into_response()
+}
+
+/// `message` must already be redacted.
+fn log_entry(timestamp: &str, source: &str, service: &str, message: String) -> ServiceLogEntry {
+    ServiceLogEntry {
+        timestamp: timestamp.to_string(),
+        source: source.to_string(),
+        service: service.to_string(),
+        level: infer_log_level(&message).to_string(),
+        message,
+    }
 }
 
 fn diagnostic_failure(error: impl std::fmt::Display, timed_out: bool) -> Response {
@@ -161,7 +181,11 @@ fn diagnostic_failure(error: impl std::fmt::Display, timed_out: bool) -> Respons
     };
     (
         status,
-        Json(json!({"code":code,"message":message,"error_id":id})),
+        Json(DiagnosticFailure {
+            code: code.to_string(),
+            message: message.to_string(),
+            error_id: Some(id),
+        }),
     )
         .into_response()
 }
@@ -231,7 +255,7 @@ fn extract_log_timestamp(line: &str) -> String {
     String::new()
 }
 
-fn file_entries(source: &str, line_limit: usize) -> io::Result<Vec<Value>> {
+fn file_entries(source: &str, line_limit: usize) -> io::Result<Vec<ServiceLogEntry>> {
     let files: Vec<(&str, &str)> = match source {
         "application" | "deploy" => vec![
             ("application", "/var/log/aetherflow/deploy.log"),
@@ -260,7 +284,10 @@ fn file_entries(source: &str, line_limit: usize) -> io::Result<Vec<Value>> {
     file_entries_from_paths(&resolved, line_limit)
 }
 
-fn file_entries_from_paths(files: &[(&str, PathBuf)], line_limit: usize) -> io::Result<Vec<Value>> {
+fn file_entries_from_paths(
+    files: &[(&str, PathBuf)],
+    line_limit: usize,
+) -> io::Result<Vec<ServiceLogEntry>> {
     let mut entries = Vec::new();
     for (source, path) in files {
         let content = match tail(path) {
@@ -279,21 +306,33 @@ fn file_entries_from_paths(files: &[(&str, PathBuf)], line_limit: usize) -> io::
             if !line.trim().is_empty() {
                 let safe_message = af_services::redact_secrets(line.trim());
                 let timestamp = extract_log_timestamp(&safe_message);
-                entries.push(json!({"timestamp":timestamp,"source":*source,"service":*source,"level":infer_log_level(&safe_message),"message":safe_message}));
+                entries.push(log_entry(&timestamp, source, source, safe_message));
             }
         }
     }
     Ok(entries)
 }
 
-fn audit_entries(source: &str, limit: usize) -> anyhow::Result<Vec<Value>> {
+fn audit_entries(source: &str, limit: usize) -> anyhow::Result<Vec<ServiceLogEntry>> {
     let conn = af_db::get_read_conn()?;
     let mut stmt = conn.prepare(AUDIT_LOG_FALLBACK_SQL)?;
     let rows = stmt.query_map(rusqlite::params![limit as i64], |row| {
-        let timestamp: String=row.get(0)?; let action: String=row.get(1)?;let target:String=row.get(2)?;let detail:String=row.get(3)?;
-        let raw_message = if detail.is_empty(){action}else{format!("{action}: {detail}")};
+        let timestamp: String = row.get(0)?;
+        let action: String = row.get(1)?;
+        let target: String = row.get(2)?;
+        let detail: String = row.get(3)?;
+        let raw_message = if detail.is_empty() {
+            action
+        } else {
+            format!("{action}: {detail}")
+        };
         let message = af_services::redact_secrets(&raw_message);
-        Ok(json!({"timestamp":timestamp,"source":if source.is_empty(){"application"}else{source},"service":target,"level":infer_log_level(&message),"message":message}))
+        let source = if source.is_empty() {
+            "application"
+        } else {
+            source
+        };
+        Ok(log_entry(&timestamp, source, &target, message))
     })?;
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }

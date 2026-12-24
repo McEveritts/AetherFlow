@@ -13,6 +13,7 @@ use super::types::{
     PLUGIN_HEALTH, PLUGIN_LIFECYCLE,
 };
 use crate::auth::{api_error, AuthUser};
+use af_models::api_services::{PluginCatalog, PluginControlReceipt, PluginRejection};
 use af_models::{PluginRunnerTokenRotateRequest, PLUGIN_PORT_RANGE_END, PLUGIN_PORT_RANGE_START};
 use af_runner::dispatch_plugin_token_rotate;
 use axum::extract::{Extension, Path};
@@ -20,6 +21,8 @@ use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use serde::Deserialize;
 use std::fs;
+
+pub use af_models::api_services::PluginControlRequest;
 
 pub async fn list_plugins_handler(Extension(user): Extension<AuthUser>) -> Response {
     let admin = user.role == "admin";
@@ -44,22 +47,23 @@ pub async fn list_plugins_handler(Extension(user): Extension<AuthUser>) -> Respo
             };
             let healthy = state.enabled
                 && health.get(&manifest.id) == Some(&(state.allocated_port, true));
-            let view = build_runtime_view(manifest, &state, healthy);
-            let mut value = serde_json::json!(view);
+            let mut view = build_runtime_view(manifest, &state, healthy);
             if !admin {
-                if let Some(fields) = value.as_object_mut() {
-                    fields.remove("allocated_port");
-                    fields.remove("last_error");
-                }
+                view.allocated_port = None;
+                view.last_error = None;
             }
-            views.push(value);
+            views.push(view);
         }
-        let rejected: Vec<_> = rejected
+        let rejected = rejected
             .into_iter()
             .filter(|_| admin)
-            .map(|(id, error)| serde_json::json!({ "id": id, "error": error }))
+            .map(|(id, error)| PluginRejection { id, error })
             .collect();
-        Json(serde_json::json!({ "plugins": views, "rejected": rejected })).into_response()
+        Json(PluginCatalog {
+            plugins: views,
+            rejected,
+        })
+        .into_response()
     })
     .await
     .unwrap_or_else(|_| {
@@ -69,13 +73,6 @@ pub async fn list_plugins_handler(Extension(user): Extension<AuthUser>) -> Respo
             "Plugin discovery failed",
         )
     })
-}
-
-#[derive(Debug, Deserialize)]
-pub struct PluginControlRequest {
-    pub action: String,
-    #[serde(default)]
-    pub port: Option<u16>,
 }
 
 pub async fn control_plugin_handler(
@@ -181,14 +178,14 @@ pub async fn control_plugin_handler(
                 &format!("plugin_{}", action),
                 "plugin",
                 &manifest.id,
-                &format!("port={}", view.allocated_port),
+                &format!("port={}", view.allocated_port.unwrap_or_default()),
                 &ip,
                 ua,
             );
-            Json(serde_json::json!({
-                "message": format!("Plugin '{}' action '{}' completed", manifest.id, action),
-                "plugin": view,
-            }))
+            Json(PluginControlReceipt {
+                message: format!("Plugin '{}' action '{}' completed", manifest.id, action),
+                plugin: view,
+            })
             .into_response()
         }
         Err(err) => err.into_api_response(),

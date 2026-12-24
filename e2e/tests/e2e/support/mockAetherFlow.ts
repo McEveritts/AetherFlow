@@ -268,17 +268,14 @@ export async function installAetherFlowMocks(page: Page, options: MockOptions = 
   await page.route(/\/api(\/v1)?(\/auth)?\/system\/metrics(\/history)?/, async (route: Route) => {
     const parsedUrl = new URL(route.request().url());
     if (parsedUrl.pathname.endsWith('/history')) {
-      if (parsedUrl.searchParams.get('aggregate') === 'daily_transfer') {
-        await json(route, {
-          days: [],
-          counter_resets: 0,
-          invalid_samples: 0,
-          conflicting_samples: 0,
-          duplicate_samples: 0,
-        });
-        return;
-      }
-      await json(route, { points: [] });
+      const transfer = {
+        days: [],
+        counter_resets: 0,
+        invalid_samples: 0,
+        conflicting_samples: 0,
+        duplicate_samples: 0,
+      };
+      await json(route, parsedUrl.searchParams.get('aggregate') === 'daily_transfer' ? transfer : []);
       return;
     }
     await json(route, {
@@ -293,7 +290,7 @@ export async function installAetherFlowMocks(page: Page, options: MockOptions = 
   await page.route(/\/api(\/v1)?(\/auth)?\/system\/hardware/, async (route: Route) => {
     await json(route, {
       cpu: { model: 'AMD EPYC 7543' },
-      memory: { total_gb: 64 },
+      memory: { total_bytes: 64 * 1024 ** 3 },
       storage: [{ model: 'NVMe Array' }],
     });
   });
@@ -487,7 +484,7 @@ export async function installAetherFlowMocks(page: Page, options: MockOptions = 
   });
 
   await page.route(/\/api(\/v1)?(\/auth)?\/notifications/, async (route: Route) => {
-    await json(route, []);
+    await json(route, { notifications: [], unread_count: 0 });
   });
 
   await page.route(/\/api(\/v1)?\/admin\/notifications\/(channels|rules)$/, async (route: Route) => {
@@ -501,7 +498,7 @@ export async function installAetherFlowMocks(page: Page, options: MockOptions = 
   });
 
   await page.route(/\/api(\/v1)?(\/auth)?\/plugins/, async (route: Route) => {
-    await json(route, []);
+    await json(route, { plugins: [], rejected: [] });
   });
 
   await page.route(/\/api(\/v1)?(\/(public|auth|admin))?\/marketplace/, async (route: Route) => {
@@ -556,9 +553,9 @@ export async function installAetherFlowMocks(page: Page, options: MockOptions = 
   // Writes fall through so a spec has to say what each one returns.
   const settingsReads: Array<[RegExp, unknown]> = [
     [/\/api\/v1\/auth\/sessions(?:\?.*)?$/, { sessions: [] }],
-    [/\/api\/v1\/auth\/user\/quota(?:\?.*)?$/, { configured: false, used_bytes: 0, quota_bytes: 0 }],
+    [/\/api\/v1\/auth\/user\/quota(?:\?.*)?$/, { user_id: 1, username: 'admin', configured: false, used_bytes: 0, quota_bytes: 0 }],
     [/\/api\/v1\/admin\/ai\/metadata\/results(?:\?.*)?$/, []],
-    [/\/api\/v1\/admin\/ai\/metadata\/status(?:\?.*)?$/, { scanning: false, done: 0, total: 0, progress: 0 }],
+    [/\/api\/v1\/admin\/ai\/metadata\/status(?:\?.*)?$/, { scanning: false, status: 'completed', done: 0, total: 0, progress: 0 }],
     [/\/api\/v1\/admin\/backup\/list(?:\?.*)?$/, []],
     [/\/api\/v1\/admin\/backup\/overview(?:\?.*)?$/, {
       directory: '/var/lib/aetherflow/backups',

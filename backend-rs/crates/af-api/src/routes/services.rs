@@ -1,20 +1,25 @@
 use super::marketplace::system_update_lifecycle_block;
 use crate::auth::{api_error, AuthUser, PeerPrincipal};
 use crate::ws::extract_client_ip;
+pub(crate) use af_models::api_services::ServiceControlRequest as ServiceControlReq;
+use af_models::api_services::{
+    DiagnosticFailure, OutlineManagerConfig, ServiceControlReceipt, ServiceInventory,
+};
 use axum::extract::{Extension, Path, Query};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
-use serde::Deserialize;
 use std::collections::HashMap;
 
 pub(super) async fn get_services(Extension(auth_user): Extension<AuthUser>) -> Response {
     let diagnostics_allowed = crate::ws::package_diagnostics_allowed(&auth_user);
     match read_service_inventory().await {
         Some(services) => {
-            let mut services = serde_json::to_value(services).unwrap_or_default();
-            if !diagnostics_allowed {
-                crate::ws::sanitize_services_for_viewer(&mut services);
+            let services: ServiceInventory = services.into_iter().collect();
+            if diagnostics_allowed {
+                return Json(services).into_response();
             }
+            let mut services = serde_json::to_value(services).unwrap_or_default();
+            crate::ws::sanitize_services_for_viewer(&mut services);
             Json(services).into_response()
         }
         None => service_inventory_unavailable(),
@@ -76,7 +81,10 @@ pub(super) async fn get_outline_manager_config(
                     &extract_client_ip(&headers),
                     ua,
                 );
-                Json(serde_json::json!({ "manager_config": config })).into_response()
+                Json(OutlineManagerConfig {
+                    manager_config: config,
+                })
+                .into_response()
             }
             Ok(None) => api_error(
                 StatusCode::NOT_FOUND,
@@ -98,15 +106,6 @@ pub(super) async fn get_outline_manager_config(
         header::HeaderValue::from_static("no-store"),
     );
     response
-}
-
-#[derive(Clone, Deserialize)]
-pub(crate) struct ServiceControlReq {
-    pub(crate) action: String,
-    #[serde(default)]
-    pub(crate) managed_by: String,
-    #[serde(default)]
-    pub(crate) process: String,
 }
 
 /// Validates a Services control target and manager policy without checking live
@@ -216,7 +215,11 @@ pub(super) fn service_control_failure_response(
     };
     (
         status,
-        Json(serde_json::json!({"code":code,"message":message,"error_id":id})),
+        Json(DiagnosticFailure {
+            code: code.to_string(),
+            message: message.to_string(),
+            error_id: Some(id),
+        }),
     )
         .into_response()
 }
@@ -297,13 +300,30 @@ pub(super) async fn control_service_handler(
         ua,
     );
 
-    (if deferred { StatusCode::ACCEPTED } else { StatusCode::OK }, Json(serde_json::json!({
-        "message": if deferred { "Restart scheduled; poll its receipt before checking readiness" } else { "Service control command executed successfully" },
-        "status": if deferred { "accepted" } else { "completed" },
-        "service": name,
-        "action": req.action,
-        "job_unit": restart_job_unit,
-    }))).into_response()
+    let (code, status, message) = if deferred {
+        (
+            StatusCode::ACCEPTED,
+            "accepted",
+            "Restart scheduled; poll its receipt before checking readiness",
+        )
+    } else {
+        (
+            StatusCode::OK,
+            "completed",
+            "Service control command executed successfully",
+        )
+    };
+    (
+        code,
+        Json(ServiceControlReceipt {
+            message: message.to_string(),
+            status: status.to_string(),
+            service: name,
+            action: req.action,
+            job_unit: restart_job_unit,
+        }),
+    )
+        .into_response()
 }
 
 pub(crate) fn is_valid_core_restart_job_unit(unit: &str) -> bool {

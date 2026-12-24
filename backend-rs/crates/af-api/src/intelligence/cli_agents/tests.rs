@@ -1113,7 +1113,7 @@ async fn the_sandbox_denies_unix_sockets_but_keeps_socket_pairs() {
     let mut required = fixture.rt.clone();
     required.sandbox.mode = sandbox::SandboxMode::Required;
     let mut runtimes = vec![&fixture.rt];
-    if fixture.rt.sandbox.state() == SandboxState::Enforced {
+    if fixture.rt.sandbox.state() == CliSandboxState::Enforced {
         runtimes.push(&required);
     }
     for rt in runtimes {

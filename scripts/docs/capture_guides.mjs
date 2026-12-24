@@ -1463,7 +1463,7 @@ const GUIDE_STEPS = [
             if (sub.includes('/system/metrics')) return json({ ...fx.metrics, cpu_usage: 28.4, uptime: '19d 04h 22m' });
             if (sub.includes('/system/hardware')) return json({ ...fx.hardware, hostname: 'nova.example.com' });
             if (sub.includes('/system/topology')) return json(fx.topology);
-            if (sub.includes('/services')) return json(fx.servicesMap);
+            if (sub.includes('/services')) return json(fx.serviceInventory);
             if (sub.includes('/settings')) return json({ ...fx.settings, baseDomain: 'nova.example.com' });
             if (sub.includes('/notifications')) return json(fx.notifications);
             if (sub.includes('/actions/pending')) return json({ total: 1, count: 1, actions: [fx.pendingActions[2]] });

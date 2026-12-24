@@ -1,5 +1,4 @@
 use rusqlite::{params, Connection, ToSql};
-use serde::{Deserialize, Serialize};
 
 use crate::pool::{get_conn, get_read_conn};
 
@@ -7,19 +6,7 @@ use crate::pool::{get_conn, get_read_conn};
 // Admin Audit Trail
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct AuditEntry {
-    pub id: i64,
-    pub user_id: i64,
-    pub username: String,
-    pub action: String,
-    pub target_type: String,
-    pub target_id: String,
-    pub detail: String,
-    pub ip_address: String,
-    pub user_agent: String,
-    pub created_at: String,
-}
+pub use af_models::api_users::AuditEntry;
 
 #[allow(clippy::too_many_arguments)]
 pub fn record_audit(
@@ -124,6 +111,7 @@ pub(crate) fn query_audit_log_with_connection(
             ip_address: r.get(7)?,
             user_agent: r.get(8)?,
             created_at: r.get(9)?,
+            ..AuditEntry::default()
         })
     };
 
