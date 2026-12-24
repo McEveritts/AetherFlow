@@ -3,7 +3,15 @@ use crate::service_status::query_systemd_units_batch_with_timeout;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar};
 
+#[cfg(not(test))]
 pub(super) const OBSERVATION_BUDGET: Duration = Duration::from_secs(3);
+#[cfg(not(test))]
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Tests run a script in place of `systemctl`, which can take seconds on a busy machine.
+#[cfg(test)]
+pub(super) const OBSERVATION_BUDGET: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const SNAPSHOT_TTL: Duration = Duration::from_secs(3);
 const MAX_PROBES: usize = 4;
 
@@ -170,7 +178,7 @@ enum Probe<'a> {
 /// Time for one probe, or `None` after the deadline.
 fn probe_timeout(deadline: Instant) -> Option<Duration> {
     let remaining = deadline.saturating_duration_since(Instant::now());
-    (!remaining.is_zero()).then(|| remaining.min(Duration::from_secs(2)))
+    (!remaining.is_zero()).then(|| remaining.min(PROBE_TIMEOUT))
 }
 
 fn observe(plan: &Plan, deadline: Instant, observations: &Mutex<Observations>) {

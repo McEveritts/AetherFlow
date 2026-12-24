@@ -1032,8 +1032,9 @@ pub fn verify_sqlite_snapshot_integrity_with_trusted_uid(
 }
 
 /// Leaves signed-in sessions out of a backup. Restoring one would otherwise
-/// bring back sessions that were signed out after it was taken.
-fn remove_sessions(staging_path: &Path) -> HostBackupResult<()> {
+/// bring back sessions that were signed out after it was taken. Nothing of them
+/// stays in the unused parts of the file either.
+fn remove_sessions(staging_path: &Path, method: SnapshotMethod) -> HostBackupResult<()> {
     (|| -> rusqlite::Result<()> {
         let conn = Connection::open_with_flags(
             staging_path,
@@ -1047,7 +1048,11 @@ fn remove_sessions(staging_path: &Path) -> HostBackupResult<()> {
             |row| row.get(0),
         )?;
         if has_sessions {
-            conn.execute("DELETE FROM active_sessions", [])?;
+            conn.execute_batch("PRAGMA secure_delete = ON; DELETE FROM active_sessions;")?;
+            if method == SnapshotMethod::OnlineBackupApi {
+                // A page copy also holds what the live database deleted earlier.
+                conn.execute_batch("VACUUM;")?;
+            }
         }
         Ok(())
     })()
@@ -1064,7 +1069,7 @@ fn finalize_staged_snapshot(
     relative_manifest_path: &str,
     method: SnapshotMethod,
 ) -> HostBackupResult<SqliteSnapshotReceipt> {
-    let (user_version, journal_mode, integrity_check) = match remove_sessions(staging_path)
+    let (user_version, journal_mode, integrity_check) = match remove_sessions(staging_path, method)
         .and_then(|()| verify_sqlite_snapshot_integrity(staging_path))
     {
         Ok(res) => res,

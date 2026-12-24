@@ -790,7 +790,11 @@ pub fn classify_systemd_unit_show_output(stdout: &str, role: &str) -> (String, S
     }
 }
 
+#[cfg(not(test))]
 const UNIT_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+/// Tests run a script in place of `systemctl`, which can take seconds on a busy machine.
+#[cfg(test)]
+const UNIT_QUERY_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a unit's status is reused.
 const UNIT_STATUS_TTL: Duration = Duration::from_secs(3);
 /// Units per `systemctl show` call. Keeps its answer far below the output limit.

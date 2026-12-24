@@ -20,8 +20,11 @@ fn sqlite_snapshot_vacuum_into_and_online_backup_produce_verified_snapshots() {
         .unwrap();
     writer_conn
         .execute_batch(
+            // Long enough that its deletion leaves a free page behind.
             "CREATE TABLE active_sessions (jti TEXT PRIMARY KEY);
-             INSERT INTO active_sessions VALUES ('signed-in');",
+             INSERT INTO active_sessions VALUES ('signed-in');
+             INSERT INTO active_sessions VALUES (hex(zeroblob(8192)) || 'signed-out');
+             DELETE FROM active_sessions WHERE jti != 'signed-in';",
         )
         .unwrap();
 
@@ -85,6 +88,17 @@ fn sqlite_snapshot_vacuum_into_and_online_backup_produce_verified_snapshots() {
     assert_eq!(sessions(&live_db), 1);
     assert_eq!(sessions(&snap_vacuum), 0);
     assert_eq!(sessions(&snap_online), 0);
+    for snapshot in [&snap_vacuum, &snap_online] {
+        let raw = fs::read(snapshot).unwrap();
+        for session in ["signed-in", "signed-out"] {
+            assert!(
+                !raw.windows(session.len())
+                    .any(|bytes| bytes == session.as_bytes()),
+                "{session} is still in {}",
+                snapshot.display()
+            );
+        }
+    }
 }
 
 #[test]
