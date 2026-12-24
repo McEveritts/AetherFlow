@@ -104,7 +104,7 @@ use fileshare::{fileshare_directory, FileshareUpload};
 use quotas::query_user_quota_record_conn;
 pub use quotas::{
     get_own_quota, list_user_quotas, parse_human_size, query_user_quota_record, refresh_user_quota,
-    update_user_quota, UserQuotaRecord,
+    update_user_quota,
 };
 
 pub(crate) use updater::render_self_update_status_response;

@@ -1,4 +1,6 @@
 pub mod ai_models;
+pub mod api_network;
+pub mod api_quotas;
 pub mod api_session;
 pub mod api_topology;
 pub mod app_metadata;
