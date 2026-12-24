@@ -512,8 +512,8 @@ commit_app_versions() {
             target_matches=1
         elif [[ "$norm_ver" =~ ^[0-9a-fA-F]{7,64}$ && "$clean_target" =~ ^[0-9a-fA-F]{7,64}$ ]]; then
             local lower_ver="${norm_ver,,}" lower_target="${clean_target,,}"
-            if [[ ( ! "$lower_ver" =~ ^[0-9]+$ || ${#lower_ver} -eq 40 || ${#lower_ver} -eq 64 ) && \
-                  ( ! "$lower_target" =~ ^[0-9]+$ || ${#lower_target} -eq 40 || ${#lower_target} -eq 64 ) && \
+            if [[ ( ( ${#lower_ver} -eq 40 || ${#lower_ver} -eq 64 ) || \
+                    ( ! "$lower_ver" =~ ^[0-9]+$ && ! "$lower_target" =~ ^[0-9]+$ ) ) && \
                   "$lower_ver" == "$lower_target"* ]]; then
                 target_matches=1
             fi
@@ -847,7 +847,7 @@ git_checkout_version() {
         clean_expected="${clean_expected#Release-}"
         clean_expected="${clean_expected#v}"
         clean_expected="${clean_expected#V}"
-        if [[ "$expected" =~ ^[0-9a-fA-F]{7,64}$ && ( ! "$expected" =~ ^[0-9]+$ || ${#expected} -eq 40 || ${#expected} -eq 64 ) ]]; then
+        if [[ "$expected" =~ ^[0-9a-fA-F]{7,64}$ && ( ! "$expected" =~ ^[0-9]+$ || ${#expected} -ge 12 ) ]]; then
             is_expected_sha=1
         fi
         points_at="$(git -C "$directory" tag --points-at HEAD 2>/dev/null || true)"
@@ -1051,7 +1051,7 @@ if target:
         sys.exit(0)
 
     is_hex = bool(re.fullmatch(r"[0-9a-fA-F]{7,64}", target))
-    if is_hex and (not target.isdecimal() or len(target) in (40, 64)):
+    if is_hex and (not target.isdecimal() or len(target) >= 12):
         lower_sha = target.lower()
         print("commit")
         print(lower_sha)

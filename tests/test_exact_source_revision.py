@@ -327,6 +327,57 @@ class ExactSourceRevisionTests(unittest.TestCase):
         res_notag = self.fx.run_helper(f'git_stage_exact_revision "file://{notag_bare}" "{b_notag}" ""')
         self.assertNotEqual(res_notag.returncode, 0)
 
+    def test_all_digit_short_sha_matches_full_commit_while_calver_prefix_is_rejected(self):
+        full_sha = "727933964666a1b2c3d4e5f60718293a4b5c6d7e"
+        short_sha = full_sha[:12]
+
+        # 1. All-digit 12-char short SHA matches a full 40-char commit SHA in commit_app_versions.
+        ver_file = self.fx.root / "opt/all-digit-sha/.af-version"
+        ver_file.parent.mkdir(parents=True, exist_ok=True)
+        res_ok = self.fx.run_helper(
+            f'queue_app_version "{ver_file}" "{full_sha}"\n'
+            'commit_app_versions\n',
+            extra_env={"AF_TARGET_VERSION": short_sha},
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertEqual(ver_file.read_text(encoding="utf-8").strip(), full_sha)
+
+        # 2. All-digit 8-char CalVer prefix must NEVER prefix-match a different numeric version.
+        calver_file = self.fx.root / "opt/calver-reject/.af-version"
+        calver_file.parent.mkdir(parents=True, exist_ok=True)
+        res_calver = self.fx.run_helper(
+            f'queue_app_version "{calver_file}" "202612241"\n'
+            'commit_app_versions\n',
+            extra_env={"AF_TARGET_VERSION": "20261224"},
+        )
+        self.assertNotEqual(res_calver.returncode, 0)
+        self.assertFalse(calver_file.exists())
+
+        # 3. git_checkout_version resolves an all-digit 12-char short SHA on a tagged commit.
+        stub_bin = self.fx.root / "stub-git-bin"
+        stub_bin.mkdir(parents=True, exist_ok=True)
+        stub_git = stub_bin / "git"
+        stub_git.write_text(
+            "#!/usr/bin/env bash\n"
+            "if [[ \"$*\" == *\"tag --points-at HEAD\"* ]]; then\n"
+            "  printf 'v1.0.0\\nlatest\\n'\n"
+            "elif [[ \"$*\" == *\"rev-parse --verify HEAD\"* ]]; then\n"
+            f"  printf '{full_sha}\\n'\n"
+            "elif [[ \"$*\" == *\"describe --tags --exact-match HEAD\"* ]]; then\n"
+            "  printf 'latest\\n'\n"
+            "else\n"
+            "  exit 1\n"
+            "fi\n",
+            encoding="utf-8",
+        )
+        stub_git.chmod(0o755)
+        res_checkout = self.fx.run_helper(
+            f'PATH="{stub_bin}:$PATH" git_checkout_version "{self.fx.root}"',
+            extra_env={"AF_TARGET_VERSION": short_sha},
+        )
+        self.assertEqual(res_checkout.returncode, 0, res_checkout.stderr)
+        self.assertEqual(res_checkout.stdout.strip(), full_sha)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -229,7 +229,7 @@ if candidates:
     sys.exit(0)
 
 is_hex = bool(re.fullmatch(r"[0-9a-fA-F]{7,64}", target))
-if is_hex and (not target.isdecimal() or len(target) in (40, 64)):
+if is_hex and (not target.isdecimal() or len(target) >= 12):
     lower_sha = target.lower()
     print("commit")
     print("")
