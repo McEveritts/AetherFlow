@@ -16,14 +16,14 @@ Ensure your development environment provides:
 
 ## 1. Rust Control Plane & Plugin SDK Tests (`backend-rs`, `plugins/`)
 
-The 12-crate workspace (`af-models`, `af-files`, `af-db`, `af-hardware`, `af-runner`, `af-release`, `af-host`, `af-cli`, `af-services`, `af-api`, `af-librespeed`, `af-transcode`) contains unit, security, and HTTP/IPC contract tests. CI (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) runs parallel `cargo nextest` across workspace crates (with process-per-test isolation); local `cargo test` runs use `--test-threads=1` to avoid process-global SQLite/env collisions.
+The 12-crate workspace (`af-models`, `af-files`, `af-db`, `af-hardware`, `af-runner`, `af-release`, `af-host`, `af-cli`, `af-services`, `af-api`, `af-librespeed`, `af-transcode`) contains unit, security, and HTTP/IPC contract tests. CI (`.gitlab-ci.yml` and the workflows in `.github/workflows/`) runs parallel `cargo nextest` across workspace crates (with process-per-test isolation); local `cargo test` runs use `--test-threads=1` to avoid process-global SQLite/env collisions.
 
-FlowAI CLI drivers are tested against fake executables, including the Landlock sandbox (those cases print `SKIPPED` on kernels without Landlock). The live smoke tests are ignored by default: they use the current user's signed-in CLI, spend subscription quota, require full sandbox enforcement and fail if a file in the CLI home keeps the conversation. Run them one at a time with `cargo test -p af-api live_claude_smoke -- --ignored --nocapture` (or `live_codex_smoke`).
+FlowAI CLI drivers are tested against fake executables, including the Landlock sandbox (those cases print `SKIPPED` on kernels without Landlock). No automated test uses a real signed-in Claude or Codex CLI, so check a driver change by hand against one.
 
 ```bash
 cd backend-rs
 
-# Lint the entire workspace (`ci.yml` and `release.yml` run `--workspace --all-targets`)
+# Lint the entire workspace (`.gitlab-ci.yml` and `release.yml` run `--workspace --all-targets`)
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
 # Security workflow (`.github/workflows/security.yml`) also runs a targeted `--no-deps` pass (5 restore/release core crates: `af-models`, `af-host`, `af-release`, `af-cli`, `af-librespeed`; omitting the other 7 crates)
@@ -94,9 +94,9 @@ python3 scripts/finalize_wasm_assets.py --self-test
 bash scripts/build_wasm_frontend.sh --stage
 ```
 
-CI supply-chain gates also run `cargo audit` and `cargo deny check` across all three Rust workspaces: `backend-rs/`, `frontend-rs/`, and `plugins/sdk-template-rust/backend/`.
+`.gitlab-ci.yml` also runs `cargo audit` and `cargo deny check` for `frontend-rs/`. The same checks for `backend-rs/` and `plugins/sdk-template-rust/backend/` run only in the GitHub workflows (`.github/workflows/security.yml`).
 
-Native Rust tests exercise shared algorithms and state policies; they do not verify browser DOM rendering. Run Playwright against the built WASM assets staged in `web/dist/`.
+Native Rust tests exercise shared algorithms and state policies; they do not verify browser DOM rendering, and no Rust test reads the stylesheet (see [Design System: Enforcement](./design-system.md#enforcement)). Run Playwright against the built WASM assets staged in `web/dist/`.
 
 ---
 
@@ -104,7 +104,7 @@ Native Rust tests exercise shared algorithms and state policies; they do not ver
 
 ```bash
 # Verify bash -n syntax, zero active apt-key invocations, and zero NOPASSWD: ALL sudoers rules
-# across setup/, deploy/, packages/, scripts/, and bin/ (LF line endings are checked by tests/run_e2e.py --mode contract)
+# across setup/, deploy/, packages/, scripts/, and bin/ (.gitattributes sets LF line endings)
 python3 tests/check_shell_hygiene.py
 
 # Run all Python unittest suites in parallel (CI default; AETHERFLOW_SKIP_ENV_FILES=1
@@ -117,23 +117,22 @@ python3 -m unittest discover -s tests -p 'test_zero_go_cutover.py' -v
 python3 -m unittest discover -s tests -p 'test_release*.py' -v
 python3 -m unittest discover -s tests -p 'test_rust_build_tools.py' -v
 python3 -m unittest discover -s tests -p 'test_marketplace*.py' -v
-python3 -m unittest discover -s tests -p 'test_palate_installer.py' -v
-python3 -m unittest discover -s tests -p 'test_maintainerr_installer.py' -v
-python3 -m unittest discover -s tests -p 'test_jellyseerr_installer.py' -v
+python3 -m unittest discover -s tests -p 'test_gitlab_installer.py' -v
 python3 -m unittest discover -s tests -p 'test_youtube_packages.py' -v
-
-# Run the 4-tier static E2E contract inspection harness (387 checks, zero assert_true(True) stubs; see tests/TEST_INFRA.md)
-python3 tests/run_e2e.py --mode contract
 
 # Local release-lifecycle smoke script (non-privileged temporary staging)
 bash scripts/smoke_v4_release_lifecycle.sh
 ```
 
+To list the suites that exist, run `git ls-files 'tests/test_*.py'`. A pattern that matches no file runs zero tests, so check the count in the output.
+
+`tests/run_e2e.py` is not an offline check. It sends live HTTP requests to a running API and needs an administrator login. `scripts/run_embedded_e2e.sh` starts an isolated API and runs it for you; see [Test Infrastructure](../tests/TEST_INFRA.md).
+
 ---
 
 ## 4. Production Release Bundle (`scripts/build_gold.sh`)
 
-`scripts/build_gold.sh` builds the WASM frontend, runs locked Rust tests for `backend-rs` and `frontend-rs`, and writes unpacked target directories (`dist/gold/<version>/linux-<arch>/` containing `aetherflow-api`, `bin/af`, `bin/speedtest-backend`, `bin/af-transcode`, external `web/dist/`, `config/`, `deploy/`, `packages/`, `plugins/telemetry-inspector/`, `.version`) plus release tarballs and `SHA256SUMS` under `dist/gold/<version>/` (overridable via `OUTPUT_DIR`). Note that `.github/workflows/ci.yml` builds only `--bin aetherflow-api --bin af --bin speedtest-backend` (omitting `--bin af-transcode`).
+`scripts/build_gold.sh` builds the WASM frontend, runs locked Rust tests for `backend-rs` and `frontend-rs`, and writes unpacked target directories (`dist/gold/<version>/linux-<arch>/` containing `aetherflow-api`, `bin/af`, `bin/speedtest-backend`, `bin/af-transcode`, external `web/dist/`, `config/`, `deploy/`, `packages/`, `plugins/telemetry-inspector/`, `.version`) plus release tarballs and `SHA256SUMS` under `dist/gold/<version>/` (overridable via `OUTPUT_DIR`). Note that `.gitlab-ci.yml` and `.github/workflows/ci.yml` build only `--bin aetherflow-api --bin af --bin speedtest-backend` (omitting `--bin af-transcode`).
 
 ```bash
 bash scripts/build_gold.sh
@@ -143,7 +142,7 @@ bash scripts/build_gold.sh
 
 ## 5. Browser Verification Against Runtime Assets (`e2e/`)
 
-Install workspace npm dependencies at the repository root and install the Chromium, Firefox, and WebKit browser engines inside `e2e/` (matching `.github/workflows/ci.yml`), and then launch the isolated Rust API and Playwright runner:
+Install workspace npm dependencies at the repository root and install the Chromium, Firefox, and WebKit browser engines inside `e2e/`, and then launch the isolated Rust API and Playwright runner:
 
 ```bash
 npm ci
@@ -162,38 +161,67 @@ bash scripts/run_embedded_e2e.sh \
   --port 18080 --playwright
 
 # Pass a non-empty E2E_PLAYWRIGHT_SPECS override (paths relative to e2e/; note "" falls back to [.]live[.]spec[.]ts$)
-# to run fixture-backed/visual/cluster/a11y specs (or E2E_PLAYWRIGHT_SPECS="tests/e2e" for all 41 specs)
-E2E_PLAYWRIGHT_SPECS="tests/e2e/wasm.cluster.spec.ts tests/e2e/wasm.peer-switching.spec.ts tests/e2e/wasm.a11y.spec.ts tests/e2e/visual.spec.ts" \
+# to run fixture-backed specs (or E2E_PLAYWRIGHT_SPECS="tests/e2e" for every spec)
+E2E_PLAYWRIGHT_SPECS="tests/e2e/wasm.cluster.spec.ts tests/e2e/wasm.peer-switching.spec.ts" \
 bash scripts/run_embedded_e2e.sh \
   --binary backend-rs/target/debug/aetherflow-api \
   --static-dir web/dist \
   --port 18080 --playwright
 ```
 
-`scripts/run_embedded_e2e.sh` runs against disposable temporary state and unconditionally keeps the privileged runner disabled (`--with-runner` exits `2`).
+`scripts/run_embedded_e2e.sh` runs against disposable temporary state and unconditionally keeps the privileged runner disabled (`--with-runner` exits `2`). It runs the live API checks in `tests/run_e2e.py` first, and then Playwright when you pass `--playwright`.
 
-### Playwright Spec Breakdown
+### Playwright Specs
 
-`e2e/tests/e2e/` contains **41** Playwright spec files (canonical file-by-file breakdown in [Playwright E2E Suite](../e2e/tests/e2e/README.md); in `.github/workflows/ci.yml`, `embedded-e2e` runs unsharded per `[chromium, firefox, webkit]` browser project, `embedded-contracts` shards `chromium` `1/1`, `firefox` `1/2`–`2/2`, and `webkit` `1/4`–`4/4` while excluding `visual.spec.ts`, and zero CI jobs execute `visual.spec.ts`):
+The specs live in `e2e/tests/e2e/`, and [Playwright E2E Suite](../e2e/tests/e2e/README.md) describes each one. List the current ones instead of relying on a number in the docs:
 
-- **Live & Mixed-Stream E2E (`8` `*.live.spec.ts` specs)**: These specs exercise real authentication, SQLite persistence, McBrowser operations, standalone WASM worker SHA-256 hashing (`Sha256ChunkTransfer`), cross-tab `403 CSRF_INVALID` upload cancellation (`retryCount === 0`), and service-worker cache boundaries (`embedded.live.spec.ts`, `wasm.{body,cache,custom-resources-body,persistence,share-body,upload,worker}.live.spec.ts`).
-  - `wasm.body.live.spec.ts`, `wasm.custom-resources-body.live.spec.ts`, and `wasm.share-body.live.spec.ts` pair mocked JSON metadata (`mockAetherFlow.ts`) with real streamed HTTP responses from an ephemeral same-origin loopback proxy.
-- **Deterministic API-Fixture, Accessibility & Cluster Specs (`32` specs)**: Run the real compiled WASM dashboard against mocked API responses with service workers blocked (listed in [Playwright E2E Suite](../e2e/tests/e2e/README.md)).
-- **Visual Regression Suite (`1` spec)**: `visual.spec.ts`, excluded from `.github/workflows/ci.yml` and run manually on Chromium (`npm run test:e2e:visual` inside `e2e/`, or via `E2E_PLAYWRIGHT_SPECS`).
-- **Spec selection (`E2E_PLAYWRIGHT_SPECS`)**: `scripts/run_embedded_e2e.sh` defaults `E2E_PLAYWRIGHT_SPECS` via `${E2E_PLAYWRIGHT_SPECS:-[.]live[.]spec[.]ts$}`, so `--playwright` runs the **8** `*.live.spec.ts` specs when unset or empty (`""`). Pass a non-empty list of spec paths relative to `e2e/` (or `E2E_PLAYWRIGHT_SPECS="tests/e2e"` / `"[.]spec[.]ts$"` for all 41 specs) to include fixture-contract, accessibility, and visual suites.
+```bash
+git ls-files 'e2e/tests/e2e/*.spec.ts'        # every spec
+git ls-files 'e2e/tests/e2e/*.live.spec.ts'   # only the live specs
+(cd e2e && npx playwright test --list)        # every test in each browser; needs npm ci, but no running API
+```
 
-`e2e/playwright.config.ts` requires `PLAYWRIGHT_BASE_URL` pointing to a running Rust API serving `web/dist` (supplied automatically by `run_embedded_e2e.sh`). Chromium, Firefox, and WebKit all run functional specs; `visual.spec.ts` runs on Chromium only.
+- **Live specs (`*.live.spec.ts`)**: Run against the real Rust API. They cover sign-in, SQLite persistence, McBrowser operations, uploads and WASM worker hashing, service-worker cache boundaries, and the real Marketplace catalog. `wasm.body.live.spec.ts` and `wasm.share-body.live.spec.ts` pair mocked JSON metadata (`mockAetherFlow.ts`) with real streamed HTTP responses from an ephemeral same-origin loopback proxy.
+- **Fixture-backed specs (every other `*.spec.ts`)**: Run the real compiled WASM dashboard against mocked API responses with service workers blocked.
+
+**Choosing specs (`E2E_PLAYWRIGHT_SPECS`)**: `scripts/run_embedded_e2e.sh --playwright` runs only the live specs when `E2E_PLAYWRIGHT_SPECS` is unset or empty (it defaults to `[.]live[.]spec[.]ts$`). Set it to a list of spec paths relative to `e2e/`, or to `tests/e2e` for every spec. You can put Playwright options in the same variable, for example `--project=chromium tests/e2e/login.spec.ts`.
+
+**npm scripts (`e2e/package.json`)**: `npm run test:e2e` runs every spec, including the live ones, which need the settings that `run_embedded_e2e.sh` supplies. `npm run typecheck` checks the TypeScript. `npm run test:e2e:visual` and `npm run test:e2e:update` select tests tagged `@visual`, and no test has that tag, so neither script runs anything.
+
+`e2e/playwright.config.ts` requires `PLAYWRIGHT_BASE_URL` pointing to a running Rust API serving `web/dist` (supplied automatically by `run_embedded_e2e.sh`), except with `--list`.
+
+**Not covered**: There are no screenshot comparisons, no automated accessibility scans, and no browser checks of the design rules. Those suites were deleted in December 2026. See [Design System: Enforcement](./design-system.md#enforcement) for what to check by hand.
 
 > [!NOTE]
-> Report native Rust unit tests, static Python contract checks (`tests/run_e2e.py --mode contract`), fixture-mocked Playwright specs, live `*.live.spec.ts` runs, and privileged QEMU/KVM VM drills separately—never merge static inspection counts into live browser or host pass totals.
+> Report native Rust unit tests, live API checks (`tests/run_e2e.py`), fixture-mocked Playwright specs, live `*.live.spec.ts` runs, and privileged QEMU/KVM VM drills separately—never merge mocked results into live browser or host pass totals.
 
 ---
 
-## 6. Specialized Validation & Guest Drill Runbooks
+## 6. What CI Runs
+
+GitLab CI (`.gitlab-ci.yml`) checks merge requests, pushes to `master`, `main` and `nightly`, and pipelines started by hand:
+
+| Job | What it runs |
+| :--- | :--- |
+| `release-routing` | Release, provenance, and `modern_stack.sh` Python suites. |
+| `node-installers` | `bash -n` on `packages/common.sh` and `packages/lib/`, shell hygiene, and every `tests/test_*.py` suite. |
+| `release-lifecycle-smoke` | `scripts/smoke_v4_release_lifecycle.sh`, build-tool and bootstrap suites, and shell hygiene. |
+| `website` | Lint and build of `apps/website/`. |
+| `frontend-rs-checks` | Format, Clippy (native and WASM), tests, `cargo deny`, and `cargo audit` for `frontend-rs/`. |
+| `backend-rs-checks` | Format, Clippy, `cargo nextest`, and doc tests for `backend-rs/`, plus the Plugin SDK template. |
+| `frontend-rs-build`, `backend-rs-build` | The WASM bundle and API binaries that the browser jobs use, plus `test_zero_go_cutover.py`. |
+| `embedded-e2e` | E2E typecheck, the live API checks, and the live specs, in Chromium, Firefox, and WebKit. |
+| `embedded-contracts` | The fixture-backed specs, in Chromium only. |
+
+A push to `nightly`, which includes a merge, runs only `release-routing`, `release-lifecycle-smoke`, and `website`. The other jobs already ran on the merge request. The workflows in `.github/workflows/` run the same browser jobs, and add the security and release pipelines.
+
+---
+
+## 7. Specialized Validation & Guest Drill Runbooks
 
 Shared VM/guest helper modules live under `scripts/lib/` (`vm_guest_common.py`, `vm_lifecycle_evaluators.py`, `vm_matrix_helpers.py`, `vm_remote_engine.py`).
 
-- **[Static Contract Infrastructure (`tests/TEST_INFRA.md`)](../tests/TEST_INFRA.md)** & **[Static Contract Report (`tests/TEST_READY.md`)](../tests/TEST_READY.md)**: 4-tier offline contract inspection harness (`tests/run_e2e.py --mode contract`) and baseline summary.
+- **[Test Infrastructure (`tests/TEST_INFRA.md`)](../tests/TEST_INFRA.md)**: Live API checks (`tests/run_e2e.py`) and the expected behavior of each platform feature. [`tests/TEST_READY.md`](../tests/TEST_READY.md) is the `v4.0.3` report from the static contract suite, which no longer exists.
 - **[Playwright E2E Suite (`e2e/tests/e2e/README.md`)](../e2e/tests/e2e/README.md)**: Live and fixture-mocked browser verification specs.
 - **[Documentation Screenshot Tooling (`scripts/docs/README.md`)](../scripts/docs/README.md)**: Synthetic 1440p dashboard screenshots and annotated workflow guides.
 - **[Streaming Validation Gate](./streaming-validation.md)**: Scoped and integrated streaming verification via `scripts/validate-streaming.sh`.

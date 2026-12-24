@@ -44,13 +44,9 @@ In `backend-rs/crates/af-runner/src/backup_ops.rs` and `backend-rs/crates/af-cli
 
 ---
 
-## Running Unit Tests (Any Host / CI)
+## Harness Test Coverage
 
-Run the 12 harness validation and evaluation unit tests from the repository root:
-
-```bash
-python3 -m unittest discover -s tests -p "test_v4_privileged_guest_drills.py" -v
-```
+This harness has no automated tests of its own. Its unit tests were deleted on December 8, 2026, so a change to the script is only checked by running it in a disposable guest.
 
 ---
 
