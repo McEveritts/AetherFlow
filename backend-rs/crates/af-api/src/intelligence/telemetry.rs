@@ -472,7 +472,7 @@ async fn build_resource_predictions(invoke_ai: bool) -> Response {
         warnings,
         recommendations,
         predicted_bottleneck: predicted_bottleneck.to_string(),
-        confidence_score,
+        confidence_score: Some(confidence_score),
         generated_at: Utc::now().to_rfc3339(),
     };
 
@@ -511,14 +511,14 @@ async fn build_resource_predictions(invoke_ai: bool) -> Response {
 }
 
 /// Puts the fields the model answered with over the measured report. Fields it
-/// left out keep the measured value and fields it made up are dropped.
+/// left out or set to null keep the measured value, and fields it made up are dropped.
 pub(super) fn merge_ai_predictions(
     measured: &ResourcePredictions,
     answer: &str,
 ) -> serde_json::Result<ResourcePredictions> {
     let answer: serde_json::Map<String, serde_json::Value> = serde_json::from_str(answer)?;
     let mut report = serde_json::to_value(measured)?;
-    for (field, value) in answer {
+    for (field, value) in answer.into_iter().filter(|(_, value)| !value.is_null()) {
         if let Some(known) = report.get_mut(&field) {
             *known = value;
         }

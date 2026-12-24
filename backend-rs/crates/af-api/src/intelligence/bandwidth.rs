@@ -1033,8 +1033,8 @@ pub(super) async fn apply_deluge_bandwidth_to_url(
     Ok(text)
 }
 
-/// Zero means "unlimited" to the torrent clients, so a limit that is not a whole
-/// number is refused instead of being read as zero.
+/// Zero means "unlimited" to the torrent clients, so a limit that is missing or not a
+/// whole number is refused instead of being read as zero.
 pub async fn bandwidth_apply(Json(limits): Json<BandwidthLimits>) -> Response {
     let BandwidthLimits {
         upload_kbps,

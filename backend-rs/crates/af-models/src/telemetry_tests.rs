@@ -111,3 +111,10 @@ fn unknown_measurement_states_do_not_fail_the_report() {
         from_value(json!({"days": 7, "status": "paused", "apps": []})).unwrap();
     assert_eq!(report.status, MeasurementStatus::Unknown);
 }
+
+#[test]
+fn a_prediction_without_a_confidence_score_is_not_read_as_zero() {
+    // Release 4.1.0 and earlier pass on what the AI answered, with fields missing.
+    let partial: ResourcePredictions = from_value(json!({"trend_summary": "Steady"})).unwrap();
+    assert_eq!(partial.confidence_score, None);
+}

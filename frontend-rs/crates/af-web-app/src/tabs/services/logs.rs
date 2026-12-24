@@ -260,7 +260,10 @@ pub(crate) fn ServiceLogsModal(
         let can_read = context.is_admin() && context.can_read_area(PeerArea::Services);
         stream_conn.set_value(None);
         if !active_open || !active_follow || !can_read {
-            if !active_open || stream_closed_notice.with_untracked(Option::is_none) {
+            // A stream that the server closed keeps saying so while its notice is shown.
+            let closed = stream_state.get_untracked() == LogStreamState::Closed
+                && stream_closed_notice.with_untracked(Option::is_some);
+            if !active_open || !closed {
                 stream_state.set(LogStreamState::Fallback);
             }
             if !active_open || !can_read {

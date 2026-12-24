@@ -368,3 +368,26 @@ fn bandwidth_bodies_keep_their_wire_format() {
         json!({"upload_kbps": 1, "download_kbps": 2})
     );
 }
+
+#[test]
+fn only_an_explicit_zero_means_an_unlimited_bandwidth() {
+    let read = from_value::<BandwidthLimits>;
+    assert_eq!(
+        read(json!({"upload_kbps": 0, "download_kbps": 2})).unwrap(),
+        BandwidthLimits {
+            upload_kbps: 0,
+            download_kbps: 2,
+            client: None,
+        }
+    );
+    for refused in [
+        json!({}),
+        json!({"upload_kbps": 1}),
+        json!({"download_kbps": 2}),
+        json!({"upload_kbps": null, "download_kbps": 2}),
+        json!({"upload_kbps": "1", "download_kbps": 2}),
+        json!({"upload_kbps": 1, "download_kbps": 2.5}),
+    ] {
+        assert!(read(refused.clone()).is_err(), "{refused}");
+    }
+}

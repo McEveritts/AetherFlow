@@ -320,8 +320,8 @@ pub struct ResourcePredictions {
     pub recommendations: Vec<String>,
     /// `cpu`, `memory`, `disk`, `network` or `none`.
     pub predicted_bottleneck: String,
-    /// From 0 to 1.
-    pub confidence_score: f64,
+    /// From 0 to 1. Missing when an older server passed on an AI answer without it.
+    pub confidence_score: Option<f64>,
     pub generated_at: String,
 }
 

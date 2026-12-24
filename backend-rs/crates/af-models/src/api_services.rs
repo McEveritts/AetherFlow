@@ -477,14 +477,14 @@ pub struct BandwidthRecommendation {
     pub suggestions: Vec<String>,
 }
 
-/// `POST /api/v1/admin/ai/bandwidth/apply`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(default)]
+/// `POST /api/v1/admin/ai/bandwidth/apply`. Zero means "unlimited" to the torrent
+/// clients, so a limit that was left out is an error and never reads as zero.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BandwidthLimits {
     pub upload_kbps: i64,
     pub download_kbps: i64,
     /// `transmission`, `qbittorrent` or `deluge`. Absent means the running one.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
 }
 

@@ -511,7 +511,13 @@ pub(in crate::tabs::overview) fn CapacityPredictions() -> impl IntoView {
                         <dt>{move || tt(context, "Confidence score")}</dt>
                         <dd class="tabular-nums">
                             {move || {
-                                report.data.with(|report| report.confidence_score.to_string())
+                                let score = report
+                                    .data
+                                    .with(|report| report.confidence_score.map(|score| score.to_string()));
+                                label(
+                                    &crate::tabs::l10n::locale(context),
+                                    &score.unwrap_or_default(),
+                                )
                             }}
                         </dd>
                     </div>
