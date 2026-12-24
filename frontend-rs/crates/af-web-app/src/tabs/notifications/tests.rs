@@ -103,3 +103,22 @@ fn rule_validation_needs_a_name_and_a_percentage() {
     service["condition_value"] = json!("sonarr");
     assert!(RuleForm::from_draft(&service).validate().is_ok());
 }
+
+#[test]
+fn a_test_with_an_unreadable_answer_is_neither_delivered_nor_failed() {
+    let error = |status| {
+        Err(ApiError {
+            status,
+            message: "why".into(),
+            code: None,
+        })
+    };
+    let ack = |message: &str| Ok(NotificationAck::new(message));
+    assert_eq!(test_outcome(ack("Sent")), ("delivered", "Sent".into()));
+    assert_eq!(
+        test_outcome(ack("")),
+        ("delivered", "Test delivered".into())
+    );
+    assert_eq!(test_outcome(error(200)), ("unknown", "why".into()));
+    assert_eq!(test_outcome(error(502)), ("failed", "why".into()));
+}

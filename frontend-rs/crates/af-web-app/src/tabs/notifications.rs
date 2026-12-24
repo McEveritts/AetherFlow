@@ -12,7 +12,10 @@ use af_models::api_notifications::{
     NotificationAck, NotificationChannel, NotificationChannelsList, NotificationCreated,
     NotificationRule, NotificationRulesList, NotificationsPage, UpdateNotificationRuleRequest,
 };
-use af_web_core::{api::ApiClient, draft::FormDraft};
+use af_web_core::{
+    api::{ApiClient, ApiError},
+    draft::FormDraft,
+};
 use af_web_ui::{GridColumn, Icon, IconName};
 use leptos::prelude::*;
 use serde::Deserialize;
@@ -449,6 +452,17 @@ fn GroupEmpty(title: &'static str) -> impl IntoView {
     }
 }
 
+/// `(state, message)` of a channel test for the log. An answer this build cannot
+/// read is no proof of a failed delivery, so its result is unknown.
+fn test_outcome(result: Result<NotificationAck, ApiError>) -> (&'static str, String) {
+    match result {
+        Ok(ack) if ack.message.is_empty() => ("delivered", "Test delivered".into()),
+        Ok(ack) => ("delivered", ack.message),
+        Err(error) if is_decode_error(&error) => ("unknown", error.message),
+        Err(error) => ("failed", error.message),
+    }
+}
+
 fn find_rule(list: &Option<NotificationRulesList>, id: i64) -> Option<NotificationRule> {
     list.as_ref()?
         .rules
@@ -780,12 +794,8 @@ fn NotificationsAdminContent(events: ApiResource<Option<NotificationsPage>>) -> 
             {
                 return;
             }
-            let (state, message) = match result {
-                Ok(ack) if ack.message.is_empty() => ("delivered", "Test delivered".to_string()),
-                Ok(ack) => ("delivered", ack.message),
-                Err(error) => ("failed", error.message),
-            };
-            context.toast(tt(context, &message.clone()), state == "failed");
+            let (state, message) = test_outcome(result);
+            context.toast(tt(context, &message), state != "delivered");
             delivery.update(|items|{
                 items.insert(0,json!({"channel":name,"status":state,"message":message,"timestamp":js_sys::Date::new_0().to_iso_string().as_string().unwrap_or_default()}));
                 items.truncate(100);
@@ -825,17 +835,18 @@ fn NotificationsAdminContent(events: ApiResource<Option<NotificationsPage>>) -> 
             {
                 return;
             }
-            match result {
-                Ok(_) => {
-                    remove.set(false);
-                    if matches!(target, RemovalTarget::Rule(_)) {
-                        rule_open.set(false);
-                        rule_id.set(None);
-                    }
-                    channels.refresh();
-                    rules.refresh();
-                    context.toast(tt(context, "Notification configuration removed"), false);
+            // An unreadable answer still means that the server did it.
+            if result.as_ref().err().is_none_or(is_decode_error) {
+                remove.set(false);
+                if matches!(target, RemovalTarget::Rule(_)) {
+                    rule_open.set(false);
+                    rule_id.set(None);
                 }
+                channels.refresh();
+                rules.refresh();
+            }
+            match result {
+                Ok(_) => context.toast(tt(context, "Notification configuration removed"), false),
                 Err(error) => context.toast(tt(context, &error.message), true),
             }
             busy_guard.release();
@@ -879,7 +890,12 @@ fn NotificationsAdminContent(events: ApiResource<Option<NotificationsPage>>) -> 
                     update_cached_rule(rules, id, |row| row.enabled = Some(next_enabled));
                     context.toast(tt(context, "Alert rule saved"), false);
                 }
-                Err(error) => context.toast(tt(context, &error.message), true),
+                Err(error) => {
+                    if is_decode_error(&error) {
+                        rules.refresh();
+                    }
+                    context.toast(tt(context, &error.message), true);
+                }
             }
             busy_guard.release();
             if refocus {
