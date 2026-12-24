@@ -1,15 +1,13 @@
 //! Read-only access policy and the backend's recorded McBrowser operations.
-use super::types::{AuditPage, SharePathRule, SharePolicy};
-use crate::state::{app, use_api_when, AppContext, PeerArea};
-use crate::tabs::contracts::decode;
+use super::typed::{Loaded, LoadedFeedback, UnreadableRows};
+use crate::state::{app, use_api_typed_when, AppContext, PeerArea};
 use crate::tabs::l10n::{fmt_label, fmt_time, tt, EmptyState};
 use crate::tabs::mcbrowser::events::audit_trigger_key;
 use crate::tabs::mcbrowser::fx_icons::{FxIcon, FxIconName};
-use crate::tabs::settings::ResourceFeedback;
 use af_web_core::format::EMPTY_VALUE;
+use af_web_core::models::api_files::{AuditEventsListResponse, PathRule, PolicyDocument};
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
-use serde_json::Value;
 
 fn permission_state(value: Option<bool>) -> (Option<&'static str>, &'static str) {
     match value {
@@ -36,19 +34,13 @@ fn or_empty_value(value: String) -> String {
     }
 }
 
-fn rule_display_pattern(rule: &SharePathRule) -> &str {
-    if rule.regex {
-        if let Some(raw) = rule
-            .extra
-            .get("regexp")
-            .and_then(|value| value.get("raw"))
-            .and_then(Value::as_str)
-            .filter(|raw| !raw.trim().is_empty())
-        {
-            return raw;
-        }
-    }
-    rule.path.as_str()
+fn rule_display_pattern(rule: &PathRule) -> &str {
+    rule.regexp
+        .as_ref()
+        .filter(|_| rule.regex)
+        .map(|expression| expression.raw.as_str())
+        .filter(|raw| !raw.trim().is_empty())
+        .unwrap_or(&rule.path)
 }
 
 fn audit_status_tone(status: &str) -> Option<&'static str> {
@@ -80,8 +72,16 @@ fn audit_status_label(context: AppContext, status: &str) -> String {
 pub(super) fn SharePolicyView() -> impl IntoView {
     let context = app();
     let can_read_files = Signal::derive(move || context.can_read_area(PeerArea::Files));
-    let resource = use_api_when(can_read_files, "/api/v1/auth/mcbrowser/policy".to_owned());
-    let policy = Signal::derive(move || decode::<SharePolicy>(&resource.data.get()));
+    let resource = use_api_typed_when::<Loaded<PolicyDocument>>(
+        can_read_files,
+        Signal::stored("/api/v1/auth/mcbrowser/policy".to_owned()),
+    );
+    // Only read below while a policy is loaded.
+    let policy = Signal::derive(move || {
+        resource
+            .data
+            .with(|policy| policy.as_ref().cloned().unwrap_or_default())
+    });
     view! {
         <section class="af-v2-panel af-fx-panel af-fx-sp-panel">
             <div class="af-fx-head">
@@ -108,12 +108,13 @@ pub(super) fn SharePolicyView() -> impl IntoView {
                 </div>
             </Show>
             <div class="af-fx-panel-feedback">
-                <ResourceFeedback resource />
+                <LoadedFeedback resource />
             </div>
             <Show when=move || {
                 can_read_files.get()
                     && !resource.loading.get()
                     && resource.error.with(Option::is_none)
+                    && resource.data.with(|policy| policy.is_some())
             }>
                 <dl class="af-fx-facts af-fx-sp-facts">
                     <div>
@@ -310,11 +311,20 @@ pub(super) fn ShareAuditView() -> impl IntoView {
     let context = app();
     let can_read_files =
         Signal::derive(move || context.is_admin() && context.can_read_area(PeerArea::Files));
-    let resource = use_api_when(
+    let resource = use_api_typed_when::<Loaded<AuditEventsListResponse>>(
         can_read_files,
-        "/api/v1/auth/mcbrowser/audit-events?limit=100".to_owned(),
+        Signal::stored("/api/v1/auth/mcbrowser/audit-events?limit=100".to_owned()),
     );
-    let audit = Signal::derive(move || decode::<AuditPage>(&resource.data.get()));
+    let audit = Signal::derive(move || {
+        resource
+            .data
+            .with(|page| page.as_ref().cloned().unwrap_or_default())
+    });
+    let unreadable = Signal::derive(move || {
+        resource
+            .data
+            .with(|page| page.as_ref().map_or(0, |page| page.events.unreadable()))
+    });
     view! {
         <section class="af-v2-panel af-fx-panel af-fx-audit-panel">
             <div class="af-fx-head">
@@ -360,8 +370,13 @@ pub(super) fn ShareAuditView() -> impl IntoView {
                 </div>
             </Show>
             <div class="af-fx-panel-feedback">
-                <ResourceFeedback resource />
+                <LoadedFeedback resource />
             </div>
+            <Show when=move || can_read_files.get() && { unreadable.get() > 0 }>
+                <div class="af-fx-panel-alert">
+                    <UnreadableRows count=unreadable />
+                </div>
+            </Show>
             <Show when=move || can_read_files.get() && !audit.get().events.is_empty()>
                 <div class="af-fx-tbl-wrap af-fx-audit-tbl-wrap">
                     <table class="af-fx-tbl">
@@ -383,17 +398,18 @@ pub(super) fn ShareAuditView() -> impl IntoView {
                         <tbody>
                             {move || {
                                 if !can_read_files.get() {
-                                    Vec::new()
+                                    Default::default()
                                 } else {
                                     audit.get().events
                                 }
                                 .into_iter()
-                                .map(|row| {
+                                .map(|record| {
+                                    let row = record.event;
+                                    let status = record.status;
                                     let raw_timestamp = row.timestamp.clone();
                                     let display_timestamp = row.timestamp;
-                                    let raw_trigger = row.trigger;
-                                    let status_tone = audit_status_tone(&row.status);
-                                    let raw_status = row.status;
+                                    let trigger = row.trigger;
+                                    let status_tone = audit_status_tone(status.as_str());
                                     let has_user = !row.username.trim().is_empty();
                                     let has_path = !row.relative_path.trim().is_empty();
                                     view! {
@@ -405,7 +421,7 @@ pub(super) fn ShareAuditView() -> impl IntoView {
                                                 {or_empty_value(row.username)}
                                             </td>
                                             <td>
-                                                {move || audit_action_label(context, &raw_trigger)}
+                                                {move || audit_action_label(context, trigger.as_str())}
                                             </td>
                                             <td class:af-fx-mono=has_path class:af-fx-faint=!has_path>
                                                 {or_empty_value(row.relative_path)}
@@ -419,7 +435,7 @@ pub(super) fn ShareAuditView() -> impl IntoView {
                                                     ></span>
                                                     <span>
                                                         {move || {
-                                                            audit_status_label(context, &raw_status)
+                                                            audit_status_label(context, status.as_str())
                                                         }}
                                                     </span>
                                                 </span>
@@ -437,6 +453,7 @@ pub(super) fn ShareAuditView() -> impl IntoView {
                 can_read_files.get()
                     && !resource.loading.get()
                     && resource.error.with(Option::is_none)
+                    && unreadable.get() == 0
                     && audit.get().events.is_empty()
             }>
                 <div class="af-fx-audit-empty">

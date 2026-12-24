@@ -59,11 +59,10 @@ pub use search::{
     build_deterministic_nl_plan, filter_and_rank_entries_with_flowai, filter_walked_entries,
     parse_search_type_filter, FlowAiSearchPlan,
 };
-pub(super) use types::RenameMoveRequest;
 #[allow(unused_imports)]
 pub use types::{
     resolve_operation_conflict_policy, ArchiveFormat, ArchiveRequest, ArchiveTicketResponse,
-    ChecksumAlgorithm, ContentResponse, CopyMoveResponse, CopyRequest, CreateFileRequest,
+    ChecksumAlgorithm, ContentResponse, CopyMoveRequest, CopyMoveResponse, CreateFileRequest,
     DeleteRecursiveOutcome, DeleteRecursiveRequest, InfoQuery, InfoResponse,
     OperationConflictPolicy, PutContentRequest, PutContentResponse, SearchKindFilter, SearchQuery,
     SearchResponse,

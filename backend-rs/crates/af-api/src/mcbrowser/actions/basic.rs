@@ -245,7 +245,7 @@ pub fn execute_inspect_media_metadata_with_conn(
     bfs: &BrowserFs,
     user: &AuthUser,
     raw_path: &str,
-) -> Result<InspectMediaMetadataActionResult, McBrowserError> {
+) -> Result<MediaMetadataResponse, McBrowserError> {
     let _ = validate_mcbrowser_user(user)?;
     let normalized_path = policy::normalize_target_path(raw_path, false)?;
     let deadline = Instant::now() + MAX_ACTION_DURATION;
@@ -319,7 +319,7 @@ pub fn execute_inspect_media_metadata_with_conn(
         .next()
         .unwrap_or(&normalized_path)
         .to_string();
-    Ok(InspectMediaMetadataActionResult {
+    Ok(MediaMetadataResponse {
         path: entry.path,
         name: entry.name,
         kind: entry.kind,
@@ -327,7 +327,7 @@ pub fn execute_inspect_media_metadata_with_conn(
         size: entry.size,
         modified: entry.modified,
         resolution,
-        subtitles,
+        subtitles: subtitles.into(),
     })
 }
 
@@ -601,7 +601,7 @@ pub fn execute_create_archive_with_conn(
     Ok(CreateArchiveActionResult {
         destination_path,
         format: format.algo_id().to_string(),
-        entry_count: plan.len(),
+        entry_count: plan.len() as u64,
         archive_bytes,
     })
 }

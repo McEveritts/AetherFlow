@@ -1,24 +1,27 @@
 //! Active shares listing and revocation UI.
-use super::paths::{encode, text};
+use super::paths::encode;
 use super::share_create::{format_share_subtitle, ShareCreateModal, ShareLinkDetails};
 use super::share_links::{
     copy_url, share_origin_available, share_origin_available_untracked, share_origin_block_reason,
     share_url_for_context,
 };
-use super::types::*;
+use super::typed::{Loaded, UnreadableRows};
 use super::{cached_url, CreatedShareUrls, SHARES, SHARES_CHANGED};
-use crate::state::{app, use_api_when, PeerArea};
-use crate::tabs::contracts;
+use crate::state::{app, use_api_typed_when, PeerArea};
 use crate::tabs::l10n::{tt, tt_with, ActionMenu, ConfirmDialog, EmptyState, Modal, SearchInput};
 use crate::tabs::mcbrowser::fx_icons::{FxIcon, FxIconName};
+use crate::tabs::typed_feedback::is_decode_error;
 use af_web_core::api::ApiClient;
-use af_web_ui::{use_worker_rows, Icon, IconName, SkeletonBox};
+use af_web_core::models::{
+    api_files::MutationSuccessResponse,
+    api_shares::{ListSharesResponse, ShareRecord},
+};
+use af_web_ui::{use_worker_rows_indexed, Icon, IconName, SkeletonBox};
 use gloo_events::EventListener;
 use leptos::prelude::*;
-use serde_json::Value;
 use wasm_bindgen_futures::spawn_local;
 
-fn expires(row: &ShareRow) -> Option<f64> {
+fn expires(row: &ShareRecord) -> Option<f64> {
     row.expires_at
         .as_deref()
         .map(js_sys::Date::parse)
@@ -30,8 +33,11 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
     let context = app();
     let urls = use_context::<CreatedShareUrls>();
     let can_read_files = Signal::derive(move || context.can_read_area(PeerArea::Files));
-    let resource = use_api_when(can_read_files, SHARES.to_owned());
-    let known = RwSignal::new(Vec::<ShareRow>::new());
+    let resource = use_api_typed_when::<Loaded<ListSharesResponse>>(
+        can_read_files,
+        Signal::stored(SHARES.to_owned()),
+    );
+    let known = RwSignal::new(Vec::<ShareRecord>::new());
     let changes = StoredValue::new_local(web_sys::window().map(|window| {
         EventListener::new(&window, SHARES_CHANGED, move |_| {
             if context.can_read_area_untracked(PeerArea::Files) {
@@ -53,11 +59,11 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
             known.set(vec![]);
             return;
         }
-        let data = resource.data.get();
-        let Some(_server) = data["shares"].as_array() else {
+        let Some(ListSharesResponse { shares: server }) =
+            resource.data.with(|page| (**page).clone())
+        else {
             return;
         };
-        let server = contracts::decode::<SharesPage>(&data).shares;
         let current = js_sys::Date::now();
         known.update(|rows| {
             let expired: Vec<_> = rows
@@ -68,8 +74,7 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                 })
                 .cloned()
                 .collect();
-            *rows = server.clone();
-            rows.extend(expired);
+            *rows = server.into_iter().chain(expired).collect();
         });
     });
     let rows = Signal::derive(move || {
@@ -84,37 +89,38 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                 "protected" => row.password_required,
                 _ => true,
             })
-            .filter_map(|row| serde_json::to_value(row).ok())
             .collect()
     });
-    let filtered = use_worker_rows(
-        rows,
-        query.into(),
-        vec![
-            "id".into(),
-            "path".into(),
-            "name".into(),
-            "created_at".into(),
-            "expires_at".into(),
-        ],
-    );
+    let filtered = use_worker_rows_indexed(rows, query.into(), |row: &ShareRecord| {
+        [
+            row.id.as_str(),
+            &row.path,
+            &row.name,
+            &row.created_at,
+            row.expires_at.as_deref().unwrap_or_default(),
+        ]
+        .join(" ")
+    });
+    let unreadable = Signal::derive(move || {
+        resource
+            .data
+            .with(|page| page.as_ref().map_or(0, |page| page.shares.unreadable()))
+    });
     let create_open = RwSignal::new(false);
     let initial_path = RwSignal::new(String::new());
     let qr_open = RwSignal::new(false);
     let qr_url = RwSignal::new(String::new());
     let qr_target = RwSignal::new(None::<(String, Option<String>)>);
     let revoke_open = RwSignal::new(false);
-    let revoke_target = RwSignal::new(ShareRow::default());
+    let revoke_target = RwSignal::new(ShareRecord::default());
     let busy = RwSignal::new(false);
     let revoke_ticket = RwSignal::new(0u64);
     let revoke_error = RwSignal::new(String::new());
-    let created = Callback::new(move |row: Value| {
+    let created = Callback::new(move |row: ShareRecord| {
         if !context.can_read_area_untracked(PeerArea::Files) {
             return;
         }
-        if let Ok(row) = serde_json::from_value::<ShareRow>(row) {
-            known.update(|rows| rows.insert(0, row));
-        }
+        known.update(|rows| rows.insert(0, row));
         resource.refresh();
     });
     Effect::new(move |_| {
@@ -165,7 +171,7 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
             crate::tabs::busy::BusyGuard::for_generation(busy, revoke_ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .delete(&format!("{SHARES}/{}", encode(&id)), None)
+                .delete_typed::<MutationSuccessResponse>(&format!("{SHARES}/{}", encode(&id)), None)
                 .await;
             if revoke_ticket.try_get_untracked() != Some(ticket)
                 || context.session_epoch.try_get_untracked() != Some(auth)
@@ -197,6 +203,10 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                     context.toast(tt(context, "Share revoked"), false);
                 }
                 Err(failure) => {
+                    // The link is revoked even when the answer cannot be read.
+                    if is_decode_error(&failure) {
+                        resource.refresh();
+                    }
                     revoke_error.set(failure.to_string());
                     context.toast(tt(context, &failure.to_string()), true);
                 }
@@ -213,13 +223,6 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                         .is_some_and(|time| time > now.get() && time <= now.get() + 86_400_000.0)
                 })
                 .count()
-        })
-    });
-    let total_downloads = Memo::new(move |_| {
-        resource.data.with(|data| {
-            data.get("total_downloads")
-                .or_else(|| data.get("totalDownloads"))
-                .and_then(Value::as_u64)
         })
     });
     view! {
@@ -288,16 +291,6 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                             {move || expiring_soon.get()}
                         </dd>
                     </div>
-                    {move || {
-                        total_downloads.get().map(|downloads| {
-                            view! {
-                                <div>
-                                    <dt>{move || tt(context, "Fileshare.totalDownloads")}</dt>
-                                    <dd>{downloads}</dd>
-                                </div>
-                            }
-                        })
-                    }}
                 </dl>
                 <div class="af-fx-filters af-fs-links-bar">
                     <div class="af-fs-links-search">
@@ -388,6 +381,11 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                         </div>
                     </div>
                 </Show>
+                <Show when=move || { unreadable.get() > 0 }>
+                    <div class="af-fs-feedback">
+                        <UnreadableRows count=unreadable />
+                    </div>
+                </Show>
                 <Show when=move || !filtered.with(Vec::is_empty)>
                     <div class="af-fx-tbl-wrap af-fs-links-tbl-wrap">
                         <table class="af-fx-tbl af-fs-links-tbl">
@@ -416,9 +414,9 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                             <tbody>
                                 <For
                                     each=move || filtered.get()
-                                    key=|row| text(row, "id")
+                                    key=|row| row.id.clone()
                                     children=move |row| {
-                                        let row = StoredValue::new(contracts::decode::<ShareRow>(&row));
+                                        let row = StoredValue::new(row);
                                         let expired = move || {
                                             row.with_value(|row| {
                                                 expires(row).is_some_and(|time| time <= now.get())
@@ -434,11 +432,8 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                                         };
                                         let url = move || {
                                             row.with_value(|row| {
-                                                share_url_for_context(
-                                                    context,
-                                                    &serde_json::to_value(row).unwrap_or_default(),
-                                                )
-                                                .or_else(|| cached_url(context, urls, &row.id))
+                                                share_url_for_context(context, row)
+                                                    .or_else(|| cached_url(context, urls, &row.id))
                                             })
                                         };
                                         let created_raw =
@@ -673,7 +668,12 @@ pub(super) fn PublicShareLinks() -> impl IntoView {
                         </table>
                     </div>
                 </Show>
-                <Show when=move || !resource.loading.get() && filtered.with(Vec::is_empty)>
+                <Show when=move || {
+                    !resource.loading.get()
+                        && resource.error.with(Option::is_none)
+                        && unreadable.get() == 0
+                        && filtered.with(Vec::is_empty)
+                }>
                     <div class="af-fx-state af-fs-empty">
                         <FxIcon name=FxIconName::Link class="af-fx-state-icon" />
                         <EmptyState

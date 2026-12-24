@@ -797,7 +797,9 @@ pub(crate) fn discover_uploads_at(
         }
     }
 
-    Ok(DiscoverUploadsResponse { uploads })
+    Ok(DiscoverUploadsResponse {
+        uploads: uploads.into(),
+    })
 }
 
 pub(crate) fn head_upload_at(

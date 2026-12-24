@@ -1,4 +1,8 @@
 use super::*;
+use af_web_core::models::api_files::{
+    EpubBookPreview, EpubChapter, MediaMetadataResponse, SubtitleTrackInfo,
+    SubtitlesDiscoveryResponse,
+};
 use af_web_ui::{Icon, IconName};
 
 fn icon_for_media_kind(kind: &str) -> FxIconName {
@@ -26,21 +30,23 @@ fn next_zoom(current: u16, zoom_in: bool) -> u16 {
     }
 }
 
-fn parse_subtitle_tracks(data: &Value, server: Option<&str>) -> Vec<(String, String, String)> {
-    data["subtitles"]
-        .as_array()
-        .into_iter()
-        .flatten()
+/// The tracks a `<video>` element can load, as `(url, label, language)`. A link that does not
+/// lead to this server's own subtitle endpoint is left out.
+fn playable_subtitles(
+    tracks: &[SubtitleTrackInfo],
+    server: Option<&str>,
+) -> Vec<(String, String, String)> {
+    tracks
+        .iter()
         .filter_map(|track| {
-            let url = safe_subtitle_url_for_server(track["url"].as_str()?, server)?;
-            let label = track["label"]
-                .as_str()
-                .or_else(|| track["name"].as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Subtitles")
+            let url = safe_subtitle_url_for_server(&track.url, server)?;
+            let label = [&track.label, &track.name]
+                .into_iter()
+                .find(|label| !label.is_empty())
+                .map_or("Subtitles", String::as_str)
                 .to_owned();
-            let lang = track["language"].as_str().unwrap_or_default().to_owned();
-            Some((url, label, lang))
+            let language = track.language.clone().unwrap_or_default();
+            Some((url, label, language))
         })
         .collect()
 }
@@ -58,78 +64,75 @@ struct EpubBookModel {
     language: String,
     description: String,
     chapters: Vec<EpubChapterPreview>,
+    unreadable_chapters: usize,
 }
 
-fn epub_chapter_paragraphs(chapter: &Value) -> Vec<String> {
-    if let Some(arr) = chapter["paragraphs"].as_array() {
-        let items: Vec<String> = arr
-            .iter()
-            .filter_map(|v| v.as_str().map(str::trim))
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
-        if !items.is_empty() {
-            return items;
-        }
-    }
-    chapter["text"]
-        .as_str()
-        .unwrap_or_default()
-        .split("\n\n")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .collect()
-}
-
-fn decode_epub_preview(data: &Value, fallback_title: &str) -> Result<EpubBookModel, &'static str> {
-    let chapters_raw = data["chapters"]
-        .as_array()
-        .ok_or("Invalid EPUB preview response")?;
-    let title = data["title"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(fallback_title)
-        .to_owned();
-    let author = data["author"]
-        .as_str()
-        .map(str::trim)
-        .unwrap_or_default()
-        .to_owned();
-    let language = data["language"]
-        .as_str()
-        .map(str::trim)
-        .unwrap_or_default()
-        .to_owned();
-    let description = data["description"]
-        .as_str()
-        .map(str::trim)
-        .unwrap_or_default()
-        .to_owned();
-    let chapters = chapters_raw
+fn epub_chapter_paragraphs(chapter: &EpubChapter) -> Vec<String> {
+    let trimmed = |text: &str| {
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    };
+    let paragraphs: Vec<_> = chapter
+        .paragraphs
         .iter()
-        .enumerate()
-        .map(|(idx, ch)| {
-            let name = ch["title"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("Chapter {}", idx + 1));
-            EpubChapterPreview {
-                title: name,
-                paragraphs: epub_chapter_paragraphs(ch),
-            }
-        })
+        .filter_map(|text| trimmed(text))
         .collect();
-    Ok(EpubBookModel {
-        title,
-        author,
-        language,
-        description,
-        chapters,
-    })
+    if paragraphs.is_empty() {
+        chapter.text.split("\n\n").filter_map(trimmed).collect()
+    } else {
+        paragraphs
+    }
+}
+
+fn epub_book(book: &EpubBookPreview, fallback_title: &str) -> EpubBookModel {
+    let or_empty = |text: &Option<String>| {
+        text.as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let title = book.title.trim();
+    EpubBookModel {
+        title: if title.is_empty() {
+            fallback_title
+        } else {
+            title
+        }
+        .to_owned(),
+        author: or_empty(&book.author),
+        language: or_empty(&book.language),
+        description: or_empty(&book.description),
+        chapters: book
+            .chapters
+            .iter()
+            .enumerate()
+            .map(|(index, chapter)| {
+                let title = chapter.title.trim();
+                EpubChapterPreview {
+                    title: if title.is_empty() {
+                        format!("Chapter {}", index + 1)
+                    } else {
+                        title.to_owned()
+                    },
+                    paragraphs: epub_chapter_paragraphs(chapter),
+                }
+            })
+            .collect(),
+        unreadable_chapters: book.chapters.unreadable(),
+    }
+}
+
+/// Resolution, type and size in one line.
+fn media_details(info: &MediaMetadataResponse) -> String {
+    let resolution = info
+        .resolution
+        .map(|size| format!("{}×{}", size.width, size.height));
+    let content_type = info.content_type.clone().filter(|kind| !kind.is_empty());
+    [resolution, content_type, Some(bytes(info.size))]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 #[component]
@@ -146,7 +149,10 @@ pub(crate) fn MediaPreview(
     let zoom = RwSignal::new(100u16);
     let playback_rate = RwSignal::new("1".to_owned());
     let media_host = NodeRef::<leptos::html::Div>::new();
-    let metadata = RwSignal::new(Value::Null);
+    let metadata = RwSignal::new(None::<MediaMetadataResponse>);
+    // The preview itself still works without its details or subtitles, so what failed to
+    // load is named in the footer, where the details would be.
+    let detail_errors = RwSignal::new(Vec::<String>::new());
     let subtitles = RwSignal::new(Vec::<(String, String, String)>::new());
     let csv_bytes = RwSignal::new(Option::<Vec<u8>>::None);
     let csv_delim = RwSignal::new("auto".to_owned());
@@ -195,7 +201,8 @@ pub(crate) fn MediaPreview(
         image_fallback.set(false);
         zoom.set(100);
         playback_rate.set("1".to_owned());
-        metadata.set(Value::Null);
+        metadata.set(None);
+        detail_errors.set(vec![]);
         subtitles.set(vec![]);
         csv_bytes.set(None);
         csv_delim.set("auto".to_owned());
@@ -215,49 +222,58 @@ pub(crate) fn MediaPreview(
             "image" | "video" | "audio" => {
                 let is_video = kind == "video";
                 spawn_local(async move {
-                    let mut have_subs = false;
-                    let info_url = format!("{BASE}/media-info?path={}", encode(&target));
-                    if let Ok(info) = ApiClient.get(&info_url).await {
-                        if disposed.try_get_value() != Some(false)
-                            || aux_seq.try_get_untracked() != Some(ticket)
-                            || context.session_epoch.try_get_untracked() != Some(auth)
-                            || context.server_epoch.try_get_untracked() != Some(server_epoch)
-                            || context.area_revocation_epoch_untracked(PeerArea::Files)
-                                != files_grant
-                            || !context.can_read_area_untracked(PeerArea::Files)
-                        {
+                    let current = move || {
+                        disposed.try_get_value() == Some(false)
+                            && aux_seq.try_get_untracked() == Some(ticket)
+                            && context.session_epoch.try_get_untracked() == Some(auth)
+                            && context.server_epoch.try_get_untracked() == Some(server_epoch)
+                            && context.area_revocation_epoch_untracked(PeerArea::Files)
+                                == files_grant
+                            && context.can_read_area_untracked(PeerArea::Files)
+                    };
+                    let report = move |template: &str, failure: &ApiError| {
+                        let error = tt(context, &failure.to_string());
+                        detail_errors.update(|errors| {
+                            errors.push(tt_with(context, template, &[("error", &error)]));
+                        });
+                    };
+                    let mut tracks = vec![];
+                    let info = ApiClient
+                        .get_typed::<MediaMetadataResponse>(&format!(
+                            "{BASE}/media-info?path={}",
+                            encode(&target)
+                        ))
+                        .await;
+                    if !current() {
+                        return;
+                    }
+                    match info {
+                        Ok(info) => {
+                            if is_video {
+                                tracks = playable_subtitles(&info.subtitles, server_id.as_deref());
+                            }
+                            metadata.set(Some(info));
+                        }
+                        Err(failure) => report("Couldn't load file details: {error}", &failure),
+                    }
+                    if is_video && tracks.is_empty() {
+                        let found = ApiClient
+                            .get_typed::<SubtitlesDiscoveryResponse>(&format!(
+                                "{BASE}/subtitles?path={}",
+                                encode(&target)
+                            ))
+                            .await;
+                        if !current() {
                             return;
                         }
-                        if is_video {
-                            let tracks = parse_subtitle_tracks(&info, server_id.as_deref());
-                            if !tracks.is_empty() {
-                                have_subs = true;
-                                subtitles.set(tracks);
+                        match found {
+                            Ok(found) => {
+                                tracks = playable_subtitles(&found.subtitles, server_id.as_deref());
                             }
-                        }
-                        if info.is_object() {
-                            metadata.set(info);
+                            Err(failure) => report("Couldn't load subtitles: {error}", &failure),
                         }
                     }
-                    if is_video && !have_subs {
-                        let sub_url = format!("{BASE}/subtitles?path={}", encode(&target));
-                        if let Ok(subs) = ApiClient.get(&sub_url).await {
-                            if disposed.try_get_value() != Some(false)
-                                || aux_seq.try_get_untracked() != Some(ticket)
-                                || context.session_epoch.try_get_untracked() != Some(auth)
-                                || context.server_epoch.try_get_untracked() != Some(server_epoch)
-                                || context.area_revocation_epoch_untracked(PeerArea::Files)
-                                    != files_grant
-                                || !context.can_read_area_untracked(PeerArea::Files)
-                            {
-                                return;
-                            }
-                            let tracks = parse_subtitle_tracks(&subs, server_id.as_deref());
-                            if !tracks.is_empty() {
-                                subtitles.set(tracks);
-                            }
-                        }
-                    }
+                    subtitles.set(tracks);
                 });
             }
             "csv" => {
@@ -296,7 +312,7 @@ pub(crate) fn MediaPreview(
                 aux_loading.set(true);
                 spawn_local(async move {
                     let url = format!("{BASE}/epub?path={}", encode(&target));
-                    let result = ApiClient.get(&url).await;
+                    let result = ApiClient.get_typed::<EpubBookPreview>(&url).await;
                     if disposed.try_get_value() != Some(false)
                         || aux_seq.try_get_untracked() != Some(ticket)
                         || context.session_epoch.try_get_untracked() != Some(auth)
@@ -308,10 +324,7 @@ pub(crate) fn MediaPreview(
                     }
                     aux_loading.set(false);
                     match result {
-                        Ok(book) => match decode_epub_preview(&book, leaf(&target)) {
-                            Ok(parsed) => epub_data.set(Some(parsed)),
-                            Err(msg) => aux_error.set(msg.to_owned()),
-                        },
+                        Ok(book) => epub_data.set(Some(epub_book(&book, leaf(&target)))),
                         Err(err) => aux_error.set(err.to_string()),
                     }
                 });
@@ -819,6 +832,7 @@ pub(crate) fn MediaPreview(
                                                         (true, true) => String::new(),
                                                     };
                                                     view! {
+                                                        <UnreadableRows count=book.unreadable_chapters />
                                                         <div class="af-fx-ed-tools">
                                                             {(!chapter_titles.is_empty()).then(|| view! {
                                                                 <button
@@ -977,25 +991,15 @@ pub(crate) fn MediaPreview(
                     </Show>
 
                     <div class="af-fx-mp-foot">
-                        <Show when=move || metadata.with(Value::is_object)>
+                        <Show when=move || !detail_errors.with(Vec::is_empty)>
+                            <span role="status" data-testid="media-preview-details-error">
+                                {move || detail_errors.with(|errors| errors.join(" · "))}
+                            </span>
+                        </Show>
+                        <Show when=move || metadata.with(Option::is_some)>
                             <span class="af-fx-num" data-testid="media-preview-metadata">
                                 {move || {
-                                    metadata.with(|info| {
-                                        let mut parts = Vec::new();
-                                        if let (Some(w), Some(h)) = (
-                                            info["resolution"]["width"].as_u64(),
-                                            info["resolution"]["height"].as_u64(),
-                                        ) {
-                                            parts.push(format!("{w}×{h}"));
-                                        }
-                                        if let Some(ct) = info["content_type"].as_str().filter(|s| !s.is_empty()) {
-                                            parts.push(ct.to_owned());
-                                        }
-                                        if let Some(size) = info["size"].as_u64() {
-                                            parts.push(bytes(size));
-                                        }
-                                        parts.join(" · ")
-                                    })
+                                    metadata.with(|info| info.as_ref().map(media_details))
                                 }}
                             </span>
                         </Show>

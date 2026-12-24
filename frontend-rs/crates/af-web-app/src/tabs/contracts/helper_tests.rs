@@ -1,17 +1,16 @@
-use super::{decode, rows, try_decode, try_rows};
+use super::{try_decode, try_rows};
 use af_web_core::api::INVALID_RESPONSE;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-#[derive(Debug, Default, PartialEq, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 struct Row {
     id: i64,
 }
 
 #[test]
-fn try_decode_names_the_field_that_the_silent_helper_hides() {
+fn try_decode_names_the_field_that_does_not_match() {
     let renamed = json!({"identifier": 4});
-    assert_eq!(decode::<Row>(&renamed), Row { id: 0 });
     let error = try_decode::<Row>(&renamed).unwrap_err();
     assert_eq!(error.code.as_deref(), Some(INVALID_RESPONSE));
     assert!(error.message.contains("`id`"), "{}", error.message);
@@ -19,9 +18,8 @@ fn try_decode_names_the_field_that_the_silent_helper_hides() {
 }
 
 #[test]
-fn try_rows_reports_the_row_that_the_silent_helper_drops() {
+fn try_rows_reports_the_row_that_does_not_match() {
     let body = json!({"items": [{"id": 1}, {"id": "two"}, {"id": 3}]});
-    assert_eq!(rows::<Row>(&body), [Row { id: 1 }, Row { id: 3 }]);
     let error = try_rows::<Row>(&body).unwrap_err();
     assert_eq!(error.code.as_deref(), Some(INVALID_RESPONSE));
     assert!(error.message.contains("row 2 of 3"), "{}", error.message);
