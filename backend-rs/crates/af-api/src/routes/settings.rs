@@ -4,105 +4,116 @@ use super::blueprints_ingress::{
 };
 use crate::auth::{api_error, AuthUser, PeerPrincipal};
 use crate::peers::errors::PeerError;
+use af_models::api_settings::{SettingsPayload, SettingsResponse, SettingsSaveResponse};
 use af_models::{ai_models, AppIngressConfig};
 use axum::extract::Extension;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use chrono::Utc;
 use once_cell::sync::Lazy;
-use rusqlite::params;
-use serde::{Deserialize, Serialize};
+use rusqlite::{params, OptionalExtension};
 use std::env;
 
-/// Settings API payload. `Debug` is implemented manually so provider API keys are never printed
-/// in plaintext by `{:?}` logging (`SEC-05`).
-#[derive(Clone, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct SettingsPayload {
-    pub ai_model: String,
-    #[serde(default)]
-    pub local_provider: String,
-    #[serde(default)]
-    pub local_model: String,
-    pub system_prompt: String,
-    pub language: String,
-    pub timezone: String,
-    pub update_channel: String,
-    pub default_dashboard: String,
-    pub setup_completed: bool,
-    pub base_domain: String,
-    pub gemini_api_key: String,
-    pub openai_api_key: String,
-    pub lm_studio_endpoint: String,
-    pub ollama_endpoint: String,
-    pub anthropic_api_key: String,
-    pub anthropic_endpoint: String,
-    // The FlowAI provider fields are optional on PUT: omitted values keep what
-    // is stored. GET always returns them.
-    #[serde(default)]
-    pub ai_provider: Option<String>,
-    #[serde(default)]
-    pub claude_cli_enabled: Option<bool>,
-    #[serde(default)]
-    pub codex_cli_enabled: Option<bool>,
-    #[serde(default)]
-    pub gemini_acp_enabled: Option<bool>,
-    #[serde(default)]
-    pub gemini_acp_agent: Option<String>,
-    /// Increases whenever a stored setting changes. A PUT that carries it is
-    /// rejected if the settings changed after it was read; omitting it skips
-    /// the check.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<i64>,
+/// The value of an optional text setting, empty when it is absent.
+fn text(value: &Option<String>) -> &str {
+    value.as_deref().unwrap_or_default()
 }
 
-impl SettingsPayload {
-    fn fill_ai_defaults(&mut self) {
-        self.ai_provider.get_or_insert_with(String::new);
-        self.claude_cli_enabled.get_or_insert(false);
-        self.codex_cli_enabled.get_or_insert(false);
-        self.gemini_acp_enabled.get_or_insert(false);
-        self.gemini_acp_agent
-            .get_or_insert_with(|| "gemini".to_string());
+/// What a read answers for a setting that has no stored value.
+fn unset_settings() -> SettingsPayload {
+    let empty = || Some(String::new());
+    SettingsPayload {
+        ai_model: empty(),
+        local_provider: empty(),
+        local_model: empty(),
+        system_prompt: empty(),
+        language: empty(),
+        timezone: empty(),
+        update_channel: empty(),
+        default_dashboard: empty(),
+        setup_completed: Some(false),
+        base_domain: empty(),
+        gemini_api_key: empty(),
+        openai_api_key: empty(),
+        lm_studio_endpoint: empty(),
+        ollama_endpoint: empty(),
+        anthropic_api_key: empty(),
+        anthropic_endpoint: empty(),
+        ai_provider: empty(),
+        claude_cli_enabled: Some(false),
+        codex_cli_enabled: Some(false),
+        gemini_acp_enabled: Some(false),
+        gemini_acp_agent: Some("gemini".to_string()),
+        revision: None,
     }
 }
 
-/// The stored values the FlowAI provider rules compare a PUT against.
-#[derive(Default)]
-struct StoredAiSettings {
-    ai_provider: String,
-    claude_cli_enabled: bool,
-    codex_cli_enabled: bool,
-    gemini_acp_enabled: bool,
-    gemini_acp_agent: String,
+/// The settings row as stored: API keys are encrypted and the base domain is
+/// not resolved. `None` when there is no row.
+fn read_stored_settings(conn: &rusqlite::Connection) -> rusqlite::Result<Option<SettingsPayload>> {
+    conn.query_row(
+        "SELECT COALESCE(ai_model, 'gemini-4-neon'), COALESCE(system_prompt, ''), COALESCE(language, 'en'), \
+         COALESCE(timezone, 'UTC'), COALESCE(update_channel, 'stable'), COALESCE(default_dashboard, 'overview'), \
+         COALESCE(setup_completed, 0), COALESCE(base_domain, ''), COALESCE(gemini_api_key, ''), \
+         COALESCE(openai_api_key, ''), COALESCE(lm_studio_endpoint, ''), COALESCE(ollama_endpoint, ''), \
+         COALESCE(anthropic_api_key, ''), COALESCE(anthropic_endpoint, ''), \
+         COALESCE(local_provider, ''), COALESCE(local_model, ''), COALESCE(ai_provider, ''), \
+         COALESCE(claude_cli_enabled, 0), COALESCE(codex_cli_enabled, 0), \
+         COALESCE(gemini_acp_enabled, 0), COALESCE(gemini_acp_agent, 'gemini'), revision FROM settings WHERE id = 1",
+        [],
+        |r| {
+            // Read as plain values, so a NULL that slipped past COALESCE is an
+            // error instead of a missing setting.
+            let string = |index: usize| r.get::<_, String>(index).map(Some);
+            let flag = |index: usize| r.get::<_, bool>(index).map(Some);
+            Ok(SettingsPayload {
+                ai_model: string(0)?,
+                system_prompt: string(1)?,
+                language: string(2)?,
+                timezone: string(3)?,
+                update_channel: string(4)?,
+                default_dashboard: string(5)?,
+                setup_completed: flag(6)?,
+                base_domain: string(7)?,
+                gemini_api_key: string(8)?,
+                openai_api_key: string(9)?,
+                lm_studio_endpoint: string(10)?,
+                ollama_endpoint: string(11)?,
+                anthropic_api_key: string(12)?,
+                anthropic_endpoint: string(13)?,
+                local_provider: string(14)?,
+                local_model: string(15)?,
+                ai_provider: string(16)?,
+                claude_cli_enabled: flag(17)?,
+                codex_cli_enabled: flag(18)?,
+                gemini_acp_enabled: flag(19)?,
+                gemini_acp_agent: string(20)?,
+                revision: Some(r.get(21)?),
+            })
+        },
+    )
+    .optional()
 }
 
-/// Fill omitted provider fields from storage and check the result.
-fn merge_ai_provider_settings(
+/// Checks the AI provider a save would leave behind. `effective` is `req` over
+/// the stored settings; a provider that has to be inferred again is cleared in
+/// both. A save that touches none of these settings is not judged by them.
+fn check_ai_provider_settings(
     req: &mut SettingsPayload,
-    stored: StoredAiSettings,
+    effective: &mut SettingsPayload,
 ) -> Result<(), Box<Response>> {
-    let provider_requested = req.ai_provider.is_some();
-    let provider = req.ai_provider.get_or_insert(stored.ai_provider).clone();
-    let claude = *req
-        .claude_cli_enabled
-        .get_or_insert(stored.claude_cli_enabled);
-    let codex = *req
-        .codex_cli_enabled
-        .get_or_insert(stored.codex_cli_enabled);
-    let acp = *req
-        .gemini_acp_enabled
-        .get_or_insert(stored.gemini_acp_enabled);
-    req.gemini_acp_agent.get_or_insert_with(|| {
-        if stored.gemini_acp_agent.is_empty() {
-            "gemini".to_string()
-        } else {
-            stored.gemini_acp_agent
-        }
-    });
-    if provider.is_empty() {
+    let touched = req.ai_model.is_some()
+        || req.ai_provider.is_some()
+        || req.claude_cli_enabled.is_some()
+        || req.codex_cli_enabled.is_some()
+        || req.gemini_acp_enabled.is_some();
+    let provider = text(&effective.ai_provider).to_owned();
+    if !touched || provider.is_empty() {
         return Ok(());
     }
+    let claude = effective.claude_cli_enabled == Some(true);
+    let codex = effective.codex_cli_enabled == Some(true);
+    let acp = effective.gemini_acp_enabled == Some(true);
     let disabled = match provider.as_str() {
         ai_models::PROVIDER_CLAUDE_CLI => !claude,
         ai_models::PROVIDER_CODEX_CLI => !codex,
@@ -116,10 +127,12 @@ fn merge_ai_provider_settings(
             "Enable this CLI provider before selecting it as the default",
         )));
     }
-    if !ai_models::model_matches_provider(&provider, &req.ai_model) {
-        if !provider_requested {
+    let model = text(&effective.ai_model);
+    if !ai_models::model_matches_provider(&provider, model) {
+        if req.ai_provider.is_none() {
             // An older client changed only the model: infer the provider again.
             req.ai_provider = Some(String::new());
+            effective.ai_provider = Some(String::new());
             return Ok(());
         }
         return Err(Box::new(api_error(
@@ -128,7 +141,7 @@ fn merge_ai_provider_settings(
             "The selected model is not offered by the selected provider",
         )));
     }
-    if !ai_models::is_valid_model_id(&req.ai_model) {
+    if !ai_models::is_valid_model_id(model) {
         return Err(Box::new(api_error(
             StatusCode::BAD_REQUEST,
             "INVALID_AI_SETTINGS",
@@ -138,60 +151,22 @@ fn merge_ai_provider_settings(
     Ok(())
 }
 
-impl std::fmt::Debug for SettingsPayload {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never reveal any character, prefix/suffix, or length of an API key.
-        fn redact(value: &str) -> &'static str {
-            if value.trim().is_empty() {
-                "<unset>"
-            } else {
-                "[REDACTED]"
-            }
-        }
-        f.debug_struct("SettingsPayload")
-            .field("ai_model", &self.ai_model)
-            .field("local_provider", &self.local_provider)
-            .field("local_model", &self.local_model)
-            .field("system_prompt", &self.system_prompt)
-            .field("language", &self.language)
-            .field("timezone", &self.timezone)
-            .field("update_channel", &self.update_channel)
-            .field("default_dashboard", &self.default_dashboard)
-            .field("setup_completed", &self.setup_completed)
-            .field("base_domain", &self.base_domain)
-            .field("gemini_api_key", &redact(&self.gemini_api_key))
-            .field("openai_api_key", &redact(&self.openai_api_key))
-            .field("lm_studio_endpoint", &self.lm_studio_endpoint)
-            .field("ollama_endpoint", &self.ollama_endpoint)
-            .field("anthropic_api_key", &redact(&self.anthropic_api_key))
-            .field("anthropic_endpoint", &self.anthropic_endpoint)
-            .field("ai_provider", &self.ai_provider)
-            .field("claude_cli_enabled", &self.claude_cli_enabled)
-            .field("codex_cli_enabled", &self.codex_cli_enabled)
-            .field("gemini_acp_enabled", &self.gemini_acp_enabled)
-            .field("gemini_acp_agent", &self.gemini_acp_agent)
-            .field("revision", &self.revision)
-            .finish()
-    }
-}
-
-impl SettingsPayload {
-    fn provider_config(&self) -> crate::intelligence::ProviderConfig<'_> {
-        crate::intelligence::ProviderConfig {
-            gemini_key: !self.gemini_api_key.trim().is_empty(),
-            openai_key: !self.openai_api_key.trim().is_empty(),
-            anthropic_key: !self.anthropic_api_key.trim().is_empty(),
-            anthropic_endpoint: &self.anthropic_endpoint,
-            ollama_endpoint: &self.ollama_endpoint,
-            lm_studio_endpoint: &self.lm_studio_endpoint,
-            ai_model: &self.ai_model,
-            local_provider: &self.local_provider,
-            ai_provider: self.ai_provider.as_deref().unwrap_or(""),
-            claude_cli_enabled: self.claude_cli_enabled == Some(true),
-            codex_cli_enabled: self.codex_cli_enabled == Some(true),
-            gemini_acp_enabled: self.gemini_acp_enabled == Some(true),
-            gemini_acp_agent: self.gemini_acp_agent.as_deref().unwrap_or(""),
-        }
+fn provider_config(settings: &SettingsPayload) -> crate::intelligence::ProviderConfig<'_> {
+    let has_key = |key: &Option<String>| !text(key).trim().is_empty();
+    crate::intelligence::ProviderConfig {
+        gemini_key: has_key(&settings.gemini_api_key),
+        openai_key: has_key(&settings.openai_api_key),
+        anthropic_key: has_key(&settings.anthropic_api_key),
+        anthropic_endpoint: text(&settings.anthropic_endpoint),
+        ollama_endpoint: text(&settings.ollama_endpoint),
+        lm_studio_endpoint: text(&settings.lm_studio_endpoint),
+        ai_model: text(&settings.ai_model),
+        local_provider: text(&settings.local_provider),
+        ai_provider: text(&settings.ai_provider),
+        claude_cli_enabled: settings.claude_cli_enabled == Some(true),
+        codex_cli_enabled: settings.codex_cli_enabled == Some(true),
+        gemini_acp_enabled: settings.gemini_acp_enabled == Some(true),
+        gemini_acp_agent: text(&settings.gemini_acp_agent),
     }
 }
 
@@ -225,31 +200,25 @@ pub(super) fn mask_secret(raw: &str) -> String {
 
 pub(super) fn redact_settings_for_role(payload: &mut SettingsPayload, role: &str) {
     if role != "admin" {
-        payload.gemini_api_key.clear();
-        payload.openai_api_key.clear();
-        payload.anthropic_api_key.clear();
-        payload.lm_studio_endpoint.clear();
-        payload.ollama_endpoint.clear();
-        payload.anthropic_endpoint.clear();
+        for withheld in [
+            &mut payload.gemini_api_key,
+            &mut payload.openai_api_key,
+            &mut payload.anthropic_api_key,
+            &mut payload.lm_studio_endpoint,
+            &mut payload.ollama_endpoint,
+            &mut payload.anthropic_endpoint,
+        ] {
+            *withheld = Some(String::new());
+        }
     }
 }
 
-fn settings_response(mut settings: SettingsPayload, role: &str) -> Response {
-    #[derive(Serialize)]
-    #[serde(rename_all = "camelCase")]
-    struct SettingsView {
-        #[serde(flatten)]
-        settings: SettingsPayload,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        configured_ai_providers: Option<Vec<&'static str>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        permitted_ai_providers: Option<Vec<&'static str>>,
-    }
-    settings.fill_ai_defaults();
-    let anthropic_key = !settings.anthropic_api_key.trim().is_empty()
+fn settings_response(settings: SettingsPayload, role: &str) -> Response {
+    let mut settings = settings.or(unset_settings());
+    let anthropic_key = !text(&settings.anthropic_api_key).trim().is_empty()
         || env::var("ANTHROPIC_API_KEY").is_ok_and(|value| !value.trim().is_empty());
     let (configured, permitted) = if role == "admin" {
-        let providers = crate::intelligence::configured_ai_providers(&settings.provider_config());
+        let providers = crate::intelligence::configured_ai_providers(&provider_config(&settings));
         (Some(providers), None)
     } else {
         // Describe the account's permissions without exposing installation status,
@@ -269,17 +238,19 @@ fn settings_response(mut settings: SettingsPayload, role: &str) -> Response {
                 crate::intelligence::member_may_use_provider(
                     id,
                     anthropic_key,
-                    &settings.anthropic_endpoint,
+                    text(&settings.anthropic_endpoint),
                 )
             }),
         );
         (None, Some(allowed))
     };
     redact_settings_for_role(&mut settings, role);
-    Json(SettingsView {
+    let names = |providers: Vec<&str>| providers.into_iter().map(str::to_owned).collect();
+    Json(SettingsResponse {
         settings,
-        configured_ai_providers: configured,
-        permitted_ai_providers: permitted,
+        configured_ai_providers: configured.map(names),
+        permitted_ai_providers: permitted.map(names),
+        ..SettingsResponse::default()
     })
     .into_response()
 }
@@ -297,59 +268,23 @@ pub(super) fn get_settings_for_role(role: &str) -> Response {
         );
     };
 
-    let row = conn.query_row(
-        "SELECT COALESCE(ai_model, 'gemini-4-neon'), COALESCE(system_prompt, ''), COALESCE(language, 'en'), \
-         COALESCE(timezone, 'UTC'), COALESCE(update_channel, 'stable'), COALESCE(default_dashboard, 'overview'), \
-         COALESCE(setup_completed, 0), COALESCE(base_domain, ''), COALESCE(gemini_api_key, ''), \
-         COALESCE(openai_api_key, ''), COALESCE(lm_studio_endpoint, ''), COALESCE(ollama_endpoint, ''), \
-         COALESCE(anthropic_api_key, ''), COALESCE(anthropic_endpoint, ''), \
-         COALESCE(local_provider, ''), COALESCE(local_model, ''), COALESCE(ai_provider, ''), \
-         COALESCE(claude_cli_enabled, 0), COALESCE(codex_cli_enabled, 0), \
-         COALESCE(gemini_acp_enabled, 0), COALESCE(gemini_acp_agent, 'gemini'), revision FROM settings WHERE id = 1",
-        [],
-        |r| {
-            let base_domain: String = r.get(7)?;
-            let gemini_raw: String = r.get(8)?;
-            let openai_raw: String = r.get(9)?;
-            let anthropic_raw: String = r.get(12)?;
-            Ok(SettingsPayload {
-                ai_model: r.get(0)?,
-                system_prompt: r.get(1)?,
-                language: r.get(2)?,
-                timezone: r.get(3)?,
-                update_channel: r.get(4)?,
-                default_dashboard: r.get(5)?,
-                setup_completed: r.get(6)?,
-                base_domain,
-                gemini_api_key: mask_secret(&gemini_raw),
-                openai_api_key: mask_secret(&openai_raw),
-                lm_studio_endpoint: r.get(10)?,
-                ollama_endpoint: r.get(11)?,
-                anthropic_api_key: mask_secret(&anthropic_raw),
-                anthropic_endpoint: r.get(13)?,
-                local_provider: r.get(14)?,
-                local_model: r.get(15)?,
-                ai_provider: Some(r.get(16)?),
-                claude_cli_enabled: Some(r.get(17)?),
-                codex_cli_enabled: Some(r.get(18)?),
-                gemini_acp_enabled: Some(r.get(19)?),
-                gemini_acp_agent: Some(r.get(20)?),
-                revision: Some(r.get(21)?),
-            })
-        },
-    );
-
+    let row = read_stored_settings(&conn);
     drop(conn);
     match row {
-        Ok(mut payload) => {
-            if payload.base_domain.is_empty() {
-                payload.base_domain = af_services::resolve_base_domain();
+        Ok(Some(mut payload)) => {
+            for key in [
+                &mut payload.gemini_api_key,
+                &mut payload.openai_api_key,
+                &mut payload.anthropic_api_key,
+            ] {
+                *key = Some(mask_secret(text(key)));
+            }
+            if text(&payload.base_domain).is_empty() {
+                payload.base_domain = Some(af_services::resolve_base_domain());
             }
             settings_response(payload, role)
         }
-        Err(rusqlite::Error::QueryReturnedNoRows) => {
-            settings_response(SettingsPayload::default(), role)
-        }
+        Ok(None) => settings_response(SettingsPayload::default(), role),
         Err(error) => {
             tracing::warn!(%error, "Failed to load settings");
             api_error(
@@ -375,6 +310,7 @@ pub(super) static BASE_DOMAIN_SYNC_STAGE_HOOK: Lazy<
     std::sync::Mutex<Option<BaseDomainSyncPauseHook>>,
 > = Lazy::new(|| std::sync::Mutex::new(None));
 
+/// Saves the settings the request carries and keeps the others.
 pub(super) async fn update_settings(
     Extension(user): Extension<AuthUser>,
     peer: Option<Extension<PeerPrincipal>>,
@@ -383,17 +319,38 @@ pub(super) async fn update_settings(
     if let Err(response) = crate::auth::require_admin(&user) {
         return *response;
     }
-    req.ai_model = req.ai_model.trim().to_owned();
-    req.local_provider = req.local_provider.trim().to_owned();
-    req.local_model = req.local_model.trim().to_owned();
-    if (!req.local_provider.is_empty()
-        && !matches!(
-            req.local_provider.as_str(),
-            "lm-studio" | "ollama" | "anthropic-local"
-        ))
-        || (!req.local_model.is_empty()
-            && !crate::intelligence::is_valid_local_model_id(&req.local_model))
-        || crate::intelligence::is_forbidden_model_alias(&req.ai_model)
+    if req
+        == (SettingsPayload {
+            revision: req.revision,
+            ..SettingsPayload::default()
+        })
+    {
+        // Misspelled names would otherwise look like a successful save.
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "NO_SETTINGS",
+            "The request contains no known setting",
+        );
+    }
+    for value in [
+        &mut req.ai_model,
+        &mut req.local_provider,
+        &mut req.local_model,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        *value = value.trim().to_owned();
+    }
+    let local_model = text(&req.local_model);
+    if !matches!(
+        text(&req.local_provider),
+        "" | "lm-studio" | "ollama" | "anthropic-local"
+    ) || (!local_model.is_empty() && !crate::intelligence::is_valid_local_model_id(local_model))
+        || req
+            .ai_model
+            .as_deref()
+            .is_some_and(crate::intelligence::is_forbidden_model_alias)
     {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -429,7 +386,10 @@ pub(super) async fn update_settings(
         &mut req.lm_studio_endpoint,
         &mut req.ollama_endpoint,
         &mut req.anthropic_endpoint,
-    ] {
+    ]
+    .into_iter()
+    .flatten()
+    {
         if !endpoint.trim().is_empty() {
             if crate::intelligence::is_self_target_ai_endpoint(endpoint) {
                 return api_error(
@@ -487,26 +447,22 @@ pub(super) async fn update_settings(
             .is_ok_and(|ip| ip.to_canonical().is_loopback())
     }
 
-    let channel = if req.update_channel == "nightly" {
-        "nightly"
-    } else if req.update_channel == "experimental" {
-        "experimental"
-    } else {
-        "stable"
-    };
-    let norm_domain = if req.base_domain.trim().is_empty() {
-        String::new()
-    } else {
-        let n = af_db::normalize_base_domain(&req.base_domain);
-        if n.is_empty() {
+    if let Some(channel) = req.update_channel.as_mut() {
+        if !matches!(channel.as_str(), "nightly" | "experimental") {
+            *channel = "stable".to_owned();
+        }
+    }
+    if let Some(domain) = req.base_domain.as_mut() {
+        let normalized = af_db::normalize_base_domain(domain);
+        if normalized.is_empty() && !domain.trim().is_empty() {
             return api_error(
                 StatusCode::BAD_REQUEST,
                 "INVALID_DOMAIN",
                 "Invalid base domain",
             );
         }
-        n
-    };
+        *domain = normalized;
+    }
 
     // Serialize all PUT /admin/settings writes (including fast-path and blank saves)
     // against in-flight base-domain syncs without requiring the privileged runner for
@@ -536,14 +492,8 @@ pub(super) async fn update_settings(
         }
     }
 
-    let (prev_anth_endpoint, prev_anth_key, prev_base_domain_raw, prev_channel): (String, String, String, String) = match conn
-        .query_row(
-            "SELECT COALESCE(anthropic_endpoint, ''), COALESCE(anthropic_api_key, ''), COALESCE(base_domain, ''), COALESCE(update_channel, 'stable') FROM settings WHERE id = 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        ) {
-        Ok(values) => values,
-        Err(rusqlite::Error::QueryReturnedNoRows) => Default::default(),
+    let stored = match read_stored_settings(&conn) {
+        Ok(stored) => stored.unwrap_or_else(unset_settings),
         Err(error) => {
             tracing::warn!(%error, "Could not inspect current settings state");
             return api_error(
@@ -553,34 +503,11 @@ pub(super) async fn update_settings(
             );
         }
     };
-    let stored_ai = match conn.query_row(
-        "SELECT COALESCE(ai_provider, ''), COALESCE(claude_cli_enabled, 0), COALESCE(codex_cli_enabled, 0), COALESCE(gemini_acp_enabled, 0), COALESCE(gemini_acp_agent, 'gemini') FROM settings WHERE id = 1",
-        [],
-        |r| {
-            Ok(StoredAiSettings {
-                ai_provider: r.get(0)?,
-                claude_cli_enabled: r.get(1)?,
-                codex_cli_enabled: r.get(2)?,
-                gemini_acp_enabled: r.get(3)?,
-                gemini_acp_agent: r.get(4)?,
-            })
-        },
-    ) {
-        Ok(values) => values,
-        Err(rusqlite::Error::QueryReturnedNoRows) => StoredAiSettings::default(),
-        Err(error) => {
-            tracing::warn!(%error, "Could not inspect current AI provider settings");
-            return api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "SETTINGS_SAVE_FAILED",
-                "Settings could not be saved",
-            );
-        }
-    };
-    if let Err(response) = merge_ai_provider_settings(&mut req, stored_ai) {
+    let db_prev_base_domain = af_db::normalize_base_domain(text(&stored.base_domain));
+    let mut effective = req.clone().or(stored.clone());
+    if let Err(response) = check_ai_provider_settings(&mut req, &mut effective) {
         return *response;
     }
-    let db_prev_base_domain = af_db::normalize_base_domain(&prev_base_domain_raw);
     let pending_sync = match af_db::get_pending_base_domain_sync(&conn) {
         Ok(pending) => pending,
         Err(error) => {
@@ -592,24 +519,25 @@ pub(super) async fn update_settings(
             );
         }
     };
-    let effective_prev_anth = if prev_anth_endpoint.trim().is_empty() {
-        "https://api.anthropic.com"
-    } else {
-        prev_anth_endpoint.trim()
+    let anthropic_endpoint = |settings: &SettingsPayload| match text(&settings.anthropic_endpoint) {
+        endpoint if endpoint.trim().is_empty() => "https://api.anthropic.com".to_owned(),
+        endpoint => endpoint.trim().to_owned(),
     };
-    let effective_next_anth = if req.anthropic_endpoint.trim().is_empty() {
-        "https://api.anthropic.com"
-    } else {
-        req.anthropic_endpoint.trim()
-    };
-    let retaining_anth_key =
-        is_masked_secret(&req.anthropic_api_key) && !prev_anth_key.trim().is_empty();
-    let supplying_fresh_anth_key =
-        !req.anthropic_api_key.trim().is_empty() && !is_masked_secret(&req.anthropic_api_key);
+    let next_anth_endpoint = text(&effective.anthropic_endpoint).trim();
+    let supplying_fresh_anth_key = req
+        .anthropic_api_key
+        .as_deref()
+        .is_some_and(|key| !key.trim().is_empty() && !is_masked_secret(key));
+    let retaining_anth_key = req
+        .anthropic_api_key
+        .as_deref()
+        .is_none_or(is_masked_secret)
+        && !text(&stored.anthropic_api_key).trim().is_empty();
     let will_have_anth_key = supplying_fresh_anth_key || retaining_anth_key;
 
     if retaining_anth_key
-        && endpoint_origin_tuple(effective_prev_anth) != endpoint_origin_tuple(effective_next_anth)
+        && endpoint_origin_tuple(&anthropic_endpoint(&stored))
+            != endpoint_origin_tuple(&anthropic_endpoint(&effective))
     {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -618,9 +546,9 @@ pub(super) async fn update_settings(
         );
     }
     if will_have_anth_key
-        && !req.anthropic_endpoint.trim().is_empty()
-        && !req.anthropic_endpoint.trim().starts_with("https://")
-        && !is_loopback_ai_endpoint_url(&req.anthropic_endpoint)
+        && !next_anth_endpoint.is_empty()
+        && !next_anth_endpoint.starts_with("https://")
+        && !is_loopback_ai_endpoint_url(next_anth_endpoint)
     {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -629,14 +557,23 @@ pub(super) async fn update_settings(
         );
     }
 
-    let sync_needed =
-        !norm_domain.is_empty() && (norm_domain != db_prev_base_domain || pending_sync.is_some());
+    // Only a save that names the base domain can change or synchronize it.
+    let domain_changed = req
+        .base_domain
+        .as_ref()
+        .is_some_and(|domain| *domain != db_prev_base_domain);
+    let sync_domain = req
+        .base_domain
+        .clone()
+        .filter(|domain| !domain.is_empty() && (domain_changed || pending_sync.is_some()));
     if let Some(Extension(peer)) = peer {
-        let missing_access = if (sync_needed || norm_domain != db_prev_base_domain)
+        let missing_access = if (sync_domain.is_some() || domain_changed)
             && !(peer.access.network.allows_write() && peer.access.marketplace.allows_write())
         {
             Some("Changing or synchronizing the base domain requires write access to Network and Marketplace")
-        } else if channel != prev_channel && !peer.access.updates.allows_write() {
+        } else if effective.update_channel != stored.update_channel
+            && !peer.access.updates.allows_write()
+        {
             Some("Changing the update channel requires write access to Updates")
         } else {
             None
@@ -646,15 +583,15 @@ pub(super) async fn update_settings(
                 .into_response();
         }
     }
-    if !sync_needed {
+    let Some(sync_domain) = sync_domain else {
         let saved = (|| -> anyhow::Result<Option<i64>> {
             let transaction =
                 conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             if !revision_is_current(&transaction, req.revision)? {
                 return Ok(None);
             }
-            persist_settings_in_tx(&transaction, &req, channel, &norm_domain)?;
-            if norm_domain.is_empty() {
+            persist_settings_in_tx(&transaction, &req)?;
+            if req.base_domain.as_deref() == Some("") {
                 if let Some(ref pending) = pending_sync {
                     if !db_prev_base_domain.is_empty()
                         && !pending
@@ -702,51 +639,45 @@ pub(super) async fn update_settings(
         af_db::get_base_domain();
         drop(settings_guard);
 
-        req.revision = Some(revision);
-        return saved_settings_response(req, channel, norm_domain);
-    }
+        return saved_settings_response(effective, revision);
+    };
 
     drop(conn);
-    let sync_req = req.clone();
-    let sync_domain = norm_domain.clone();
-    let sync_channel = channel;
     // Keep settings write serialization and lifecycle admission active until host
     // synchronization or rollback finishes, including when the HTTP client disconnects.
     let synchronized = tokio::spawn(async move {
         let _settings_guard = settings_guard;
         af_services::mutators::with_blueprint_admission(async move {
-            Ok(synchronize_base_domain_update(sync_req, sync_channel, sync_domain).await)
+            Ok(synchronize_base_domain_update(req, sync_domain).await)
         })
         .await
     })
     .await;
-    req.revision = match synchronized {
-        Ok(Ok(Ok(revision))) => Some(revision),
+    let revision = match synchronized {
+        Ok(Ok(Ok(revision))) => revision,
         Ok(Ok(Err(failure))) => return base_domain_sync_failure_response(failure),
         Ok(Err(error)) => return blueprint_sync_failure_response(&error),
         Err(error) => return blueprint_sync_failure_response(&anyhow::Error::new(error)),
     };
 
-    saved_settings_response(req, channel, norm_domain)
+    saved_settings_response(effective, revision)
 }
 
-/// The PUT response: what was saved, without the submitted API keys.
-fn saved_settings_response(
-    mut saved: SettingsPayload,
-    channel: &str,
-    norm_domain: String,
-) -> Response {
-    saved.gemini_api_key.clear();
-    saved.openai_api_key.clear();
-    saved.anthropic_api_key.clear();
-    saved.base_domain = norm_domain;
-    saved.update_channel = channel.to_string();
-
-    Json(serde_json::json!({
-        "message": "Settings saved successfully",
-        "revision": saved.revision,
-        "data": saved,
-    }))
+/// The PUT response: what is stored now, without any API key.
+fn saved_settings_response(mut saved: SettingsPayload, revision: i64) -> Response {
+    for key in [
+        &mut saved.gemini_api_key,
+        &mut saved.openai_api_key,
+        &mut saved.anthropic_api_key,
+    ] {
+        *key = Some(String::new());
+    }
+    saved.revision = Some(revision);
+    Json(SettingsSaveResponse {
+        message: "Settings saved successfully".to_owned(),
+        revision: Some(revision),
+        data: Some(saved),
+    })
     .into_response()
 }
 
@@ -776,17 +707,25 @@ fn settings_changed_response() -> Response {
     )
 }
 
+/// Writes the settings `req` carries. An absent one keeps its stored value.
 pub(super) fn persist_settings_in_tx(
     transaction: &rusqlite::Connection,
     req: &SettingsPayload,
-    channel: &str,
-    norm_domain: &str,
 ) -> anyhow::Result<()> {
     let updated = transaction.execute(
-        "UPDATE settings SET ai_model = ?1, system_prompt = ?2, language = ?3, timezone = ?4, \
-         update_channel = ?5, default_dashboard = ?6, setup_completed = ?7, base_domain = ?8, \
-         lm_studio_endpoint = ?9, ollama_endpoint = ?10, anthropic_endpoint = ?11, \
-         local_provider = ?12, local_model = ?13, \
+        "UPDATE settings SET ai_model = COALESCE(?1, ai_model), \
+         system_prompt = COALESCE(?2, system_prompt), \
+         language = COALESCE(?3, language), \
+         timezone = COALESCE(?4, timezone), \
+         update_channel = COALESCE(?5, update_channel), \
+         default_dashboard = COALESCE(?6, default_dashboard), \
+         setup_completed = COALESCE(?7, setup_completed), \
+         base_domain = COALESCE(?8, base_domain), \
+         lm_studio_endpoint = COALESCE(?9, lm_studio_endpoint), \
+         ollama_endpoint = COALESCE(?10, ollama_endpoint), \
+         anthropic_endpoint = COALESCE(?11, anthropic_endpoint), \
+         local_provider = COALESCE(?12, local_provider), \
+         local_model = COALESCE(?13, local_model), \
          ai_provider = COALESCE(?14, ai_provider), \
          claude_cli_enabled = COALESCE(?15, claude_cli_enabled), \
          codex_cli_enabled = COALESCE(?16, codex_cli_enabled), \
@@ -798,10 +737,10 @@ pub(super) fn persist_settings_in_tx(
             req.system_prompt,
             req.language,
             req.timezone,
-            channel,
+            req.update_channel,
             req.default_dashboard,
             req.setup_completed,
-            norm_domain,
+            req.base_domain,
             req.lm_studio_endpoint,
             req.ollama_endpoint,
             req.anthropic_endpoint,
@@ -820,7 +759,7 @@ pub(super) fn persist_settings_in_tx(
         ("openai_api_key", &req.openai_api_key),
         ("anthropic_api_key", &req.anthropic_api_key),
     ] {
-        if !is_masked_secret(value) {
+        if let Some(value) = value.as_deref().filter(|value| !is_masked_secret(value)) {
             let encrypted = if value.is_empty() {
                 String::new()
             } else {
@@ -1090,7 +1029,6 @@ pub(super) async fn apply_planned_active_ingress_update(
 
 pub(super) async fn synchronize_base_domain_update(
     req: SettingsPayload,
-    channel: &'static str,
     norm_domain: String,
 ) -> Result<i64, BaseDomainSyncFailure> {
     let plan_domain = norm_domain.clone();
@@ -1480,12 +1418,11 @@ pub(super) async fn synchronize_base_domain_update(
         });
     }
 
-    let final_domain = norm_domain.clone();
     let finalized = tokio::task::spawn_blocking(move || -> anyhow::Result<i64> {
         let mut conn = af_db::get_conn()?;
         let transaction =
             conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        persist_settings_in_tx(&transaction, &req, channel, &final_domain)?;
+        persist_settings_in_tx(&transaction, &req)?;
         for retained in retained_updates {
             af_db::update_retained_app_ingress_config_in_tx(
                 &transaction,
@@ -1526,8 +1463,9 @@ pub(super) async fn synchronize_base_domain_update(
 }
 
 #[cfg(test)]
-mod settings_payload_debug_tests {
+mod settings_contract_tests {
     use super::SettingsPayload;
+    use serde_json::{json, Value};
 
     async fn put(changes: serde_json::Value) -> (u16, serde_json::Value) {
         let mut body = serde_json::json!({
@@ -1540,6 +1478,10 @@ mod settings_payload_debug_tests {
         for (key, value) in changes.as_object().unwrap() {
             body[key] = value.clone();
         }
+        put_only(body).await
+    }
+
+    async fn put_only(body: Value) -> (u16, Value) {
         let admin = crate::auth::AuthUser {
             user_id: 1,
             username: "admin".into(),
@@ -1617,9 +1559,7 @@ mod settings_payload_debug_tests {
             revision: Some(loaded),
             ..SettingsPayload::default()
         };
-        match super::synchronize_base_domain_update(stale, "stable", "stale.example.test".into())
-            .await
-        {
+        match super::synchronize_base_domain_update(stale, "stale.example.test".into()).await {
             Err(super::BaseDomainSyncFailure::SettingsChanged) => {}
             Err(super::BaseDomainSyncFailure::Phase {
                 failed_phase,
@@ -1683,36 +1623,232 @@ mod settings_payload_debug_tests {
         }
     }
 
-    #[test]
-    fn sec05_settings_payload_debug_redacts_api_keys() {
-        let payload = SettingsPayload {
-            ai_model: "gemini-2.5-pro".to_string(),
-            gemini_api_key: "AIzaSyD-gemini-plaintext-9911".to_string(),
-            openai_api_key: "sk-proj-openai-plaintext-9922".to_string(),
-            anthropic_api_key: "sk-ant-api03-anthropic-plaintext-9933".to_string(),
-            base_domain: "example.test".to_string(),
-            ..SettingsPayload::default()
-        };
-        for rendered in [format!("{payload:?}"), format!("{payload:#?}")] {
-            for secret in [
-                "plaintext",
-                "9911",
-                "9922",
-                "9933",
-                "AIzaSyD",
-                "sk-ant",
-                "sk-proj",
-            ] {
-                assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
+    /// The stored value behind each API setting, with the API keys decrypted.
+    fn stored_settings() -> Value {
+        let conn = af_db::get_conn().unwrap();
+        let mut stored = serde_json::to_value(super::read_stored_settings(&conn).unwrap()).unwrap();
+        for key in ["geminiApiKey", "openaiApiKey", "anthropicApiKey"] {
+            let raw = stored[key].as_str().unwrap();
+            if !raw.is_empty() {
+                stored[key] = af_db::decrypt_key(raw).unwrap().into();
             }
-            assert_eq!(rendered.matches("[REDACTED]").count(), 3, "{rendered}");
-            assert!(rendered.contains("gemini-2.5-pro") && rendered.contains("example.test"));
         }
-        let rendered = format!("{:?}", SettingsPayload::default());
-        assert_eq!(rendered.matches("<unset>").count(), 3, "{rendered}");
-        assert!(!rendered.contains("[REDACTED]"));
-        // Serialization (API contract) is unchanged by the redacting Debug impl.
-        let json = serde_json::to_value(&payload).unwrap();
-        assert_eq!(json["geminiApiKey"], "AIzaSyD-gemini-plaintext-9911");
+        stored
+    }
+
+    /// Every setting, with a value that differs from its default.
+    fn configured() -> Value {
+        json!({
+            "aiModel": "qwen", "localProvider": "ollama", "localModel": "qwen",
+            "systemPrompt": "Be brief", "language": "fr", "timezone": "Europe/Paris",
+            "updateChannel": "nightly", "defaultDashboard": "services", "setupCompleted": true,
+            "geminiApiKey": "example-1111", "openaiApiKey": "example-2222",
+            "anthropicApiKey": "example-3333",
+            "lmStudioEndpoint": "http://10.0.0.10:1234",
+            "ollamaEndpoint": "http://10.0.0.11:11434",
+            "anthropicEndpoint": "https://anthropic.example.test",
+            "aiProvider": "ollama", "claudeCliEnabled": true, "codexCliEnabled": true,
+            "geminiAcpEnabled": true, "geminiAcpAgent": "antigravity",
+        })
+    }
+
+    async fn seed() -> Value {
+        if std::env::var_os("AES_MASTER_KEY").is_none() {
+            std::env::set_var("AES_MASTER_KEY", "ci-test-aes-key-exactly-32bytes!");
+        }
+        af_db::init_aes_key().unwrap();
+        crate::plugins::tests::ensure_shared_test_db();
+        // Saving a base domain synchronizes the host, so store it directly.
+        af_db::get_conn()
+            .unwrap()
+            .execute(
+                "UPDATE settings SET base_domain = 'home.example.test' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        let (status, body) = put_only(configured()).await;
+        assert_eq!(status, 200, "{body}");
+        stored_settings()
+    }
+
+    #[tokio::test]
+    async fn settings_bodies_keep_their_wire_format() {
+        if crate::plugins::tests::run_plugin_test_in_subprocess() {
+            return;
+        }
+        for name in ["GEMINI_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"] {
+            std::env::remove_var(name);
+        }
+        std::env::remove_var("AF_AI_ALLOW_USER_CLOUD_PROVIDERS");
+        seed().await;
+
+        let mut admin = get("admin").await;
+        let revision = admin["revision"].clone();
+        assert!(revision.is_i64(), "{admin}");
+        let providers = admin["configuredAiProviders"].take();
+        assert!(providers.as_array().unwrap().contains(&json!("ollama")));
+        let mut expected = json!({
+            "aiModel": "qwen", "localProvider": "ollama", "localModel": "qwen",
+            "systemPrompt": "Be brief", "language": "fr", "timezone": "Europe/Paris",
+            "updateChannel": "nightly", "defaultDashboard": "services", "setupCompleted": true,
+            "baseDomain": "home.example.test", "geminiApiKey": "****1111",
+            "openaiApiKey": "****2222", "lmStudioEndpoint": "http://10.0.0.10:1234",
+            "ollamaEndpoint": "http://10.0.0.11:11434", "anthropicApiKey": "****3333",
+            "anthropicEndpoint": "https://anthropic.example.test", "aiProvider": "ollama",
+            "claudeCliEnabled": true, "codexCliEnabled": true, "geminiAcpEnabled": true,
+            "geminiAcpAgent": "antigravity", "revision": revision,
+            "configuredAiProviders": null,
+        });
+        assert_eq!(admin, expected);
+
+        // A member sees no key, endpoint or installed provider.
+        let member = get("user").await;
+        expected
+            .as_object_mut()
+            .unwrap()
+            .remove("configuredAiProviders");
+        expected["permittedAiProviders"] = member["permittedAiProviders"].clone();
+        assert!(expected["permittedAiProviders"].is_array(), "{member}");
+        for withheld in [
+            "geminiApiKey",
+            "openaiApiKey",
+            "anthropicApiKey",
+            "lmStudioEndpoint",
+            "ollamaEndpoint",
+            "anthropicEndpoint",
+        ] {
+            expected[withheld] = json!("");
+        }
+        assert_eq!(member, expected);
+
+        // A save answers with every setting and never with a key.
+        let mut full = configured();
+        full["baseDomain"] = json!("home.example.test");
+        full["timezone"] = json!("UTC");
+        full["updateChannel"] = json!("unknown");
+        let (status, saved) = put_only(full.clone()).await;
+        assert_eq!(status, 200, "{saved}");
+        full["updateChannel"] = json!("stable");
+        for key in ["geminiApiKey", "openaiApiKey", "anthropicApiKey"] {
+            full[key] = json!("");
+        }
+        full["revision"] = get("admin").await["revision"].clone();
+        assert_eq!(
+            saved,
+            json!({
+                "message": "Settings saved successfully",
+                "revision": full["revision"],
+                "data": full,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_partial_save_changes_only_the_settings_it_names() {
+        if crate::plugins::tests::run_plugin_test_in_subprocess() {
+            return;
+        }
+        let mut stored = seed().await;
+        for (name, value) in [
+            ("systemPrompt", json!("Be thorough")),
+            ("language", json!("de")),
+            ("timezone", json!("UTC")),
+            ("updateChannel", json!("experimental")),
+            ("defaultDashboard", json!("overview")),
+            ("setupCompleted", json!(false)),
+            ("aiModel", json!("llama")),
+            ("localProvider", json!("lm-studio")),
+            ("localModel", json!("")),
+            ("geminiApiKey", json!("gemini-key-4444")),
+            ("openaiApiKey", json!("")),
+            ("lmStudioEndpoint", json!("")),
+            ("ollamaEndpoint", json!("http://10.0.0.12:11434")),
+            ("claudeCliEnabled", json!(false)),
+            ("codexCliEnabled", json!(false)),
+            ("geminiAcpEnabled", json!(false)),
+            ("geminiAcpAgent", json!("gemini")),
+            ("aiProvider", json!("")),
+        ] {
+            let revision = stored["revision"].as_i64().unwrap();
+            let (status, saved) = put_only(json!({"revision": revision, name: value})).await;
+            assert_eq!(status, 200, "{name}: {saved}");
+            stored[name] = value;
+            let current = stored_settings();
+            assert!(current["revision"].as_i64() > Some(revision), "{name}");
+            stored["revision"] = current["revision"].clone();
+            assert_eq!(current, stored, "{name}");
+
+            // The answer describes everything that is stored, not just the change.
+            let mut described = stored.clone();
+            for key in ["geminiApiKey", "openaiApiKey", "anthropicApiKey"] {
+                described[key] = json!("");
+            }
+            assert_eq!(saved["data"], described, "{name}");
+        }
+
+        // `null` and a masked key also mean "unchanged".
+        let (status, _) = put_only(json!({
+            "language": "es", "timezone": null, "baseDomain": null, "anthropicApiKey": "****3333",
+        }))
+        .await;
+        assert_eq!(status, 200);
+        let current = stored_settings();
+        stored["language"] = json!("es");
+        stored["revision"] = current["revision"].clone();
+        assert_eq!(current, stored);
+        assert!(
+            af_db::get_pending_base_domain_sync(&af_db::get_conn().unwrap())
+                .unwrap()
+                .is_none()
+        );
+
+        // A stored key stays bound to its endpoint even when the save omits it.
+        let (status, body) =
+            put_only(json!({"anthropicEndpoint": "https://other.example.test"})).await;
+        assert_eq!(
+            (status, &body["code"]),
+            (400, &json!("ENDPOINT_KEY_REBIND_DENIED"))
+        );
+
+        // Nothing recognizable is not a successful save.
+        for body in [
+            json!({}),
+            json!({"base_domain": "x.test"}),
+            json!({"revision": 1}),
+        ] {
+            let (status, answer) = put_only(body).await;
+            assert_eq!((status, &answer["code"]), (400, &json!("NO_SETTINGS")));
+        }
+        assert_eq!(stored_settings(), stored);
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_save_is_not_judged_by_the_stored_ai_provider() {
+        if crate::plugins::tests::run_plugin_test_in_subprocess() {
+            return;
+        }
+        seed().await;
+        // A provider whose CLI was switched off outside the settings page.
+        af_db::get_conn()
+            .unwrap()
+            .execute(
+                "UPDATE settings SET ai_provider = 'claude-cli', claude_cli_enabled = 0 WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        let (status, body) = put_only(json!({"language": "it"})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["data"]["aiProvider"], "claude-cli");
+        let (status, body) = put_only(json!({"aiModel": "opus"})).await;
+        assert_eq!(
+            (status, &body["code"]),
+            (409, &json!("AI_PROVIDER_DISABLED"))
+        );
+        // An older client that changes only the model has the provider inferred again.
+        let (status, body) =
+            put_only(json!({"claudeCliEnabled": true, "aiModel": "gemini-4-argon"})).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["data"]["aiProvider"], "");
+        assert_eq!(stored_settings()["aiProvider"], "");
     }
 }
