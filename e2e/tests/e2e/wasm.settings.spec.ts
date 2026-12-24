@@ -85,6 +85,7 @@ test('bulk session revocation targets only explicitly non-current session famili
   await page.route('**/api/v1/auth/sessions', route =>
     route.fulfill({ json: { sessions: families.filter(item => !deleted.includes(item.jti)) } }));
   await page.route('**/api/v1/auth/sessions/*', route => {
+    if (route.request().url().endsWith('/activity')) return route.fallback();
     expect(route.request().method()).toBe('DELETE');
     deleted.push(new URL(route.request().url()).pathname.split('/').pop()!);
     return route.fulfill({ json: { success: true } });
