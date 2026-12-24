@@ -125,12 +125,13 @@ test('real Users role and Notifications alert changes persist for their server i
     try {
       const [member] = (await readUsers(page)).filter(user => user.username === username);
       expect(member).toMatchObject({ id: seededId, username, role: 'user' });
-      const settings = page.waitForResponse(response =>
-        new URL(response.url()).pathname === '/api/v1/auth/settings' && response.ok(),
-        { timeout: 15_000 },
-      );
+      // Ask the API directly. A response the page received can belong to the dashboard that
+      // `goto` just left, and WebKit has then already dropped its body.
+      const settings = await page.request.get('/api/v1/auth/settings', { maxRedirects: 0 });
+      expect(settings.status()).toBe(200);
+      const { setupCompleted } = await settings.json();
       await page.goto('/?tab=users');
-      if ((await (await settings).json()).setupCompleted === false) {
+      if (setupCompleted === false) {
         // A stand-alone live run starts with a disposable, unconfigured dashboard.
         const onboarding = page.getByRole('dialog', { name: 'Welcome to AetherFlow', exact: true });
         await expect(onboarding.getByLabel('Base domain', { exact: true })).toBeVisible();

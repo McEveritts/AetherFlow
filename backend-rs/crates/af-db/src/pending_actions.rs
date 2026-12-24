@@ -110,8 +110,10 @@ pub(crate) fn count_pending_actions_with_connection(conn: &Connection) -> anyhow
 
 static PENDING_ACTIONS_OBSERVER: Mutex<Option<fn(i64)>> = Mutex::new(None);
 
-/// Calls `observer` with the new number of pending actions after every change to it,
-/// whoever made the change. It runs on the thread that made it, so it must not block.
+/// Calls `observer` with the new number of pending actions after every change that this
+/// process makes to it. Today that is every change: the `af` command only reads them.
+/// The dashboard's regular refresh corrects anything else. `observer` runs on the thread
+/// that made the change, so it must not block.
 pub fn observe_pending_actions(observer: fn(i64)) {
     *PENDING_ACTIONS_OBSERVER
         .lock()

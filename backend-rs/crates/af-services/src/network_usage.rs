@@ -24,7 +24,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[cfg(not(test))]
 const SHOW_TIMEOUT: Duration = Duration::from_secs(5);
+/// Tests run a script in place of `systemctl`, which can take seconds on a busy machine.
+#[cfg(test)]
+const SHOW_TIMEOUT: Duration = Duration::from_secs(60);
 /// Requests per unit before waiting [`ENABLE_RETRY`]. One can be undone by a
 /// `daemon-reload` before the next sample, so a single failure proves nothing.
 const ENABLE_ATTEMPTS: u32 = 3;
