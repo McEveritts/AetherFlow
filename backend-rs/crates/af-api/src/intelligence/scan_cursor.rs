@@ -1,7 +1,7 @@
+use af_models::crash::Mutex;
 use axum::http::StatusCode;
 use std::collections::HashMap;
 use std::path::{Path as StdPath, PathBuf};
-use std::sync::Mutex;
 
 pub(super) const MAX_SCAN_DEPTH: usize = 32;
 pub(super) const MAX_SCAN_FILES: usize = 10_000;

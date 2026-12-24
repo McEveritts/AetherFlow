@@ -318,6 +318,17 @@ fn test_runtime_snapshot_ordinary_cleanup_and_incomplete_rollback_preservation()
         preserved_backup.is_dir(),
         "preserve_on_drop must keep backup under persistent recovery root"
     );
+
+    // 4. A crash unwinds through the snapshot, which is then the only way back.
+    let snap_crash = PackageRuntimeSnapshot::capture("sonarr", &[], &env_cfg, false)
+        .expect("fourth capture should succeed");
+    let crash_backup = snap_crash.backup_root.clone();
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _snapshot = snap_crash;
+        panic!("injected crash");
+    }));
+    assert!(crashed.is_err());
+    assert!(crash_backup.is_dir(), "a crash must keep the snapshot");
     assert_eq!(
         preserved_backup.parent(),
         Some(expected_recovery_root.as_path())
