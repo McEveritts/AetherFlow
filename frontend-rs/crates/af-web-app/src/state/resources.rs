@@ -251,7 +251,7 @@ pub fn json_rows_ref(value: &Value) -> &[Value] {
 }
 
 /// `json_rows_ref` that reports a payload holding no list at all. An empty body, or a
-/// known key holding `null`, is an empty list: the Go server encoded those as `null`.
+/// known key holding `null`, still counts as an empty list.
 pub fn try_json_rows_ref(value: &Value) -> Result<&[Value], ApiError> {
     match find_rows(value) {
         Some(rows) => Ok(rows),

@@ -86,7 +86,7 @@ mod tests {
 
     #[test]
     fn topology_reads_other_releases() {
-        // The Go server sent no `service_id`; a newer one may add keys.
+        // A paired server on another release may lack keys or add new ones.
         let topology: SystemTopology = from_value(json!({
             "nodes": [{"id":"Redis Cache","group":2,"status":"stopped","details":"Disabled","zone":"a"}],
             "generated_at": "2026-11-01",
