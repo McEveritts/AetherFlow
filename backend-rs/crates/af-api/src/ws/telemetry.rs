@@ -68,12 +68,14 @@ impl Telemetry {
         self.broadcast.receiver_count() > 0 || self.metrics.borrow().is_none()
     }
 
+    /// Without a reading there is no frame. Viewers keep the values they have.
     pub(super) async fn collect_metrics<F>(&self, collector: F)
     where
-        F: FnOnce() -> SystemMetrics + Send + 'static,
+        F: FnOnce() -> Option<SystemMetrics> + Send + 'static,
     {
         match tokio::task::spawn_blocking(collector).await {
-            Ok(metrics) => {
+            Ok(None) => {}
+            Ok(Some(metrics)) => {
                 let metrics = Arc::new(metrics);
                 self.metrics.send_replace(Some(Arc::clone(&metrics)));
                 if self.broadcast.receiver_count() > 0 {
@@ -88,7 +90,7 @@ impl Telemetry {
 
     pub(super) async fn metrics_loop<F>(self: Arc<Self>, collector: F)
     where
-        F: Fn() -> SystemMetrics + Clone + Send + 'static,
+        F: Fn() -> Option<SystemMetrics> + Clone + Send + 'static,
     {
         let mut tick = tokio::time::interval(METRICS_INTERVAL);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);

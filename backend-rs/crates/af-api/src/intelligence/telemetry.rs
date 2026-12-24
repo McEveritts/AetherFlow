@@ -10,8 +10,19 @@ use chrono::{Duration, Utc};
 use rusqlite::params;
 use std::collections::HashMap;
 
-pub fn get_system_metrics_context() -> String {
-    let m = af_hardware::get_system_metrics_core();
+pub(super) fn system_metrics_unavailable() -> Response {
+    api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "INTERNAL_ERROR",
+        "Failed to collect system metrics",
+    )
+}
+
+pub async fn get_system_metrics_context() -> String {
+    let Ok(Some(m)) = tokio::task::spawn_blocking(af_hardware::get_system_metrics_core).await
+    else {
+        return "=== CURRENT SYSTEM METRICS ===\nUnavailable\n=== END METRICS ===\n".into();
+    };
     let mut sb = String::from("=== CURRENT SYSTEM METRICS ===\n");
     sb.push_str(&format!("CPU Usage: {:.1}%\n", m.cpu_usage));
     sb.push_str(&format!("CPU Frequency: {:.0} MHz\n", m.cpu_freq_mhz));
@@ -288,7 +299,10 @@ async fn build_resource_predictions(invoke_ai: bool) -> Response {
             }
         };
 
-    let m = af_hardware::get_system_metrics_core();
+    let Ok(Some(m)) = tokio::task::spawn_blocking(af_hardware::get_system_metrics_core).await
+    else {
+        return system_metrics_unavailable();
+    };
     let disk_pct = m.disks.first().map(|d| d.used_pct).unwrap_or(0.0);
     let disk_free_gb = m
         .disks
@@ -479,9 +493,10 @@ async fn build_resource_predictions(invoke_ai: bool) -> Response {
 
     if invoke_ai && history.len() >= 10 {
         let ps = resolve_provider_settings();
+        let metrics_context = get_system_metrics_context().await;
         let prompt = format!(
             "Analyze the following system metrics history and provide a resource prediction report.\n\n{}\n\nStatistical Summary:\n- Data points: {}\n- CPU Avg: {:.1}%, Max: {:.1}%, Linear Trend Slope: {:.4}\n- Memory Avg: {:.1}%, Max: {:.1}%, Linear Trend Slope: {:.4}\n- Avg 1m Load: {:.2}\n- Avg Disk Write: {:.0} B/s\n\nRespond ONLY with valid JSON in this exact format:\n{{\n  \"trend_summary\": \"2-3 sentence executive summary\",\n  \"cpu_trend\": \"increasing|decreasing|stable|critical\",\n  \"memory_trend\": \"increasing|decreasing|stable|critical\",\n  \"disk_io_trend\": \"increasing|decreasing|stable|critical\",\n  \"network_trend\": \"increasing|decreasing|stable|critical\",\n  \"warnings\": [\"warning 1\"],\n  \"recommendations\": [\"recommendation 1\"],\n  \"predicted_bottleneck\": \"cpu|memory|disk|network|none\",\n  \"confidence_score\": 0.85\n}}",
-            get_system_metrics_context(),
+            metrics_context,
             history.len(),
             cpu_avg,
             cpu_max,

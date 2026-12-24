@@ -301,6 +301,22 @@ async fn receive_message(receiver: &mut broadcast::Receiver<String>) -> Value {
     serde_json::from_str(&text).expect("valid telemetry JSON")
 }
 
+#[tokio::test]
+async fn a_missing_reading_sends_no_frame_and_keeps_the_last_values() {
+    let telemetry = Telemetry::new();
+    let mut receiver = telemetry.broadcast.subscribe();
+    telemetry.collect_metrics(|| None).await;
+    assert!(receiver.is_empty());
+    assert!(telemetry.cached_snapshot().is_none());
+
+    telemetry.collect_metrics(|| Some(metrics(12.0))).await;
+    let sent = receive_message(&mut receiver).await;
+    telemetry.collect_metrics(|| None).await;
+    assert!(receiver.is_empty());
+    let snapshot: Value = serde_json::from_str(&telemetry.cached_snapshot().unwrap()).unwrap();
+    assert_eq!(snapshot, sent);
+}
+
 #[test]
 fn stalled_services_do_not_block_metrics_or_initial_snapshot() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -337,7 +353,8 @@ async fn assert_stalled_services_do_not_block_metrics_or_initial_snapshot() {
     tokio::pin!(snapshot);
     assert!(matches!(futures::poll!(&mut snapshot), Poll::Pending));
 
-    let metrics_loop = tokio::spawn(Arc::clone(&telemetry).metrics_loop(SystemMetrics::default));
+    let metrics_loop =
+        tokio::spawn(Arc::clone(&telemetry).metrics_loop(|| Some(SystemMetrics::default())));
     let first_broadcast = receive_message(&mut receiver).await;
     let first_snapshot: Value = serde_json::from_str(&watchdog(snapshot).await).unwrap();
     assert_eq!(first_snapshot, first_broadcast);
@@ -351,7 +368,7 @@ async fn assert_stalled_services_do_not_block_metrics_or_initial_snapshot() {
     metrics_loop.abort();
     let _ = metrics_loop.await;
     let mut receiver = telemetry.broadcast.subscribe();
-    watchdog(telemetry.collect_metrics(|| metrics(42.0))).await;
+    watchdog(telemetry.collect_metrics(|| Some(metrics(42.0)))).await;
     let next_broadcast = receive_message(&mut receiver).await;
     assert_eq!(next_broadcast["data"]["system"]["cpu_usage"], 42.0);
     assert!(next_broadcast["data"]["services"].is_null());
@@ -361,7 +378,7 @@ async fn assert_stalled_services_do_not_block_metrics_or_initial_snapshot() {
     assert!(telemetry
         .try_start_service_refresh(|| panic!("fresh cache was rescanned"))
         .is_none());
-    watchdog(telemetry.collect_metrics(|| metrics(43.0))).await;
+    watchdog(telemetry.collect_metrics(|| Some(metrics(43.0)))).await;
     let updated_broadcast = receive_message(&mut receiver).await;
     assert_eq!(updated_broadcast["data"]["system"]["cpu_usage"], 43.0);
     assert_eq!(updated_broadcast["data"]["services"], expected_services);

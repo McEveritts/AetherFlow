@@ -776,8 +776,8 @@ fn structured_proposals_reject_unmanaged_shared_vhost_core_stops_and_plain_prose
     );
 }
 
-#[test]
-fn support_prompt_hardens_audit_context_and_attaches_compact_services_grounding() {
+#[tokio::test]
+async fn support_prompt_hardens_audit_context_and_attaches_compact_services_grounding() {
     // 1. Audit log fallback excludes ai_action_proposed rows and includes untrusted-data framing.
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.execute_batch(
@@ -892,13 +892,13 @@ fn support_prompt_hardens_audit_context_and_attaches_compact_services_grounding(
         ]
     });
     let metrics_prompt =
-        build_support_prompt_with_services("base", "metrics", &body, Some(&services_ctx));
+        build_support_prompt_with_services("base", "metrics", &body, Some(&services_ctx)).await;
     assert!(metrics_prompt.contains("=== INSTALLED MANAGED SERVICES ==="));
     assert!(metrics_prompt.contains("vaultwarden: status=stopped, control=service"));
     assert!(!metrics_prompt.contains("=== SYSTEM LOGS ==="));
 
     let full_prompt =
-        build_support_prompt_with_services("base", "full", &body, Some(&services_ctx));
+        build_support_prompt_with_services("base", "full", &body, Some(&services_ctx)).await;
     assert!(full_prompt.contains("=== INSTALLED MANAGED SERVICES ==="));
     assert!(full_prompt.contains("=== SYSTEM LOGS ==="));
     assert!(full_prompt.contains(UNTRUSTED_LOG_DATA_HEADER));
@@ -906,7 +906,7 @@ fn support_prompt_hardens_audit_context_and_attaches_compact_services_grounding(
     assert!(!full_prompt.contains("```af-proposal"));
 
     let logs_prompt =
-        build_support_prompt_with_services("base", "logs", &body, Some(&services_ctx));
+        build_support_prompt_with_services("base", "logs", &body, Some(&services_ctx)).await;
     assert!(!logs_prompt.contains("=== INSTALLED MANAGED SERVICES ==="));
     assert!(logs_prompt.contains("=== SYSTEM LOGS ==="));
     assert!(logs_prompt.contains(UNTRUSTED_LOG_DATA_HEADER));

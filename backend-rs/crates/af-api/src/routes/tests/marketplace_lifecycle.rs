@@ -481,20 +481,7 @@ async fn package_remove_cleans_managed_apache_vhosts_under_fs_root() {
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     let job_id = body["job_id"].as_str().unwrap().to_string();
 
-    let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        let mut interval = tokio::time::interval(std::time::Duration::from_millis(10));
-        loop {
-            if let Some(outcome) = af_services::get_package_job_outcome("sonarr") {
-                if outcome.job_id == job_id {
-                    let _finished = af_services::PACKAGE_LIFECYCLE_MUTEX.lock().await;
-                    break outcome;
-                }
-            }
-            interval.tick().await;
-        }
-    })
-    .await
-    .expect("remove job must settle");
+    let outcome = wait_for_package_job("sonarr", &job_id).await;
 
     assert_eq!(
         outcome.status, "completed",
