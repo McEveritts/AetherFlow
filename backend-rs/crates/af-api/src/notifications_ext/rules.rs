@@ -1,3 +1,4 @@
+use super::alerts;
 use super::models::{CreateRuleReq, UpdateRuleReq};
 use crate::auth::api_error;
 use axum::extract::Path;
@@ -208,6 +209,18 @@ pub async fn update_notification_rule(
         if let Err(message) = validate_rule_condition(condition_type, value) {
             return rule_validation_error(message);
         }
+    }
+
+    if alerts::reset_if_condition_changes(
+        &tx,
+        id,
+        req.condition_type.as_deref().map(str::trim),
+        req.condition_value.as_deref().map(str::trim),
+        req.enabled,
+    )
+    .is_err()
+    {
+        return rule_update_failed();
     }
 
     bind_params.push(Box::new(id));
