@@ -834,12 +834,11 @@ fn editor_content_get_and_put_follow_confined_internal_aliases_preserve_links_an
     );
 
     for denied_path in ["chain/hop.txt", "dir-alias", "docs/target.txt"] {
-        let mut policy = crate::mcbrowser::policy::PolicyDocument::default();
+        let mut policy = crate::mcbrowser::policy::PolicyDocument::standard();
         policy.rules.push(crate::mcbrowser::policy::PathRule {
             path: denied_path.to_string(),
             allow: false,
-            regex: false,
-            regexp: None,
+            ..Default::default()
         });
         crate::mcbrowser::policy::save_user_policy_conn(&conn, &admin, 66, policy).unwrap();
 
@@ -860,8 +859,8 @@ fn editor_content_get_and_put_follow_confined_internal_aliases_preserve_links_an
         ));
     }
 
-    let mut no_modify_policy = crate::mcbrowser::policy::PolicyDocument::default();
-    no_modify_policy.permissions.modify = false;
+    let mut no_modify_policy = crate::mcbrowser::policy::PolicyDocument::standard();
+    no_modify_policy.permissions.modify = Some(false);
     crate::mcbrowser::policy::save_user_policy_conn(&conn, &admin, 66, no_modify_policy).unwrap();
     assert!(execute_get_content_for_user_with_conn(&conn, &bfs, &user, "leaf-alias.txt").is_ok());
     assert!(matches!(
@@ -880,7 +879,7 @@ fn editor_content_get_and_put_follow_confined_internal_aliases_preserve_links_an
         &conn,
         &admin,
         66,
-        crate::mcbrowser::policy::PolicyDocument::default(),
+        crate::mcbrowser::policy::PolicyDocument::standard(),
     )
     .unwrap();
 
@@ -961,12 +960,11 @@ fn editor_content_get_and_put_follow_confined_internal_aliases_preserve_links_an
     ));
     fs::remove_file(user_root.join("docs/hardlink.txt")).unwrap();
 
-    let mut deny_secret = crate::mcbrowser::policy::PolicyDocument::default();
+    let mut deny_secret = crate::mcbrowser::policy::PolicyDocument::standard();
     deny_secret.rules.push(crate::mcbrowser::policy::PathRule {
         path: "secret".to_string(),
         allow: false,
-        regex: false,
-        regexp: None,
+        ..Default::default()
     });
     crate::mcbrowser::policy::save_user_policy_conn(&conn, &admin, 66, deny_secret).unwrap();
 
@@ -1302,12 +1300,11 @@ fn confined_alias_and_recursive_directory_copy_pin_sources_enforce_policy_hops_a
         "dir_hop/sub/inner.txt",
         "real_dir/sub/inner.txt",
     ] {
-        let mut policy = crate::mcbrowser::policy::PolicyDocument::default();
+        let mut policy = crate::mcbrowser::policy::PolicyDocument::standard();
         policy.rules.push(crate::mcbrowser::policy::PathRule {
             path: denied_path.to_string(),
             allow: false,
-            regex: false,
-            regexp: None,
+            ..Default::default()
         });
         crate::mcbrowser::policy::save_user_policy_conn(&conn, &admin, 88, policy).unwrap();
         let used_before = read_used_bytes(&conn, 88);
@@ -1326,14 +1323,13 @@ fn confined_alias_and_recursive_directory_copy_pin_sources_enforce_policy_hops_a
         assert_eq!(read_used_bytes(&conn, 88), used_before);
     }
 
-    let mut deny_dest_descendant = crate::mcbrowser::policy::PolicyDocument::default();
+    let mut deny_dest_descendant = crate::mcbrowser::policy::PolicyDocument::standard();
     deny_dest_descendant
         .rules
         .push(crate::mcbrowser::policy::PathRule {
             path: "preflight_dst/sub/inner.txt".to_string(),
             allow: false,
-            regex: false,
-            regexp: None,
+            ..Default::default()
         });
     crate::mcbrowser::policy::save_user_policy_conn(&conn, &admin, 88, deny_dest_descendant)
         .unwrap();
@@ -1356,7 +1352,7 @@ fn confined_alias_and_recursive_directory_copy_pin_sources_enforce_policy_hops_a
         &conn,
         &admin,
         88,
-        crate::mcbrowser::policy::PolicyDocument::default(),
+        crate::mcbrowser::policy::PolicyDocument::standard(),
     )
     .unwrap();
 

@@ -4,14 +4,7 @@ use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Entry {
-    pub name: String,
-    pub path: String,
-    pub kind: String,
-    pub size: u64,
-    pub modified: Option<String>,
-}
+pub use af_models::api_files::Entry;
 
 #[derive(Debug)]
 pub struct ResolvedFile {

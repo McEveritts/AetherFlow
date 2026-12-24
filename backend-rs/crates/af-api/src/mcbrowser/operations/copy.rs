@@ -1,4 +1,6 @@
-use super::types::{CopyMoveResponse, CopyRequest, OperationConflictPolicy};
+use super::types::{
+    requested_conflict_policy, CopyMoveRequest, CopyMoveResponse, OperationConflictPolicy,
+};
 use super::MAX_SEARCH_ENTRIES;
 use crate::auth::AuthUser;
 use crate::mcbrowser::{
@@ -1285,7 +1287,7 @@ pub(super) fn execute_copy_for_user_with_accounting_conn(
 
 pub(super) async fn copy_entry(
     Extension(auth_user): Extension<AuthUser>,
-    Json(req): Json<CopyRequest>,
+    Json(req): Json<CopyMoveRequest>,
 ) -> Response {
     let user_id = match validate_mcbrowser_user(&auth_user) {
         Ok(id) => id,
@@ -1299,7 +1301,7 @@ pub(super) async fn copy_entry(
         Ok(p) => p,
         Err(e) => return e.into_response(),
     };
-    let conflict_policy = match req.resolved_conflict_policy() {
+    let conflict_policy = match requested_conflict_policy(&req) {
         Ok(policy) => policy,
         Err(error) => return error.into_response(),
     };

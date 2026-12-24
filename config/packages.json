@@ -1307,5 +1307,15 @@
         "service_name": "gitlab-runsvdir",
         "default_port": 8470,
         "web_path": "/"
+    },
+    {
+        "name": "tailremote",
+        "label": "TailRemote",
+        "description": "Lightweight remote desktop in the browser over Tailscale: a headless Sway desktop streamed peer-to-peer with WebRTC. Needs the Tailscale app with HTTPS certificates enabled, and Debian 13+ or Ubuntu 24.04+.",
+        "lock_file": "/install/.tailremote.lock",
+        "category": "Utilities",
+        "service_type": "systemd",
+        "service_name": "af-tailremote",
+        "default_port": 0
     }
 ]

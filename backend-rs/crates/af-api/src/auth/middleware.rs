@@ -28,6 +28,20 @@ fn is_refresh_path(path: &str) -> bool {
     )
 }
 
+/// The full path, also inside a nested router, which strips its prefix from the URI.
+fn request_path(req: &Request) -> &str {
+    req.extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map_or_else(|| req.uri().path(), |uri| uri.0.path())
+}
+
+/// Whether this asks to refresh a session but carries no session token to refresh.
+pub(crate) fn is_refresh_without_token(req: &Request) -> bool {
+    req.method() == Method::POST
+        && is_refresh_path(request_path(req))
+        && resolve_raw_token(req.headers()).is_none()
+}
+
 fn is_logout_path(path: &str) -> bool {
     matches!(path, "/api/v1/auth/logout" | "/api/auth/logout" | "/logout")
 }
@@ -54,11 +68,7 @@ pub async fn auth_middleware(mut req: Request, next: Next) -> Response {
         return next.run(req).await;
     }
 
-    let path = req
-        .extensions()
-        .get::<axum::extract::OriginalUri>()
-        .map(|u| u.0.path().to_string())
-        .unwrap_or_else(|| req.uri().path().to_string());
+    let path = request_path(&req).to_string();
     if is_refresh_path(&path) {
         return next.run(req).await;
     }
@@ -410,11 +420,7 @@ pub async fn csrf_middleware(req: Request, next: Next) -> Response {
         return next.run(req).await;
     }
 
-    let path = req
-        .extensions()
-        .get::<axum::extract::OriginalUri>()
-        .map(|u| u.0.path().to_string())
-        .unwrap_or_else(|| req.uri().path().to_string());
+    let path = request_path(&req).to_string();
     if is_refresh_path(&path) {
         return next.run(req).await;
     }

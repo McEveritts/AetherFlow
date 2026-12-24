@@ -1,6 +1,7 @@
 use super::super::policy::Permission;
 use super::super::*;
 use super::{is_image_content_type, media_headers, media_type};
+pub use af_models::api_files::ImageResolution;
 use af_models::crash::Mutex as StdMutex;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
@@ -24,12 +25,6 @@ const THUMBNAIL_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 static THUMBNAIL_CACHE: Lazy<StdMutex<ThumbnailCache>> =
     Lazy::new(|| StdMutex::new(ThumbnailCache::default()));
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImageResolution {
-    pub width: u32,
-    pub height: u32,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

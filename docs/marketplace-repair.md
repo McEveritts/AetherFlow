@@ -1,6 +1,6 @@
 # Marketplace Lifecycle Hardening & Repair Reference
 
-This document records the Marketplace lifecycle coordination, installer/removal safety contracts, and version-tracking behaviors enforced across the 123-package v4 catalog (see [AetherMarketplace](./marketplace.md) for operator workflows and [Rust Package Executor](./rust-package-executor.md) for runner internals; established during the November 1, 2026 lifecycle repair and maintained in `v4.0.7`). Always deploy `aetherflow-api`, `aetherflow-runner.service` (`deploy/systemd/`, executing `aetherflow-api runner`), `config/`, `packages/package/`, and `packages/lib/` together from the same release archive.
+This document records the Marketplace lifecycle coordination, installer/removal safety contracts, and version-tracking behaviors enforced across the 124-package v4 catalog (see [AetherMarketplace](./marketplace.md) for operator workflows and [Rust Package Executor](./rust-package-executor.md) for runner internals; established during the November 1, 2026 lifecycle repair and maintained in `v4.0.7`). Always deploy `aetherflow-api`, `aetherflow-runner.service` (`deploy/systemd/`, executing `aetherflow-api runner`), `config/`, `packages/package/`, and `packages/lib/` together from the same release archive.
 
 ## Lifecycle Coordination
 
@@ -32,7 +32,7 @@ This document records the Marketplace lifecycle coordination, installer/removal 
 
 - Live git/runtime command probes execute **first** (with `/usr/local/bin/autobrr version` and `/usr/local/bin/gitea --version` configured as primary `version_command` entries in `config/package_automation.json`); `cat .../.af-version` commands and trailing `|| cat .../.af-version` fallbacks are ignored/stripped, mismatches fail closed as stale receipts, and `.af-version` alone is accepted only when no live probe is configured and `has_independent_runtime_evidence` passes (verifying installed systemd unit or binary presence on disk).
 - Every registered APT declarative recipe initializes its pre-query template `VERSION` to `unknown` and requires `CaptureDpkgVersion` (`dpkg-query`) to resolve an installed Debian package version (failing closed if unavailable) rather than shipping a hardcoded placeholder version.
-- Nine built-in declarative Rust recipes (`fail2ban`, `quassel`, `threadfin`, `znc`, `xrdp`, `x2go`, `netdata`, `mergerfs`, `rclone`) remain available behind the opt-in `AETHERFLOW_ENABLE_RUST_PACKAGES=1` gate (see [Native Declarative Packages](./v4-native-packages.md)). Scrutiny uses its Bash installer (which downloads its application binary and collector assets); ClamAV and Mosquitto are outside the 123-package Marketplace catalog.
+- Nine built-in declarative Rust recipes (`fail2ban`, `quassel`, `threadfin`, `znc`, `xrdp`, `x2go`, `netdata`, `mergerfs`, `rclone`) remain available behind the opt-in `AETHERFLOW_ENABLE_RUST_PACKAGES=1` gate (see [Native Declarative Packages](./v4-native-packages.md)). Scrutiny uses its Bash installer (which downloads its application binary and collector assets); ClamAV and Mosquitto are outside the 124-package Marketplace catalog.
 
 ## Validation
 

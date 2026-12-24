@@ -26,12 +26,6 @@ pub struct UnansweredChecks {
     pub unreadable: bool,
 }
 
-/// Only the API can end a session: 401, or 403 with one of its error codes (a
-/// suspended account). A proxy's own 403 page carries no code.
-pub(super) fn ends_session(error: &ApiError) -> bool {
-    error.status == 401 || (error.status == 403 && error.code.is_some())
-}
-
 /// Ask the server who is signed in. `probe` neither rotates cookies nor
 /// broadcasts an expired session.
 pub(super) async fn request_session(probe: bool) -> Result<User, ApiError> {
@@ -91,45 +85,11 @@ impl AppContext {
 
 #[cfg(test)]
 mod tests {
-    use super::{ends_session, named_account};
+    use super::named_account;
     use af_web_core::{
-        api::{ApiError, INVALID_RESPONSE},
+        api::{ends_session, INVALID_RESPONSE},
         models::User,
     };
-
-    #[test]
-    fn only_an_answer_from_the_api_ends_the_session() {
-        let error = |status, code: Option<&str>| ApiError {
-            status,
-            code: code.map(str::to_string),
-            message: String::new(),
-        };
-        for (status, code) in [
-            (401, None),
-            (401, Some("UNAUTHORIZED")),
-            // A revalidation answered without an identity must not be retried
-            // into the previous account's shell.
-            (401, Some("SESSION_UNCONFIRMED")),
-            (403, Some("ACCOUNT_SUSPENDED")),
-        ] {
-            assert!(ends_session(&error(status, code)), "{status} {code:?}");
-        }
-        for (status, code) in [
-            (0, None),
-            (0, Some("TIMEOUT")),
-            (200, None), // An HTML page served in place of the API.
-            (200, Some(INVALID_RESPONSE)),
-            (403, None),
-            (404, None),
-            (429, Some("RATE_LIMITED")),
-            (500, Some("INTERNAL_ERROR")),
-            (502, None),
-            (503, Some("SESSION_UNAVAILABLE")),
-            (504, None),
-        ] {
-            assert!(!ends_session(&error(status, code)), "{status} {code:?}");
-        }
-    }
 
     #[test]
     fn a_success_that_names_no_account_is_not_a_session() {

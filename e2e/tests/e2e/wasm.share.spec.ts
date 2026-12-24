@@ -5,8 +5,8 @@ const token = 'share-directory-fixture';
 const endpoint = `/api/v1/public/mcbrowser/shares/${token}`;
 
 function listing(path: string, filename = 'report.txt') {
-  const entries = [{ name: filename, path: path ? `${path}/${filename}` : filename, is_directory: false, size: 12 }];
-  if (!path) entries.push({ name: 'docs', path: 'docs', is_directory: true, size: 0 });
+  const entries = [{ name: filename, path: path ? `${path}/${filename}` : filename, kind: 'file', size: 12 }];
+  if (!path) entries.push({ name: 'docs', path: 'docs', kind: 'directory', size: 0 });
   return { path, entries };
 }
 
@@ -53,3 +53,14 @@ test('browsing-only directory shares retain folder browsing without download or 
   expect(downloads).toEqual([]);
 });
 
+
+test('a shared folder keeps its readable entries and counts the ones it cannot show', async ({ page }) => {
+  await installShare(page, async (route, path) => {
+    const { entries } = listing(path);
+    await route.fulfill({ json: { path, entries: [{ name: 'no path' }, ...entries] } });
+  });
+  await page.goto(`/share?token=${token}`);
+  await expect(page.getByText('1 entry could not be read and is not shown.', { exact: true })).toBeVisible();
+  await expect(report(page)).toBeEnabled();
+  await expect(docs(page)).toBeEnabled();
+});

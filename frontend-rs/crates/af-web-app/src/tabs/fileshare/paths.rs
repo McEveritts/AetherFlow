@@ -1,13 +1,8 @@
 //! Host and scoped path validation and directory navigation helpers.
-use serde_json::Value;
 pub(crate) fn encode(value: &str) -> String {
     js_sys::encode_uri_component(value)
         .as_string()
         .unwrap_or_default()
-}
-
-pub(crate) fn text(row: &Value, key: &str) -> String {
-    row[key].as_str().unwrap_or_default().to_owned()
 }
 
 pub(crate) fn relative_path(raw: &str, allow_root: bool) -> Result<String, String> {
@@ -67,21 +62,4 @@ pub(super) fn child_path(path: &str, name: &str) -> Result<String, String> {
         return Err("The server returned an invalid directory name.".into());
     }
     absolute_path(&format!("{}/{name}", path.trim_end_matches('/')))
-}
-pub(super) fn directory_names(value: &Value) -> Vec<String> {
-    if let Some(directories) = value["directories"].as_array() {
-        return directories
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
-    }
-    value["entries"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|entry| entry["is_dir"] == true || entry["isDir"] == true)
-        .filter_map(|entry| entry["name"].as_str())
-        .map(str::to_owned)
-        .collect()
 }

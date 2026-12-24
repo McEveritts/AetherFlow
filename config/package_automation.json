@@ -2903,5 +2903,25 @@
     "sandbox_service_units": [
       "gitlab-runsvdir.service"
     ]
+  },
+  "tailremote": {
+    "update_source": "github",
+    "require_download_sha256": true,
+    "update_repo": "LewisOrton/tailremote",
+    "version_command": [
+      "dpkg-query",
+      "-W",
+      "-f=${Version}",
+      "tailremote"
+    ],
+    "sandbox_profile": "privileged",
+    "sandbox_rw_paths": [
+      "/var/lib/tailremote",
+      "/etc/tailremote",
+      "/tmp"
+    ],
+    "sandbox_service_units": [
+      "af-tailremote.service"
+    ]
   }
 }

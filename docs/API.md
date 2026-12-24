@@ -45,7 +45,7 @@ Handles initial admin bootstrap, CSRF token issuance, login, TOTP 2FA verificati
 | `GET` | `/api/v1/public/swagger/` | Serves the zero-CDN interactive OpenAPI viewer. |
 | `GET` | `/api/v1/auth/ready` | Authenticated readiness probe returning control-plane status, SQLite `database` health, and privileged `runner` health (`ok`, `unreachable`, or `disabled`) with `Cache-Control: no-store` on both `200` (`status: "ready"`) and `503` (`status: "not_ready"`). Unauthenticated probe: `/health/ready`. |
 | `GET` | `/api/v1/auth/session` | Returns the authenticated user's session profile, role, and 2FA status. |
-| `POST` | `/api/v1/auth/refresh` | Rotates the current session (rate-limited at 10 req/min/IP alongside legacy `/api/auth/refresh` and `/api/v1/public/auth/refresh`; fails closed with `401` if `active_sessions` row was deleted). Cookie clients send `X-Requested-With: XMLHttpRequest`. |
+| `POST` | `/api/v1/auth/refresh` | Rotates the current session (rate-limited at 10 req/min/IP alongside legacy `/api/auth/refresh` and `/api/v1/public/auth/refresh`; requests without a session token get `401` and do not count; fails closed with `401` if `active_sessions` row was deleted). Cookie clients send `X-Requested-With: XMLHttpRequest`. |
 | `GET` | `/api/v1/auth/sessions` | Lists active sessions for the authenticated user (`DELETE /api/v1/auth/sessions/{jti}` revokes a specific session). |
 | `POST` | `/api/v1/auth/sessions/activity` | Records that the person is using AetherFlow, which keeps the session signed in for another 7 days, up to 30 days after sign-in. Returns `204`. Refreshing a session does not count as use. |
 | `PUT` | `/api/v1/auth/profile` | Updates the authenticated user's profile details (`PUT /api/v1/auth/profile/password`, `PUT`/`DELETE /api/v1/auth/profile/avatar`). |
@@ -86,11 +86,11 @@ Provides hardware telemetry, `systemd` service lifecycle control (via `aetherflo
 
 ### 3. AetherMarketplace (`/api/v1/public/marketplace`, `/api/v1/admin/packages`)
 
-Controls the lifecycle of the **123 bare-metal applications** (see [AetherMarketplace](./marketplace.md)).
+Controls the lifecycle of the **124 bare-metal applications** (see [AetherMarketplace](./marketplace.md)).
 
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/v1/public/marketplace` | Lists all 123 catalog packages and categories, including `update_channels` catalog metadata for apps that declare a `nightly` track. Authenticated callers also receive installation status, `selected_channel`, `installed_channel`, update availability, and the resolved app launch target; unauthenticated responses omit `selected_channel` and `installed_channel`. Passing `?require_auth=1` fails closed with HTTP `401` unless authenticated so live inventory and update checks are guaranteed. |
+| `GET` | `/api/v1/public/marketplace` | Lists all 124 catalog packages and categories, including `update_channels` catalog metadata for apps that declare a `nightly` track. Authenticated callers also receive installation status, `selected_channel`, `installed_channel`, update availability, and the resolved app launch target; unauthenticated responses omit `selected_channel` and `installed_channel`. Passing `?require_auth=1` fails closed with HTTP `401` unless authenticated so live inventory and update checks are guaranteed. |
 | `GET` | `/api/v1/auth/packages/{id}/progress` | Returns progress or the terminal lifecycle receipt. Pass `?job_id=<id>` to follow a specific operation across later jobs on the same package. |
 | `POST` | `/api/v1/admin/packages/{id}/install` | Starts asynchronous package installation via `af-runner` (locked Bash by default, or opt-in declarative Rust recipes when `AETHERFLOW_ENABLE_RUST_PACKAGES=1`; nightly and channel-switch jobs always execute via the Bash installer). |
 | `POST` | `/api/v1/admin/packages/{id}/update` | Performs an in-place package update with service stop/restart and staged backup/rollback support where implemented by the installer or recipe. Over the peer proxy, `updates: write` authorizes `jellyfin` and `jellyfin-ffmpeg*` updates only (`marketplace: write` is required for other packages). |

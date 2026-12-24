@@ -13,6 +13,11 @@ const badGateway: Answer = (route) => route.fulfill({
   status: 502, contentType: 'text/html', body: '<html><h1>502 Bad Gateway</h1></html>',
 });
 
+// A proxy in front of AetherFlow refuses the request itself.
+const proxyRefusal: Answer = (route) => route.fulfill({
+  status: 403, contentType: 'text/html', body: '<html><h1>403 Forbidden</h1></html>',
+});
+
 const badge = (page: Page) => page.locator('.af-user-badge');
 const unreachable = (page: Page) => page.getByRole('alert').filter({ hasText: "Can't reach the server" });
 const unreadable = (page: Page) => page.getByRole('alert').filter({ hasText: "Can't read the server's answer" });
@@ -89,22 +94,24 @@ test.describe('session check without an answer', () => {
     await expect(badge(page)).toHaveText('alice');
   });
 
-  test('a refresh without an answer does not end an expired session', async ({ page }) => {
-    const documents = trackDocuments(page);
-    const server = await sessionServer(page, answer({ code: 'UNAUTHORIZED', message: 'Unauthorized' }, 401));
-    let up = false;
-    await page.route('**/api/v1/auth/refresh', (route) => {
-      if (!up) return badGateway(route);
-      server.set(answer(alice));
-      return answer({ status: 'success' })(route);
+  for (const [name, outage] of [['a gateway error', badGateway], ['a proxy refusal', proxyRefusal]] as const) {
+    test(`a refresh answered by ${name} does not end an expired session`, async ({ page }) => {
+      const documents = trackDocuments(page);
+      const server = await sessionServer(page, answer({ code: 'UNAUTHORIZED', message: 'Unauthorized' }, 401));
+      let up = false;
+      await page.route('**/api/v1/auth/refresh', (route) => {
+        if (!up) return outage(route);
+        server.set(answer(alice));
+        return answer({ status: 'success' })(route);
+      });
+      await page.goto('/');
+      await expect(unreachable(page)).toBeVisible();
+      expect(await page.evaluate(() => localStorage.getItem('af_logout_sync'))).toBeNull();
+      up = true;
+      await expect(badge(page)).toHaveText('alice');
+      expect(documents).toEqual(['/']);
     });
-    await page.goto('/');
-    await expect(unreachable(page)).toBeVisible();
-    expect(await page.evaluate(() => localStorage.getItem('af_logout_sync'))).toBeNull();
-    up = true;
-    await expect(badge(page)).toHaveText('alice');
-    expect(documents).toEqual(['/']);
-  });
+  }
 
   for (const next of ['another account', 'no confirmed identity'] as const) {
     test(`an outage during an account change never resumes the old account: ${next}`, async ({ page }) => {
@@ -283,6 +290,50 @@ test.describe('application download', () => {
     await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
     expect(downloads).toHaveLength(1);
   });
+});
+
+test.describe('an error while the app downloads', () => {
+  const loading = (page: Page) => page.getByRole('status').filter({ hasText: 'Loading AetherFlow' });
+  const failed = (page: Page) => page.getByRole('alert').filter({ hasText: 'AetherFlow could not start' });
+  const reject = (page: Page, stacks: string[]) => page.evaluate((stacks) => {
+    for (const stack of stacks) {
+      const reason = stack && { stack: stack.replace('{origin}', location.origin) };
+      dispatchEvent(new PromiseRejectionEvent('unhandledrejection', { promise: Promise.resolve(), reason }));
+    }
+  }, stacks);
+
+  test.beforeEach(async ({ page }) => {
+    await installAetherFlowMocks(page, { authenticated: false });
+    await page.route(/\/af-web-app_bg-[a-f0-9]+\.wasm$/, () => {}); // Never answered.
+    await page.goto('/login', { waitUntil: 'domcontentloaded' });
+    await expect(loading(page)).toBeVisible();
+  });
+
+  test('is not reported when it belongs to a browser extension', async ({ page }) => {
+    await page.route('**/injected.js', (route) => route.abort());
+    await reject(page, ['f@moz-extension://fixture/content.js:1:1', '@webkit-masked-url://hidden/:1:1']);
+    await page.evaluate(async () => {
+      dispatchEvent(new ErrorEvent('error', { filename: 'chrome-extension://fixture/content.js' }));
+      // Neither is the app's own script: one is no module, the other is blocked by the content policy.
+      const injected = [['/injected.js', 'text/javascript'], ['https://extension.test/injected.js', 'module']];
+      await Promise.all(injected.map(([src, type]) => new Promise((resolve) => {
+        document.head.append(Object.assign(document.createElement('script'), { src, type, onerror: resolve }));
+      })));
+    });
+    await expect(loading(page)).toBeVisible();
+    await expect(failed(page)).toBeHidden();
+  });
+
+  for (const [name, stack] of [
+    ['names no file', ''],
+    ['passed through an extension', 'at fetch (chrome-extension://fixture/content.js:1:1)\nat {origin}/af-boot.js:1:1'],
+  ]) {
+    test(`is reported when it ${name}`, async ({ page }) => {
+      await reject(page, [stack]);
+      await expect(failed(page)).toBeVisible();
+      await expect(loading(page)).toHaveCount(0);
+    });
+  }
 });
 
 test.describe('a page that closes before its next animation frame', () => {

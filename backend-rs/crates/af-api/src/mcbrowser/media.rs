@@ -26,18 +26,7 @@ use thumbnails::{preview_big, preview_thumb, render_thumbnail_response, thumbnai
 
 use super::policy::{authorize_with_conn, Permission};
 use super::*;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MediaMetadataResponse {
-    pub path: String,
-    pub name: String,
-    pub kind: String,
-    pub content_type: Option<String>,
-    pub size: u64,
-    pub modified: Option<String>,
-    pub resolution: Option<ImageResolution>,
-    pub subtitles: Vec<SubtitleTrackInfo>,
-}
+pub use af_models::api_files::MediaMetadataResponse;
 
 pub(super) fn tracked_router() -> crate::routes::TrackedRouter {
     use crate::routes::inventory::{get, TrackedRouter};
@@ -333,7 +322,7 @@ async fn media_info(
             size: entry.size,
             modified: entry.modified,
             resolution,
-            subtitles,
+            subtitles: subtitles.into(),
         })
     })
     .await;

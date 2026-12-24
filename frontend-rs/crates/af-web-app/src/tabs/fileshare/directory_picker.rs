@@ -1,9 +1,10 @@
 //! Host subdirectory browser shared by File Share and metadata scan settings.
-use super::paths::{child_path, directory_names, encode};
-use crate::state::{app, use_api_when, PeerArea};
+use super::paths::{child_path, encode};
+use super::typed::{Loaded, LoadedFeedback};
+use crate::state::{app, use_api_typed_when, PeerArea};
 use crate::tabs::l10n::tt;
 use crate::tabs::mcbrowser::fx_icons::{FxIcon, FxIconName};
-use crate::tabs::settings::ResourceFeedback;
+use af_web_core::models::api_files::HostDirectoryListing;
 use leptos::prelude::*;
 
 /// Lists the subdirectories of `current_path` with UI v2 folder rows and icon labels.
@@ -11,7 +12,7 @@ use leptos::prelude::*;
 pub(crate) fn DirectoryPicker(current_path: RwSignal<String>) -> impl IntoView {
     let context = app();
     let can_read_files = Signal::derive(move || context.can_read_area(PeerArea::Files));
-    let resource = use_api_when(
+    let resource = use_api_typed_when::<Loaded<HostDirectoryListing>>(
         can_read_files,
         Signal::derive(move || format!("/api/v1/auth/fs?path={}", encode(&current_path.get()))),
     );
@@ -19,7 +20,12 @@ pub(crate) fn DirectoryPicker(current_path: RwSignal<String>) -> impl IntoView {
         if !can_read_files.get() || resource.loading.get() || resource.error.get().is_some() {
             Vec::new()
         } else {
-            directory_names(&resource.data.get())
+            resource.data.with(|listing| {
+                listing
+                    .as_ref()
+                    .map(|listing| listing.directories.clone())
+                    .unwrap_or_default()
+            })
         }
     });
     let empty = move || {
@@ -47,11 +53,11 @@ pub(crate) fn DirectoryPicker(current_path: RwSignal<String>) -> impl IntoView {
                 </p>
             </Show>
             <Show when=move || {
-                (resource.loading.get() && resource.data.with(serde_json::Value::is_null))
+                (resource.loading.get() && resource.data.with(|listing| listing.is_none()))
                     || resource.error.get().is_some()
             }>
                 <div class="af-fs-dirs-full">
-                    <ResourceFeedback resource />
+                    <LoadedFeedback resource />
                 </div>
             </Show>
             {move || {

@@ -453,6 +453,8 @@ pub fn is_managed_runner_systemd_unit(raw_unit: &str) -> bool {
             | "af-mylar3"
             | "trilium"
             | "af-trilium"
+            | "tailremote"
+            | "af-tailremote"
             | "gitlab"
             | "gitlab-runsvdir"
     ) {

@@ -826,8 +826,8 @@ pub fn execute_extract_archive_with_conn(
         archive_path,
         destination_dir,
         format: format.algo_id().to_string(),
-        extracted_files,
-        extracted_directories,
+        extracted_files: extracted_files as u64,
+        extracted_directories: extracted_directories as u64,
         extracted_bytes: total_extracted_bytes,
     })
 }

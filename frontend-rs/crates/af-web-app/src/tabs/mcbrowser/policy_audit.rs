@@ -1,11 +1,25 @@
 use super::*;
 use crate::state::PeerArea;
+use af_web_core::models::api_files::{PathRule, RuleExpression};
 use af_web_ui::{Icon, IconName};
+use serde::{de::DeserializeOwned, Serialize};
 
 const POLICY_READ_REQS: [(PeerArea, bool); 2] =
     [(PeerArea::Files, false), (PeerArea::Users, false)];
 const POLICY_WRITE_REQS: [(PeerArea, bool); 2] = [(PeerArea::Files, true), (PeerArea::Users, true)];
 const POLICY_AREAS: [PeerArea; 2] = [PeerArea::Files, PeerArea::Users];
+
+type PermissionField = fn(&mut PolicyPermissions) -> &mut Option<bool>;
+const PERMISSIONS: [(&str, PermissionField); 8] = [
+    ("read", |permissions| &mut permissions.read),
+    ("create", |permissions| &mut permissions.create),
+    ("rename", |permissions| &mut permissions.rename),
+    ("modify", |permissions| &mut permissions.modify),
+    ("delete", |permissions| &mut permissions.delete),
+    ("share", |permissions| &mut permissions.share),
+    ("download", |permissions| &mut permissions.download),
+    ("execute", |permissions| &mut permissions.execute),
+];
 
 pub(super) fn initial_policy_target(is_remote: bool, user: Option<&Value>) -> String {
     if is_remote {
@@ -28,49 +42,75 @@ pub(super) fn should_auto_load_policy(
         && target.parse::<u64>().ok().filter(|id| *id > 0).is_some()
 }
 
-pub(super) fn draft_value(draft: RwSignal<Option<FormDraft<Value>>>) -> Value {
-    draft.with(|draft| {
-        draft
-            .as_ref()
-            .and_then(|draft| draft.value().ok())
-            .unwrap_or(Value::Null)
-    })
+/// The document as edited so far, or `None` until it is loaded.
+pub(super) fn draft_value<T>(draft: RwSignal<Option<FormDraft<T>>>) -> Option<T>
+where
+    T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+{
+    draft.with(|draft| draft.as_ref().and_then(|draft| draft.value().ok()))
 }
-pub(super) fn draft_edit(draft: RwSignal<Option<FormDraft<Value>>>, key: &str, value: Value) {
+
+/// Lets `change` edit the document and records every field it changed, so that a refresh or
+/// a save in flight keeps the other fields as the server has them.
+pub(super) fn draft_update<T>(draft: RwSignal<Option<FormDraft<T>>>, change: impl FnOnce(&mut T))
+where
+    T: Serialize + DeserializeOwned + Clone + Send + Sync + 'static,
+{
     draft.update(|draft| {
         if let Some(draft) = draft {
-            let _ = draft.edit(key, value);
+            let _ = record_change(draft, change);
         }
     });
 }
-pub(super) fn rule_edit(
-    draft: RwSignal<Option<FormDraft<Value>>>,
-    index: usize,
-    key: &str,
-    value: Value,
-) {
-    let mut rules = draft_value(draft)["rules"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    if let Some(rule) = rules.get_mut(index) {
-        rule[key] = value;
-        if key == "regex" && rule["regex"] == true && rule["regexp"].is_null() {
-            rule["regexp"] = json!({"raw":".*"});
-        }
-        if key == "regex" && rule["regex"] == false {
-            if let Some(rule) = rule.as_object_mut() {
-                rule.remove("regexp");
+
+fn record_change<T>(draft: &mut FormDraft<T>, change: impl FnOnce(&mut T)) -> Result<(), String>
+where
+    T: Serialize + DeserializeOwned + Clone,
+{
+    let mut document = draft.value().map_err(|error| error.to_string())?;
+    let before = serde_json::to_value(&document).map_err(|error| error.to_string())?;
+    change(&mut document);
+    let after = serde_json::to_value(&document).map_err(|error| error.to_string())?;
+    let mut edits = Vec::new();
+    changed_fields(String::new(), &before, &after, &mut edits);
+    edits
+        .into_iter()
+        .try_for_each(|(field, value)| draft.edit(&field, value))
+}
+
+/// The fields that differ, as JSON pointers. A list counts as one field, and so does an
+/// object that gained or lost a key: a draft can only edit fields that exist.
+fn changed_fields(path: String, before: &Value, after: &Value, edits: &mut Vec<(String, Value)>) {
+    if before == after {
+        return;
+    }
+    match (before, after) {
+        (Value::Object(before), Value::Object(after)) if before.keys().eq(after.keys()) => {
+            for ((key, before), after) in before.iter().zip(after.values()) {
+                changed_fields(format!("{path}/{key}"), before, after, edits);
             }
         }
-        draft_edit(draft, "rules", json!(rules));
+        _ => edits.push((path, after.clone())),
+    }
+}
+
+/// Turning an expression on starts with one that matches everything; turning it off removes it.
+fn set_rule_regex(rule: &mut PathRule, regex: bool) {
+    rule.regex = regex;
+    if !regex {
+        rule.regexp = None;
+    } else if rule.regexp.is_none() {
+        rule.regexp = Some(RuleExpression {
+            raw: ".*".into(),
+            ..RuleExpression::default()
+        });
     }
 }
 #[derive(Clone, Copy)]
 pub(super) struct PolicyForm {
     pub(super) target: RwSignal<String>,
     pub(super) loaded: RwSignal<String>,
-    pub(super) draft: RwSignal<Option<FormDraft<Value>>>,
+    pub(super) draft: RwSignal<Option<FormDraft<PolicyDocument>>>,
     pub(super) busy: RwSignal<bool>,
     pub(super) saving: RwSignal<bool>,
     pub(super) failure: RwSignal<String>,
@@ -80,6 +120,17 @@ impl PolicyForm {
     pub(super) fn dirty(self) -> bool {
         self.draft
             .with(|draft| draft.as_ref().is_some_and(FormDraft::is_dirty))
+    }
+    /// Reads one rule of the edited policy; `None` when it has been removed.
+    fn rule<T>(self, index: usize, read: impl FnOnce(&PathRule) -> T) -> Option<T> {
+        draft_value(self.draft)?.rules.get(index).map(read)
+    }
+    fn edit_rule(self, index: usize, change: impl FnOnce(&mut PathRule)) {
+        draft_update(self.draft, |policy| {
+            if let Some(rule) = policy.rules.get_mut(index) {
+                change(rule);
+            }
+        });
     }
     pub(super) fn clear_state(self) {
         self.ticket
@@ -124,7 +175,7 @@ impl PolicyForm {
             crate::tabs::busy::BusyGuard::for_generation(self.busy, self.ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .get(&format!("{BASE}/policy/{}", encode(&target)))
+                .get_typed::<PolicyDocument>(&format!("{BASE}/policy/{}", encode(&target)))
                 .await;
             if self.ticket.try_get_untracked() != Some(ticket)
                 || context.session_epoch.try_get_untracked() != Some(auth)
@@ -176,14 +227,14 @@ impl PolicyForm {
             self.failure.set("Enter a positive user ID.".into());
             return;
         }
-        let payload = draft_value(self.draft);
-        let policy =
-            crate::tabs::contracts::decode::<crate::tabs::contracts::McBrowserPolicy>(&payload);
+        let Some(policy) = draft_value(self.draft) else {
+            return;
+        };
         if let Err(message) = relative_path(&policy.scope, true) {
             self.failure.set(message);
             return;
         }
-        if policy.rules.len() > 256 || !payload["rules"].is_array() {
+        if policy.rules.len() > 256 {
             self.failure
                 .set("A policy may contain at most 256 rules.".into());
             return;
@@ -203,9 +254,9 @@ impl PolicyForm {
             crate::tabs::busy::BusyGuard::for_generation(self.saving, self.ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .put(
+                .put_typed::<PolicyDocument>(
                     &format!("{BASE}/policy/{}", encode(&target)),
-                    Some(&payload),
+                    Some(&json_body(&policy)),
                 )
                 .await;
             if self.ticket.try_get_untracked() != Some(ticket)
@@ -223,7 +274,7 @@ impl PolicyForm {
                 Ok(server) => {
                     self.draft.update(|draft| {
                         if let Some(draft) = draft {
-                            let _ = draft.acknowledge_saved(&payload, server);
+                            let _ = draft.acknowledge_saved(&policy, server);
                         }
                     });
                     context.toast(tt(context, "Storage policy saved"), false);
@@ -317,11 +368,7 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
             reset.set(false);
         }
     });
-    let rule_count = move || {
-        draft_value(form.draft)["rules"]
-            .as_array()
-            .map_or(0, Vec::len)
-    };
+    let rule_count = move || draft_value(form.draft).map_or(0, |policy| policy.rules.len());
     view! {
         <section class="af-fx-sec af-fx-pol-sec">
             <div class="af-fx-head af-fx-pol-head">
@@ -427,31 +474,23 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                                 <input
                                     class="af-v2-input af-v2-input--mono af-fx-mono"
                                     disabled=move || form.busy.get() || !can_write_policy.get()
-                                    prop:value=move || text(&draft_value(form.draft), "scope")
+                                    prop:value=move || {
+                                        draft_value(form.draft)
+                                            .map(|policy| policy.scope)
+                                            .unwrap_or_default()
+                                    }
                                     on:input=move |event| {
                                         if can_edit_now() {
-                                            draft_edit(
-                                                form.draft,
-                                                "scope",
-                                                json!(event_target_value(&event)),
-                                            );
+                                            let scope = event_target_value(&event);
+                                            draft_update(form.draft, |policy| policy.scope = scope);
                                         }
                                     }
                                 />
                             </label>
                             <div class="af-fx-perm-grid">
-                                {[
-                                    "read",
-                                    "create",
-                                    "rename",
-                                    "modify",
-                                    "delete",
-                                    "share",
-                                    "download",
-                                    "execute",
-                                ]
+                                {PERMISSIONS
                                     .into_iter()
-                                    .map(|key| {
+                                    .map(|(key, permission)| {
                                         view! {
                                             <label class="af-fx-check af-fx-perm-ck">
                                                 <input
@@ -461,16 +500,19 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                                                         form.busy.get() || !can_write_policy.get()
                                                     }
                                                     prop:checked=move || {
-                                                        draft_value(form.draft)["permissions"][key]
-                                                            == true
+                                                        draft_value(form.draft)
+                                                            .and_then(|mut policy| {
+                                                                *permission(&mut policy.permissions)
+                                                            })
+                                                            == Some(true)
                                                     }
                                                     on:change=move |event| {
                                                         if can_edit_now() {
-                                                            draft_edit(
-                                                                form.draft,
-                                                                &format!("/permissions/{key}"),
-                                                                json!(event_target_checked(&event)),
-                                                            );
+                                                            let allowed = event_target_checked(&event);
+                                                            draft_update(form.draft, |policy| {
+                                                                *permission(&mut policy.permissions) =
+                                                                    Some(allowed);
+                                                            });
                                                         }
                                                     }
                                                 />
@@ -519,18 +561,14 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                                                     disabled=move || {
                                                         form.busy.get() || !can_write_policy.get()
                                                     }
-                                                    prop:value=move || text(
-                                                        &draft_value(form.draft)["rules"][index],
-                                                        "path",
-                                                    )
+                                                    prop:value=move || {
+                                                        form.rule(index, |rule| rule.path.clone())
+                                                            .unwrap_or_default()
+                                                    }
                                                     on:input=move |event| {
                                                         if can_edit_now() {
-                                                            rule_edit(
-                                                                form.draft,
-                                                                index,
-                                                                "path",
-                                                                json!(event_target_value(&event)),
-                                                            );
+                                                            let path = event_target_value(&event);
+                                                            form.edit_rule(index, |rule| rule.path = path);
                                                         }
                                                     }
                                                 />
@@ -543,17 +581,16 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                                                                 form.busy.get() || !can_write_policy.get()
                                                             }
                                                             prop:checked=move || {
-                                                                draft_value(form.draft)["rules"][index]
-                                                                    ["allow"]
-                                                                    == true
+                                                                form.rule(index, |rule| rule.allow)
+                                                                    == Some(true)
                                                             }
                                                             on:change=move |event| {
                                                                 if can_edit_now() {
-                                                                    rule_edit(
-                                                                        form.draft,
+                                                                    let checked =
+                                                                        event_target_checked(&event);
+                                                                    form.edit_rule(
                                                                         index,
-                                                                        "allow",
-                                                                        json!(event_target_checked(&event)),
+                                                                        |rule| rule.allow = checked,
                                                                     );
                                                                 }
                                                             }
@@ -568,17 +605,16 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                                                                 form.busy.get() || !can_write_policy.get()
                                                             }
                                                             prop:checked=move || {
-                                                                draft_value(form.draft)["rules"][index]
-                                                                    ["regex"]
-                                                                    == true
+                                                                form.rule(index, |rule| rule.regex)
+                                                                    == Some(true)
                                                             }
                                                             on:change=move |event| {
                                                                 if can_edit_now() {
-                                                                    rule_edit(
-                                                                        form.draft,
+                                                                    let checked =
+                                                                        event_target_checked(&event);
+                                                                    form.edit_rule(
                                                                         index,
-                                                                        "regex",
-                                                                        json!(event_target_checked(&event)),
+                                                                        |rule| set_rule_regex(rule, checked),
                                                                     );
                                                                 }
                                                             }
@@ -613,19 +649,12 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                                                                 if !can_edit_now() {
                                                                     return;
                                                                 }
-                                                                let mut rules =
-                                                                    draft_value(form.draft)["rules"]
-                                                                        .as_array()
-                                                                        .cloned()
-                                                                        .unwrap_or_default();
-                                                                if index > 0 && index < rules.len() {
-                                                                    rules.swap(index, index - 1);
-                                                                    draft_edit(
-                                                                        form.draft,
-                                                                        "rules",
-                                                                        json!(rules),
-                                                                    );
-                                                                }
+                                                                draft_update(form.draft, |policy| {
+                                                                    let rules = &mut policy.rules;
+                                                                    if index > 0 && index < rules.len() {
+                                                                        rules.swap(index, index - 1);
+                                                                    }
+                                                                });
                                                             }
                                                         >
                                                             {move || tt(context, "Move up")}
@@ -642,19 +671,12 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                                                                 if !can_edit_now() {
                                                                     return;
                                                                 }
-                                                                let mut rules =
-                                                                    draft_value(form.draft)["rules"]
-                                                                        .as_array()
-                                                                        .cloned()
-                                                                        .unwrap_or_default();
-                                                                if index + 1 < rules.len() {
-                                                                    rules.swap(index, index + 1);
-                                                                    draft_edit(
-                                                                        form.draft,
-                                                                        "rules",
-                                                                        json!(rules),
-                                                                    );
-                                                                }
+                                                                draft_update(form.draft, |policy| {
+                                                                    let rules = &mut policy.rules;
+                                                                    if index + 1 < rules.len() {
+                                                                        rules.swap(index, index + 1);
+                                                                    }
+                                                                });
                                                             }
                                                         >
                                                             {move || tt(context, "Move down")}
@@ -671,19 +693,12 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                                                                 if !can_edit_now() {
                                                                     return;
                                                                 }
-                                                                let mut rules =
-                                                                    draft_value(form.draft)["rules"]
-                                                                        .as_array()
-                                                                        .cloned()
-                                                                        .unwrap_or_default();
-                                                                if index < rules.len() {
-                                                                    rules.remove(index);
-                                                                    draft_edit(
-                                                                        form.draft,
-                                                                        "rules",
-                                                                        json!(rules),
-                                                                    );
-                                                                }
+                                                                draft_update(form.draft, |policy| {
+                                                                    let rules = &mut policy.rules;
+                                                                    if index < rules.len() {
+                                                                        rules.remove(index);
+                                                                    }
+                                                                });
                                                             }
                                                         >
                                                             {move || tt(context, "Remove")}
@@ -691,8 +706,7 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                                                     </ActionMenu>
                                                 </div>
                                                 <Show when=move || {
-                                                    draft_value(form.draft)["rules"][index]["regex"]
-                                                        == true
+                                                    form.rule(index, |rule| rule.regex) == Some(true)
                                                 }>
                                                     <label class="af-fx-field af-fx-rule-rx">
                                                         <span class="af-fx-field-label">
@@ -704,19 +718,23 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                                                                 form.busy.get()
                                                                     || !can_write_policy.get()
                                                             }
-                                                            prop:value=move || text(
-                                                                &draft_value(form.draft)["rules"]
-                                                                    [index]["regexp"],
-                                                                "raw",
-                                                            )
+                                                            prop:value=move || {
+                                                                form.rule(index, |rule| {
+                                                                    rule.regexp
+                                                                        .as_ref()
+                                                                        .map(|regexp| regexp.raw.clone())
+                                                                })
+                                                                .flatten()
+                                                                .unwrap_or_default()
+                                                            }
                                                             on:input=move |event| {
                                                                 if can_edit_now() {
-                                                                    rule_edit(
-                                                                        form.draft,
-                                                                        index,
-                                                                        "regexp",
-                                                                        json!({"raw":event_target_value(&event)}),
-                                                                    );
+                                                                    let raw = event_target_value(&event);
+                                                                    form.edit_rule(index, |rule| {
+                                                                        rule.regexp
+                                                                            .get_or_insert_default()
+                                                                            .raw = raw;
+                                                                    });
                                                                 }
                                                             }
                                                         />
@@ -746,12 +764,12 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                                         if !can_edit_now() {
                                             return;
                                         }
-                                        let mut rules = draft_value(form.draft)["rules"]
-                                            .as_array()
-                                            .cloned()
-                                            .unwrap_or_default();
-                                        rules.push(json!({"path":"","allow":true,"regex":false}));
-                                        draft_edit(form.draft, "rules", json!(rules));
+                                        draft_update(form.draft, |policy| {
+                                            policy.rules.push(PathRule {
+                                                allow: true,
+                                                ..PathRule::default()
+                                            });
+                                        });
                                     }
                                 >
                                     <Icon name=IconName::Plus />
@@ -826,5 +844,80 @@ pub(super) fn PolicyAdmin() -> impl IntoView {
                 })
             />
         </section>
+    }
+}
+
+#[cfg(test)]
+mod draft_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn policy(document: Value) -> FormDraft<PolicyDocument> {
+        FormDraft::new(serde_json::from_value(document).unwrap())
+    }
+
+    #[test]
+    fn edits_are_recorded_per_field_and_sent_in_the_format_the_server_reads() {
+        let mut draft = policy(json!({
+            "permissions": {"read": true, "share": true},
+            "rules": [],
+            "scope": "",
+            "from_a_newer_release": {"kept": true},
+        }));
+        record_change(&mut draft, |policy| policy.scope = "media".into()).unwrap();
+        record_change(&mut draft, |policy| policy.permissions.share = Some(false)).unwrap();
+        record_change(&mut draft, |policy| {
+            policy.rules.push(PathRule {
+                allow: true,
+                ..PathRule::default()
+            });
+            set_rule_regex(&mut policy.rules[0], true);
+        })
+        .unwrap();
+        assert_eq!(
+            draft.dirty_fields().collect::<Vec<_>>(),
+            ["/permissions/share", "/rules", "/scope"]
+        );
+        assert_eq!(
+            json_body(&draft.value().unwrap()),
+            json!({
+                "permissions": {"read": true, "share": false},
+                "rules": [{"path": "", "allow": true, "regex": true, "regexp": {"raw": ".*"}}],
+                "scope": "media",
+                "from_a_newer_release": {"kept": true},
+            })
+        );
+
+        record_change(&mut draft, |policy| {
+            set_rule_regex(&mut policy.rules[0], false)
+        })
+        .unwrap();
+        assert_eq!(
+            json_body(&draft.value().unwrap())["rules"],
+            json!([{"path": "", "allow": true, "regex": false}])
+        );
+
+        // Undoing every edit leaves nothing to save.
+        record_change(&mut draft, |policy| {
+            policy.rules.clear();
+            policy.scope.clear();
+            policy.permissions.share = Some(true);
+        })
+        .unwrap();
+        assert!(!draft.is_dirty());
+    }
+
+    #[test]
+    fn a_permission_the_server_did_not_record_can_be_set() {
+        let mut draft = policy(json!({"permissions": {"read": true}}));
+        record_change(&mut draft, |policy| policy.permissions.execute = Some(true)).unwrap();
+        record_change(&mut draft, |policy| policy.permissions.read = Some(false)).unwrap();
+        record_change(&mut draft, |policy| {
+            policy.permissions.execute = Some(false)
+        })
+        .unwrap();
+        let permissions = draft.value().unwrap().permissions;
+        assert_eq!(permissions.read, Some(false));
+        assert_eq!(permissions.execute, Some(false));
     }
 }
