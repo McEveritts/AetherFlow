@@ -1,4 +1,5 @@
 use crate::auth::{self, ActiveSubject, AuthUser, SessionClaims};
+use af_models::api_services::{AppLaunchRequest, AppLaunchTicket};
 use af_models::crash::Mutex;
 use af_models::APP_LAUNCH_EXCHANGE_PATH;
 use af_runner::package_executor::{requires_external_app_auth, GATEWAY_APP_HEADER};
@@ -22,12 +23,6 @@ pub(crate) const LOCAL_APP_SESSION_COOKIE: &str = "aetherflow_local_app";
 const APP_SESSION_ISSUER: &str = "aetherflow-app-session";
 const TICKET_TTL: Duration = Duration::from_secs(30);
 const MAX_PENDING_LAUNCHES: usize = 2048;
-
-#[derive(Deserialize)]
-pub(crate) struct LaunchRequest {
-    app: String,
-    destination: String,
-}
 
 #[derive(Serialize, Deserialize)]
 struct AppSession {
@@ -152,7 +147,7 @@ fn is_single_label_local_app_host(app: &str, host: &str) -> bool {
         && af_models::valid_ingress_hostname(&lower)
 }
 
-fn eligible_destination(req: &LaunchRequest) -> Option<Url> {
+fn eligible_destination(req: &AppLaunchRequest) -> Option<Url> {
     if !requires_external_app_auth(&req.app) || req.destination.len() > 4096 {
         return None;
     }
@@ -210,7 +205,7 @@ pub(crate) async fn issue(
     Extension(user): Extension<AuthUser>,
     connect_info: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
-    Json(req): Json<LaunchRequest>,
+    Json(req): Json<AppLaunchRequest>,
 ) -> Response {
     let peer_ip = connect_info.map(|ConnectInfo(addr)| addr.ip());
     auth::blocking_response(move || no_store(issue_blocking(user, headers, peer_ip, req))).await
@@ -220,10 +215,10 @@ fn issue_blocking(
     user: AuthUser,
     headers: HeaderMap,
     peer_ip: Option<IpAddr>,
-    req: LaunchRequest,
+    req: AppLaunchRequest,
 ) -> Response {
     let Some(destination) = eligible_destination(&req) else {
-        return Json(serde_json::json!({})).into_response();
+        return Json(AppLaunchTicket::default()).into_response();
     };
     let Some(dashboard_origin) = dashboard_origin(&headers) else {
         return auth::api_error(
@@ -290,7 +285,10 @@ fn issue_blocking(
             expires_at: now + TICKET_TTL,
         },
     );
-    Json(serde_json::json!({ "ticket": ticket })).into_response()
+    Json(AppLaunchTicket {
+        ticket: Some(ticket),
+    })
+    .into_response()
 }
 
 fn unavailable() -> Response {

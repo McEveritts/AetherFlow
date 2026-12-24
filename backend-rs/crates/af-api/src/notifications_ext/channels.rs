@@ -1,6 +1,9 @@
-use super::models::{CreateChannelReq, StoredChannel};
+use super::models::StoredChannel;
 use super::webhook::{dispatch_to_channel, parse_webhook_url};
 use crate::auth::api_error;
+use af_models::api_notifications::{
+    CreateNotificationChannelRequest, NotificationAck, NotificationCreated,
+};
 use axum::extract::Path;
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
@@ -96,8 +99,11 @@ pub(super) fn validate_notification_channel_config(
     }
 }
 
-pub async fn create_notification_channel(Json(req): Json<CreateChannelReq>) -> Response {
-    if req.name.trim().is_empty() || req.channel_type.trim().is_empty() || req.config.is_null() {
+pub async fn create_notification_channel(
+    Json(req): Json<CreateNotificationChannelRequest>,
+) -> Response {
+    let config = &req.config.0;
+    if req.name.trim().is_empty() || req.channel_type.trim().is_empty() || config.is_null() {
         return api_error(
             StatusCode::BAD_REQUEST,
             "BAD_REQUEST",
@@ -116,7 +122,7 @@ pub async fn create_notification_channel(Json(req): Json<CreateChannelReq>) -> R
         );
     }
 
-    let parsed_cfg: serde_json::Value = match &req.config {
+    let parsed_cfg: serde_json::Value = match config {
         serde_json::Value::String(s) => match serde_json::from_str(s) {
             Ok(v) => v,
             Err(_) => {
@@ -172,10 +178,10 @@ pub async fn create_notification_channel(Json(req): Json<CreateChannelReq>) -> R
     let id = conn.last_insert_rowid();
     (
         StatusCode::CREATED,
-        Json(serde_json::json!({
-            "message": "Channel created",
-            "id": id,
-        })),
+        Json(NotificationCreated {
+            message: "Channel created".into(),
+            id: Some(id),
+        }),
     )
         .into_response()
 }
@@ -234,10 +240,7 @@ pub async fn test_notification_channel(Path(id): Path<i64>) -> Response {
     );
 
     match dispatch_to_channel(&channel, "info", test_title, &test_msg, None).await {
-        Ok(()) => Json(serde_json::json!({
-            "message": "Test notification sent"
-        }))
-        .into_response(),
+        Ok(()) => Json(NotificationAck::new("Test notification sent")).into_response(),
         Err(err) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "INTERNAL_ERROR",
@@ -269,5 +272,5 @@ pub async fn delete_notification_channel(Path(id): Path<i64>) -> Response {
         );
     }
 
-    Json(serde_json::json!({ "message": "Channel deleted" })).into_response()
+    Json(NotificationAck::new("Channel deleted")).into_response()
 }

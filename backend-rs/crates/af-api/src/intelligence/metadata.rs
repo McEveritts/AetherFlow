@@ -8,6 +8,10 @@ use super::scan_cursor::{
     validate_mediaflow_directory, PagedScanOutcome, MAX_SCAN_DEPTH, MAX_SCAN_FILES,
 };
 use crate::auth::api_error;
+use af_models::api_assistant::{
+    MediaMetadataRecord, MetadataScanRequest, MetadataScanStarted, MetadataScanState,
+    MetadataScanStatus,
+};
 use af_models::crash::Mutex;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
@@ -24,7 +28,7 @@ struct EnricherState {
     total: usize,
     done: usize,
     processed: usize,
-    results: Vec<serde_json::Value>,
+    results: Vec<MediaMetadataRecord>,
     last_err: String,
     truncated: bool,
     next_cursor: Option<String>,
@@ -172,7 +176,7 @@ pub(super) fn upsert_media_metadata_row(
     language: &str,
     quality: &str,
     subtitles: &[String],
-) -> anyhow::Result<serde_json::Value> {
+) -> anyhow::Result<MediaMetadataRecord> {
     let conn = af_db::get_conn()?;
     let subs_json = serde_json::to_string(subtitles).unwrap_or_else(|_| "[]".to_string());
     let now_str = Utc::now().to_rfc3339();
@@ -195,17 +199,17 @@ pub(super) fn upsert_media_metadata_row(
         |r| r.get::<_, i64>(0),
     )?;
 
-    Ok(serde_json::json!({
-        "id": id,
-        "file_path": file_path,
-        "filename": filename,
-        "title": title,
-        "year": year,
-        "language": language,
-        "quality": quality,
-        "subtitles_json": subs_json,
-        "enriched_at": now_str,
-    }))
+    Ok(MediaMetadataRecord {
+        id,
+        file_path: file_path.to_string(),
+        filename: filename.to_string(),
+        title: title.to_string(),
+        year: year.to_string(),
+        language: language.to_string(),
+        quality: quality.to_string(),
+        subtitles_json: subs_json,
+        enriched_at: now_str,
+    })
 }
 
 /// An explicit non-Gemini default provider also serves enrichment.
@@ -378,12 +382,8 @@ pub(super) async fn enrich_with_ai(started: ProviderSettings, media_files: Vec<P
     }
 }
 
-pub async fn metadata_scan(Json(req): Json<serde_json::Value>) -> Response {
-    let raw_path = req
-        .get("path")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim();
+pub async fn metadata_scan(Json(req): Json<MetadataScanRequest>) -> Response {
+    let raw_path = req.path.trim();
     if raw_path.is_empty() {
         return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", "path is required");
     }
@@ -440,15 +440,12 @@ pub async fn metadata_scan(Json(req): Json<serde_json::Value>) -> Response {
     let ps = resolve_provider_settings();
     let has_gemini_key = !ps.gemini_api_key.is_empty();
     let use_default_provider = uses_default_provider(&ps);
-    let explicit_cursor = req
-        .get("cursor")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned);
-    let reset_cursor = req.get("reset").and_then(|v| v.as_bool()).unwrap_or(false);
+    let explicit_cursor = req.cursor.clone();
+    let reset_cursor = req.reset;
 
     let scan_root = clean_path.clone();
     let initial_result = tokio::task::spawn_blocking(
-        move || -> anyhow::Result<(PagedScanOutcome, Vec<serde_json::Value>)> {
+        move || -> anyhow::Result<(PagedScanOutcome, Vec<MediaMetadataRecord>)> {
             let prepared = prepare_auto_continuing_scan(
                 &scan_root,
                 explicit_cursor.as_deref(),
@@ -501,17 +498,17 @@ pub async fn metadata_scan(Json(req): Json<serde_json::Value>) -> Response {
                         params![file_path_str],
                         |r| r.get::<_, i64>(0),
                     )?;
-                    enriched_items.push(serde_json::json!({
-                        "id": id,
-                        "file_path": file_path_str,
-                        "filename": filename,
-                        "title": title,
-                        "year": year,
-                        "language": language,
-                        "quality": quality,
-                        "subtitles_json": subs_json,
-                        "enriched_at": now_str,
-                    }));
+                    enriched_items.push(MediaMetadataRecord {
+                        id,
+                        file_path: file_path_str,
+                        filename,
+                        title,
+                        year,
+                        language,
+                        quality,
+                        subtitles_json: subs_json,
+                        enriched_at: now_str.clone(),
+                    });
                 }
                 tx.commit()?;
             }
@@ -560,24 +557,26 @@ pub async fn metadata_scan(Json(req): Json<serde_json::Value>) -> Response {
         tokio::spawn(enrich_with_ai(ps, media_files));
     }
 
-    let scan_status = if scan_truncated {
-        "partial"
+    let (status, message) = if scan_truncated {
+        (
+            MetadataScanState::Partial,
+            "Metadata enrichment partial batch scanned; invoke again or pass next_cursor to continue",
+        )
     } else {
-        "completed"
+        (
+            MetadataScanState::Completed,
+            "Metadata enrichment scan started",
+        )
     };
-    Json(serde_json::json!({
-        "message": if scan_truncated {
-            "Metadata enrichment partial batch scanned; invoke again or pass next_cursor to continue"
-        } else {
-            "Metadata enrichment scan started"
-        },
-        "path": raw_path,
-        "total": total_files,
-        "status": scan_status,
-        "partial": scan_truncated,
-        "truncated": scan_truncated,
-        "next_cursor": scan_next_cursor,
-    }))
+    Json(MetadataScanStarted {
+        message: message.to_string(),
+        path: raw_path.to_string(),
+        total: Some(total_files as u64),
+        status,
+        partial: Some(scan_truncated),
+        truncated: Some(scan_truncated),
+        next_cursor: scan_next_cursor,
+    })
     .into_response()
 }
 
@@ -586,27 +585,27 @@ pub async fn metadata_status() -> Response {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let status = if st.scanning {
-        "scanning"
+        MetadataScanState::Scanning
     } else if !st.last_err.is_empty() {
-        "error"
+        MetadataScanState::Error
     } else if st.truncated {
-        "partial"
+        MetadataScanState::Partial
     } else {
-        "completed"
+        MetadataScanState::Completed
     };
-    Json(serde_json::json!({
-        "scanning": st.scanning,
-        "status": status,
-        "partial": st.truncated,
-        "truncated": st.truncated,
-        "next_cursor": st.next_cursor,
-        "progress": st.progress,
-        "total": st.total,
-        "done": st.done,
-        "processed": st.processed,
-        "results": st.results,
-        "error": st.last_err,
-    }))
+    Json(MetadataScanStatus {
+        scanning: st.scanning,
+        status,
+        partial: Some(st.truncated),
+        truncated: Some(st.truncated),
+        next_cursor: st.next_cursor.clone(),
+        progress: Some(st.progress),
+        total: Some(st.total as u64),
+        done: Some(st.done as u64),
+        processed: Some(st.processed as u64),
+        results: st.results.clone(),
+        error: st.last_err.clone(),
+    })
     .into_response()
 }
 
@@ -638,17 +637,17 @@ pub async fn metadata_results() -> Response {
         }
     };
     let rows = match stmt.query_map([], |r| {
-        Ok(serde_json::json!({
-            "id": r.get::<_, i64>(0)?,
-            "file_path": r.get::<_, String>(1)?,
-            "filename": r.get::<_, String>(2)?,
-            "title": r.get::<_, String>(3)?,
-            "year": r.get::<_, String>(4)?,
-            "language": r.get::<_, String>(5)?,
-            "quality": r.get::<_, String>(6)?,
-            "subtitles_json": r.get::<_, String>(7)?,
-            "enriched_at": r.get::<_, String>(8)?,
-        }))
+        Ok(MediaMetadataRecord {
+            id: r.get(0)?,
+            file_path: r.get(1)?,
+            filename: r.get(2)?,
+            title: r.get(3)?,
+            year: r.get(4)?,
+            language: r.get(5)?,
+            quality: r.get(6)?,
+            subtitles_json: r.get(7)?,
+            enriched_at: r.get(8)?,
+        })
     }) {
         Ok(iter) => iter,
         Err(err) => {
@@ -660,7 +659,7 @@ pub async fn metadata_results() -> Response {
             );
         }
     };
-    let results: Vec<serde_json::Value> = match rows.collect::<rusqlite::Result<Vec<_>>>() {
+    let results: Vec<MediaMetadataRecord> = match rows.collect::<rusqlite::Result<Vec<_>>>() {
         Ok(items) => items,
         Err(err) => {
             tracing::warn!(%err, "Failed to decode metadata results row");

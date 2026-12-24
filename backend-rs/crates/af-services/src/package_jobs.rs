@@ -4,7 +4,6 @@ use af_models::crash::Mutex;
 use chrono::Utc;
 use once_cell::sync::Lazy;
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::{collections::HashMap, time::Duration};
 
@@ -12,7 +11,7 @@ pub use af_models::{PackageJobOutcomeRecord, PackageLifecycleRecord};
 
 pub type PackageJobOutcome = af_models::PackageJobOutcomeRecord;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct PackageJobInfo {
     pub job_id: String,
     pub package_id: String,
@@ -21,7 +20,6 @@ pub struct PackageJobInfo {
     pub progress: i32,
     pub last_line: String,
     pub started_at: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_target_version: Option<String>,
 }
 

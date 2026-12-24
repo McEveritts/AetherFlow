@@ -694,7 +694,7 @@ pub(super) fn build_runtime_view(
         enabled: state.enabled,
         status: state.status.clone(),
         healthy,
-        allocated_port: state.allocated_port,
+        allocated_port: Some(state.allocated_port),
         health_path: manifest.backend.health_path.clone(),
         ui_url: format!("/api/v1/auth/plugins/{}/ui", manifest.id),
         proxy_base_url: format!("/api/v1/auth/plugins/{}/proxy", manifest.id),
@@ -709,6 +709,6 @@ pub(super) fn build_runtime_view(
             manifest.frontend.capabilities.clone()
         },
         last_health_at: state.last_health_at.clone(),
-        last_error: state.last_error.clone(),
+        last_error: Some(state.last_error.clone()),
     }
 }

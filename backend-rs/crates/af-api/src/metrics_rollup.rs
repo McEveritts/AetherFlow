@@ -3,8 +3,8 @@
 //! The samples are folded in one pass here instead of in SQL. Differences
 //! between neighbouring samples need window functions there, and SQLite copies
 //! the whole history through several temporary tables to evaluate them.
+use af_models::{CapacitySample, TransferDay, TransferHistory};
 use rusqlite::{params, types::ValueRef, Connection};
-use serde_json::{json, Value};
 
 const SECONDS_PER_DAY: f64 = 86_400.0;
 /// Three-hour UTC buckets preserve calendar boundaries across the 30-day view.
@@ -200,7 +200,11 @@ fn utc(t: f64) -> chrono::DateTime<chrono::Utc> {
     chrono::DateTime::from_timestamp_millis((t * 1000.0).round() as i64).unwrap_or_default()
 }
 
-pub(super) fn daily_transfer(conn: &Connection, start: i64, end: i64) -> rusqlite::Result<Value> {
+pub(super) fn daily_transfer(
+    conn: &Connection,
+    start: i64,
+    end: i64,
+) -> rusqlite::Result<TransferHistory> {
     #[derive(Default)]
     struct Day {
         number: i64,
@@ -243,19 +247,23 @@ pub(super) fn daily_transfer(conn: &Connection, start: i64, end: i64) -> rusqlit
     let date = |day: &Day| utc(day.started_at).format("%Y-%m-%d").to_string();
     // Last day with samples that also counted tunnels, bridges and veth pairs.
     let overcounted_through = days.iter().rfind(|day| day.unnamed_source).map(date);
-    let days: Vec<Value> = days
+    let days = days
         .iter()
         .filter(|day| day.usable)
-        .map(|day| {
-            json!({"date":date(day), "downloaded_bytes":day.received.total(),
-                "uploaded_bytes":day.sent.total()})
+        .map(|day| TransferDay {
+            date: date(day),
+            downloaded_bytes: day.received.total(),
+            uploaded_bytes: day.sent.total(),
         })
         .collect();
-    Ok(
-        json!({"days":days,"duplicate_samples":duplicates,"conflicting_samples":conflicts,
-        "invalid_samples":invalid,"counter_resets":resets,
-        "overcounted_through":overcounted_through}),
-    )
+    Ok(TransferHistory {
+        days,
+        duplicate_samples: duplicates,
+        conflicting_samples: conflicts,
+        invalid_samples: invalid,
+        counter_resets: resets,
+        overcounted_through,
+    })
 }
 
 /// Host throughput in bytes per second, from samples of the current counters.
@@ -294,7 +302,11 @@ pub(crate) fn throughput(
     Ok(found)
 }
 
-pub(super) fn capacity(conn: &Connection, start: i64, end: i64) -> rusqlite::Result<Value> {
+pub(super) fn capacity(
+    conn: &Connection,
+    start: i64,
+    end: i64,
+) -> rusqlite::Result<Vec<CapacitySample>> {
     #[derive(Default)]
     struct Bucket {
         number: i64,
@@ -343,12 +355,18 @@ pub(super) fn capacity(conn: &Connection, start: i64, end: i64) -> rusqlite::Res
                     .total()
                     .map(|seconds| bytes as f64 / seconds)
             };
-            json!({
-                "timestamp":utc(bucket.latest).format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
-                "cpu_avg":cpu, "mem_used_gb":mem_used, "mem_total_gb":mem_total,
-                "disk_read_bps":disk_read, "disk_write_bps":disk_write,
-                "net_rx_bps":rate(bucket.received), "net_tx_bps":rate(bucket.sent)
-            })
+            CapacitySample {
+                timestamp: utc(bucket.latest)
+                    .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                    .to_string(),
+                cpu_avg: cpu,
+                mem_used_gb: mem_used,
+                mem_total_gb: mem_total,
+                disk_read_bps: disk_read,
+                disk_write_bps: disk_write,
+                net_rx_bps: rate(bucket.received),
+                net_tx_bps: rate(bucket.sent),
+            }
         })
         .collect())
 }
@@ -356,6 +374,8 @@ pub(super) fn capacity(conn: &Connection, start: i64, end: i64) -> rusqlite::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, to_value, Value};
+
     #[test]
     fn includes_history_before_latest_ten_thousand_and_preserves_missing_intervals() {
         let db = Connection::open_in_memory().unwrap();
@@ -368,14 +388,14 @@ mod tests {
             INSERT INTO metrics_history SELECT * FROM metrics_history WHERE timestamp='2026-01-03 00:01:00';
             INSERT INTO metrics_history VALUES ('2026-01-06 01:00:00',10000,5,12,4,8,0,0,NULL);
             ").unwrap();
-        let result = daily_transfer(&db, 1767225600, 1768003200).unwrap();
+        let result = to_value(daily_transfer(&db, 1767225600, 1768003200).unwrap()).unwrap();
         assert_eq!(result["days"].as_array().unwrap().len(), 3);
         assert_eq!(result["days"][0]["downloaded_bytes"], Value::Null);
         assert_eq!(result["days"][1]["downloaded_bytes"], 10000.0);
         assert_eq!(result["days"][2]["downloaded_bytes"], 0.0);
         assert_eq!(result["duplicate_samples"], 1);
         assert_eq!(result["counter_resets"], 1);
-        let trends = capacity(&db, 1767225600, 1768003200).unwrap();
+        let trends = to_value(capacity(&db, 1767225600, 1768003200).unwrap()).unwrap();
         assert_eq!(trends[0]["cpu_avg"], 12.0);
         assert_eq!(trends[0]["net_rx_bps"], Value::Null);
     }
@@ -396,7 +416,7 @@ mod tests {
         )
         .unwrap();
         let (start, end) = (1767225600, 1767398400);
-        let usage = daily_transfer(&db, start, end).unwrap();
+        let usage = to_value(daily_transfer(&db, start, end).unwrap()).unwrap();
         assert_eq!(usage["days"][0]["uploaded_bytes"], 1200.0);
         assert_eq!(usage["days"][1]["downloaded_bytes"], 6600.0);
         assert_eq!(usage["days"][1]["uploaded_bytes"], 13200.0);
@@ -563,12 +583,12 @@ mod tests {
 
     fn assert_matches_sql(db: &Connection, start: i64, end: i64, context: &str) {
         assert_eq!(
-            daily_transfer(db, start, end).unwrap(),
+            to_value(daily_transfer(db, start, end).unwrap()).unwrap(),
             before::daily_transfer(db, start, end).unwrap(),
             "daily_transfer {context} {start}..{end}"
         );
         assert_eq!(
-            capacity(db, start, end).unwrap(),
+            to_value(capacity(db, start, end).unwrap()).unwrap(),
             before::capacity(db, start, end).unwrap(),
             "capacity {context} {start}..{end}"
         );

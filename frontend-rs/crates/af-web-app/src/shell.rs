@@ -1,8 +1,9 @@
 use crate::state::{
-    app, clamp_tab_for_role, current_path, navigate, query_param, stroke_icon, try_json_rows_ref,
-    ActivePeerHealth, AppContext, PeerArea, TabId,
+    app, clamp_tab_for_role, current_path, navigate, query_param, stroke_icon, ActivePeerHealth,
+    AppContext, PeerArea, TabId,
 };
-use crate::tabs::contracts::{try_decode, PendingCount};
+use crate::tabs::typed_feedback::is_decode_error;
+use af_models::api_notifications::{NotificationsPage, PendingActionsPage};
 use af_web_core::{
     api::{decode_json, invalid_response, ApiClient, ApiError},
     models::api_session::{LiveEvent, LiveEventKind},
@@ -14,7 +15,7 @@ use af_web_ui::{Badge, ConnectionStatus, Drawer, Modal, OverviewSkeleton};
 use futures::future::{AbortHandle, Abortable};
 use gloo_events::EventListener;
 use leptos::prelude::*;
-use serde_json::{json, Value};
+use serde_json::json;
 use wasm_bindgen::{closure::Closure, JsCast};
 use wasm_bindgen_futures::spawn_local;
 
@@ -141,6 +142,14 @@ fn abort_shell_refresh(revisions: ShellRefreshState) {
     });
 }
 
+/// The connection status already shows a failed request, but not an answer of the
+/// wrong shape.
+fn report_unreadable(context: AppContext, error: ApiError) {
+    if is_decode_error(&error) {
+        context.publish_unreadable(error.message);
+    }
+}
+
 /// Loads the notification list. A live event can start this while the 30-second refresh
 /// is still waiting, so only the request that started last may publish.
 async fn load_notifications(context: AppContext, revisions: ShellRefreshState) {
@@ -148,7 +157,9 @@ async fn load_notifications(context: AppContext, revisions: ShellRefreshState) {
     let server_epoch = context.server_epoch.get_untracked();
     revisions.notifications.update(|n| *n = n.wrapping_add(1));
     let ticket = revisions.notifications.get_untracked();
-    let result = ApiClient.get("/api/v1/auth/notifications").await;
+    let result = ApiClient
+        .get_typed::<NotificationsPage>("/api/v1/auth/notifications")
+        .await;
     if context.session_epoch.try_get_untracked() != Some(epoch)
         || context.server_epoch.try_get_untracked() != Some(server_epoch)
         || context.user.try_get_untracked().flatten().is_none()
@@ -156,16 +167,15 @@ async fn load_notifications(context: AppContext, revisions: ShellRefreshState) {
     {
         return;
     }
-    match result.and_then(|body| try_json_rows_ref(&body).map(<[_]>::to_vec)) {
-        Ok(notifications) => context.notifications.set(notifications),
+    match result {
+        Ok(page) => context.notifications.set(page.notifications),
         Err(error) => context.report_mismatch(&error),
     }
 }
 
 /// Number of actions waiting for approval, as the server reports it.
-fn pending_total(body: &Value) -> Result<usize, ApiError> {
-    try_decode::<PendingCount>(body)?
-        .reported_total()
+pub(crate) fn pending_total(page: &PendingActionsPage) -> Result<usize, ApiError> {
+    page.matching()
         .map(|total| total as usize)
         .ok_or_else(|| invalid_response("pending actions without a total"))
 }
@@ -214,10 +224,10 @@ fn refresh_shell(context: AppContext, revisions: ShellRefreshState) {
     spawn_local(async move {
         let work = async move {
             let (metrics, services, ()) = futures::join!(
-                ApiClient.get("/api/v1/auth/system/metrics"),
+                ApiClient.get_typed("/api/v1/auth/system/metrics"),
                 async {
                     if can_read_services {
-                        Some(ApiClient.get("/api/v1/auth/services").await)
+                        Some(ApiClient.get_typed("/api/v1/auth/services").await)
                     } else {
                         None
                     }
@@ -231,14 +241,18 @@ fn refresh_shell(context: AppContext, revisions: ShellRefreshState) {
             {
                 return;
             }
-            if let Some(metrics) = metrics
-                .ok()
-                .filter(|_| revisions.metrics.try_get_untracked() == Some(metrics_revision))
-            {
-                context.publish_metrics(metrics);
+            if revisions.metrics.try_get_untracked() == Some(metrics_revision) {
+                match metrics {
+                    Ok(metrics) => context.publish_metrics(metrics),
+                    Err(error) => report_unreadable(context, error),
+                }
             }
-            if let Some(Ok(services)) = services {
-                context.finish_services_request(services_request, services);
+            match services {
+                Some(Ok(services)) => {
+                    context.finish_services_request(services_request, services);
+                }
+                Some(Err(error)) => report_unreadable(context, error),
+                None => {}
             }
             if context.is_admin_untracked()
                 && can_read_services
@@ -246,23 +260,23 @@ fn refresh_shell(context: AppContext, revisions: ShellRefreshState) {
                 && context.area_revocation_epoch_untracked(PeerArea::Services)
                     == services_grant_epoch
             {
-                if let Ok(pending) = ApiClient
-                    .get("/api/v1/admin/actions/pending?status=pending&limit=1")
-                    .await
+                let pending = ApiClient
+                    .get_typed::<PendingActionsPage>(
+                        "/api/v1/admin/actions/pending?status=pending&limit=1",
+                    )
+                    .await;
+                if context.session_epoch.try_get_untracked() != Some(epoch)
+                    || context.server_epoch.try_get_untracked() != Some(server_epoch)
+                    || revisions.request.try_get_untracked() != Some(request)
+                    || !context.can_read_area_untracked(PeerArea::Services)
+                    || context.area_revocation_epoch_untracked(PeerArea::Services)
+                        != services_grant_epoch
                 {
-                    if context.session_epoch.try_get_untracked() != Some(epoch)
-                        || context.server_epoch.try_get_untracked() != Some(server_epoch)
-                        || revisions.request.try_get_untracked() != Some(request)
-                        || !context.can_read_area_untracked(PeerArea::Services)
-                        || context.area_revocation_epoch_untracked(PeerArea::Services)
-                            != services_grant_epoch
-                    {
-                        return;
-                    }
-                    match pending_total(&pending) {
-                        Ok(total) => context.pending.set(total),
-                        Err(error) => context.report_mismatch(&error),
-                    }
+                    return;
+                }
+                match pending.and_then(|page| pending_total(&page)) {
+                    Ok(total) => context.pending.set(total),
+                    Err(error) => context.report_mismatch(&error),
                 }
             }
         };
@@ -358,11 +372,12 @@ fn AuthenticatedShell() -> impl IntoView {
                     }
                     TransportEvent::Metrics(metrics) => {
                         revisions.metrics.update(|n| *n = n.wrapping_add(1));
-                        context.publish_metrics(metrics);
+                        context.publish_metrics(*metrics);
                     }
                     TransportEvent::Services(services) => {
                         context.publish_live_services(services);
                     }
+                    TransportEvent::Unreadable(reason) => context.publish_unreadable(reason),
                     TransportEvent::Control(event) => match decode_json(event) {
                         Ok(event) => apply_live_event(context, revisions, event),
                         Err(error) => context.report_mismatch(&error),
@@ -951,7 +966,7 @@ pub fn Header() -> impl IntoView {
     let unread = Memo::new(move |_| {
         context
             .notifications
-            .with(|notes| notes.iter().filter(|note| note["read"] != true).count())
+            .with(|notes| notes.iter().filter(|note| note.read != Some(true)).count())
     });
     let account_item = RwSignal::new(None::<usize>);
     let account_trigger = NodeRef::<leptos::html::Button>::new();
@@ -1568,7 +1583,7 @@ pub fn NotificationDrawer() -> impl IntoView {
                         match result {
                             Ok(_) => context.notifications.update(|notes| {
                                 for note in notes {
-                                    note["read"] = json!(true);
+                                    note.read = Some(true);
                                 }
                             }),
                             Err(error) => context.toast(context.t(&error.message), true),
@@ -1588,13 +1603,13 @@ pub fn NotificationDrawer() -> impl IntoView {
             >
                 <ul class="divide-y divide-white/10">
                     {move || context.notifications.get().into_iter().map(|note| {
-                        let id = note["id"].as_i64().unwrap_or_default();
+                        let id = note.id;
                         view! {
                             <li class="py-4">
                                 <p class="font-medium">
-                                    {note["title"].as_str().map(str::to_string).unwrap_or_else(|| context.t("Shell.notification"))}
+                                    {if note.title.is_empty() { context.t("Shell.notification") } else { note.title }}
                                 </p>
-                                <p class="text-sm text-slate-400 mt-2">{note["message"].as_str().unwrap_or_default().to_string()}</p>
+                                <p class="text-sm text-slate-400 mt-2">{note.message}</p>
                                 <button
                                     class="text-xs text-indigo-300 mt-2 disabled:opacity-50"
                                     disabled=move || !can_write_settings()
@@ -1614,8 +1629,8 @@ pub fn NotificationDrawer() -> impl IntoView {
                                             }
                                             match result {
                                                 Ok(_) => context.notifications.update(|notes| {
-                                                    for note in notes.iter_mut().filter(|note| note["id"] == id) {
-                                                        note["read"] = json!(true);
+                                                    for note in notes.iter_mut().filter(|note| note.id == id) {
+                                                        note.read = Some(true);
                                                     }
                                                 }),
                                                 Err(error) => context.toast(context.t(&error.message), true),
@@ -1680,7 +1695,8 @@ mod tests {
 
     #[test]
     fn pending_total_reads_both_names_and_reports_a_missing_one() {
-        let total = |body| pending_total(&body);
+        let total =
+            |body| decode_json::<PendingActionsPage>(body).and_then(|page| pending_total(&page));
         assert_eq!(
             total(json!({"actions":[],"filter":"pending","count":1,"total":4,"limit":1})),
             Ok(4)
@@ -1711,7 +1727,7 @@ mod tests {
     fn an_unreadable_reply_is_reported_once_and_a_failed_request_is_not() {
         Owner::new().with(|| {
             let context = AppContext::new();
-            let mismatch = pending_total(&json!({})).unwrap_err();
+            let mismatch = invalid_response("why");
             context.report_mismatch(&mismatch);
             context.report_mismatch(&mismatch);
             context.report_mismatch(&ApiError {

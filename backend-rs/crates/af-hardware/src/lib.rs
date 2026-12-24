@@ -1,5 +1,6 @@
 use af_models::{
-    CpuInfo, DiskPartition, GpuInfo, GpuMetric, HardwareReport, MemoryInfo, NetworkInfo,
+    CpuInfo, DiskIoRates, DiskPartition, DiskSpace, GpuInfo, GpuMetric, HardwareReport, MemoryInfo,
+    MemoryUsage, NetworkByteTotals, NetworkInfo, NetworkInterfaceMetric, NetworkMetrics,
     ProcessInfo, StorageInfo, SystemMetrics,
 };
 use libloading::{Library, Symbol};
@@ -653,15 +654,15 @@ fn collect_system_metrics() -> SystemMetrics {
         .iter()
         .filter(|(name, _)| name.as_str() != "lo")
     {
-        interfaces.push(serde_json::json!({
-            "name": name,
-            "kind": net::interface_kind(name).as_str(),
-            "counted": net_counters.counted.contains_key(name),
-            "rx_bps": elapsed.map(|dt| data.received() as f64 / dt),
-            "tx_bps": elapsed.map(|dt| data.transmitted() as f64 / dt),
-        }));
+        interfaces.push(NetworkInterfaceMetric {
+            name: name.clone(),
+            kind: Some(net::interface_kind(name).as_str().to_string()),
+            counted: Some(net_counters.counted.contains_key(name)),
+            rx_bps: elapsed.map(|dt| data.received() as f64 / dt),
+            tx_bps: elapsed.map(|dt| data.transmitted() as f64 / dt),
+        });
     }
-    interfaces.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    interfaces.sort_by(|a, b| a.name.cmp(&b.name));
     let (rx_diff, tx_diff) = net_counters.delta_since(&state.last_net_counters);
     let rate = |bytes: u64| elapsed.map_or(0.0, |dt| sanitize_f64(bytes as f64 / dt));
     let (down_rate, up_rate) = (rate(rx_diff), rate(tx_diff));
@@ -710,55 +711,40 @@ fn collect_system_metrics() -> SystemMetrics {
         update_gpu_metrics(&mut state);
     }
 
-    let mut disk_space = HashMap::new();
-    disk_space.insert("total".to_string(), total_disk);
-    disk_space.insert("used".to_string(), used_disk);
-    disk_space.insert("free".to_string(), free_disk);
-
-    let mut disk_io = HashMap::new();
-    disk_io.insert("read_bytes_sec".to_string(), read_bytes_sec);
-    disk_io.insert("write_bytes_sec".to_string(), write_bytes_sec);
-
-    let mut memory = HashMap::new();
-    memory.insert("total".to_string(), total_mem);
-    memory.insert("used".to_string(), used_mem);
-
-    let mut swap = HashMap::new();
-    swap.insert("total".to_string(), swap_total);
-    swap.insert("used".to_string(), swap_used);
-
-    let mut network = HashMap::new();
-    network.insert("interfaces".into(), serde_json::Value::Array(interfaces));
-    network.insert(
-        "down".to_string(),
-        serde_json::Value::String(format!("{}/s", format_bytes(down_rate))),
-    );
-    network.insert(
-        "up".to_string(),
-        serde_json::Value::String(format!("{}/s", format_bytes(up_rate))),
-    );
-    network.insert("counter_source".to_string(), net_source.into());
-    network.insert(
-        "active_connections".to_string(),
-        serde_json::Value::Number(serde_json::Number::from(active_connections)),
-    );
-
-    let mut total_net_bytes = HashMap::new();
-    total_net_bytes.insert("rx".to_string(), total_rx);
-    total_net_bytes.insert("tx".to_string(), total_tx);
-
     SystemMetrics {
         cpu_usage,
         per_core_cpu,
         cpu_freq_mhz,
-        disk_space,
+        disk_space: DiskSpace {
+            total: total_disk,
+            used: used_disk,
+            free: free_disk,
+        },
         disks: disk_partitions,
-        disk_io,
+        disk_io: DiskIoRates {
+            read_bytes_sec,
+            write_bytes_sec,
+        },
         services: HashMap::new(),
-        memory,
-        swap,
-        network,
-        total_net_bytes,
+        memory: MemoryUsage {
+            total: total_mem,
+            used: used_mem,
+        },
+        swap: MemoryUsage {
+            total: swap_total,
+            used: swap_used,
+        },
+        network: NetworkMetrics {
+            interfaces,
+            down: format!("{}/s", format_bytes(down_rate)),
+            up: format!("{}/s", format_bytes(up_rate)),
+            counter_source: net_source,
+            active_connections: active_connections as u64,
+        },
+        total_net_bytes: NetworkByteTotals {
+            rx: total_rx,
+            tx: total_tx,
+        },
         uptime: uptime_str,
         load_average: load_avg,
         processes: state.cached_processes.clone(),
