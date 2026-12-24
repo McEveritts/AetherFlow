@@ -127,6 +127,13 @@ pub fn ensure_notification_schema_invariants(conn: &Connection) -> anyhow::Resul
                 "last_triggered_at",
                 "INTEGER",
             )?;
+            ensure_column(tx_conn, "notification_rules", "alert_reported", "TEXT")?;
+            ensure_column(
+                tx_conn,
+                "notification_rules",
+                "alert_pending_since",
+                "INTEGER",
+            )?;
         }
 
         if has_table("notification_delivery_log")? {
@@ -493,6 +500,7 @@ mod tests {
                     ip_address: r.get(7)?,
                     user_agent: r.get(8)?,
                     created_at: r.get(9)?,
+                    ..AuditEntry::default()
                 })
             };
 

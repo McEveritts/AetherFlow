@@ -1,6 +1,11 @@
 //! Persisted core restart receipt tracking, job polling, and API/database readiness verification.
 use crate::tabs::l10n::{tt, tt_with};
 use af_web_core::api::{storage_get, storage_set, ApiClient};
+use af_web_core::models::{
+    api_services::ServiceControlReceipt,
+    api_session::{HealthState, ServiceReadiness},
+    api_updates::{UpdateState, UpdateStatusResponse},
+};
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -38,43 +43,16 @@ pub(super) enum RestartJobOutcome {
     JobFailed(String),
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-struct ServiceControlReceipt {
-    status: String,
-    job_unit: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-struct CoreRestartStatusResponse {
-    state: String,
-    #[serde(rename = "operationId")]
-    operation_id: Option<String>,
-    job_unit: String,
-    status: String,
-    completed: bool,
-    success: bool,
-    error: String,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-struct ApiReadyResponse {
-    service: String,
-    status: String,
-    database: String,
-}
-
 pub(super) fn is_valid_restart_unit(unit: &str) -> bool {
     let trimmed = unit.trim();
     trimmed.starts_with("aetherflow-self-update-restart-")
         && af_models::is_valid_self_update_job_unit_name(trimmed)
 }
 
-pub(super) fn validate_restart_receipt(receipt: &Value) -> Result<String, &'static str> {
-    let parsed: ServiceControlReceipt = serde_json::from_value(receipt.clone()).unwrap_or_default();
-    let unit = parsed.job_unit.as_deref().map(str::trim).unwrap_or("");
+pub(super) fn validate_restart_receipt(
+    receipt: &ServiceControlReceipt,
+) -> Result<String, &'static str> {
+    let unit = receipt.job_unit.as_deref().map(str::trim).unwrap_or("");
     if is_valid_restart_unit(unit) {
         Ok(unit.to_string())
     } else {
@@ -82,8 +60,10 @@ pub(super) fn validate_restart_receipt(receipt: &Value) -> Result<String, &'stat
     }
 }
 
+/// An answer that cannot be read counts as not finished yet: the server may be restarting,
+/// and the deadline ends the wait.
 pub(super) fn evaluate_restart_status(expected_unit: &str, status: &Value) -> RestartJobOutcome {
-    let Ok(parsed) = serde_json::from_value::<CoreRestartStatusResponse>(status.clone()) else {
+    let Ok(parsed) = serde_json::from_value::<UpdateStatusResponse>(status.clone()) else {
         return RestartJobOutcome::Pending;
     };
     let observed_unit = if !parsed.job_unit.is_empty() {
@@ -97,7 +77,10 @@ pub(super) fn evaluate_restart_status(expected_unit: &str, status: &Value) -> Re
 
     if (parsed.completed && !parsed.success)
         || parsed.status == "failed"
-        || matches!(parsed.state.as_str(), "failed" | "interrupted")
+        || matches!(
+            parsed.state,
+            Some(UpdateState::Failed | UpdateState::Interrupted)
+        )
     {
         let detail = parsed.error.trim();
         let message = if detail.is_empty() {
@@ -110,7 +93,7 @@ pub(super) fn evaluate_restart_status(expected_unit: &str, status: &Value) -> Re
 
     if parsed.completed
         && parsed.success
-        && (parsed.status == "succeeded" || parsed.state == "complete")
+        && (parsed.status == "succeeded" || parsed.state == Some(UpdateState::Complete))
     {
         return RestartJobOutcome::JobSucceeded;
     }
@@ -119,10 +102,12 @@ pub(super) fn evaluate_restart_status(expected_unit: &str, status: &Value) -> Re
 }
 
 pub(super) fn is_api_database_ready(readiness: &Value) -> bool {
-    let Ok(parsed) = serde_json::from_value::<ApiReadyResponse>(readiness.clone()) else {
+    let Ok(parsed) = serde_json::from_value::<ServiceReadiness>(readiness.clone()) else {
         return false;
     };
-    parsed.service == "aetherflow-api" && parsed.status == "ready" && parsed.database == "ok"
+    parsed.service == "aetherflow-api"
+        && parsed.status == HealthState::Ready
+        && parsed.database == HealthState::Ok
 }
 
 pub(super) fn is_fatal_receipt_status_error(status: u16) -> bool {
@@ -289,7 +274,7 @@ impl CoreRestartTracker {
         key: String,
         target: String,
         label: String,
-        receipt: &Value,
+        receipt: &ServiceControlReceipt,
         refresh: Callback<()>,
     ) {
         let display_name = if label.is_empty() {
@@ -525,23 +510,23 @@ mod tests {
 
     #[test]
     fn restart_receipt_requires_aetherflow_restart_job_unit() {
-        assert_eq!(
-            validate_restart_receipt(&json!({
-                "status": "accepted",
-                "job_unit": VALID_UNIT
-            })),
-            Ok(VALID_UNIT.into())
-        );
+        let accepted = |job_unit: Option<&str>| {
+            validate_restart_receipt(&ServiceControlReceipt {
+                status: "accepted".into(),
+                job_unit: job_unit.map(str::to_string),
+                ..Default::default()
+            })
+        };
+        assert_eq!(accepted(Some(VALID_UNIT)), Ok(VALID_UNIT.into()));
         for bad in [
-            json!({"status": "accepted"}),
-            json!({"status": "accepted", "job_unit": null}),
-            json!({"status": "accepted", "job_unit": ""}),
-            json!({"status": "accepted", "job_unit": "aetherflow-self-update-deploy-stable-1234567890abcdef.service"}),
-            json!({"status": "accepted", "job_unit": "aetherflow-self-update-restart-101.service"}),
-            json!({"status": "accepted", "job_unit": "aetherflow-self-update-restart-"}),
-            json!({"status": "accepted", "job_unit": "aetherflow-self-update-restart-../bad"}),
+            None,
+            Some(""),
+            Some("aetherflow-self-update-deploy-stable-1234567890abcdef.service"),
+            Some("aetherflow-self-update-restart-101.service"),
+            Some("aetherflow-self-update-restart-"),
+            Some("aetherflow-self-update-restart-../bad"),
         ] {
-            assert!(validate_restart_receipt(&bad).is_err(), "{bad}");
+            assert!(accepted(bad).is_err(), "{bad:?}");
         }
     }
 

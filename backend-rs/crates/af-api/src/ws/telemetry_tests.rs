@@ -1,10 +1,204 @@
 use super::Telemetry;
+use af_models::api_services::{
+    LiveFrame, ServiceComponentStatus, ServiceInventory, ServiceStatusItem, TelemetryUpdate,
+};
+use af_models::{PackageJobOutcomeRecord, SystemMetrics};
 use serde_json::{json, Value};
 use std::future::Future;
 use std::sync::{mpsc, Arc};
 use std::task::Poll;
 use std::time::Duration;
 use tokio::sync::{broadcast, oneshot};
+
+fn inventory(item: ServiceStatusItem) -> ServiceInventory {
+    ServiceInventory::from([("Fixture".to_string(), item)])
+}
+
+fn service(status: &str) -> ServiceInventory {
+    inventory(ServiceStatusItem {
+        id: "fixture".into(),
+        status: status.into(),
+        ..Default::default()
+    })
+}
+
+fn metrics(cpu_usage: f64) -> SystemMetrics {
+    SystemMetrics {
+        cpu_usage,
+        ..Default::default()
+    }
+}
+
+/// Every field is set and named here on purpose. A new field does not compile until
+/// this test says whether viewers may see it.
+fn complete_service() -> ServiceStatusItem {
+    ServiceStatusItem {
+        id: "fixture".into(),
+        status: "running".into(),
+        uptime: "2d".into(),
+        version: "1.2.3".into(),
+        managed_by: "systemd".into(),
+        process: "fixture.service".into(),
+        default_port: 8080,
+        active_port: 18080,
+        api_key: "PRIVATE-KEY".into(),
+        internal_domain: "fixture.home.test".into(),
+        public_domain: "fixture.example.test".into(),
+        external_access_enabled: true,
+        tls_enabled: true,
+        web_path: "/web".into(),
+        launch_url: Some("https://fixture.example.test/web".into()),
+        launch_scope: Some("public".into()),
+        web_scheme: "https".into(),
+        bind_scope: "loopback".into(),
+        control_scope: "system".into(),
+        components: vec![ServiceComponentStatus {
+            unit: "fixture.service".into(),
+            role: "main".into(),
+            status: "running".into(),
+            configured: true,
+        }],
+        units: vec!["fixture.service".into()],
+        installed_version: "1.2.3".into(),
+        latest_version: "1.3.0".into(),
+        update_available: true,
+        update_checked_at: "2026-12-01T00:00:00Z".into(),
+        update_url: "https://releases.example.test/1.3.0".into(),
+        update_error: "PRIVATE path /etc/fixture".into(),
+        job_status: "updating".into(),
+        job_id: "job-2".into(),
+        progress: 40,
+        log_line: "PRIVATE installer output".into(),
+        started_at: "2026-12-01T00:01:00Z".into(),
+        last_job: Some(PackageJobOutcomeRecord {
+            job_id: "job-1".into(),
+            package_id: "fixture".into(),
+            action: "update".into(),
+            status: "failed".into(),
+            message: "PRIVATE message".into(),
+            started_at: "2026-11-30T00:00:00Z".into(),
+            finished_at: "2026-11-30T00:01:00Z".into(),
+            failed_stage: Some("PRIVATE stage".into()),
+            exit_code: Some(7),
+            sanitized_summary: Some("PRIVATE summary".into()),
+            expected_target_version: Some("1.3.0".into()),
+            achieved_version: Some("1.2.3".into()),
+            recovery_state: Some("PRIVATE state".into()),
+        }),
+    }
+}
+
+#[tokio::test]
+async fn viewers_receive_exactly_the_allowed_service_fields() {
+    let telemetry = Arc::new(Telemetry::new());
+    let refresh = telemetry
+        .try_start_service_refresh(|| Ok(inventory(complete_service())))
+        .unwrap();
+    watchdog(refresh).await.unwrap();
+    let message = telemetry.metrics_message(&metrics(12.5)).unwrap();
+
+    let viewer = super::websocket_message_for_session(message.clone(), false).unwrap();
+    assert!(!viewer.contains("PRIVATE"), "{viewer}");
+    let viewer: Value = serde_json::from_str(&viewer).unwrap();
+    assert_eq!(
+        viewer["data"]["services"],
+        json!({"Fixture": {
+            "id": "fixture",
+            "status": "running",
+            "uptime": "2d",
+            "version": "1.2.3",
+            "managed_by": "systemd",
+            "process": "fixture.service",
+            "default_port": 8080,
+            "active_port": 18080,
+            "internal_domain": "fixture.home.test",
+            "public_domain": "fixture.example.test",
+            "external_access_enabled": true,
+            "tls_enabled": true,
+            "web_path": "/web",
+            "launch_url": "https://fixture.example.test/web",
+            "launch_scope": "public",
+            "web_scheme": "https",
+            "bind_scope": "loopback",
+            "control_scope": "system",
+            "components": [{
+                "unit": "fixture.service", "role": "main", "status": "running", "configured": true
+            }],
+            "units": ["fixture.service"],
+            "installed_version": "1.2.3",
+            "latest_version": "1.3.0",
+            "update_available": true,
+            "update_checked_at": "2026-12-01T00:00:00Z",
+            "update_url": "https://releases.example.test/1.3.0",
+            "update_error": "Update status could not be confirmed",
+            "job_status": "updating",
+            "job_id": "job-2",
+            "progress": 40,
+            "log_line": "Updating application.",
+            "started_at": "2026-12-01T00:01:00Z",
+            "last_job": {
+                "job_id": "job-1",
+                "package_id": "fixture",
+                "action": "update",
+                "status": "failed",
+                "started_at": "2026-11-30T00:00:00Z",
+                "finished_at": "2026-11-30T00:01:00Z",
+                "expected_target_version": "1.3.0",
+                "achieved_version": "1.2.3"
+            }
+        }})
+    );
+    // The metrics are the same for everyone.
+    let admin = super::websocket_message_for_session(message.clone(), true).unwrap();
+    let admin: Value = serde_json::from_str(&admin).unwrap();
+    assert_eq!(viewer["data"]["system"], admin["data"]["system"]);
+    assert_eq!(
+        admin["data"]["services"]["Fixture"]["last_job"]["exit_code"],
+        7
+    );
+
+    // The dashboard reads the reduced frame with the same type as the full one.
+    let decoded: LiveFrame<TelemetryUpdate> = serde_json::from_value(viewer).unwrap();
+    let services = decoded.data.services.unwrap();
+    assert_eq!(services["Fixture"].active_port, 18080);
+    assert_eq!(services["Fixture"].api_key, "");
+    let last_job = services["Fixture"].last_job.as_ref().unwrap();
+    assert_eq!(
+        (last_job.status.as_str(), last_job.exit_code),
+        ("failed", None)
+    );
+
+    // A paired server without access to the services gets null in their place.
+    let access = af_db::peers::AccessMap {
+        network: af_db::peers::AccessLevel::Read,
+        ..Default::default()
+    };
+    let peer = super::websocket_message_for_peer_session(message, &access).unwrap();
+    let peer: LiveFrame<TelemetryUpdate> = serde_json::from_str(&peer).unwrap();
+    assert_eq!(peer.data.services, None);
+    assert_eq!(peer.data.system.cpu_usage, 12.5);
+}
+
+#[tokio::test]
+async fn the_metrics_frame_keeps_its_wire_format() {
+    let telemetry = Arc::new(Telemetry::new());
+    let system = metrics(12.5);
+    let frame = |telemetry: &Telemetry| -> Value {
+        serde_json::from_str(&telemetry.metrics_message(&system).unwrap()).unwrap()
+    };
+    assert_eq!(
+        frame(&telemetry),
+        json!({"type": "METRICS_UPDATE", "data": {"system": system, "services": null}})
+    );
+    let services = inventory(complete_service());
+    let expected =
+        json!({"type": "METRICS_UPDATE", "data": {"system": system, "services": services}});
+    let refresh = telemetry
+        .try_start_service_refresh(move || Ok(services))
+        .unwrap();
+    watchdog(refresh).await.unwrap();
+    assert_eq!(frame(&telemetry), expected);
+}
 
 #[test]
 fn ordinary_and_plugin_services_frames_do_not_expose_update_diagnostics() {
@@ -56,7 +250,12 @@ fn admin_ws_metrics_and_marketplace_snapshot_redacts_diagnostic_secrets() {
 #[tokio::test]
 async fn failed_service_snapshot_preserves_known_inventory_until_recovery() {
     let telemetry = Arc::new(Telemetry::new());
-    let known = json!({"Fixture": {"status": "running"}});
+    let services = |telemetry: &Telemetry| {
+        let frame = telemetry.metrics_message(&metrics(12.0)).unwrap();
+        let frame: LiveFrame<TelemetryUpdate> = serde_json::from_str(&frame).unwrap();
+        frame.data.services
+    };
+    let known = service("running");
     let refresh = telemetry
         .try_start_service_refresh({
             let known = known.clone();
@@ -69,10 +268,9 @@ async fn failed_service_snapshot_preserves_known_inventory_until_recovery() {
         .try_start_service_refresh(|| anyhow::bail!("journal unavailable"))
         .unwrap();
     watchdog(failed).await.unwrap();
-    let frame = telemetry.metrics_message(json!({"cpu_usage": 12.0}));
-    assert_eq!(frame["data"]["services"], known);
+    assert_eq!(services(&telemetry), Some(known));
     telemetry.services.lock().unwrap().last_finished = None;
-    let recovered = json!({"Fixture": {"status": "stopped"}});
+    let recovered = service("stopped");
     let refresh = telemetry
         .try_start_service_refresh({
             let recovered = recovered.clone();
@@ -80,10 +278,7 @@ async fn failed_service_snapshot_preserves_known_inventory_until_recovery() {
         })
         .unwrap();
     watchdog(refresh).await.unwrap();
-    assert_eq!(
-        telemetry.metrics_message(Value::Null)["data"]["services"],
-        recovered
-    );
+    assert_eq!(services(&telemetry), Some(recovered));
     let initial = Arc::new(Telemetry::new());
     watchdog(
         initial
@@ -92,7 +287,7 @@ async fn failed_service_snapshot_preserves_known_inventory_until_recovery() {
     )
     .await
     .unwrap();
-    assert!(initial.metrics_message(Value::Null)["data"]["services"].is_null());
+    assert_eq!(services(&initial), None);
 }
 
 async fn watchdog<F: Future>(future: F) -> F::Output {
@@ -104,6 +299,22 @@ async fn watchdog<F: Future>(future: F) -> F::Output {
 async fn receive_message(receiver: &mut broadcast::Receiver<String>) -> Value {
     let text = watchdog(receiver.recv()).await.expect("broadcast closed");
     serde_json::from_str(&text).expect("valid telemetry JSON")
+}
+
+#[tokio::test]
+async fn a_missing_reading_sends_no_frame_and_keeps_the_last_values() {
+    let telemetry = Telemetry::new();
+    let mut receiver = telemetry.broadcast.subscribe();
+    telemetry.collect_metrics(|| None).await;
+    assert!(receiver.is_empty());
+    assert!(telemetry.cached_snapshot().is_none());
+
+    telemetry.collect_metrics(|| Some(metrics(12.0))).await;
+    let sent = receive_message(&mut receiver).await;
+    telemetry.collect_metrics(|| None).await;
+    assert!(receiver.is_empty());
+    let snapshot: Value = serde_json::from_str(&telemetry.cached_snapshot().unwrap()).unwrap();
+    assert_eq!(snapshot, sent);
 }
 
 #[test]
@@ -121,18 +332,8 @@ async fn assert_stalled_services_do_not_block_metrics_or_initial_snapshot() {
     let mut receiver = telemetry.broadcast.subscribe();
     let (started_sender, started_receiver) = oneshot::channel();
     let (release_sender, release_receiver) = mpsc::channel();
-    let service_value = json!({
-        "Apache2 Web Server": {
-            "id": "apache2",
-            "status": "running",
-            "uptime": "Active",
-            "version": "system",
-            "managed_by": "systemd",
-            "process": "apache2",
-            "units": ["apache2"]
-        }
-    });
-    let expected_services = service_value.clone();
+    let service_value = inventory(complete_service());
+    let expected_services = json!(service_value);
     let refresh = telemetry
         .try_start_service_refresh(move || {
             started_sender.send(()).expect("start receiver open");
@@ -152,21 +353,22 @@ async fn assert_stalled_services_do_not_block_metrics_or_initial_snapshot() {
     tokio::pin!(snapshot);
     assert!(matches!(futures::poll!(&mut snapshot), Poll::Pending));
 
-    let metrics = serde_json::to_value(af_models::SystemMetrics::default()).unwrap();
-    let collected_metrics = metrics.clone();
     let metrics_loop =
-        tokio::spawn(Arc::clone(&telemetry).metrics_loop(move || collected_metrics.clone()));
+        tokio::spawn(Arc::clone(&telemetry).metrics_loop(|| Some(SystemMetrics::default())));
     let first_broadcast = receive_message(&mut receiver).await;
-    let first_snapshot = watchdog(snapshot).await;
+    let first_snapshot: Value = serde_json::from_str(&watchdog(snapshot).await).unwrap();
     assert_eq!(first_snapshot, first_broadcast);
     assert_eq!(first_snapshot["type"], "METRICS_UPDATE");
-    assert_eq!(first_snapshot["data"]["system"], metrics);
+    assert_eq!(
+        first_snapshot["data"]["system"],
+        json!(SystemMetrics::default())
+    );
     assert!(first_snapshot["data"]["services"].is_null());
 
     metrics_loop.abort();
     let _ = metrics_loop.await;
     let mut receiver = telemetry.broadcast.subscribe();
-    watchdog(telemetry.collect_metrics(|| json!({"cpu_usage": 42.0}))).await;
+    watchdog(telemetry.collect_metrics(|| Some(metrics(42.0)))).await;
     let next_broadcast = receive_message(&mut receiver).await;
     assert_eq!(next_broadcast["data"]["system"]["cpu_usage"], 42.0);
     assert!(next_broadcast["data"]["services"].is_null());
@@ -176,12 +378,11 @@ async fn assert_stalled_services_do_not_block_metrics_or_initial_snapshot() {
     assert!(telemetry
         .try_start_service_refresh(|| panic!("fresh cache was rescanned"))
         .is_none());
-    watchdog(telemetry.collect_metrics(|| json!({"cpu_usage": 43.0}))).await;
+    watchdog(telemetry.collect_metrics(|| Some(metrics(43.0)))).await;
     let updated_broadcast = receive_message(&mut receiver).await;
     assert_eq!(updated_broadcast["data"]["system"]["cpu_usage"], 43.0);
     assert_eq!(updated_broadcast["data"]["services"], expected_services);
-    assert_eq!(
-        watchdog(telemetry.initial_snapshot()).await["data"]["services"],
-        expected_services
-    );
+    let snapshot: Value =
+        serde_json::from_str(&watchdog(telemetry.initial_snapshot()).await).unwrap();
+    assert_eq!(snapshot["data"]["services"], expected_services);
 }

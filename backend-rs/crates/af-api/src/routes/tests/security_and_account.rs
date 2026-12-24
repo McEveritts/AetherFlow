@@ -1,4 +1,6 @@
 use super::*;
+use af_models::api_settings::SettingsPayload;
+use af_models::api_users::ChangePasswordRequest;
 
 #[tokio::test]
 async fn plugin_proxy_response_is_always_sandboxed_by_outer_security_headers() {
@@ -101,14 +103,14 @@ async fn plugin_proxy_response_is_always_sandboxed_by_outer_security_headers() {
 #[test]
 fn member_settings_hide_provider_keys_and_private_endpoints() {
     let original = SettingsPayload {
-        ai_model: "model".into(),
-        language: "en".into(),
-        gemini_api_key: "****last".into(),
-        openai_api_key: "****tail".into(),
-        anthropic_api_key: "****more".into(),
-        lm_studio_endpoint: "http://internal:1234".into(),
-        ollama_endpoint: "http://internal:11434".into(),
-        anthropic_endpoint: "http://private".into(),
+        ai_model: Some("model".into()),
+        language: Some("en".into()),
+        gemini_api_key: Some("****last".into()),
+        openai_api_key: Some("****tail".into()),
+        anthropic_api_key: Some("****more".into()),
+        lm_studio_endpoint: Some("http://internal:1234".into()),
+        ollama_endpoint: Some("http://internal:11434".into()),
+        anthropic_endpoint: Some("http://private".into()),
         ..Default::default()
     };
     let mut member = original.clone();
@@ -121,7 +123,7 @@ fn member_settings_hide_provider_keys_and_private_endpoints() {
         &member.ollama_endpoint,
         &member.anthropic_endpoint,
     ] {
-        assert!(value.is_empty());
+        assert_eq!(value.as_deref(), Some(""));
     }
     assert_eq!(member.ai_model, original.ai_model);
     assert_eq!(member.language, original.language);
@@ -156,7 +158,7 @@ async fn wrong_current_password_is_forbidden_without_expiring_session() {
             plugin_scopes: Vec::new(),
         }),
         HeaderMap::new(),
-        Json(ChangePasswordReq {
+        Json(ChangePasswordRequest {
             current_password: "wrong".into(),
             new_password: "new-password".into(),
         }),
@@ -171,6 +173,113 @@ async fn wrong_current_password_is_forbidden_without_expiring_session() {
         .unwrap();
     let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(value["code"], "INVALID_CURRENT_PASSWORD");
+}
+
+#[tokio::test]
+async fn account_and_audit_routes_keep_their_wire_format() {
+    use crate::plugins::tests::{ensure_shared_test_db, run_plugin_test_in_subprocess};
+    use axum::extract::Query;
+    if run_plugin_test_in_subprocess() {
+        return;
+    }
+    ensure_shared_test_db();
+    {
+        let conn = af_db::get_conn().unwrap();
+        conn.execute_batch(
+            "DELETE FROM users;
+             DELETE FROM admin_audit_log;
+             INSERT INTO users (id, username, email, avatar_url, role, google_id, totp_enabled, created_at)
+             VALUES (871, 'sam', 'sam@example.test', '/sam.png', 'admin', 'google-1', 1, '2026-01-02 03:04:05');
+             INSERT INTO users (id, username, role, created_at) VALUES (872, 'kit', 'user', NULL);
+             INSERT INTO admin_audit_log
+                 (id, user_id, username, action, target_type, target_id, detail, ip_address, user_agent, created_at)
+             VALUES (5, 871, 'sam', 'user_role_change', 'user', '872', 'role=user', '192.0.2.1', 'test', '2026-01-02 03:04:06');",
+        )
+        .unwrap();
+    }
+    let sam = || {
+        Extension(AuthUser {
+            user_id: 871,
+            username: "sam".into(),
+            role: "admin".into(),
+            jti: String::new(),
+            plugin_id: None,
+            plugin_scopes: Vec::new(),
+        })
+    };
+    async fn read(response: axum::response::Response) -> serde_json::Value {
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    assert_eq!(
+        read(get_users(sam()).await).await,
+        serde_json::json!([
+            {
+                "id": 871, "username": "sam", "email": "sam@example.test",
+                "avatar_url": "/sam.png", "role": "admin", "is_oauth": true,
+                "totp_enabled": true, "created_at": "2026-01-02 03:04:05",
+            },
+            {
+                "id": 872, "username": "kit", "email": "", "avatar_url": "", "role": "user",
+                "is_oauth": false, "totp_enabled": false,
+            },
+        ])
+    );
+    let page = |limit, offset| {
+        Query(PageQuery {
+            limit,
+            offset,
+            action: "user_role_change".into(),
+            username: String::new(),
+        })
+    };
+    assert_eq!(
+        read(get_audit_log(page(25, 0)).await).await,
+        serde_json::json!({
+            "entries": [{
+                "id": 5, "user_id": 871, "username": "sam", "action": "user_role_change",
+                "target_type": "user", "target_id": "872", "detail": "role=user",
+                "ip_address": "192.0.2.1", "user_agent": "test",
+                "created_at": "2026-01-02 03:04:06",
+            }],
+            "total": 1, "limit": 25, "offset": 0,
+        })
+    );
+    // The page after the last one still reports the total.
+    assert_eq!(
+        read(get_audit_log(page(25, 25)).await).await,
+        serde_json::json!({"entries": [], "total": 1, "limit": 25, "offset": 25})
+    );
+
+    let request = |body: serde_json::Value| Json(serde_json::from_value(body).unwrap());
+    assert_eq!(
+        read(update_avatar(sam(), request(serde_json::json!({"avatar": "/new.png"}))).await).await,
+        serde_json::json!({
+            "status": "success", "message": "Avatar updated successfully",
+            "avatar_url": "/new.png",
+        })
+    );
+    assert_eq!(
+        read(delete_avatar(sam()).await).await,
+        serde_json::json!({"status": "success", "message": "Avatar removed successfully"})
+    );
+    assert_eq!(
+        read(
+            update_profile(
+                sam(),
+                Json(af_models::api_users::UpdateProfileRequest {
+                    email: "new@example.test".into(),
+                }),
+            )
+            .await
+        )
+        .await,
+        serde_json::json!({"message": "Profile updated successfully"})
+    );
 }
 
 #[tokio::test]

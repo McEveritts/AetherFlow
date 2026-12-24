@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { installAetherFlowMocks } from './support/mockAetherFlow';
-import { APPEARANCE, selectSettingsSubtab } from './support/settings';
+import { APPEARANCE, openSettings, selectSettingsSubtab } from './support/settings';
 
 test('members see only their subtabs and hidden deep links fall back to Appearance', async ({ page }) => {
   await installAetherFlowMocks(page, { userRole: 'user' });
@@ -98,3 +98,69 @@ test('bulk session revocation targets only explicitly non-current session famili
   await expect(page.getByText(/current.*Current session/)).toBeVisible();
 });
 
+
+test('an update whose answer cannot be read stays under way and is offered only once', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await page.route('**/api/v1/admin/network/status', route =>
+    route.fulfill({ json: { platform: 'linux', runner_available: true } }));
+  await page.route('**/api/v1/auth/system/update/check', route => route.fulfill({
+    json: { updateAvailable: true, currentVersion: 'v4.1.0', latestVersion: 'v4.2.0' },
+  }));
+  let statusReads = 0;
+  await page.route(/\/api\/v1\/auth\/system\/update\/status(\?.*)?$/, route => {
+    statusReads += 1;
+    return route.fulfill({ json: { state: 'idle' } });
+  });
+  let launches = 0;
+  await page.route('**/api/v1/admin/system/update/run', route => {
+    launches += 1;
+    return launches === 1
+      ? route.fulfill({ status: 409, json: { code: 'BUSY', message: 'Another operation is running' } })
+      : route.fulfill({ status: 202, contentType: 'text/html', body: '<p>Proxy page</p>' });
+  });
+
+  await openSettings(page, 'Updates');
+  const install = page.getByRole('button', { name: 'Install update', exact: true });
+  const confirm = page.getByRole('dialog').getByRole('button', { name: 'Confirm', exact: true });
+  await install.click();
+  // A refusal started nothing, so the update can be tried again.
+  await confirm.click();
+  await expect(page.getByText('Another operation is running')).toBeVisible();
+  await expect(confirm).toBeEnabled();
+
+  await confirm.click();
+  await expect(page.getByText(/Invalid API response/).first()).toBeVisible();
+  await expect(page.getByText('Installing v4.2.0…')).toBeVisible();
+  // It stays that way while the server still reports no operation.
+  const reads = statusReads;
+  await expect.poll(() => statusReads).toBeGreaterThan(reads + 1);
+  await expect(confirm).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await expect(install).toBeDisabled();
+  expect(launches).toBe(2);
+});
+
+test('account, backup and scan answers that cannot be read are errors, not blanks', async ({ page }) => {
+  await installAetherFlowMocks(page);
+  await page.route('**/api/v1/auth/sessions', route => route.fulfill({ json: { sessions: 'none' } }));
+  await page.route('**/api/v1/auth/user/quota', route => route.fulfill({ json: { used: 5, limit: 10 } }));
+  await page.route('**/api/v1/admin/backup/overview', route => route.fulfill({ json: { totals: { count: 2 } } }));
+  await page.route('**/api/v1/admin/ai/metadata/status', route => route.fulfill({ json: { running: false } }));
+  await page.route('**/api/v1/admin/users', route => route.fulfill({ json: { users: [] } }));
+  await page.route(/\/api\/v1\/admin\/audit-log(\?.*)?$/, route => route.fulfill({ json: { entries: {} } }));
+  const alert = (text: string) => page.getByRole('alert').filter({ hasText: text });
+
+  await openSettings(page, 'Security & 2FA');
+  await expect(alert('invalid type: string "none", expected a sequence')).toBeVisible();
+  await expect(page.getByText('No active sessions')).toHaveCount(0);
+  await expect(alert('missing field `user_id`')).toBeVisible();
+  await selectSettingsSubtab(page, 'Backups & restore');
+  await expect(alert('missing field `bytes`')).toBeVisible();
+  await selectSettingsSubtab(page, 'Metadata');
+  await expect(alert('missing field `scanning`')).toBeVisible();
+
+  await page.goto('/?tab=users');
+  await expect(alert('expected a sequence')).toBeVisible();
+  await page.goto('/?tab=audit');
+  await expect(alert('expected a sequence')).toBeVisible();
+});

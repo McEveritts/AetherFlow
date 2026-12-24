@@ -285,7 +285,12 @@ async fn test_progress_ingestion_and_projections_redact_secrets() {
         );
         let current = af_services::get_package_job_info("sonarr").unwrap();
         assert!(!current.last_line.contains("FRAGMENT_CANARY"));
-        let projected = package_progress_payload("sonarr", Some(current), None, true);
+        let projected = serde_json::json!(package_progress_payload(
+            "sonarr",
+            Some(current),
+            None,
+            true
+        ));
         assert!(!projected.to_string().contains("FRAGMENT_CANARY"));
     }
 
@@ -313,7 +318,12 @@ async fn test_progress_ingestion_and_projections_redact_secrets() {
     }
 
     // Test package_progress_payload redacts secrets for admin view
-    let progress_json = package_progress_payload("sonarr", None, Some(outcome.clone()), true);
+    let progress_json = serde_json::json!(package_progress_payload(
+        "sonarr",
+        None,
+        Some(outcome.clone()),
+        true
+    ));
     assert!(!progress_json.to_string().contains("secret_gh_tok_789"));
     assert!(!progress_json.to_string().contains("secret_api_key_000"));
 
@@ -371,7 +381,12 @@ async fn test_progress_ingestion_and_projections_redact_secrets() {
         assert!(!sum.contains("pass_val_456"));
         assert!(!sum.contains("dXNlcjpwYXNz"));
     }
-    let progress_json2 = package_progress_payload("sonarr", None, Some(outcome2), true);
+    let progress_json2 = serde_json::json!(package_progress_payload(
+        "sonarr",
+        None,
+        Some(outcome2),
+        true
+    ));
     assert!(!progress_json2.to_string().contains("mysecret123"));
     assert!(!progress_json2.to_string().contains("pass_val_456"));
     assert!(!progress_json2.to_string().contains("dXNlcjpwYXNz"));
@@ -521,19 +536,7 @@ async fn marketplace_catalog_exposes_retained_purge_only_for_authenticated_prove
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let job_id = body["job_id"].as_str().unwrap();
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let mut interval = tokio::time::interval(std::time::Duration::from_millis(5));
-            loop {
-                if let Some(outcome) = af_services::get_package_job_outcome(package) {
-                    if outcome.job_id == job_id {
-                        break outcome;
-                    }
-                }
-                interval.tick().await;
-            }
-        })
-        .await
-        .expect("dispatched lifecycle job did not finish");
+        let outcome = wait_for_package_job(package, job_id).await;
         assert_eq!(outcome.status, "completed", "{outcome:?}");
     }
     async fn fetch_catalog_map(

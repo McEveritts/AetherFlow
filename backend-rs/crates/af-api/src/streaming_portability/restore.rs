@@ -5,9 +5,9 @@ use super::planning::{
 };
 use super::snapshot::load_snapshot;
 use super::types::{
-    ArchiveData, AuditSummary, BandwidthSample, HistoryLabel, HistoryRecord, PortabilityError,
-    PortabilityResult, RestoreMode, RestoreResponse, SessionSample, StreamingArchive,
-    TrackingPolicy,
+    ArchiveData, ArchiveIntegrity, AuditSummary, BandwidthSample, HistoryLabel, HistoryRecord,
+    PortabilityError, PortabilityResult, RestoreMode, RestoreResponse, SessionSample,
+    StreamingArchive, TrackingPolicy,
 };
 use axum::http::StatusCode;
 use chrono::{SecondsFormat, TimeZone, Utc};

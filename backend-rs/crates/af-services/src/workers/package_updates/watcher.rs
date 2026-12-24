@@ -121,13 +121,6 @@ pub fn sanitize_update_check_error(error: &str) -> String {
     }
 }
 
-pub(in crate::workers) fn serialize_update_error<S: serde::Serializer>(
-    error: &str,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&public_update_error(error))
-}
-
 pub fn ensure_app_updates_columns() {
     let Ok(conn) = af_db::get_conn() else {
         return;
@@ -735,7 +728,7 @@ pub fn start_app_update_watcher() {
 
     let interval = resolve_update_watch_interval();
 
-    tokio::spawn(async move {
+    crate::spawn_supervised("app update watcher", move || async move {
         tracing::info!(
             initial_delay_secs = 45,
             interval_secs = interval.as_secs(),
@@ -1806,10 +1799,7 @@ mod parallel_refresh_tests {
                 checked_at: after.checked_at.clone(),
                 ..before
             };
-            assert_eq!(
-                serde_json::to_value(before).unwrap(),
-                serde_json::to_value(after).unwrap()
-            );
+            assert_eq!(&before, after);
         }
         println!(
             "bench_2b refresh of 24 packages: BEFORE {before:?} AFTER {after:?} ratio {:.1}x",

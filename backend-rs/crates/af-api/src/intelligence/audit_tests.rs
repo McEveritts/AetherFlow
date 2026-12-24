@@ -301,11 +301,22 @@ async fn mediaflow_scan_approve_rescan_decline_and_legacy_upgrade_end_to_end() {
     // 5. Approving with matching fingerprint transitions atomically to APPROVED.
     let ok_fp_body =
         axum::body::Bytes::from(serde_json::json!({ "sourceFingerprint": fp_v2 }).to_string());
+    let mut progress = af_services::subscribe_mediaflow_progress();
     let (ok_status, ok_body) =
         read_json(approve_mediaflow_item(Path(ep_id_v2.to_string()), ok_fp_body).await).await;
     assert_eq!(ok_status, StatusCode::OK);
     assert_eq!(ok_body["status"], "APPROVED");
     assert_eq!(ok_body["sourceFingerprint"], fp_v2);
+    // The job is only queued, so the approval must not end the live progress stream.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let approval_event = progress.try_recv().expect("approval announces the job");
+    assert!(approval_event.contains("approved and queued"));
+    assert!(!crate::storage::is_terminal_deploy_event(&approval_event));
+    let extra_event = progress.try_recv();
+    assert!(
+        extra_event.is_err(),
+        "approval sent a second event: {extra_event:?}"
+    );
 
     // 6. Declining an APPROVED job cancels it cleanly to DECLINED.
     let (dec_status, dec_body) =
@@ -505,11 +516,12 @@ async fn esc04_flowai_self_target_guard_default_port_and_cloud_rbac() {
     // 3. Probe-time test_ai_connection rejects self-target URLs with 400 AI_SELF_TARGET_REJECTED.
     let probe_resp = test_ai_connection(
         axum::Extension(admin.clone()),
-        Json(serde_json::json!({
-            "provider": "anthropic-local",
-            "endpoint": "http://[::ffff:127.0.0.1]:8080",
-            "model": "qwen2.5-coder:7b",
-        })),
+        Json(af_models::ai_models::TestAiConnectionRequest {
+            provider: Some("anthropic-local".into()),
+            endpoint: Some("http://[::ffff:127.0.0.1]:8080".into()),
+            model: Some("qwen2.5-coder:7b".into()),
+            ..Default::default()
+        }),
     )
     .await;
     assert_eq!(probe_resp.status(), StatusCode::BAD_REQUEST);

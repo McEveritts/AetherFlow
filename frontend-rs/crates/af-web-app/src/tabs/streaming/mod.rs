@@ -1,13 +1,11 @@
 //! Live streaming, canonical history, and administrative subtab orchestration.
-use self::common::*;
 use self::types::*;
-use crate::state::{app, use_api_when, PeerArea};
-use crate::tabs::contracts;
+use crate::state::{app, use_api_typed_when, PeerArea};
 use crate::tabs::l10n::{fmt_time_smart, tt, tt_with, TabPanel, TabsBar};
 use af_web_ui::{Icon, IconName, SkeletonBox};
 use gloo_events::EventListener;
 use leptos::prelude::*;
-use serde_json::Value;
+use serde_json::{json, Value};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
 mod administration;
@@ -25,7 +23,7 @@ use analytics::{DashboardDistributions, ImportedEstimates};
 use connections::StreamingServerSettings;
 use history::CanonicalHistory;
 use live::{
-    ActiveSessions, DemoTelemetryBanner, LibraryOverview, ProviderConnections,
+    ActiveSessions, DemoTelemetryBanner, DrawerSubject, LibraryOverview, ProviderConnections,
     ScheduledTasksSection, StreamingDetails,
 };
 
@@ -37,24 +35,20 @@ fn has_trailing_overflow(scroll_width: i32, client_width: i32, scroll_left: i32)
         && scroll_left.saturating_add(client_width) < scroll_width - 1
 }
 
-/// Resolves the live dashboard's last-updated timestamp, preferring `liveSummary.updatedAt`
-/// and falling back to the top-level `updatedAt`.
-fn resolved_updated_at(dashboard: &Dashboard) -> Option<&str> {
-    let summary = dashboard.live_summary.updated_at.trim();
-    if !summary.is_empty() {
-        return Some(summary);
+/// A history record plus the playback fields the dashboard sampled for the same row. The record
+/// wins where both have a value.
+fn with_sampled_fields(record: Value, sampled: &[StreamingHistoryItem]) -> Value {
+    let Some(sample) = record["id"]
+        .as_i64()
+        .and_then(|id| sampled.iter().find(|sample| sample.id == id))
+    else {
+        return record;
+    };
+    let mut full = json!(sample);
+    if let (Some(target), Value::Object(source)) = (full.as_object_mut(), record) {
+        target.extend(source);
     }
-    let top = dashboard.updated_at.trim();
-    if !top.is_empty() {
-        return Some(top);
-    }
-    None
-}
-
-/// Projects backend [`ProviderStatus`] entries to UI-rendered fields only,
-/// dropping volatile flattened `extra` keys (such as `lastConnectedAt`).
-fn project_servers(servers: &[ProviderStatus]) -> Vec<ProviderStatusView> {
-    servers.iter().map(ProviderStatus::ui_projection).collect()
+    full
 }
 
 #[component]
@@ -74,7 +68,8 @@ pub fn StreamingTab() -> impl IntoView {
             media_type.get()
         )
     });
-    let dashboard = use_api_when(can_read_services, dashboard_url);
+    let dashboard =
+        use_api_typed_when::<Option<Dashboard>>(can_read_services, dashboard_url.into());
     let poll = StoredValue::new_local(Some(gloo_timers::callback::Interval::new(
         5000,
         move || {
@@ -91,7 +86,7 @@ pub fn StreamingTab() -> impl IntoView {
         },
     )));
     on_cleanup(move || poll.set_value(None));
-    let detail = RwSignal::new(Value::Null);
+    let detail = RwSignal::new(DrawerSubject::default());
     let detail_open = RwSignal::new(false);
     let config = RwSignal::new(ProviderStatus::default());
     let config_open = RwSignal::new(false);
@@ -101,27 +96,18 @@ pub fn StreamingTab() -> impl IntoView {
         context.area_revocation_epoch(PeerArea::Services);
         detail_open.set(false);
         config_open.set(false);
-        detail.set(Value::Null);
+        detail.set(DrawerSubject::default());
     });
-    let decoded_dashboard = Memo::new(move |_| dashboard.data.with(contracts::decode::<Dashboard>));
-    let inspect = Callback::new(move |row: Value| {
-        let mut full = row.clone();
-        let id = text(&row, "id");
-        if !id.is_empty() {
-            if let Some(extra) = dashboard.data.with_untracked(|data| {
-                data["analytics"]["recentHistory"]
-                    .as_array()?
-                    .iter()
-                    .find(|record| text(record, "id") == id)
-                    .cloned()
-            }) {
-                full = extra;
-                if let (Some(target), Some(source)) = (full.as_object_mut(), row.as_object()) {
-                    target.extend(source.clone());
-                }
-            }
-        }
-        detail.set(full);
+    let decoded_dashboard =
+        Memo::new(move |_| dashboard.data.with(|data| data.clone().unwrap_or_default()));
+    let inspect_session = Callback::new(move |session: PlaybackSession| {
+        detail.set(DrawerSubject::Live(Box::new(session)));
+        detail_open.set(true);
+    });
+    let inspect_record = Callback::new(move |record: Value| {
+        let record = decoded_dashboard
+            .with_untracked(|d| with_sampled_fields(record, &d.analytics.recent_history));
+        detail.set(DrawerSubject::Record(record));
         detail_open.set(true);
     });
     let changed = Callback::new(move |(): ()| {
@@ -134,15 +120,8 @@ pub fn StreamingTab() -> impl IntoView {
         config.set(server);
         config_open.set(true);
     });
-    let servers_view_memo =
-        Memo::new(move |_| decoded_dashboard.with(|d| project_servers(&d.servers)));
-    let servers_memo = Memo::new(move |_| {
-        servers_view_memo.with(|list| {
-            list.iter()
-                .map(ProviderStatusView::to_provider_status)
-                .collect::<Vec<_>>()
-        })
-    });
+    let servers_memo =
+        Memo::new(move |_| decoded_dashboard.with(|d| servers_without_probe_time(&d.servers)));
     let servers: Signal<Vec<ProviderStatus>> = servers_memo.into();
     let streaming_tabs = Memo::new(move |_| {
         let mut tabs = vec![
@@ -233,11 +212,13 @@ pub fn StreamingTab() -> impl IntoView {
                 </div>
                 <div class="af-st-intro-actions">
                     {move || {
-                        if active.get() != "live" || dashboard.data.with(Value::is_null) {
+                        if active.get() != "live" {
                             return None;
                         }
-                        let raw =
-                            decoded_dashboard.with(|d| resolved_updated_at(d).map(str::to_owned))?;
+                        let raw = decoded_dashboard.with(|d| d.updated_at.trim().to_owned());
+                        if raw.is_empty() {
+                            return None;
+                        }
                         let updated = fmt_time_smart(context, &raw);
                         Some(view! {
                             <span class="af-st-live-note">
@@ -314,7 +295,7 @@ pub fn StreamingTab() -> impl IntoView {
             <Show when=move || {
                 active.with(|tab| tab == "live")
                     && dashboard.loading.get()
-                    && dashboard.data.with(Value::is_null)
+                    && dashboard.data.with(Option::is_none)
                     && dashboard.error.with(Option::is_none)
             }>
                 <div class="af-st-skeleton-stack" aria-hidden="true">
@@ -334,7 +315,7 @@ pub fn StreamingTab() -> impl IntoView {
                         dashboard
                         decoded=decoded_dashboard
                         servers
-                        on_inspect=inspect
+                        on_inspect=inspect_session
                         on_configure=configure_server
                     />
                     <div class="af-st-live-pair">
@@ -425,7 +406,7 @@ pub fn StreamingTab() -> impl IntoView {
                 </Show>
                 <Show when=move || active.get() == "history">
                     <div class="af-st-pane">
-                    <CanonicalHistory on_inspect=inspect />
+                    <CanonicalHistory on_inspect=inspect_record />
                     <ImportedEstimates decoded=decoded_dashboard window />
                     </div>
                 </Show>
@@ -435,9 +416,8 @@ pub fn StreamingTab() -> impl IntoView {
             </TabPanel>
             <StreamingDetails
                 open=detail_open
-                session=detail
-                raw_dashboard=dashboard.data
-                decoded=decoded_dashboard
+                subject=detail
+                dashboard=dashboard.data
                 servers
                 on_changed=Callback::new(move |()| dashboard.refresh())
             />
@@ -445,5 +425,28 @@ pub fn StreamingTab() -> impl IntoView {
                 <StreamingServerSettings open=config_open server=config on_changed=changed />
             </Show>
         </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_record_gains_the_playback_fields_sampled_for_the_same_row() {
+        let sampled = [StreamingHistoryItem {
+            id: 7,
+            video_codec: "hevc".into(),
+            item_name: "Sampled name".into(),
+            ..Default::default()
+        }];
+        let merged = with_sampled_fields(json!({ "id": 7, "itemName": "Pilot" }), &sampled);
+        assert_eq!(merged["videoCodec"], "hevc");
+        assert_eq!(merged["itemName"], "Pilot");
+        // A record is never a live session, so its drawer offers no playback controls.
+        assert!(merged.get("sessionId").is_none());
+
+        let other = json!({ "id": 8, "itemName": "Finale" });
+        assert_eq!(with_sampled_fields(other.clone(), &sampled), other);
     }
 }

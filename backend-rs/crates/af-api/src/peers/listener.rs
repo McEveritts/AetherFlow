@@ -1097,6 +1097,9 @@ pub(crate) fn build_listener_router(runtime: Arc<PeerRuntime>) -> Router {
         .method_not_allowed_fallback(tunnel_management_or_deny_fallback)
         .with_state(listener_state)
         .layer(axum::middleware::from_fn(tunnel_request_id_middleware))
+        .layer(axum::middleware::from_fn(
+            crate::middlewares::crash_response_middleware,
+        ))
 }
 
 /// Binds and spawns the peer listener strictly on `<tunnel_ip>:<port>`, constraining production

@@ -2,6 +2,10 @@ use super::accounting;
 use super::backups::{percent_decode_header_utf8, VALID_UPLOAD_SESSION_ID_RE};
 use super::stream_file;
 use crate::auth::{api_error, AuthUser};
+use af_models::api_files::{
+    RowList, SharedFileDeleteResponse, SharedFileEntry, SharedFileUploadResponse,
+};
+use af_models::crash::Mutex;
 use axum::extract::{Multipart, Path, Query};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
@@ -11,7 +15,7 @@ use std::env;
 use std::fs;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path as StdPath, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
 
 const MAX_UPLOAD_SIZE: usize = 50 * 1024 * 1024; // 50 MiB
@@ -165,42 +169,41 @@ pub async fn get_files_list(Query(q): Query<HashMap<String, String>>) -> Respons
             )
         }
     };
-    let mut list: Vec<_> = entries
+    Json(shared_file_listing(entries)).into_response()
+}
+
+/// Folders first, then by name. Links and unfinished uploads are not listed.
+fn shared_file_listing(entries: Vec<af_files::Entry>) -> RowList<SharedFileEntry> {
+    let mut list: Vec<SharedFileEntry> = entries
         .into_iter()
         .filter(|entry| {
             matches!(entry.kind.as_str(), "file" | "directory")
                 && !entry.name.starts_with(".af-upload-")
         })
-        .map(|entry| {
-            let is_dir = entry.kind == "directory";
-            let extension = if is_dir {
-                String::new()
-            } else {
-                StdPath::new(&entry.name)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| format!(".{}", e))
-                    .unwrap_or_default()
-            };
-            serde_json::json!({
-                "name": entry.name, "size": entry.size, "modTime": entry.modified,
-                "extension": extension, "isDir": is_dir,
-            })
-        })
+        .map(shared_file_entry)
         .collect();
-    list.sort_by(|a, b| {
-        b["isDir"]
-            .as_bool()
-            .cmp(&a["isDir"].as_bool())
-            .then_with(|| {
-                a["name"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_lowercase()
-                    .cmp(&b["name"].as_str().unwrap_or("").to_lowercase())
-            })
-    });
-    Json(list).into_response()
+    list.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
+    list.into()
+}
+
+fn shared_file_entry(entry: af_files::Entry) -> SharedFileEntry {
+    let is_dir = entry.kind == "directory";
+    let extension = if is_dir {
+        String::new()
+    } else {
+        StdPath::new(&entry.name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{}", e))
+            .unwrap_or_default()
+    };
+    SharedFileEntry {
+        name: entry.name,
+        size: entry.size,
+        mod_time: entry.modified,
+        extension,
+        is_dir,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -515,10 +518,28 @@ pub async fn upload_file(
         })
         .await;
         return match result {
-            Ok(Ok(complete)) => Json(serde_json::json!({ "message": if complete { "File uploaded successfully" } else { "Chunk received" }, "filename": response_name, "complete": complete })).into_response(),
-            Ok(Err(error)) if error.is::<accounting::QuotaExceeded>() => api_error(StatusCode::PAYLOAD_TOO_LARGE, "QUOTA_EXCEEDED", error.to_string()),
+            Ok(Ok(complete)) => Json(SharedFileUploadResponse {
+                message: if complete {
+                    "File uploaded successfully"
+                } else {
+                    "Chunk received"
+                }
+                .to_string(),
+                filename: response_name,
+                complete,
+            })
+            .into_response(),
+            Ok(Err(error)) if error.is::<accounting::QuotaExceeded>() => api_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "QUOTA_EXCEEDED",
+                error.to_string(),
+            ),
             Ok(Err(error)) => api_error(StatusCode::CONFLICT, "UPLOAD_REJECTED", error.to_string()),
-            Err(_) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR", "Upload worker failed"),
+            Err(_) => api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_ERROR",
+                "Upload worker failed",
+            ),
         };
     }
     api_error(
@@ -615,10 +636,11 @@ pub async fn delete_shared_file(
     })
     .await;
     match result {
-        Ok(Ok(())) => {
-            Json(serde_json::json!({"message": "File deleted", "filename": response_name}))
-                .into_response()
-        }
+        Ok(Ok(())) => Json(SharedFileDeleteResponse {
+            message: "File deleted".to_string(),
+            filename: response_name,
+        })
+        .into_response(),
         Ok(Err(DeleteSharedFileError::BadRequest)) => api_error(
             StatusCode::BAD_REQUEST,
             "BAD_REQUEST",
@@ -640,5 +662,39 @@ pub async fn delete_shared_file(
                 "Failed to delete shared file",
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listing_keeps_its_wire_format_and_order() {
+        let entry = |name: &str, kind: &str, modified: Option<&str>| af_files::Entry {
+            name: name.to_string(),
+            path: format!("shared/{name}"),
+            kind: kind.to_string(),
+            size: 7,
+            modified: modified.map(str::to_string),
+        };
+        let listing = shared_file_listing(vec![
+            entry("b.TAR.gz", "file", Some("2026-12-01T10:00:00+00:00")),
+            entry("A", "file", None),
+            entry("latest", "symlink", None),
+            entry(".af-upload-tmp.1", "file", None),
+            entry("season.1", "directory", None),
+        ]);
+        assert_eq!(
+            serde_json::to_value(listing).unwrap(),
+            serde_json::json!([
+                {"name": "season.1", "size": 7, "modTime": null, "extension": "", "isDir": true},
+                {"name": "A", "size": 7, "modTime": null, "extension": "", "isDir": false},
+                {
+                    "name": "b.TAR.gz", "size": 7, "modTime": "2026-12-01T10:00:00+00:00",
+                    "extension": ".gz", "isDir": false,
+                },
+            ])
+        );
     }
 }

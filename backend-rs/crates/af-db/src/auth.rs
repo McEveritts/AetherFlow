@@ -1,8 +1,8 @@
+use af_models::crash::Mutex;
 use chrono::{DateTime, Utc};
 use once_cell::sync::Lazy;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::pool::{get_conn, get_read_conn};

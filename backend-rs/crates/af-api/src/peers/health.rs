@@ -117,21 +117,26 @@ struct RemoteHealthPayload {
 }
 
 /// Spawns the 15-second peer health and pending-expiry background loop.
-pub(crate) fn spawn_health_loop(runtime: Arc<PeerRuntime>, mut shutdown_rx: watch::Receiver<bool>) {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(HEALTH_POLL_INTERVAL_SECS));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Avoid an immediate startup probe on boot before the API listener finishes binding.
-        interval.tick().await;
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
-                        break;
+pub(crate) fn spawn_health_loop(runtime: Arc<PeerRuntime>, shutdown_rx: watch::Receiver<bool>) {
+    af_services::spawn_supervised("peer health", move || {
+        let runtime = Arc::clone(&runtime);
+        let mut shutdown_rx = shutdown_rx.clone();
+        async move {
+            let mut interval =
+                tokio::time::interval(Duration::from_secs(HEALTH_POLL_INTERVAL_SECS));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Avoid an immediate startup probe on boot before the API listener finishes binding.
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
                     }
-                }
-                _ = interval.tick() => {
-                    run_health_tick(&runtime).await;
+                    _ = interval.tick() => {
+                        run_health_tick(&runtime).await;
+                    }
                 }
             }
         }

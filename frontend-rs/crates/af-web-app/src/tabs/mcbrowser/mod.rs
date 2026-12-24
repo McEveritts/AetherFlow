@@ -1,23 +1,35 @@
 //! Private filesystem workspace. Mutations use the authenticated API, TUS
 //! transfers reconcile server offsets, and editor drafts retain their read ETag.
-use super::fileshare::{encode, relative_path, text, ShareCreateModal, ShareLinkDetails};
+use super::fileshare::{
+    encode, relative_path, Loaded, ShareCreateModal, ShareLinkDetails, UnreadableRows,
+};
 use crate::state::{
-    app, json_rows, use_api_when, worker_pool, ApiResource, AppContext, PeerArea, TabId,
+    app, use_api_typed_when, worker_pool, ApiResource, AppContext, PeerArea, TabId,
 };
 use crate::tabs::l10n::{tt, tt_with};
 use crate::tabs::l10n::{
     ActionMenu, ConfirmDialog, DataGrid, Drawer, EmptyState, Modal, SearchInput, TabPanel, TabsBar,
 };
+use crate::tabs::typed_feedback::is_decode_error;
 use af_web_core::{
-    api::{ApiClient, ApiError},
+    api::{json_body, ApiClient, ApiError},
     draft::FormDraft,
+    models::{
+        api_files::{
+            BrowserEntry, EntriesResponse, Entry, PolicyDocument, PolicyPermissions,
+            PreferencesDocument, SearchResponse, UsageResponse,
+        },
+        api_shares::ShareRecord,
+    },
     worker::{WorkerRequest, WorkerResponse},
 };
-use af_web_ui::{use_worker_rows, GridColumn, Icon, IconName, SkeletonBox, MAX_TEXT_EDITOR_BYTES};
+use af_web_ui::{
+    use_worker_rows_indexed, GridColumn, Icon, IconName, SkeletonBox, MAX_TEXT_EDITOR_BYTES,
+};
 use gloo_events::EventListener;
 use leptos::prelude::*;
 use serde_json::{json, Value};
-use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
+use std::{cell::RefCell, cmp::Ordering, collections::BTreeSet, rc::Rc};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{spawn_local, JsFuture};
 
@@ -57,18 +69,42 @@ fn resolve_mcbrowser_subtab(requested: &str, is_admin: bool) -> &'static str {
     }
 }
 
+/// Ascending order of the file list. Entries that compare equal are ordered by path.
+fn compare_entries(a: &Entry, b: &Entry, key: &str) -> Ordering {
+    let by_text = |a: &str, b: &str| a.to_lowercase().cmp(&b.to_lowercase());
+    match key {
+        "size" => a.size.cmp(&b.size),
+        "modified" => by_text(
+            a.modified.as_deref().unwrap_or_default(),
+            b.modified.as_deref().unwrap_or_default(),
+        ),
+        "kind" => by_text(&a.kind, &b.kind),
+        _ => by_text(&a.name, &b.name),
+    }
+    .then_with(|| a.path.cmp(&b.path))
+}
+
 #[component]
 pub fn McBrowserTab() -> impl IntoView {
     let context = app();
     let can_read_files = Signal::derive(move || context.can_read_area(PeerArea::Files));
     let path = RwSignal::new(String::new());
-    let entries = use_api_when(
+    let entries = use_api_typed_when::<Loaded<EntriesResponse>>(
         can_read_files,
         Signal::derive(move || format!("{BASE}/entries?path={}", encode(&path.get()))),
     );
-    let usage = use_api_when(can_read_files, format!("{BASE}/usage"));
-    let policy = use_api_when(can_read_files, format!("{BASE}/policy"));
-    let preferences = use_api_when(can_read_files, format!("{BASE}/preferences"));
+    let usage = use_api_typed_when::<Loaded<UsageResponse>>(
+        can_read_files,
+        Signal::stored(format!("{BASE}/usage")),
+    );
+    let policy = use_api_typed_when::<Loaded<PolicyDocument>>(
+        can_read_files,
+        Signal::stored(format!("{BASE}/policy")),
+    );
+    let preferences = use_api_typed_when::<Loaded<PreferencesDocument>>(
+        can_read_files,
+        Signal::stored(format!("{BASE}/preferences")),
+    );
     let initial_subtab = context
         .take_pending_subtab(TabId::McBrowser)
         .map(|target| resolve_mcbrowser_subtab(&target, context.is_admin()).to_owned())
@@ -89,7 +125,7 @@ pub fn McBrowserTab() -> impl IntoView {
     let filter = RwSignal::new(String::new());
     let search_query = RwSignal::new(String::new());
     let search_type = RwSignal::new(String::new());
-    let search_data = RwSignal::new(None::<Value>);
+    let search_data = RwSignal::new(None::<SearchResponse>);
     let search_busy = RwSignal::new(false);
     let search_error = RwSignal::new(String::new());
     // The query that produced `search_data`; highlights follow it, not the live input.
@@ -116,15 +152,7 @@ pub fn McBrowserTab() -> impl IntoView {
     let pending_editor = RwSignal::new(String::new());
     let dragging = RwSignal::new(false);
     let drag_depth = RwSignal::new(0u32);
-    let can = move |permission: &str| {
-        crate::tabs::contracts::decode::<crate::tabs::contracts::McBrowserPolicy>(
-            &policy.data.get(),
-        )
-        .permissions
-        .get(permission)
-        .copied()
-        .unwrap_or(false)
-    };
+    let can = move |permission: Permission| allows(policy, permission);
     Effect::new(move |_| {
         context.pending_subtab.track();
         let is_admin = context.is_admin();
@@ -158,7 +186,10 @@ pub fn McBrowserTab() -> impl IntoView {
                     return;
                 };
                 let result = ApiClient
-                    .put(&format!("{BASE}/preferences"), Some(&payload))
+                    .put_typed::<PreferencesDocument>(
+                        &format!("{BASE}/preferences"),
+                        Some(&json_body(&payload)),
+                    )
                     .await;
                 if pref_disposed.try_get_value() != Some(false)
                     || context.session_epoch.try_get_untracked() != Some(auth)
@@ -171,7 +202,7 @@ pub fn McBrowserTab() -> impl IntoView {
                 }
                 match result {
                     Ok(saved) => {
-                        let _ = pref_sync.try_update_value(|sync| sync.on_success(payload, saved));
+                        let _ = pref_sync.try_update_value(|sync| sync.on_success(&saved));
                         pref_error.set(None);
                     }
                     Err(failure) => {
@@ -201,7 +232,7 @@ pub fn McBrowserTab() -> impl IntoView {
         let _ = pref_sync.try_update_value(PreferenceSyncState::reset);
         pref_error.set(None);
         editor_theme.set("chrome".to_owned());
-        preferences.data.set(Value::Null);
+        preferences.data.set(Loaded::NOTHING);
         path.set(String::new());
         selected.set(BTreeSet::new());
         search_generation.update(|generation| *generation += 1);
@@ -227,18 +258,18 @@ pub fn McBrowserTab() -> impl IntoView {
         }
     });
     Effect::new(move |_| {
-        let data = preferences.data.get();
-        if data.is_object() {
-            let hydrated = pref_sync
-                .try_update_value(|sync| sync.hydrate(data))
-                .flatten();
-            if let Some(saved) = hydrated {
-                pref_error.set(None);
-                grid.set(saved.grid);
-                sort.set(saved.sort);
-                descending.set(saved.descending);
-                editor_theme.set(saved.editor_theme);
-            }
+        let hydrated = preferences.data.with(|stored| {
+            let stored = stored.as_ref()?;
+            pref_sync
+                .try_update_value(|sync| sync.hydrate(stored))
+                .flatten()
+        });
+        if let Some(saved) = hydrated {
+            pref_error.set(None);
+            grid.set(saved.grid);
+            sort.set(saved.sort);
+            descending.set(saved.descending);
+            editor_theme.set(saved.editor_theme);
         }
     });
     Effect::new(move |_| {
@@ -272,43 +303,38 @@ pub fn McBrowserTab() -> impl IntoView {
         }
     });
     let rows = Signal::derive(move || {
-        if let Some(data) = search_data.get() {
-            json_rows(&data)
-        } else {
-            let data = entries.data.get();
-            if data["path"].as_str() == Some(path.get().as_str()) {
-                json_rows(&data)
-            } else {
-                vec![]
-            }
+        if let Some(found) = search_data.get() {
+            return found.entries.into_iter().map(BrowserEntry::from).collect();
         }
+        entries.data.with(|listing| match listing.as_ref() {
+            Some(listing) if listing.path == path.get() => listing.entries.to_vec(),
+            _ => Vec::new(),
+        })
     });
-    let filtered = use_worker_rows(
-        rows,
-        filter.into(),
-        vec![
-            "name".into(),
-            "path".into(),
-            "kind".into(),
-            "modified".into(),
-        ],
-    );
+    // Files the server listed that this version could not read: the list says so.
+    let unreadable_entries = Signal::derive(move || {
+        if let Some(count) =
+            search_data.with(|found| found.as_ref().map(|found| found.entries.unreadable()))
+        {
+            return count;
+        }
+        entries.data.with(|listing| match listing.as_ref() {
+            Some(listing) if listing.path == path.get() => listing.entries.unreadable(),
+            _ => 0,
+        })
+    });
+    let filtered = use_worker_rows_indexed(rows, filter.into(), |row: &BrowserEntry| {
+        let entry = &row.entry;
+        let modified = entry.modified.as_deref().unwrap_or_default();
+        format!("{} {} {} {modified}", entry.name, entry.path, entry.kind)
+    });
     let sorted = Memo::new(move |_| {
         let key = sort.get();
+        let descending = descending.get();
         let mut rows = filtered.get();
         rows.sort_by(|a, b| {
-            let order = if key == "size" {
-                a["size"]
-                    .as_u64()
-                    .unwrap_or(0)
-                    .cmp(&b["size"].as_u64().unwrap_or(0))
-            } else {
-                text(a, &key)
-                    .to_lowercase()
-                    .cmp(&text(b, &key).to_lowercase())
-            };
-            let order = order.then_with(|| text(a, "path").cmp(&text(b, "path")));
-            if descending.get() {
+            let order = compare_entries(&a.entry, &b.entry, &key);
+            if descending {
                 order.reverse()
             } else {
                 order
@@ -354,7 +380,7 @@ pub fn McBrowserTab() -> impl IntoView {
         let mut busy_guard =
             crate::tabs::busy::BusyGuard::for_generation(search_busy, search_generation, ticket);
         spawn_local(async move {
-            let result = ApiClient.get(&endpoint).await;
+            let result = ApiClient.get_typed::<SearchResponse>(&endpoint).await;
             if search_generation.try_get_untracked() != Some(ticket)
                 || context.session_epoch.try_get_untracked() != Some(auth)
                 || context.server_epoch.try_get_untracked() != Some(server_epoch)
@@ -375,7 +401,7 @@ pub fn McBrowserTab() -> impl IntoView {
         });
     };
     let open_in_editor = Callback::new(move |target: String| {
-        if !can("read") {
+        if !can(|p| p.read) {
             return;
         }
         if editor.saving.get_untracked() || editor.loading.get_untracked() {
@@ -396,27 +422,22 @@ pub fn McBrowserTab() -> impl IntoView {
             editor.load(target);
         }
     });
-    let open_entry = Callback::new(move |row: Value| {
-        let target = match relative_path(&text(&row, "path"), false) {
+    let open_entry = Callback::new(move |row: BrowserEntry| {
+        let target = match relative_path(&row.entry.path, false) {
             Ok(path) => path,
             Err(message) => {
                 context.toast(tt(context, &message), true);
                 return;
             }
         };
-        let kind = if row["kind"] == "symlink" {
-            text(&row, "target_kind")
-        } else {
-            text(&row, "kind")
-        };
-        if kind == "directory" {
+        if row.opens_as() == "directory" {
             path.set(target);
             return;
         }
-        if !can("read") {
+        if !can(|p| p.read) {
             return;
         }
-        let size = row["size"].as_u64().unwrap_or(0);
+        let size = row.entry.size;
         let mkind = media_kind(&target);
         if !mkind.is_empty() {
             if mkind == "csv" && size > MAX_CSV_PREVIEW_BYTES {
@@ -458,16 +479,16 @@ pub fn McBrowserTab() -> impl IntoView {
     let previewable_items = Signal::derive(move || {
         sorted.with(|rows| {
             rows.iter()
-                .filter(|row| row["kind"] != "directory")
+                .filter(|row| row.entry.kind != "directory")
                 .filter_map(|row| {
-                    let target = relative_path(&text(row, "path"), false).ok()?;
+                    let target = relative_path(&row.entry.path, false).ok()?;
                     (!media_kind(&target).is_empty()).then_some(target)
                 })
                 .collect::<Vec<_>>()
         })
     });
     let upload_files = move |files: web_sys::FileList| {
-        if !can("create") || !context.can_write_area(crate::state::PeerArea::Files) {
+        if !can(|p| p.create) || !context.can_write_area(crate::state::PeerArea::Files) {
             context.toast(
                 context
                     .area_block_reason(crate::state::PeerArea::Files, true)
@@ -504,7 +525,7 @@ pub fn McBrowserTab() -> impl IntoView {
             selected.with(|selection| {
                 let checked = rows
                     .iter()
-                    .filter(|row| selection.contains(&text(row, "path")))
+                    .filter(|row| selection.contains(&row.entry.path))
                     .count();
                 (checked, rows.len())
             })
@@ -513,7 +534,7 @@ pub fn McBrowserTab() -> impl IntoView {
     let toggle_visible = move |checked: bool| {
         selected.update(|selection| {
             for row in sorted.get_untracked() {
-                let target = text(&row, "path");
+                let target = row.entry.path;
                 if checked {
                     selection.insert(target);
                 } else {
@@ -535,9 +556,11 @@ pub fn McBrowserTab() -> impl IntoView {
     // folder's), so the skeleton replaces that stale error too (WO-r4 B1.1).
     let listing_for_path = Memo::new(move |_| {
         let current = path.get();
-        entries
-            .data
-            .with(|data| data["path"].as_str() == Some(current.as_str()))
+        entries.data.with(|listing| {
+            listing
+                .as_ref()
+                .is_some_and(|listing| listing.path == current)
+        })
     });
     let browse_refreshing =
         Memo::new(move |_| search_data.with(Option::is_none) && entries.loading.get());
@@ -620,24 +643,26 @@ pub fn McBrowserTab() -> impl IntoView {
             });
         }
     });
-    let aux_error_title =
-        Memo::new(
-            move |_| match (policy.error.get().is_some(), usage.error.get().is_some()) {
-                (false, true) => "Couldn't load storage usage",
-                (true, false) => "Couldn't load storage policy",
-                (true, true) => "Couldn't load workspace details",
-                (false, false) => "",
-            },
-        );
+    let aux_error_title = Memo::new(move |_| {
+        match (
+            policy.error.with(Option::is_some),
+            usage.error.with(Option::is_some),
+            preferences.error.with(Option::is_some),
+        ) {
+            (false, false, false) => "",
+            (false, true, false) => "Couldn't load storage usage",
+            (true, false, false) => "Couldn't load storage policy",
+            _ => "Couldn't load workspace details",
+        }
+    });
     let aux_errors = Memo::new(move |_| {
         let mut messages = Vec::new();
-        if let Some(failure) = policy.error.get() {
-            messages.push(tt(context, &failure.to_string()));
-        }
-        if let Some(failure) = usage.error.get() {
-            let text = tt(context, &failure.to_string());
-            if !messages.contains(&text) {
-                messages.push(text);
+        for error in [policy.error, usage.error, preferences.error] {
+            if let Some(failure) = error.get() {
+                let text = tt(context, &failure.to_string());
+                if !messages.contains(&text) {
+                    messages.push(text);
+                }
             }
         }
         messages
@@ -914,6 +939,9 @@ pub fn McBrowserTab() -> impl IntoView {
                                     </div>
                                 </div>
                             </Show>
+                            <Show when=move || show_listing.get()>
+                                <UnreadableRows count=unreadable_entries />
+                            </Show>
                             <Show when=move || show_listing.get() && sorted.with(Vec::is_empty)>
                                 <div class="af-fx-state" tabindex="-1" data-mcb-list-region="">
                                     <FxIcon name=FxIconName::FolderOpen class="af-fx-state-icon" />
@@ -1044,9 +1072,9 @@ pub fn McBrowserTab() -> impl IntoView {
                                                 each=move || sorted.get()
                                                 key=move |row| (
                                                     context.active_server_id.get(),
-                                                    text(row, "path"),
-                                                    row["size"].as_u64().unwrap_or(0),
-                                                    text(row, "modified"),
+                                                    row.entry.path.clone(),
+                                                    row.entry.size,
+                                                    row.entry.modified.clone(),
                                                 )
                                                 children=move |row| {
                                                     view! {
@@ -1105,9 +1133,9 @@ pub fn McBrowserTab() -> impl IntoView {
                                         each=move || sorted.get()
                                         key=move |row| (
                                             context.active_server_id.get(),
-                                            text(row, "path"),
-                                            row["size"].as_u64().unwrap_or(0),
-                                            text(row, "modified"),
+                                            row.entry.path.clone(),
+                                            row.entry.size,
+                                            row.entry.modified.clone(),
                                         )
                                         children=move |row| {
                                             view! {
@@ -1147,31 +1175,25 @@ pub fn McBrowserTab() -> impl IntoView {
                 editor
                 editor_theme
                 readonly=Signal::derive(move || {
-                    !can("modify") || !context.can_write_area(crate::state::PeerArea::Files)
+                    !can(|p| p.modify) || !context.can_write_area(crate::state::PeerArea::Files)
                 })
             />
             <MediaPreview
                 open=media_open
                 path=media_path
                 items=previewable_items
-                can_download=Signal::derive(move || can("download"))
+                can_download=Signal::derive(move || can(|p| p.download))
                 on_edit=open_in_editor
             />
             <ActionsDialog actions />
             <ShareCreateModal
                 open=share_open
                 initial_path=share_path
-                on_created=Callback::new(move |row| {
+                on_created=Callback::new(move |share: ShareRecord| {
                     if let Some(url) =
-                        crate::tabs::fileshare::share_url_for_context_untracked(context, &row)
+                        crate::tabs::fileshare::share_url_for_context_untracked(context, &share)
                     {
-                        let created_path = text(&row, "path");
-                        let name = if created_path.is_empty() {
-                            leaf(&share_path.get_untracked()).to_owned()
-                        } else {
-                            leaf(&created_path).to_owned()
-                        };
-                        share_preview_name.set(name);
+                        share_preview_name.set(leaf(&share.path).to_owned());
                         share_preview_url.set(url);
                     }
                     refresh.run(());

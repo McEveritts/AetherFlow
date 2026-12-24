@@ -1,72 +1,36 @@
 //! Live telemetry summary cards: CPU, memory, network and disk I/O.
 use super::gauge::Gauge;
-use crate::state::app;
+use crate::state::{app, ApiResource};
 use crate::tabs::l10n::{tt, tt_with};
 use crate::tabs::overview::telemetry::*;
 use af_web_core::charts::{ChartValueFormat, Point};
+use af_web_core::models::{HardwareReport, MemoryUsage, NetworkInterfaceMetric, SystemMetrics};
 use af_web_ui::{Icon, IconName, TimeSparkline};
 use leptos::prelude::*;
-use serde_json::Value;
 
-const BYTES_PER_GIB: f64 = 1_073_741_824.0;
+type RatePair = (Option<f64>, Option<f64>);
 
-fn live_disk_rates(metrics: &Value, samples: &[Sample]) -> (Option<f64>, Option<f64>) {
-    let live_read = number(
-        metrics,
-        &[
-            "/disk_io/read_bytes_sec",
-            "/disk_read_bps",
-            "/disk_io/read_bps",
-            "/disk_io/read",
-        ],
-    )
-    .filter(|n| n.is_finite() && *n >= 0.0)
-    .or_else(|| parse_rate(&metrics["disk_io"]["read_speed"]));
-    let live_write = number(
-        metrics,
-        &[
-            "/disk_io/write_bytes_sec",
-            "/disk_write_bps",
-            "/disk_io/write_bps",
-            "/disk_io/write",
-        ],
-    )
-    .filter(|n| n.is_finite() && *n >= 0.0)
-    .or_else(|| parse_rate(&metrics["disk_io"]["write_speed"]));
-    let fallback = samples.last();
-    (
-        live_read.or_else(|| fallback.and_then(|s| s.read)),
-        live_write.or_else(|| fallback.and_then(|s| s.write)),
-    )
+/// Read and write rates. Without a live snapshot, those of the last sample.
+fn live_disk_rates(metrics: Option<&SystemMetrics>, samples: &[Sample]) -> RatePair {
+    match metrics {
+        Some(metrics) => (
+            Some(metrics.disk_io.read_bytes_sec),
+            Some(metrics.disk_io.write_bytes_sec),
+        ),
+        None => samples
+            .last()
+            .map_or((None, None), |sample| (sample.read, sample.write)),
+    }
 }
 
-fn live_network_rates(metrics: &Value, samples: &[Sample]) -> (Option<f64>, Option<f64>) {
-    let live_rx = number(
-        metrics,
-        &[
-            "/net_rx_bps",
-            "/net_down_bps",
-            "/network/rx_bps",
-            "/network/rx_bytes_sec",
-        ],
-    )
-    .filter(|n| n.is_finite() && *n >= 0.0)
-    .or_else(|| parse_rate(&metrics["network"]["down"]));
-    let live_tx = number(
-        metrics,
-        &[
-            "/net_tx_bps",
-            "/net_up_bps",
-            "/network/tx_bps",
-            "/network/tx_bytes_sec",
-        ],
-    )
-    .filter(|n| n.is_finite() && *n >= 0.0)
-    .or_else(|| parse_rate(&metrics["network"]["up"]));
-    let fallback = samples.last();
+/// Receive and transmit rates. The server cannot measure one until it has two
+/// readings; the last sample fills in until then.
+fn live_network_rates(metrics: Option<&SystemMetrics>, samples: &[Sample]) -> RatePair {
+    let last = samples.last();
+    let live = |formatted: fn(&SystemMetrics) -> &str| parse_rate(formatted(metrics?));
     (
-        live_rx.or_else(|| fallback.and_then(|s| s.rx)),
-        live_tx.or_else(|| fallback.and_then(|s| s.tx)),
+        live(|metrics| &metrics.network.down).or_else(|| last?.rx),
+        live(|metrics| &metrics.network.up).or_else(|| last?.tx),
     )
 }
 
@@ -95,10 +59,6 @@ fn render_split_value(formatted: &str) -> impl IntoView {
         {num}
         {unit.map(|u| view! { {sep}<small>{u}</small> })}
     }
-}
-
-fn has_per_core_metrics(metrics: &Value) -> bool {
-    !list(metrics, &["/per_core_cpu", "/cpu/cores", "/cpu_cores"]).is_empty()
 }
 
 fn swap_footer_segments(template: &str, used: &str, total: &str, pct: &str) -> Vec<(bool, String)> {
@@ -247,8 +207,8 @@ fn render_footer_pairs(segments: Vec<(bool, String)>) -> impl IntoView {
 
 /// Tunnel and bridge traffic also crosses a counted interface, so the host rate
 /// leaves it out. Servers that do not report this get the plain row.
-fn interface_row_key(nic: &Value) -> &'static str {
-    if nic["counted"].as_bool() == Some(false) {
+fn interface_row_key(nic: &NetworkInterfaceMetric) -> &'static str {
+    if nic.counted == Some(false) {
         "{name} · RX {rx} · TX {tx} · not in total"
     } else {
         "{name} · RX {rx} · TX {tx}"
@@ -267,21 +227,27 @@ pub(in crate::tabs::overview) fn TelemetrySummary(
     write_points: Signal<Vec<Point>>,
     samples: Memo<Vec<Sample>>,
     window: RwSignal<TelemetryWindow>,
-    hardware_view: Memo<Value>,
+    hardware: ApiResource<HardwareReport>,
 ) -> impl IntoView {
     let context = app();
     let cores_open = RwSignal::new(false);
     let ifaces_open = RwSignal::new(false);
-    let has_cores = Memo::new(move |_| context.metrics.with(has_per_core_metrics));
+    let has_cores = Memo::new(move |_| {
+        context.metrics.with(|metrics| {
+            metrics
+                .as_ref()
+                .is_some_and(|metrics| !metrics.per_core_cpu.is_empty())
+        })
+    });
     let net_rates = Memo::new(move |_| {
         context
             .metrics
-            .with(|m| samples.with(|s| live_network_rates(m, s)))
+            .with(|m| samples.with(|s| live_network_rates(m.as_ref(), s)))
     });
     let disk_rates = Memo::new(move |_| {
         context
             .metrics
-            .with(|m| samples.with(|s| live_disk_rates(m, s)))
+            .with(|m| samples.with(|s| live_disk_rates(m.as_ref(), s)))
     });
     let disk_share = Memo::new(move |_| {
         let (r, w) = disk_rates.get();
@@ -316,8 +282,11 @@ pub(in crate::tabs::overview) fn TelemetrySummary(
                         {move || tt(context, "Overview.cpuUtilization")}
                     </h3>
                     {move || {
-                        hardware_view
-                            .with(|hw| context.metrics.with(|m| cpu_thread_count(hw, m)))
+                        hardware
+                            .data
+                            .with(|report| {
+                                context.metrics.with(|m| cpu_thread_count(report, m.as_ref()))
+                            })
                             .map(|count| {
                                 view! {
                                     <span class="af-ov-kpi-aside">
@@ -335,18 +304,14 @@ pub(in crate::tabs::overview) fn TelemetrySummary(
                     </p>
                     <p class="af-ov-kpi-sub">
                         {move || {
-                            context.metrics.with(|v| {
-                                let loads = list(v, &["/load_average"])
+                            context.metrics.with(|metrics| {
+                                let loads = metrics
                                     .iter()
+                                    .flat_map(|metrics| &metrics.load_average)
                                     .take(3)
-                                    .map(|value| {
-                                        value
-                                            .as_f64()
-                                            .map(|n| format!("{n:.2}"))
-                                            .unwrap_or_else(|| "—".into())
-                                    })
+                                    .map(|load| format!("{load:.2}"))
                                     .collect::<Vec<_>>();
-                                let freq = cpu_frequency_mhz(v);
+                                let freq = metrics.as_ref().and_then(cpu_frequency_mhz);
                                 tt_with(
                                     context,
                                     if freq.is_some() {
@@ -404,14 +369,13 @@ pub(in crate::tabs::overview) fn TelemetrySummary(
                 >
                     <Show when=move || cores_open.get() && has_cores.get()>
                         {move || {
-                            context.metrics.with(|v| {
-                                list(v, &["/per_core_cpu", "/cpu/cores", "/cpu_cores"])
-                                    .into_iter()
+                            context.metrics.with(|metrics| {
+                                metrics
+                                    .iter()
+                                    .flat_map(|metrics| &metrics.per_core_cpu)
                                     .enumerate()
-                                    .map(|(index, core)| {
-                                        let value = core
-                                            .as_f64()
-                                            .or_else(|| number(&core, &["/usage", "/usage_pct"]));
+                                    .map(|(index, usage)| {
+                                        let value = Some(*usage);
                                         view! {
                                             <div class="af-ov-core">
                                                 <div class="af-ov-core-label">
@@ -455,8 +419,8 @@ pub(in crate::tabs::overview) fn TelemetrySummary(
                         let locale = crate::tabs::l10n::locale(context);
                         context
                             .metrics
-                            .with(|v| gib(v, "memory", "total"))
-                            .filter(|total| total.is_finite() && *total > 0.0)
+                            .with(|metrics| Some(metrics.as_ref()?.memory.total))
+                            .filter(|total| *total > 0.0)
                             .map(|total| {
                                 view! {
                                     <span class="af-ov-kpi-aside">
@@ -470,9 +434,12 @@ pub(in crate::tabs::overview) fn TelemetrySummary(
                     </p>
                     <p class="af-ov-kpi-sub">
                         {move || {
-                            context.metrics.with(|v| {
-                                match (gib(v, "memory", "used"), gib(v, "memory", "total")) {
-                                    (Some(used), Some(total)) => tt_with(
+                            let memory = context.metrics.with(|metrics| {
+                                metrics.as_ref().map(|metrics| metrics.memory)
+                            });
+                            match memory {
+                                Some(MemoryUsage { total, used }) if total > 0.0 => {
+                                    tt_with(
                                         context,
                                         "Overview.memoryCounter",
                                         &[
@@ -480,17 +447,13 @@ pub(in crate::tabs::overview) fn TelemetrySummary(
                                             ("total", &format!("{total:.1}")),
                                             (
                                                 "available",
-                                                &format!(
-                                                    "{:.1}",
-                                                    gib(v, "memory", "available")
-                                                        .unwrap_or((total - used).max(0.0))
-                                                ),
+                                                &format!("{:.1}", (total - used).max(0.0)),
                                             ),
                                         ],
-                                    ),
-                                    _ => tt(context, "Overview.memoryWaiting"),
+                                    )
                                 }
-                            })
+                                _ => tt(context, "Overview.memoryWaiting"),
+                            }
                         }}
                     </p>
                     <div class="af-ov-kpi-meter">
@@ -517,9 +480,11 @@ pub(in crate::tabs::overview) fn TelemetrySummary(
                 <div class="af-ov-kpi-foot">
                     <span class="af-ov-kpi-foot-num">
                         {move || {
-                            context.metrics.with(|v| {
-                                match (gib(v, "swap", "used"), gib(v, "swap", "total")) {
-                                    (Some(used), Some(total)) if total > 0.0 => {
+                            let swap = context.metrics.with(|metrics| {
+                                metrics.as_ref().map(|metrics| metrics.swap)
+                            });
+                            match swap {
+                                    Some(MemoryUsage { total, used }) if total > 0.0 => {
                                         let template = tt(context, "Overview.swapCounter");
                                         let segments = swap_footer_segments(
                                             &template,
@@ -529,10 +494,9 @@ pub(in crate::tabs::overview) fn TelemetrySummary(
                                         );
                                         render_emphasized_segments(segments).into_any()
                                     }
-                                    (_, Some(0.0)) => tt(context, "Overview.noSwap").into_any(),
-                                    _ => tt(context, "Overview.swapUnavailable").into_any(),
-                                }
-                            })
+                                    Some(_) => tt(context, "Overview.noSwap").into_any(),
+                                    None => tt(context, "Overview.swapUnavailable").into_any(),
+                            }
                         }}
                     </span>
                 </div>
@@ -632,11 +596,11 @@ pub(in crate::tabs::overview) fn TelemetrySummary(
                 >
                     <Show when=move || ifaces_open.get()>
                         {move || {
-                            context.metrics.with(|v| {
-                                let ifaces = list(
-                                    v,
-                                    &["/network/interfaces", "/network_interfaces", "/interfaces"],
-                                );
+                            context.metrics.with(|metrics| {
+                                let ifaces = metrics
+                                    .as_ref()
+                                    .map(|metrics| metrics.network.interfaces.clone())
+                                    .unwrap_or_default();
                                 if ifaces.is_empty() {
                                     return view! {
                                         <p class="af-ov-iface-empty">
@@ -656,34 +620,9 @@ pub(in crate::tabs::overview) fn TelemetrySummary(
                                                         context,
                                                         interface_row_key(&nic),
                                                         &[
-                                                            (
-                                                                "name",
-                                                                &text(
-                                                                    &locale,
-                                                                    &nic,
-                                                                    &["/name", "/interface"],
-                                                                ),
-                                                            ),
-                                                            (
-                                                                "rx",
-                                                                &rate(
-                                                                    &locale,
-                                                                    number(&nic, &["/rx_bps"])
-                                                                        .or_else(|| {
-                                                                            parse_rate(&nic["down"])
-                                                                        }),
-                                                                ),
-                                                            ),
-                                                            (
-                                                                "tx",
-                                                                &rate(
-                                                                    &locale,
-                                                                    number(&nic, &["/tx_bps"])
-                                                                        .or_else(|| {
-                                                                            parse_rate(&nic["up"])
-                                                                        }),
-                                                                ),
-                                                            ),
+                                                            ("name", &label(&locale, &nic.name)),
+                                                            ("rx", &rate(&locale, nic.rx_bps)),
+                                                            ("tx", &rate(&locale, nic.tx_bps)),
                                                         ],
                                                     )
                                                 }}
@@ -823,5 +762,61 @@ pub(in crate::tabs::overview) fn TelemetrySummary(
                 </div>
             </article>
         </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use af_web_core::models::{DiskIoRates, NetworkMetrics};
+
+    #[test]
+    fn rates_come_from_the_last_sample_until_the_host_measured_one() {
+        let sample = Sample::live(
+            &SystemMetrics {
+                network: NetworkMetrics {
+                    down: "1 KB/s".into(),
+                    up: "2 KB/s".into(),
+                    ..Default::default()
+                },
+                disk_io: DiskIoRates {
+                    read_bytes_sec: 7.0,
+                    write_bytes_sec: 8.0,
+                },
+                ..Default::default()
+            },
+            1.0,
+        );
+        let samples = [sample];
+        assert_eq!(
+            live_network_rates(None, &samples),
+            (Some(1024.0), Some(2048.0))
+        );
+        assert_eq!(live_disk_rates(None, &samples), (Some(7.0), Some(8.0)));
+
+        let idle = SystemMetrics::default();
+        assert_eq!(
+            live_network_rates(Some(&idle), &samples),
+            (Some(1024.0), Some(2048.0))
+        );
+        assert_eq!(
+            live_disk_rates(Some(&idle), &samples),
+            (Some(0.0), Some(0.0))
+        );
+        assert_eq!(live_network_rates(None, &[]), (None, None));
+    }
+
+    #[test]
+    fn only_an_interface_reported_as_uncounted_says_so() {
+        let nic = |counted| NetworkInterfaceMetric {
+            counted,
+            ..Default::default()
+        };
+        assert!(interface_row_key(&nic(Some(false))).contains("not in total"));
+        // Release 4.1.0 and earlier do not say.
+        assert_eq!(
+            interface_row_key(&nic(None)),
+            interface_row_key(&nic(Some(true)))
+        );
     }
 }

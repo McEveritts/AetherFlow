@@ -4,6 +4,9 @@
 *   **Status:** In Review
 *   **Date:** 2026-11-25
 
+> [!NOTE]
+> **This is a historical plan, not current instructions.** The redesign shipped in `v4.0.1`, and later releases changed it again. Most of the tests and commands named here no longer exist, including `design_contract.rs`, `wasm.a11y.spec.ts`, `wasm.display.spec.ts`, `visual.spec.ts`, and `run_e2e.py --mode contract`. For the current rules and what checks them, see the [Design System](../design-system.md#enforcement). For the current tests, see [Testing AetherFlow](../testing.md).
+
 --------------------------------------------------------------------------------
 
 ## Overview

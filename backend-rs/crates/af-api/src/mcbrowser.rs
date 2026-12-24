@@ -10,6 +10,10 @@ mod uploads;
 
 use crate::auth::{api_error, AuthUser};
 use af_files::{BrowserFs, Entry};
+pub use af_models::api_files::{
+    BrowserEntry, CreateDirectoryRequest, DeleteSuccessResponse, EntriesResponse,
+    MutationSuccessResponse, PreviewResponse,
+};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Extension, Query};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -115,47 +119,6 @@ impl McBrowserError {
 pub struct PathQuery {
     #[serde(default)]
     pub path: String,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct CreateDirectoryRequest {
-    pub path: String,
-    #[serde(default)]
-    pub parents: bool,
-}
-
-#[derive(Debug, Serialize)]
-pub struct BrowserEntry {
-    #[serde(flatten)]
-    pub entry: Entry,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target_kind: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct EntriesResponse {
-    pub path: String,
-    pub entries: Vec<BrowserEntry>,
-    pub max_upload_bytes: u64,
-}
-
-#[derive(Debug, Serialize)]
-pub struct PreviewResponse {
-    pub path: String,
-    pub content: String,
-    pub truncated: bool,
-}
-
-#[derive(Debug, Serialize)]
-pub struct MutationSuccessResponse {
-    pub success: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeleteSuccessResponse {
-    pub success: bool,
-    #[serde(default)]
-    pub accounting_pending: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -890,7 +853,7 @@ async fn list_entries(
     match res {
         Ok(Ok(entries)) => Json(EntriesResponse {
             path: normalized_path,
-            entries,
+            entries: entries.into(),
             max_upload_bytes: uploads::configured_max_upload_bytes(),
         })
         .into_response(),
@@ -972,7 +935,7 @@ async fn create_directory(
 
 async fn rename_entry(
     Extension(auth_user): Extension<AuthUser>,
-    Json(req): Json<operations::RenameMoveRequest>,
+    Json(req): Json<af_models::api_files::CopyMoveRequest>,
 ) -> Response {
     match operations::execute_rename_request(auth_user, req).await {
         Ok(response) => Json(response).into_response(),

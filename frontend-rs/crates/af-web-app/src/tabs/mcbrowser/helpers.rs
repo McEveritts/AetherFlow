@@ -1,5 +1,10 @@
 use super::*;
-use af_web_core::api::{api_url, api_url_for_server, RawResponse};
+use af_web_core::api::{api_url, api_url_for_server, decode_json, invalid_response, RawResponse};
+use af_web_core::models::{
+    api_files::{SortDirection, SortField, ViewMode},
+    api_session::ApiErrorBody,
+};
+use serde::de::DeserializeOwned;
 
 pub(super) const BASE: &str = "/api/v1/auth/mcbrowser";
 pub(super) const DIRECT_BYTES: u64 = 64 * 1024 * 1024;
@@ -76,50 +81,49 @@ pub(super) fn js_error(value: JsValue) -> ApiError {
             .unwrap_or_else(|| "Browser operation failed".into()),
     )
 }
-pub(super) async fn response_value(
+/// The error in the body of a failed response.
+fn response_error(status: u16, body: &Value) -> ApiError {
+    let body = ApiErrorBody::from_value(body);
+    ApiError {
+        status,
+        message: body.text().unwrap_or("Request failed").to_owned(),
+        code: body.code,
+    }
+}
+/// The JSON of a response; an empty body reads as `null`.
+fn parse_json(raw: &str) -> serde_json::Result<Value> {
+    if raw.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(raw)
+}
+/// The body of a response read as `T`, and its ETag header.
+pub(super) async fn response_body<T: DeserializeOwned>(
     context: AppContext,
     response: RawResponse,
-) -> Result<(Value, Option<String>), ApiError> {
-    let status = response.status();
-    let ok = response.ok();
+) -> Result<(T, Option<String>), ApiError> {
+    let response = checked(context, response).await?;
     let etag = response.headers().get("ETag").ok().flatten();
-    let raw = response.text().await?;
-    let value = if raw.is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_str(&raw).map_err(|_| {
-            error(tt_with(
-                context,
-                "Invalid server response (HTTP {status})",
-                &[("status", &(tt(context, &(status).to_string())).to_string())],
-            ))
-        })?
-    };
-    if !ok {
-        return Err(ApiError {
-            status,
-            message: value["message"]
-                .as_str()
-                .or_else(|| value["error"].as_str())
-                .unwrap_or("Request failed")
-                .to_owned(),
-            code: value["code"].as_str().map(str::to_owned),
-        });
-    }
-    Ok((value, etag))
+    let body = parse_json(&response.text().await?).map_err(invalid_response)?;
+    Ok((decode_json(body)?, etag))
 }
+/// Passes a successful response on, and turns a failed one into its error.
 pub(super) async fn checked(
     context: AppContext,
     response: RawResponse,
 ) -> Result<RawResponse, ApiError> {
     if response.ok() {
-        Ok(response)
-    } else {
-        Err(response_value(context, response)
-            .await
-            .err()
-            .unwrap_or_else(|| error("Request failed")))
+        return Ok(response);
     }
+    let status = response.status();
+    let body = parse_json(&response.text().await?).map_err(|_| {
+        error(tt_with(
+            context,
+            "Invalid server response (HTTP {status})",
+            &[("status", &(tt(context, &(status).to_string())).to_string())],
+        ))
+    })?;
+    Err(response_error(status, &body))
 }
 pub(super) fn header_u64(
     context: AppContext,
@@ -674,85 +678,60 @@ pub(super) fn normalize_editor_theme(raw: &str) -> Option<String> {
     is_valid_editor_theme(stripped).then(|| stripped.to_owned())
 }
 
-pub(super) fn apply_preferences_from_server(data: &Value) -> Option<HydratedPreferences> {
-    let obj = data.as_object()?;
-    let view = obj.get("view").and_then(Value::as_str).unwrap_or("list");
-    let grid = matches!(view, "grid" | "gallery");
-    let sort = match obj.get("sort").and_then(Value::as_str) {
-        Some("size") => "size",
-        Some("modified") => "modified",
-        _ => "name",
+/// What the page shows for stored preferences. A view or order this version does not know
+/// is shown as the list sorted by name.
+pub(super) fn apply_preferences_from_server(saved: &PreferencesDocument) -> HydratedPreferences {
+    HydratedPreferences {
+        grid: matches!(saved.view, ViewMode::Grid | ViewMode::Gallery),
+        sort: match saved.sort {
+            SortField::Size => "size",
+            SortField::Modified => "modified",
+            SortField::Name | SortField::Other(_) => "name",
+        }
+        .to_owned(),
+        descending: saved.direction == SortDirection::Desc,
+        editor_theme: normalize_editor_theme(&saved.editor_theme)
+            .unwrap_or_else(|| "chrome".to_owned()),
     }
-    .to_owned();
-    let descending = obj
-        .get("direction")
-        .and_then(Value::as_str)
-        .is_some_and(|dir| dir == "desc");
-    let editor_theme = obj
-        .get("editor_theme")
-        .or_else(|| obj.get("ace_editor_theme"))
-        .or_else(|| obj.get("aceEditorTheme"))
-        .and_then(Value::as_str)
-        .and_then(normalize_editor_theme)
-        .unwrap_or_else(|| "chrome".to_owned());
-    Some(HydratedPreferences {
-        grid,
-        sort,
-        descending,
-        editor_theme,
-    })
 }
 
+/// The document to save for what the page shows now. Everything else comes from `base`:
+/// settings this page has no control for, settings only a newer server knows, and a view or
+/// order this version cannot show, until the user picks another one.
 pub(super) fn build_preferences_payload(
-    base: &Value,
+    base: &PreferencesDocument,
     grid: bool,
     sort: &str,
     descending: bool,
     editor_theme: &str,
-) -> Value {
-    let view = if grid {
-        if base["view"].as_str() == Some("gallery") {
-            "gallery"
-        } else {
-            "grid"
+) -> PreferencesDocument {
+    let shown = apply_preferences_from_server(base);
+    let mut next = base.clone();
+    if grid != shown.grid {
+        next.view = if grid { ViewMode::Grid } else { ViewMode::List };
+    }
+    if sort != shown.sort {
+        // Sorting by kind only exists in the page; the stored order stays as it is.
+        if let Some(field) = SortField::known(sort) {
+            next.sort = field;
         }
-    } else {
-        "list"
-    };
-    let backend_sort = if matches!(sort, "name" | "size" | "modified") {
-        sort
-    } else {
-        base["sort"]
-            .as_str()
-            .filter(|value| matches!(*value, "name" | "size" | "modified"))
-            .unwrap_or("name")
-    };
-    let resolved_theme = if is_valid_editor_theme(editor_theme) {
-        editor_theme
-    } else {
-        base["editor_theme"]
-            .as_str()
-            .or_else(|| base["ace_editor_theme"].as_str())
-            .or_else(|| base["aceEditorTheme"].as_str())
-            .filter(|value| is_valid_editor_theme(value))
-            .unwrap_or("chrome")
-    };
-    let locale = base["locale"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .unwrap_or("en");
-    json!({
-        "view": view,
-        "sort": backend_sort,
-        "direction": if descending { "desc" } else { "asc" },
-        "show_hidden": base["show_hidden"].as_bool().unwrap_or(false),
-        "single_click": base["single_click"].as_bool().unwrap_or(false),
-        "natural_sort": base["natural_sort"].as_bool().unwrap_or(true),
-        "redirect_after_copy_move": base["redirect_after_copy_move"].as_bool().unwrap_or(false),
-        "date_format": base["date_format"].as_bool().unwrap_or(false),
-        "editor_theme": resolved_theme,
-        "locale": locale,
-    })
+    }
+    if descending != shown.descending {
+        next.direction = if descending {
+            SortDirection::Desc
+        } else {
+            SortDirection::Asc
+        };
+    }
+    if is_valid_editor_theme(editor_theme) {
+        next.editor_theme = editor_theme.to_owned();
+    } else if !is_valid_editor_theme(&next.editor_theme) {
+        next.editor_theme = "chrome".to_owned();
+    }
+    if next.locale.is_empty() {
+        next.locale = "en".to_owned();
+    }
+    next
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -765,40 +744,49 @@ pub(super) struct PreferenceDesired {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct PreferenceSyncState {
-    pub(super) hydrated: bool,
     pub(super) in_flight: bool,
-    pub(super) server_doc: Value,
+    /// What the server has stored; `None` until it answered.
+    pub(super) server_doc: Option<PreferencesDocument>,
     pub(super) desired: Option<PreferenceDesired>,
     pub(super) last_error: Option<String>,
 }
 
+fn canonical_preferences(saved: &PreferencesDocument) -> PreferencesDocument {
+    let shown = apply_preferences_from_server(saved);
+    build_preferences_payload(
+        saved,
+        shown.grid,
+        &shown.sort,
+        shown.descending,
+        &shown.editor_theme,
+    )
+}
+
 impl PreferenceSyncState {
     pub(super) fn reset(&mut self) {
-        self.hydrated = false;
-        self.in_flight = false;
-        self.server_doc = Value::Null;
-        self.desired = None;
-        self.last_error = None;
+        *self = Self::default();
     }
 
-    pub(super) fn hydrate(&mut self, server: Value) -> Option<HydratedPreferences> {
-        if self.hydrated || !server.is_object() {
+    pub(super) fn hydrate(&mut self, server: &PreferencesDocument) -> Option<HydratedPreferences> {
+        if self.server_doc.is_some() {
             return None;
         }
-        let parsed = apply_preferences_from_server(&server)?;
-        let canonical = build_preferences_payload(
-            &server,
-            parsed.grid,
-            &parsed.sort,
-            parsed.descending,
-            &parsed.editor_theme,
+        self.reset();
+        self.server_doc = Some(canonical_preferences(server));
+        Some(apply_preferences_from_server(server))
+    }
+
+    /// The document that would store `desired`, if it differs from what is stored.
+    fn unsaved(&self, desired: &PreferenceDesired) -> Option<PreferencesDocument> {
+        let stored = self.server_doc.as_ref()?;
+        let candidate = build_preferences_payload(
+            stored,
+            desired.grid,
+            &desired.sort,
+            desired.descending,
+            &desired.editor_theme,
         );
-        self.server_doc = canonical;
-        self.hydrated = true;
-        self.in_flight = false;
-        self.desired = None;
-        self.last_error = None;
-        Some(parsed)
+        (candidate != *stored).then_some(candidate)
     }
 
     pub(super) fn queue_change(
@@ -808,7 +796,7 @@ impl PreferenceSyncState {
         descending: bool,
         editor_theme: String,
     ) -> bool {
-        if !self.hydrated {
+        if self.server_doc.is_none() {
             return false;
         }
         let next = PreferenceDesired {
@@ -817,80 +805,35 @@ impl PreferenceSyncState {
             descending,
             editor_theme,
         };
+        self.last_error = None;
         if self.in_flight {
             // Keep latest choice even if it reverts toward pre-flight server_doc;
             // once the active PUT finishes, take_next_payload reconciles against the new server_doc.
             self.desired = Some(next);
-            self.last_error = None;
             return false;
         }
-        let candidate = build_preferences_payload(
-            &self.server_doc,
-            next.grid,
-            &next.sort,
-            next.descending,
-            &next.editor_theme,
-        );
-        if candidate == self.server_doc {
-            self.desired = None;
-            self.last_error = None;
-            return false;
-        }
-        self.desired = Some(next);
-        self.last_error = None;
-        self.in_flight = true;
-        true
+        self.in_flight = self.unsaved(&next).is_some();
+        self.desired = self.in_flight.then_some(next);
+        self.in_flight
     }
 
-    pub(super) fn take_next_payload(&mut self) -> Option<Value> {
+    pub(super) fn take_next_payload(&mut self) -> Option<PreferencesDocument> {
         if !self.in_flight {
             return None;
         }
-        let Some(ref next) = self.desired else {
-            self.in_flight = false;
-            return None;
-        };
-        let payload = build_preferences_payload(
-            &self.server_doc,
-            next.grid,
-            &next.sort,
-            next.descending,
-            &next.editor_theme,
-        );
-        if payload == self.server_doc {
+        let payload = self.desired.as_ref().and_then(|next| self.unsaved(next));
+        if payload.is_none() {
             self.desired = None;
             self.in_flight = false;
-            return None;
         }
-        Some(payload)
+        payload
     }
 
-    pub(super) fn on_success(&mut self, sent_payload: Value, saved_response: Value) {
-        self.server_doc = if saved_response.is_object() {
-            if let Some(parsed) = apply_preferences_from_server(&saved_response) {
-                build_preferences_payload(
-                    &saved_response,
-                    parsed.grid,
-                    &parsed.sort,
-                    parsed.descending,
-                    &parsed.editor_theme,
-                )
-            } else {
-                sent_payload
-            }
-        } else {
-            sent_payload
-        };
+    pub(super) fn on_success(&mut self, saved: &PreferencesDocument) {
+        self.server_doc = Some(canonical_preferences(saved));
         self.last_error = None;
-        if let Some(ref next) = self.desired {
-            let latest = build_preferences_payload(
-                &self.server_doc,
-                next.grid,
-                &next.sort,
-                next.descending,
-                &next.editor_theme,
-            );
-            if latest == self.server_doc {
+        if let Some(next) = &self.desired {
+            if self.unsaved(next).is_none() {
                 self.desired = None;
             }
         }
@@ -902,13 +845,27 @@ impl PreferenceSyncState {
     }
 
     pub(super) fn retry(&mut self) -> bool {
-        if !self.hydrated || self.in_flight || self.desired.is_none() {
+        if self.server_doc.is_none() || self.in_flight || self.desired.is_none() {
             return false;
         }
         self.last_error = None;
         self.in_flight = true;
         true
     }
+}
+
+/// Picks one permission of a policy, for example `|p| p.read`.
+pub(super) type Permission = fn(&PolicyPermissions) -> Option<bool>;
+
+/// Whether the account may do something. Denied until the policy has loaded, and when the
+/// server did not record an answer.
+pub(super) fn allows(policy: ApiResource<Loaded<PolicyDocument>>, permission: Permission) -> bool {
+    policy.data.with(|policy| {
+        policy
+            .as_ref()
+            .and_then(|policy| permission(&policy.permissions))
+            == Some(true)
+    })
 }
 
 pub(super) fn action_label(context: AppContext, kind: &str) -> String {
@@ -933,6 +890,89 @@ pub(super) fn action_label(context: AppContext, kind: &str) -> String {
 #[cfg(test)]
 mod helper_tests {
     use super::*;
+    use serde_json::json;
+
+    fn preferences(document: Value) -> PreferencesDocument {
+        serde_json::from_value(document).unwrap()
+    }
+
+    fn stored_preferences() -> Value {
+        json!({
+            "view": "gallery",
+            "sort": "size",
+            "direction": "desc",
+            "show_hidden": true,
+            "single_click": true,
+            "natural_sort": false,
+            "redirect_after_copy_move": true,
+            "date_format": true,
+            "editor_theme": "monokai",
+            "locale": "de",
+        })
+    }
+
+    #[test]
+    fn saving_one_preference_keeps_the_others_and_the_format() {
+        let mut sync = PreferenceSyncState::default();
+        assert!(!sync.queue_change(true, "name".into(), false, "chrome".into()));
+        let shown = sync.hydrate(&preferences(stored_preferences())).unwrap();
+        assert!(shown.grid && shown.descending);
+        assert_eq!(shown.sort, "size");
+        assert!(sync.hydrate(&PreferencesDocument::default()).is_none());
+
+        // Showing what is stored is not a change.
+        assert!(!sync.queue_change(true, "size".into(), true, "monokai".into()));
+        assert!(sync.queue_change(false, "size".into(), true, "monokai".into()));
+        let payload = sync.take_next_payload().unwrap();
+        let mut expected = stored_preferences();
+        expected["view"] = json!("list");
+        assert_eq!(json_body(&payload), expected);
+
+        sync.on_success(&payload);
+        assert!(sync.take_next_payload().is_none());
+        assert!(!sync.in_flight);
+    }
+
+    #[test]
+    fn preferences_of_a_newer_server_survive_a_save() {
+        let mut stored = stored_preferences();
+        stored["view"] = json!("columns");
+        stored["density"] = json!("compact");
+        let mut sync = PreferenceSyncState::default();
+        let shown = sync.hydrate(&preferences(stored.clone())).unwrap();
+        assert!(!shown.grid);
+        assert!(sync.queue_change(false, "size".into(), true, "chrome".into()));
+        let payload = json_body(&sync.take_next_payload().unwrap());
+        stored["editor_theme"] = json!("chrome");
+        assert_eq!(payload, stored);
+
+        // Picking a view here replaces the one this version cannot show.
+        assert!(!sync.queue_change(true, "size".into(), true, "chrome".into()));
+        sync.on_success(&preferences(payload));
+        assert_eq!(sync.take_next_payload().unwrap().view, ViewMode::Grid);
+    }
+
+    #[test]
+    fn sorting_by_kind_is_not_stored() {
+        let mut sync = PreferenceSyncState::default();
+        sync.hydrate(&preferences(stored_preferences()));
+        assert!(!sync.queue_change(true, "kind".into(), true, "monokai".into()));
+    }
+
+    #[test]
+    fn failed_responses_carry_the_servers_message() {
+        let failure = response_error(409, &json!({"code": "CONFLICT", "message": "exists"}));
+        assert_eq!(
+            (
+                failure.status,
+                failure.message.as_str(),
+                failure.code.as_deref()
+            ),
+            (409, "exists", Some("CONFLICT"))
+        );
+        assert_eq!(response_error(412, &json!({"error": "old"})).message, "old");
+        assert_eq!(response_error(502, &Value::Null).message, "Request failed");
+    }
 
     #[test]
     fn csv_preview_parser_handles_quotes_delimiters_and_bounds_as_inert_text() {

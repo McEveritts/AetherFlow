@@ -15,7 +15,10 @@ pub(super) async fn list_shares(
 
     match res {
         Ok(Ok(shares)) => {
-            let mut resp = Json(ListSharesResponse { shares }).into_response();
+            let mut resp = Json(ListSharesResponse {
+                shares: shares.into(),
+            })
+            .into_response();
             resp.headers_mut()
                 .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
             resp

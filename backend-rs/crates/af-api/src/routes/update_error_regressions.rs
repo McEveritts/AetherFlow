@@ -134,13 +134,13 @@ async fn raw_and_historical_update_diagnostics_never_reach_status_consumers() {
         )
         .unwrap();
     assert_eq!(persisted, record.error);
-    let response = build_single_package_update_response(
+    let response = serde_json::json!(build_single_package_update_response(
         "fixture",
         Some(af_services::workers::PackageUpdateRecord {
             error: "SYNTHETIC_PRIVATE_DIAGNOSTIC".into(),
             ..record
         }),
-    );
+    ));
     assert_eq!(
         response["last_error"],
         "Update status could not be confirmed"

@@ -4,7 +4,7 @@ use super::ai_providers::{
     infer_local_runtime, is_forbidden_model_alias, is_local_provider_id, is_loopback_ai_endpoint,
     is_self_target_ai_endpoint, is_valid_gemini_model_id, is_valid_local_model_id,
     member_may_use_provider, model_for_provider, resolve_provider, resolve_provider_settings,
-    sanitize_chat_history, split_runtime_prefixed_model, unset_local_endpoint, ChatMessage,
+    sanitize_chat_history, split_runtime_prefixed_model, unset_local_endpoint,
     DEFAULT_ANTHROPIC_LOCAL_ENDPOINT,
 };
 use super::cli_agents::{AcpAgent, CliError, CliProvider};
@@ -16,8 +16,10 @@ use super::telemetry::{get_installed_services_grounding_context, get_system_metr
 use crate::auth::{api_error, AuthUser, PeerPrincipal};
 use crate::ws::extract_client_ip;
 use af_models::ai_models::{
-    is_valid_model_id, model_matches_provider, DEFAULT_CLAUDE, DEFAULT_GEMINI, DEFAULT_OPENAI,
+    is_valid_model_id, model_matches_provider, TestAiConnectionRequest, TestAiConnectionResponse,
+    DEFAULT_CLAUDE, DEFAULT_GEMINI, DEFAULT_OPENAI,
 };
+use af_models::api_assistant::{AiChatReply, AiChatRequest, ChatMessage};
 use axum::extract::Request;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
@@ -134,7 +136,7 @@ pub(super) async fn run_chat_session(
         format!(
             "{}\n\nLive system telemetry from this AetherFlow server is attached below:\n\n{}",
             ps.system_prompt,
-            get_system_metrics_context()
+            get_system_metrics_context().await
         )
     } else {
         ps.system_prompt.clone()
@@ -327,10 +329,10 @@ pub(super) async fn run_chat_session(
                         ip,
                         ua,
                     );
-                    return Json(serde_json::json!({
-                        "reply": visible_reply,
-                        "proposed_action": proposed_action,
-                    }))
+                    return Json(AiChatReply {
+                        reply: visible_reply,
+                        proposed_action: Some(proposed_action),
+                    })
                     .into_response();
                 }
                 af_db::QueueActionOutcome::AlreadyPending => {
@@ -391,11 +393,18 @@ pub(super) async fn run_chat_session(
                 "The proposed service action was rejected by AetherFlow policy and was not queued in the Approval Inbox.",
             );
         }
-        return Json(serde_json::json!({ "reply": visible_reply })).into_response();
+        return Json(AiChatReply {
+            reply: visible_reply,
+            proposed_action: None,
+        })
+        .into_response();
     }
 
-    let visible_reply = strip_proposal_fences(&reply_text);
-    Json(serde_json::json!({ "reply": visible_reply })).into_response()
+    Json(AiChatReply {
+        reply: strip_proposal_fences(&reply_text),
+        proposed_action: None,
+    })
+    .into_response()
 }
 
 fn can_propose_service_actions(req: &Request) -> bool {
@@ -418,36 +427,16 @@ pub async fn ai_chat(req: Request) -> Response {
     let Ok(bytes) = axum::body::to_bytes(req.into_body(), 512 * 1024).await else {
         return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", "Invalid body");
     };
-    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+    let Ok(body) = serde_json::from_slice::<AiChatRequest>(&bytes) else {
         return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", "Invalid JSON");
     };
-    let message = body
-        .get("message")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if message.trim().is_empty() {
+    if body.message.trim().is_empty() {
         return api_error(
             StatusCode::BAD_REQUEST,
             "BAD_REQUEST",
             "message is required",
         );
     }
-    let model = body
-        .get("model")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let provider = body
-        .get("provider")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let history = sanitize_chat_history(
-        body.get("history")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default(),
-    );
 
     run_chat_session(
         user,
@@ -455,10 +444,10 @@ pub async fn ai_chat(req: Request) -> Response {
         &ip,
         &ua,
         "",
-        &model,
-        &provider,
-        history,
-        message,
+        &body.model,
+        &body.provider,
+        sanitize_chat_history(body.history),
+        body.message,
     )
     .await
 }
@@ -590,10 +579,10 @@ pub(super) fn load_recent_audit_log_context() -> Option<String> {
     load_recent_audit_log_context_with_connection(&conn)
 }
 
-pub(super) fn build_support_prompt_with_services(
+pub(super) async fn build_support_prompt_with_services(
     base_prompt: &str,
     context_mode: &str,
-    body: &serde_json::Value,
+    body: &AiChatRequest,
     installed_services_context: Option<&str>,
 ) -> String {
     let mut sections = Vec::new();
@@ -601,14 +590,15 @@ pub(super) fn build_support_prompt_with_services(
     let include_logs = matches!(context_mode, "logs" | "full");
 
     if include_metrics {
-        sections.push(get_system_metrics_context());
+        sections.push(get_system_metrics_context().await);
         if let Some(services_ctx) = installed_services_context {
             if !services_ctx.trim().is_empty() {
                 sections.push(services_ctx.to_string());
             }
         }
         if let Some(snapshot) = body
-            .get("metrics_snapshot")
+            .metrics_snapshot
+            .as_ref()
             .and_then(format_support_metrics_snapshot)
         {
             sections.push(format!(
@@ -619,7 +609,11 @@ pub(super) fn build_support_prompt_with_services(
     }
 
     if include_logs {
-        if let Some(client_logs) = body.get("system_logs").and_then(format_support_system_logs) {
+        if let Some(client_logs) = body
+            .system_logs
+            .as_ref()
+            .and_then(format_support_system_logs)
+        {
             sections.push(format!(
                 "=== SYSTEM LOGS ===\n{UNTRUSTED_LOG_DATA_HEADER}\n{client_logs}\n=== END SYSTEM LOGS ==="
             ));
@@ -641,7 +635,7 @@ pub(super) fn build_support_prompt_with_services(
 pub(super) async fn build_support_prompt(
     base_prompt: &str,
     context_mode: &str,
-    body: &serde_json::Value,
+    body: &AiChatRequest,
 ) -> String {
     let installed_services_context = if matches!(context_mode, "metrics" | "full") {
         get_installed_services_grounding_context().await
@@ -654,6 +648,7 @@ pub(super) async fn build_support_prompt(
         body,
         installed_services_context.as_deref(),
     )
+    .await
 }
 
 pub async fn ai_support(req: Request) -> Response {
@@ -677,15 +672,10 @@ pub async fn ai_support(req: Request) -> Response {
     let Ok(bytes) = axum::body::to_bytes(req.into_body(), 512 * 1024).await else {
         return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", "Invalid body");
     };
-    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+    let Ok(body) = serde_json::from_slice::<AiChatRequest>(&bytes) else {
         return api_error(StatusCode::BAD_REQUEST, "BAD_REQUEST", "Invalid JSON");
     };
-    let message = body
-        .get("message")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if message.trim().is_empty() {
+    if body.message.trim().is_empty() {
         return api_error(
             StatusCode::BAD_REQUEST,
             "BAD_REQUEST",
@@ -693,8 +683,8 @@ pub async fn ai_support(req: Request) -> Response {
         );
     }
     let context_mode = body
-        .get("context_mode")
-        .and_then(|v| v.as_str())
+        .context_mode
+        .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or("full");
     if !["logs", "metrics", "full"].contains(&context_mode) {
@@ -704,21 +694,6 @@ pub async fn ai_support(req: Request) -> Response {
             "Invalid context_mode. Allowed: logs, metrics, full",
         );
     }
-    let model = body
-        .get("model")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let provider = body
-        .get("provider")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let history = sanitize_chat_history(
-        body.get("history")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default(),
-    );
 
     let ps = resolve_provider_settings();
     let support_prompt = build_support_prompt(&ps.system_prompt, context_mode, &body).await;
@@ -729,35 +704,36 @@ pub async fn ai_support(req: Request) -> Response {
         &ip,
         &ua,
         &support_prompt,
-        &model,
-        &provider,
-        history,
-        message,
+        &body.model,
+        &body.provider,
+        sanitize_chat_history(body.history),
+        body.message,
     )
     .await
 }
 
-/// A boolean draft override, accepted in snake_case or camelCase.
-fn draft_flag(req: &serde_json::Value, snake: &str, camel: &str) -> bool {
-    [snake, camel]
-        .iter()
-        .any(|key| req.get(key).and_then(|v| v.as_bool()) == Some(true))
+/// A text field of a Test request, trimmed. Blank counts as absent.
+fn draft_text(field: &Option<String>) -> Option<&str> {
+    field.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// A key the administrator typed. Blank and masked keys use the saved one.
+fn fresh_key(field: &Option<String>) -> Option<String> {
+    field
+        .clone()
+        .filter(|key| !key.is_empty() && !key.starts_with("****") && key != af_db::SECRET_MASK)
 }
 
 /// Run one real turn on a CLI provider enabled in the draft or stored settings.
 async fn test_cli_connection(
     mut ps: super::ai_providers::ProviderSettings,
     provider: CliProvider,
-    req: &serde_json::Value,
+    req: &TestAiConnectionRequest,
 ) -> Response {
-    ps.claude_cli_enabled |= draft_flag(req, "claude_cli_enabled", "claudeCliEnabled");
-    ps.codex_cli_enabled |= draft_flag(req, "codex_cli_enabled", "codexCliEnabled");
-    ps.gemini_acp_enabled |= draft_flag(req, "gemini_acp_enabled", "geminiAcpEnabled");
-    if let Some(agent) = ["gemini_acp_agent", "geminiAcpAgent"]
-        .iter()
-        .find_map(|key| req.get(key).and_then(|v| v.as_str()))
-        .filter(|s| !s.trim().is_empty())
-    {
+    ps.claude_cli_enabled |= req.claude_cli_enabled == Some(true);
+    ps.codex_cli_enabled |= req.codex_cli_enabled == Some(true);
+    ps.gemini_acp_enabled |= req.gemini_acp_enabled == Some(true);
+    if let Some(agent) = draft_text(&req.gemini_acp_agent) {
         if AcpAgent::parse(agent).is_none() {
             return api_error(
                 StatusCode::BAD_REQUEST,
@@ -765,14 +741,9 @@ async fn test_cli_connection(
                 "gemini_acp_agent must be 'gemini' or 'antigravity'",
             );
         }
-        ps.gemini_acp_agent = agent.trim().to_string();
+        ps.gemini_acp_agent = agent.to_string();
     }
-    let requested = req
-        .get("model")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let model = match requested {
+    let model = match draft_text(&req.model) {
         Some(model) if !model_matches_provider(provider.id(), model) => {
             return api_error(
                 StatusCode::BAD_REQUEST,
@@ -800,9 +771,9 @@ async fn test_cli_connection(
     )
     .await
     {
-        Ok(reply) if !reply.trim().is_empty() => Json(serde_json::json!({
-            "message": format!("{} connection successful", provider.id()),
-        }))
+        Ok(reply) if !reply.trim().is_empty() => Json(TestAiConnectionResponse {
+            message: format!("{} connection successful", provider.id()),
+        })
         .into_response(),
         Ok(_) => CliError::failed("The CLI returned an empty reply").response(true),
         Err(error) => error.response(true),
@@ -811,11 +782,8 @@ async fn test_cli_connection(
 
 /// An endpoint field of a Test request. `None` when omitted, an empty string
 /// when the field was cleared, otherwise the validated address.
-fn requested_endpoint(
-    req: &serde_json::Value,
-    field: &str,
-) -> Result<Option<String>, Box<Response>> {
-    let Some(raw) = req.get(field).and_then(|v| v.as_str()).map(str::trim) else {
+fn requested_endpoint(field: &Option<String>) -> Result<Option<String>, Box<Response>> {
+    let Some(raw) = field.as_deref().map(str::trim) else {
         return Ok(None);
     };
     if raw.is_empty() {
@@ -846,7 +814,7 @@ fn requested_endpoint(
 
 pub async fn test_ai_connection(
     axum::Extension(user): axum::Extension<AuthUser>,
-    Json(req): Json<serde_json::Value>,
+    Json(req): Json<TestAiConnectionRequest>,
 ) -> Response {
     if user.role != "admin" {
         return api_error(StatusCode::FORBIDDEN, "FORBIDDEN", "Admin access required");
@@ -863,50 +831,29 @@ pub async fn test_ai_connection(
     // draft value replaces them.
     let saved_local_runtime = infer_local_runtime(&ps.local_model_runtime, &ps);
 
-    let provider_type = req
-        .get("provider")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("gemini");
+    let provider_type = draft_text(&req.provider).unwrap_or("gemini");
 
     if let Some(cli) = CliProvider::from_id(provider_type) {
         return test_cli_connection(ps, cli, &req).await;
     }
 
-    if let Some(k) = req
-        .get("gemini_api_key")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty() && !s.starts_with("****") && *s != af_db::SECRET_MASK)
-    {
-        ps.gemini_api_key = k.to_string();
+    if let Some(key) = fresh_key(&req.gemini_api_key) {
+        ps.gemini_api_key = key;
     }
-    if let Some(k) = req
-        .get("openai_api_key")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty() && !s.starts_with("****") && *s != af_db::SECRET_MASK)
-    {
-        ps.openai_api_key = k.to_string();
+    if let Some(key) = fresh_key(&req.openai_api_key) {
+        ps.openai_api_key = key;
     }
-    if let Some(k) = req
-        .get("anthropic_api_key")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty() && !s.starts_with("****") && *s != af_db::SECRET_MASK)
-    {
-        ps.anthropic_api_key = k.to_string();
+    if let Some(key) = fresh_key(&req.anthropic_api_key) {
+        ps.anthropic_api_key = key;
         supplied_fresh_anth_key = true;
     }
     // An omitted endpoint keeps the saved one. An empty string is a field the
     // page has cleared: test what saving it would use.
-    match requested_endpoint(&req, "endpoint") {
+    match requested_endpoint(&req.endpoint) {
         Err(response) => return *response,
         Ok(None) => {}
         Ok(Some(endpoint)) => {
-            let local_hint = req
-                .get("local_provider")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let local_hint = draft_text(&req.local_provider);
             let wants_anth = matches!(provider_type, "anthropic" | "anthropic-local")
                 || local_hint == Some("anthropic-local");
             if !endpoint.is_empty() {
@@ -927,11 +874,11 @@ pub async fn test_ai_connection(
         }
     }
     for (field, runtime) in [
-        ("anthropic_endpoint", "anthropic-local"),
-        ("lm_studio_endpoint", "lm-studio"),
-        ("ollama_endpoint", "ollama"),
+        (&req.anthropic_endpoint, "anthropic-local"),
+        (&req.lm_studio_endpoint, "lm-studio"),
+        (&req.ollama_endpoint, "ollama"),
     ] {
-        let endpoint = match requested_endpoint(&req, field) {
+        let endpoint = match requested_endpoint(field) {
             Err(response) => return *response,
             Ok(None) => continue,
             Ok(Some(endpoint)) if endpoint.is_empty() => unset_local_endpoint(runtime),
@@ -948,12 +895,7 @@ pub async fn test_ai_connection(
         provider_type,
         "localai" | "lm-studio" | "ollama" | "anthropic-local"
     );
-    let explicit_local_rt = req
-        .get("local_provider")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(provider_type);
+    let explicit_local_rt = draft_text(&req.local_provider).unwrap_or(provider_type);
     let is_anthropic_local_test =
         is_local_provider && infer_local_runtime(explicit_local_rt, &ps) == "anthropic-local";
 
@@ -987,11 +929,7 @@ pub async fn test_ai_connection(
         );
     }
 
-    let requested_model = req
-        .get("model")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let requested_model = draft_text(&req.model);
 
     if let Some(m) = requested_model {
         let (_, clean_m) = split_runtime_prefixed_model(m);
@@ -1209,9 +1147,9 @@ pub async fn test_ai_connection(
     };
 
     match res {
-        Ok(_) => Json(serde_json::json!({
-            "message": format!("{} connection successful", provider_type),
-        }))
+        Ok(_) => Json(TestAiConnectionResponse {
+            message: format!("{} connection successful", provider_type),
+        })
         .into_response(),
         Err(e) => api_error(
             StatusCode::BAD_GATEWAY,

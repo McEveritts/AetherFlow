@@ -1,11 +1,11 @@
 use super::tokens::{column_exists, decode_session_claims, table_exists};
+use af_models::crash::Mutex;
 use af_models::secret_zeroize::SecretString;
 use chrono::Utc;
 use once_cell::sync::Lazy;
 use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub(super) const MIN_REVOCATION_TTL: Duration = Duration::from_secs(8160);
@@ -154,27 +154,30 @@ pub fn sweep_expired_rotation_state() -> (usize, usize) {
 /// observes `true` (or its sender is dropped), so callers can await the handle during graceful
 /// shutdown.
 pub fn spawn_rotation_state_sweeper(
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(ROTATION_STATE_SWEEP_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Consume the immediate first tick; inserts already prune on the hot path.
-        interval.tick().await;
-        loop {
-            if *shutdown.borrow() {
-                break;
-            }
-            tokio::select! {
-                _ = interval.tick() => {
-                    let (grace, successor) = sweep_expired_rotation_state();
-                    if grace + successor > 0 {
-                        tracing::debug!(grace, successor, "swept expired session rotation state");
-                    }
+    af_services::spawn_supervised("session rotation sweep", move || {
+        let mut shutdown = shutdown.clone();
+        async move {
+            let mut interval = tokio::time::interval(ROTATION_STATE_SWEEP_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Consume the immediate first tick; inserts already prune on the hot path.
+            interval.tick().await;
+            loop {
+                if *shutdown.borrow() {
+                    break;
                 }
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() {
-                        break;
+                tokio::select! {
+                    _ = interval.tick() => {
+                        let (grace, successor) = sweep_expired_rotation_state();
+                        if grace + successor > 0 {
+                            tracing::debug!(grace, successor, "swept expired session rotation state");
+                        }
+                    }
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || *shutdown.borrow() {
+                            break;
+                        }
                     }
                 }
             }

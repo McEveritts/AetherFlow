@@ -7,8 +7,10 @@ use super::text;
 use crate::state::{AppContext, TabId};
 use crate::tabs::l10n::{fmt_label, tt};
 use af_models::ai_models as ai;
+use af_models::api_assistant::ProposedAction;
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::{spawn_local, JsFuture};
@@ -87,40 +89,6 @@ pub(crate) struct ProposalFact {
     pub dot_tone: Option<&'static str>,
 }
 
-/// Whether a message carries a proposed or pending action requiring approval.
-pub(crate) fn message_has_actions(proposal: &Value, pending: &Value) -> bool {
-    proposal.is_object()
-        || pending.as_array().is_some_and(|v| !v.is_empty())
-        || pending.as_u64().is_some_and(|n| n > 0)
-}
-
-fn first_nonempty_str<'a>(values: &[Option<&'a Value>]) -> Option<&'a str> {
-    values
-        .iter()
-        .flatten()
-        .filter_map(|value| value.as_str())
-        .map(str::trim)
-        .find(|s| !s.is_empty())
-}
-
-fn extract_pending_id(values: &[Option<&Value>]) -> Option<String> {
-    for value in values.iter().flatten() {
-        if let Some(id) = value.as_u64().filter(|&n| n > 0) {
-            return Some(format!("#{id}"));
-        }
-        if let Some(id) = value.as_i64().filter(|&n| n > 0) {
-            return Some(format!("#{id}"));
-        }
-        if let Some(raw) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            if raw.starts_with('#') {
-                return Some(raw.to_string());
-            }
-            return Some(format!("#{raw}"));
-        }
-    }
-    None
-}
-
 fn resolve_fact_value(context: AppContext, value: &FactValue) -> String {
     match value {
         FactValue::Text(text) => text.clone(),
@@ -128,54 +96,23 @@ fn resolve_fact_value(context: AppContext, value: &FactValue) -> String {
     }
 }
 
-/// Derives the compact facts strip (Action, Target, Risk, Pending action) from
-/// a proposal payload and/or `pending_actions` array, skipping missing facts.
-pub(crate) fn extract_proposal_facts(proposal: &Value, pending: &Value) -> Vec<ProposalFact> {
-    let first_pending = pending.as_array().and_then(|items| items.first());
+/// The compact facts strip (Action, Risk, Pending action) of a proposal. What
+/// the server did not send is left out, never shown blank.
+pub(crate) fn proposal_facts(proposal: &ProposedAction) -> Vec<ProposalFact> {
     let mut facts = Vec::new();
-
-    if let Some(action) = first_nonempty_str(&[
-        proposal.get("action"),
-        proposal.get("title"),
-        proposal.get("type"),
-        proposal.get("action_type"),
-        first_pending.and_then(|item| item.get("action")),
-        first_pending.and_then(|item| item.get("title")),
-        first_pending.and_then(|item| item.get("type")),
-        first_pending.and_then(|item| item.get("action_type")),
-    ]) {
+    if let Some(action) = [&proposal.title, &proposal.action_type]
+        .into_iter()
+        .map(|text| text.trim())
+        .find(|text| !text.is_empty())
+    {
         facts.push(ProposalFact {
             label_key: "Action",
             value: FactValue::Text(fmt_label(action)),
             dot_tone: None,
         });
     }
-
-    if let Some(target) = first_nonempty_str(&[
-        proposal.get("target"),
-        proposal.get("service"),
-        proposal.get("host"),
-        proposal.get("path"),
-        first_pending.and_then(|item| item.get("target")),
-        first_pending.and_then(|item| item.get("service")),
-    ]) {
-        facts.push(ProposalFact {
-            label_key: "Target",
-            value: FactValue::Text(target.to_string()),
-            dot_tone: None,
-        });
-    }
-
-    if let Some(risk) = first_nonempty_str(&[
-        proposal.get("risk_level"),
-        proposal.get("risk"),
-        proposal.get("danger_level"),
-        proposal.get("classification"),
-        first_pending.and_then(|item| item.get("risk_level")),
-        first_pending.and_then(|item| item.get("risk")),
-        first_pending.and_then(|item| item.get("danger_level")),
-        first_pending.and_then(|item| item.get("classification")),
-    ]) {
+    let risk = proposal.danger_level.trim();
+    if !risk.is_empty() {
         let level = RiskLevel::parse(risk);
         facts.push(ProposalFact {
             label_key: "AiChat.factRisk",
@@ -183,19 +120,13 @@ pub(crate) fn extract_proposal_facts(proposal: &Value, pending: &Value) -> Vec<P
             dot_tone: level.map(RiskLevel::dot_tone),
         });
     }
-
-    if let Some(pending_id) = extract_pending_id(&[
-        first_pending.and_then(|item| item.get("id")),
-        proposal.get("action_id"),
-        proposal.get("id"),
-    ]) {
+    if proposal.action_id > 0 {
         facts.push(ProposalFact {
             label_key: "AiChat.factPendingAction",
-            value: FactValue::Text(pending_id),
+            value: FactValue::Text(format!("#{}", proposal.action_id)),
             dot_tone: None,
         });
     }
-
     facts
 }
 
@@ -522,9 +453,7 @@ pub(crate) fn MessageItem(
         .into_any();
     }
 
-    let proposal = message["payload"].clone();
-    let pending = message["pending_actions"].clone();
-    let has_actions = message_has_actions(&proposal, &pending);
+    let proposal = Some(message["payload"].clone()).filter(Value::is_object);
     let model_id = text(&message, "model");
     let provider_id = text(&message, "provider");
     let timestamp = text(&message, "at");
@@ -694,9 +623,7 @@ pub(crate) fn MessageItem(
             <div class="af-v2-md" node_ref=md_ref>
                 <af_web_ui::MarkdownView source=body class="af-v2-md-body" />
             </div>
-            {has_actions.then(|| {
-                view! { <ApprovalCard state=state proposal=proposal pending=pending /> }
-            })}
+            {proposal.map(|proposal| view! { <ApprovalCard state=state proposal=proposal /> })}
             <div class="af-v2-msg-actions">
                 <button
                     type="button"
@@ -730,12 +657,15 @@ pub(crate) fn MessageItem(
 }
 
 #[component]
-fn ApprovalCard(state: ChatState, proposal: Value, pending: Value) -> impl IntoView {
+fn ApprovalCard(state: ChatState, proposal: Value) -> impl IntoView {
     let context = state.context;
-    let facts = extract_proposal_facts(&proposal, &pending);
+    // From this tab's session storage, where an older build may have written
+    // it. The card shows the stored JSON either way and decides nothing.
+    let facts = ProposedAction::deserialize(&proposal)
+        .map(|proposal| proposal_facts(&proposal))
+        .unwrap_or_default();
     let pretty_json =
-        serde_json::to_string_pretty(&json!({"proposal": proposal, "pending_actions": pending}))
-            .unwrap_or_default();
+        serde_json::to_string_pretty(&json!({"proposal": proposal})).unwrap_or_default();
     let json_ref = NodeRef::<leptos::html::Pre>::new();
     observe_scrollable_region(json_ref);
 

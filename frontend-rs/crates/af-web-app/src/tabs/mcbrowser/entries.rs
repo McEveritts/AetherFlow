@@ -90,47 +90,37 @@ fn tile_date_in(locale: &str, raw: &str) -> String {
     }
 }
 
-fn kind_key(row: &Value) -> &'static str {
-    if row["kind"] == "directory" {
-        "Directory"
-    } else if row["kind"] == "symlink" {
-        "Link"
-    } else {
-        "File"
+fn kind_key(kind: &str) -> &'static str {
+    match kind {
+        "directory" => "Directory",
+        "symlink" => "Link",
+        _ => "File",
     }
-}
-
-fn is_dir_entry(row: &Value) -> bool {
-    row["kind"] == "directory" || (row["kind"] == "symlink" && row["target_kind"] == "directory")
 }
 
 #[component]
 pub(super) fn EntryRow(
-    row: Value,
+    row: BrowserEntry,
     selected: RwSignal<BTreeSet<String>>,
-    policy: ApiResource,
-    search_data: RwSignal<Option<Value>>,
+    policy: ApiResource<Loaded<PolicyDocument>>,
+    search_data: RwSignal<Option<SearchResponse>>,
     search_query: RwSignal<String>,
-    open_entry: Callback<Value>,
+    open_entry: Callback<BrowserEntry>,
 ) -> impl IntoView {
     let context = app();
-    let can = move |permission: &str| {
-        crate::tabs::contracts::decode::<crate::tabs::contracts::McBrowserPolicy>(
-            &policy.data.get(),
-        )
-        .permissions
-        .get(permission)
-        .copied()
-        .unwrap_or(false)
-    };
+    let can = move |permission: Permission| allows(policy, permission);
     let row = StoredValue::new(row);
-    let is_dir = row.with_value(is_dir_entry);
-    let is_raw_dir = row.with_value(|r| r["kind"] == "directory");
-    let row_name = row.with_value(|r| text(r, "name"));
-    let row_path = row.with_value(|r| text(r, "path"));
-    let row_size = row.with_value(|r| r["size"].as_u64().unwrap_or(0));
-    let row_modified = row.with_value(|r| text(r, "modified"));
-    let kind_label_key = row.with_value(kind_key);
+    let is_dir = row.with_value(|row| row.opens_as() == "directory");
+    let Entry {
+        name: row_name,
+        path: row_path,
+        kind: row_kind,
+        size: row_size,
+        modified: row_modified,
+    } = row.with_value(|row| row.entry.clone());
+    let row_modified = row_modified.unwrap_or_default();
+    let is_raw_dir = row_kind == "directory";
+    let kind_label_key = kind_key(&row_kind);
     let icon = file_icon_for(&row_name, is_dir);
     let (stem, ext) = if is_dir {
         (row_name.clone(), String::new())
@@ -200,7 +190,7 @@ pub(super) fn EntryRow(
                 <button
                     type="button"
                     class="af-fx-name"
-                    disabled=move || !can("read")
+                    disabled=move || !can(|p| p.read)
                     aria-labelledby=label_id.clone()
                     aria-describedby=move || search_data.with(Option::is_some).then(|| sub_id_search.clone())
                     on:click=move |_| open_entry.run(row.get_value())
@@ -287,7 +277,7 @@ pub(super) fn EntryRow(
                 {encoded_path.map(|encoded| {
                     let dl_name = download_name.clone();
                     view! {
-                        <Show when=move || can("download")>
+                        <Show when=move || can(|p| p.download)>
                             <span class="af-fx-row-act">
                                 <a
                                     class="af-v2-icon-btn af-v2-icon-btn--sm af-fx-reveal"
@@ -318,33 +308,29 @@ pub(super) fn EntryRow(
 
 #[component]
 pub(super) fn EntryTile(
-    row: Value,
+    row: BrowserEntry,
     selected: RwSignal<BTreeSet<String>>,
-    policy: ApiResource,
-    search_data: RwSignal<Option<Value>>,
+    policy: ApiResource<Loaded<PolicyDocument>>,
+    search_data: RwSignal<Option<SearchResponse>>,
     search_query: RwSignal<String>,
-    open_entry: Callback<Value>,
+    open_entry: Callback<BrowserEntry>,
 ) -> impl IntoView {
     let context = app();
-    let can = move |permission: &str| {
-        crate::tabs::contracts::decode::<crate::tabs::contracts::McBrowserPolicy>(
-            &policy.data.get(),
-        )
-        .permissions
-        .get(permission)
-        .copied()
-        .unwrap_or(false)
-    };
+    let can = move |permission: Permission| allows(policy, permission);
     let row = StoredValue::new(row);
     let meta_id = format!("{}-meta", next_entry_dom_id());
     let thumb_failed = RwSignal::new(false);
-    let is_dir = row.with_value(is_dir_entry);
-    let is_raw_dir = row.with_value(|r| r["kind"] == "directory");
-    let row_name = row.with_value(|r| text(r, "name"));
-    let row_path = row.with_value(|r| text(r, "path"));
-    let row_size = row.with_value(|r| r["size"].as_u64().unwrap_or(0));
-    let row_modified = row.with_value(|r| text(r, "modified"));
-    let kind_label_key = row.with_value(kind_key);
+    let is_dir = row.with_value(|row| row.opens_as() == "directory");
+    let Entry {
+        name: row_name,
+        path: row_path,
+        kind: row_kind,
+        size: row_size,
+        modified: row_modified,
+    } = row.with_value(|row| row.entry.clone());
+    let row_modified = row_modified.unwrap_or_default();
+    let is_raw_dir = row_kind == "directory";
+    let kind_label_key = kind_key(&row_kind);
     let icon = file_icon_for(&row_name, is_dir);
     let encoded_path = (!is_raw_dir).then(|| encode(&row_path));
     let thumb_path =
@@ -390,9 +376,9 @@ pub(super) fn EntryTile(
             <div
                 class="af-mcb-thumb"
                 aria-hidden="true"
-                data-disabled=move || (!can("read")).then_some("true")
+                data-disabled=move || (!can(|p| p.read)).then_some("true")
                 on:click=move |_| {
-                    if can("read") {
+                    if can(|p| p.read) {
                         open_entry.run(row.get_value());
                     }
                 }
@@ -402,7 +388,7 @@ pub(super) fn EntryTile(
                         let alt = thumb_alt.clone();
                         view! {
                             <Show
-                                when=move || can("read") && !thumb_failed.get()
+                                when=move || can(|p| p.read) && !thumb_failed.get()
                                 fallback=move || view! { <FxIcon name=icon /> }
                             >
                                 <img
@@ -459,7 +445,7 @@ pub(super) fn EntryTile(
                 <button
                     type="button"
                     class="af-fx-name"
-                    disabled=move || !can("read")
+                    disabled=move || !can(|p| p.read)
                     aria-label={
                         let name = aria_name.clone();
                         move || format!("{} {name}", tt(context, kind_label_key))
@@ -509,7 +495,7 @@ pub(super) fn EntryTile(
                 {encoded_path.map(|encoded| {
                     let dl_name = download_name.clone();
                     view! {
-                        <Show when=move || can("download")>
+                        <Show when=move || can(|p| p.download)>
                             <a
                                 class="af-v2-icon-btn af-v2-icon-btn--sm af-fx-reveal af-mcb-tile-dl"
                                 href={

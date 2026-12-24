@@ -24,7 +24,7 @@ repository = "https://github.com/McEveritts/AetherFlow"
 
 [workspace.dependencies]
 # Workspace consumers get diagnostic redaction. Crates that do not redact (af-db,
-# af-hardware, af-host, af-transcode) depend on af-models by path so they build
+# af-files, af-hardware, af-host, af-transcode) depend on af-models by path so they build
 # without it; bump their `=` pins together with this one.
 af-models = { path = "crates/af-models", version = "=4.1.0", features = ["secret-redaction"] }
 af-files = { path = "crates/af-files", version = "=4.1.0" }
@@ -102,4 +102,6 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-panic = "abort"
+# The API server recovers from a crash in one request or worker. The privileged runner and the
+# other binaries still end at the first one: see crates/af-models/src/crash.rs.
+panic = "unwind"

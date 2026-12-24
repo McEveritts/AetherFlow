@@ -36,8 +36,9 @@ This document records the Marketplace lifecycle coordination, installer/removal 
 
 ## Validation
 
-- **`tests/test_marketplace_lifecycle.py`** (19 mocked regression tests spanning an **11-package subset** of the 124-package catalog): Runs installers against temporary directory trees with mocked host commands, verifying in-place binary replacement without truncating active inodes, Gitea failure handling and port retention, data-preserving updates, failed Uptime Kuma builds, retained Nextcloud data on uninstall, explicit Gitea purging, and secret/port preservation.
-- **`tests/test_jellyseerr_installer.py`**: Verifies Seerr build failures, cutover, runtime verification, and rollback recovery (run with `AETHERFLOW_SKIP_ENV_FILES=1`).
-- **`tests/test_node_installers.py`**: Exercises real `npm` against local Git/tarball fixtures with the registry disabled, covering inherited global/production/disabled-script environments, scoped packages, missing executables, failed-build retention, upgrades, and build prerequisites.
+- **`tests/test_marketplace_lifecycle.py`**: Checks that changing an app's port keeps its other settings in YAML, INI, XML, and JSON config files.
+- **`tests/test_marketplace_*.py`**: Cover other shared installer behavior, such as safe updates, removal, and log retention. List them with `git ls-files 'tests/test_marketplace*.py'`.
+- **Seerr**: No automated test runs this installer (see [Seerr Upgrades](./seerr-upgrades.md)).
+- **`tests/test_node_installers.py`**: Checks that a failed `npm` build leaves the installed app and its command working, and that `ensure_node` rejects unsupported Node.js versions unless you pin the setup script's hash.
 - **Rust & Hygiene Suites**: `JWT_SECRET="ci-test-secret-exactly-32bytes!!" AES_MASTER_KEY="ci-test-aes-key-exactly-32bytes!" ALLOWED_HOSTS="localhost:8080,127.0.0.1:8080" AETHERFLOW_DISABLE_BACKGROUND_WORKERS=1 cargo test --manifest-path backend-rs/Cargo.toml --workspace --locked -- --test-threads=1` and `python3 tests/check_shell_hygiene.py` verify runner coordination, oneshot exclusion, duplicate jobs, companion units, declarative Rust recipe contracts (`9` built-in recipes; `6` deferred IDs — `scrutiny`, `prometheus`, `syncthing`, `novnc` within the `73` Bash catalog packages, plus non-catalog `clamav` and `mosquitto`), and shell hygiene (`bash -n`, zero active `apt-key`, zero `NOPASSWD: ALL`).
   - *Historical baseline*: the November 1, 2026 repair passed on 74 packages / 11 lifecycle tests before expansion to 80 packages / 19 tests (see [Testing AetherFlow](./testing.md)).

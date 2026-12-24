@@ -1,4 +1,8 @@
 use super::*;
+use af_models::api_network::{
+    NetworkMessage, OutlineAccessUrl, OutlineCreateKey, OutlineCreatedKey, OutlineKey,
+    OutlineKeyList, OutlineServer, OutlineUpdateKey, OutlineUpdatedKey,
+};
 use af_web_ui::{Icon, IconName};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,32 +25,27 @@ pub(super) enum OutlineState {
     Error,
 }
 
-pub(super) fn classify_outline_status(status: &Value) -> OutlineState {
-    if !status.is_object() {
-        return OutlineState::Error;
-    }
-    let installed = status["installed"].as_bool().unwrap_or(false);
-    if !installed {
+pub(super) fn classify_outline_status(status: &OutlineStatus) -> OutlineState {
+    if !status.installed {
         return OutlineState::NotInstalled;
     }
-    let configured = status["configured"].as_bool().unwrap_or(false);
-    let service_state = text(status, "service_state");
-    let has_error = !text(status, "error").trim().is_empty();
-    if !configured {
+    if !status.configured {
         return OutlineState::Unconfigured;
     }
-    if service_state.trim() != "active" {
-        return if service_state.trim() == "failed" {
-            OutlineState::Error
-        } else {
-            OutlineState::Inactive
-        };
+    match status.service_state.trim() {
+        "active" => {}
+        "failed" => return OutlineState::Error,
+        _ => return OutlineState::Inactive,
     }
-    if status["server"].is_object() && !has_error {
+    if status.server.is_some() && outline_error(status).is_empty() {
         OutlineState::Running
     } else {
         OutlineState::Error
     }
+}
+
+fn outline_error(status: &OutlineStatus) -> &str {
+    status.error.as_deref().unwrap_or_default().trim()
 }
 
 pub(super) fn outline_state_meta(state: OutlineState) -> (&'static str, &'static str) {
@@ -204,7 +203,7 @@ pub(super) fn format_outline_created_date(raw: &str, locale: &str) -> String {
     }
 }
 
-pub(super) fn format_access_key_host(hostname: &str, port: u64) -> String {
+pub(super) fn format_access_key_host(hostname: &str, port: u16) -> String {
     let host = hostname.trim();
     if host.is_empty() {
         return String::new();
@@ -271,37 +270,33 @@ pub(super) fn validate_outline_name_input(raw: &str) -> Result<String, &'static 
     Ok(trimmed.to_string())
 }
 
-/// Builds a minimal `PUT /api/v1/admin/network/outline/keys/:id` payload containing
-/// ONLY fields whose value changed relative to the saved baseline. Returns `Ok(None)`
-/// when neither field changed, avoiding redundant Shadowbox calls and audit rows.
+/// The change to send: only the fields that differ from the saved baseline.
+/// Returns `Ok(None)` when neither field changed, avoiding redundant Shadowbox
+/// calls and audit rows.
 pub(super) fn build_outline_update_payload(
     baseline_name: &str,
     baseline_limit_gb: &str,
     baseline_limit_bytes: Option<u64>,
     draft_name: &str,
     draft_limit_gb: &str,
-) -> Result<Option<Value>, &'static str> {
-    let mut map = serde_json::Map::new();
+) -> Result<Option<OutlineUpdateKey>, &'static str> {
+    let mut change = OutlineUpdateKey::default();
 
     if draft_name != baseline_name {
         let validated_name = validate_outline_name_input(draft_name)?;
         if validated_name != baseline_name {
-            map.insert("name".to_string(), json!(validated_name));
+            change.name = Some(validated_name);
         }
     }
 
     if draft_limit_gb != baseline_limit_gb {
         let parsed_limit = parse_gb_input_to_bytes(draft_limit_gb)?;
         if parsed_limit != baseline_limit_bytes {
-            map.insert("data_limit_bytes".to_string(), json!(parsed_limit));
+            change.data_limit_bytes = Some(parsed_limit);
         }
     }
 
-    if map.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(Value::Object(map)))
-    }
+    Ok((change != OutlineUpdateKey::default()).then_some(change))
 }
 
 pub(super) fn is_safe_outline_access_url(raw: &str) -> bool {
@@ -311,56 +306,63 @@ pub(super) fn is_safe_outline_access_url(raw: &str) -> bool {
         && !raw.chars().any(char::is_control)
 }
 
-pub(super) fn outline_key_sort_key(key: &Value) -> (bool, String, String) {
-    let name = text(key, "name").trim().to_lowercase();
+pub(super) fn outline_key_sort_key(key: &OutlineKey) -> (bool, String, String) {
+    let name = key.name.trim().to_lowercase();
     let unnamed = name.is_empty();
-    let id = text(key, "id");
-    (unnamed, name, id)
+    (unnamed, name, key.id.clone())
 }
 
-pub(super) fn outline_row_matches(row: &Value, query: &str) -> bool {
+/// An access key with the texts that its table row shows, searches and sorts by.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct KeyRow {
+    pub key: OutlineKey,
+    /// The name, or "Key" with the ID.
+    pub label: String,
+    pub used_label: String,
+    pub limit_label: String,
+}
+
+impl KeyRow {
+    fn new(context: crate::state::AppContext, key: OutlineKey) -> Self {
+        Self {
+            label: if key.name.trim().is_empty() {
+                tt_with(context, "Key {id}", &[("id", &key.id)])
+            } else {
+                key.name.clone()
+            },
+            used_label: key
+                .transfer_30d_bytes
+                .map(|bytes| fmt_outline_bytes(context, bytes))
+                .unwrap_or_default(),
+            limit_label: match key.data_limit_bytes {
+                Some(bytes) => fmt_outline_bytes(context, bytes),
+                None => tt(context, "No limit"),
+            },
+            key,
+        }
+    }
+
+    /// Empty if the server did not send a port.
+    fn port_label(&self) -> String {
+        match self.key.port {
+            0 => String::new(),
+            port => port.to_string(),
+        }
+    }
+}
+
+pub(super) fn outline_row_matches(row: &KeyRow, query: &str) -> bool {
     let q = query.trim().to_lowercase();
     q.is_empty()
         || [
-            text(row, "display_name"),
-            text(row, "id"),
-            text(row, "transfer_30d_label"),
-            text(row, "data_limit_label"),
-            text(row, "port"),
+            row.label.as_str(),
+            &row.key.id,
+            &row.used_label,
+            &row.limit_label,
+            &row.port_label(),
         ]
         .iter()
         .any(|field| field.to_lowercase().contains(&q))
-}
-
-/// Merges a `PUT /api/v1/admin/network/outline/keys/:id` response into an existing key row.
-/// Full responses replace the row; partial (`OUTLINE_READBACK_FAILED`) responses overlay ONLY
-/// the fields present in `response.key` so untouched fields (`port`, `method`, `transfer_30d_bytes`,
-/// or an unchanged `name` / `data_limit_bytes`) are preserved.
-pub(super) fn merge_outline_key_update(existing: &Value, response: &Value) -> Value {
-    let is_partial =
-        response["partial"].as_bool() == Some(true) || !text(response, "warning").trim().is_empty();
-    let Some(resp_key) = response.get("key").and_then(Value::as_object) else {
-        return existing.clone();
-    };
-    if !is_partial {
-        return Value::Object(resp_key.clone());
-    }
-    let mut merged = existing.as_object().cloned().unwrap_or_default();
-    for (field, val) in resp_key {
-        merged.insert(field.clone(), val.clone());
-    }
-    Value::Object(merged)
-}
-
-fn apply_key_update_to_list(keys_data: &mut Value, id: &str, response: &Value) {
-    if let Some(arr) = keys_data.get_mut("keys").and_then(Value::as_array_mut) {
-        for row in arr.iter_mut() {
-            if text(row, "id") == id {
-                *row = merge_outline_key_update(row, response);
-                break;
-            }
-        }
-    }
 }
 
 fn localize_outline_error(context: crate::state::AppContext, raw: &str) -> String {
@@ -421,13 +423,13 @@ fn OutlineStateChip(state: OutlineState) -> impl IntoView {
 }
 
 #[component]
-fn OutlineResourceFeedback(
-    resource: ApiResource,
+fn OutlineResourceFeedback<T: Send + Sync + 'static>(
+    resource: ApiResource<Option<T>>,
     #[prop(optional, into)] suppress_error: Signal<bool>,
 ) -> impl IntoView {
     let context = app();
     view! {
-        <Show when=move || resource.loading.get() && resource.data.with(Value::is_null)>
+        <Show when=move || resource.loading.get() && resource.data.with(Option::is_none)>
             <p role="status" class="text-sm text-[var(--af-fg-muted)] py-3">
                 {move || tt(context, "Common.loading")}
             </p>
@@ -535,19 +537,20 @@ enum OutlineSortCol {
 /// One key per row of the unfiltered source data. A row without an `id` is keyed
 /// by fields that don't change between polls, and duplicates are numbered in
 /// source order, so no key depends on the filtered or sorted position.
-pub(super) fn outline_row_keys(rows: &[Value]) -> Vec<String> {
+pub(super) fn outline_row_keys(rows: &[KeyRow]) -> Vec<String> {
     let mut seen: HashSet<String> = HashSet::with_capacity(rows.len());
     rows.iter()
         .map(|row| {
-            let raw = text(row, "id");
-            let trimmed = raw.trim();
+            let OutlineKey {
+                id,
+                name,
+                port,
+                method,
+                ..
+            } = &row.key;
+            let trimmed = id.trim();
             let base = if trimmed.is_empty() {
-                format!(
-                    "__row_{}_{}_{}",
-                    text(row, "name"),
-                    text(row, "port"),
-                    text(row, "method")
-                )
+                format!("__row_{name}_{port}_{method}")
             } else {
                 trimmed.to_string()
             };
@@ -572,7 +575,7 @@ pub(super) fn outline_row_dom_id(grid_id: usize, row_key: &str) -> String {
 }
 
 #[component]
-fn OutlineKeysGrid(rows: Signal<Vec<Value>>, on_select: Callback<Value>) -> impl IntoView {
+fn OutlineKeysGrid(rows: Signal<Vec<KeyRow>>, on_select: Callback<OutlineKey>) -> impl IntoView {
     let context = app();
     let query = RwSignal::new(String::new());
     let sort = RwSignal::new((OutlineSortCol::Default, false));
@@ -595,7 +598,7 @@ fn OutlineKeysGrid(rows: Signal<Vec<Value>>, on_select: Callback<Value>) -> impl
     let keyed_rows = Memo::new(move |_| {
         rows.with(|all| {
             let keys = outline_row_keys(all);
-            let by_key: HashMap<String, Value> =
+            let by_key: HashMap<String, KeyRow> =
                 keys.iter().cloned().zip(all.iter().cloned()).collect();
             (keys, by_key)
         })
@@ -608,7 +611,7 @@ fn OutlineKeysGrid(rows: Signal<Vec<Value>>, on_select: Callback<Value>) -> impl
         let q = query.get();
         let (col, desc) = sort.get();
         keyed_rows.with(|(keys, by_key)| {
-            let mut items: Vec<(&String, &Value)> = keys
+            let mut items: Vec<(&String, &KeyRow)> = keys
                 .iter()
                 .filter_map(|key| by_key.get(key).map(|row| (key, row)))
                 .filter(|(_, row)| outline_row_matches(row, &q))
@@ -617,29 +620,22 @@ fn OutlineKeysGrid(rows: Signal<Vec<Value>>, on_select: Callback<Value>) -> impl
                 items.sort_by(|(_, a), (_, b)| {
                     let ord = match col {
                         OutlineSortCol::Default => std::cmp::Ordering::Equal,
-                        OutlineSortCol::Name => text(a, "display_name")
-                            .to_lowercase()
-                            .cmp(&text(b, "display_name").to_lowercase()),
+                        OutlineSortCol::Name => a.label.to_lowercase().cmp(&b.label.to_lowercase()),
                         OutlineSortCol::Id => {
-                            let a_num = text(a, "id").parse::<u64>().ok();
-                            let b_num = text(b, "id").parse::<u64>().ok();
-                            match (a_num, b_num) {
-                                (Some(x), Some(y)) => x.cmp(&y),
-                                _ => text(a, "id").cmp(&text(b, "id")),
+                            match (a.key.id.parse::<u64>(), b.key.id.parse::<u64>()) {
+                                (Ok(x), Ok(y)) => x.cmp(&y),
+                                _ => a.key.id.cmp(&b.key.id),
                             }
                         }
-                        OutlineSortCol::Used => a["transfer_30d_bytes"]
-                            .as_u64()
-                            .unwrap_or(0)
-                            .cmp(&b["transfer_30d_bytes"].as_u64().unwrap_or(0)),
-                        OutlineSortCol::Limit => a["data_limit_bytes"]
-                            .as_u64()
-                            .unwrap_or(u64::MAX)
-                            .cmp(&b["data_limit_bytes"].as_u64().unwrap_or(u64::MAX)),
-                        OutlineSortCol::Port => a["port"]
-                            .as_u64()
-                            .unwrap_or(0)
-                            .cmp(&b["port"].as_u64().unwrap_or(0)),
+                        OutlineSortCol::Used => {
+                            let used = |row: &KeyRow| row.key.transfer_30d_bytes.unwrap_or(0);
+                            used(a).cmp(&used(b))
+                        }
+                        OutlineSortCol::Limit => {
+                            let limit = |row: &KeyRow| row.key.data_limit_bytes.unwrap_or(u64::MAX);
+                            limit(a).cmp(&limit(b))
+                        }
+                        OutlineSortCol::Port => a.key.port.cmp(&b.key.port),
                     };
                     if desc {
                         ord.reverse()
@@ -803,7 +799,7 @@ fn OutlineKeysGrid(rows: Signal<Vec<Value>>, on_select: Callback<Value>) -> impl
                                 }
                                 let key = &keys[current];
                                 if let Some(row) = row_for_key_untracked(key) {
-                                    on_select.run(row);
+                                    on_select.run(row.key);
                                 }
                                 return;
                             }
@@ -927,7 +923,7 @@ fn OutlineKeysGrid(rows: Signal<Vec<Value>>, on_select: Callback<Value>) -> impl
                                     row_val.with(|entry| {
                                         entry
                                             .as_ref()
-                                            .map(|row| text(row, "display_name"))
+                                            .map(|row| row.label.clone())
                                             .unwrap_or_default()
                                     })
                                 });
@@ -935,7 +931,7 @@ fn OutlineKeysGrid(rows: Signal<Vec<Value>>, on_select: Callback<Value>) -> impl
                                     row_val.with(|entry| {
                                         entry
                                             .as_ref()
-                                            .map(|row| text(row, "id"))
+                                            .map(|row| row.key.id.clone())
                                             .unwrap_or_default()
                                     })
                                 });
@@ -943,7 +939,7 @@ fn OutlineKeysGrid(rows: Signal<Vec<Value>>, on_select: Callback<Value>) -> impl
                                     row_val.with(|entry| {
                                         let raw = entry
                                             .as_ref()
-                                            .map(|row| text(row, "transfer_30d_label"))
+                                            .map(|row| row.used_label.clone())
                                             .unwrap_or_default();
                                         if raw.is_empty() {
                                             fmt_or_dash("")
@@ -956,8 +952,8 @@ fn OutlineKeysGrid(rows: Signal<Vec<Value>>, on_select: Callback<Value>) -> impl
                                     row_val.with(|entry| {
                                         entry.as_ref().and_then(|row| {
                                             outline_usage_meter(
-                                                row["transfer_30d_bytes"].as_u64(),
-                                                row["data_limit_bytes"].as_u64(),
+                                                row.key.transfer_30d_bytes,
+                                                row.key.data_limit_bytes,
                                             )
                                         })
                                     })
@@ -966,7 +962,7 @@ fn OutlineKeysGrid(rows: Signal<Vec<Value>>, on_select: Callback<Value>) -> impl
                                     row_val.with(|entry| {
                                         entry
                                             .as_ref()
-                                            .map(|row| text(row, "data_limit_label"))
+                                            .map(|row| row.limit_label.clone())
                                             .unwrap_or_default()
                                     })
                                 });
@@ -974,8 +970,7 @@ fn OutlineKeysGrid(rows: Signal<Vec<Value>>, on_select: Callback<Value>) -> impl
                                     row_val.with(|entry| {
                                         let p = entry
                                             .as_ref()
-                                            .and_then(|row| row["port"].as_u64())
-                                            .map(|v| v.to_string())
+                                            .map(KeyRow::port_label)
                                             .unwrap_or_default();
                                         if p.is_empty() {
                                             fmt_or_dash("")
@@ -1010,7 +1005,7 @@ fn OutlineKeysGrid(rows: Signal<Vec<Value>>, on_select: Callback<Value>) -> impl
                                             let key = key_stored.get_value();
                                             focused_key.set(Some(key.clone()));
                                             if let Some(row) = row_for_key_untracked(&key) {
-                                                on_select.run(row);
+                                                on_select.run(row.key);
                                             }
                                         }
                                     >
@@ -1108,7 +1103,7 @@ fn OutlineKeysGrid(rows: Signal<Vec<Value>>, on_select: Callback<Value>) -> impl
 
 #[component]
 pub(super) fn OutlineSettings(
-    status: ApiResource,
+    status: ApiResource<Option<OutlineStatus>>,
     #[prop(optional, into)] runner_unavailable: Signal<bool>,
 ) -> impl IntoView {
     let context = app();
@@ -1130,13 +1125,9 @@ pub(super) fn OutlineSettings(
         if runner_down.get() || not_supported.get() {
             return Some(OutlineState::Unavailable);
         }
-        status.data.with(|v| {
-            if v.is_object() {
-                Some(classify_outline_status(v))
-            } else {
-                None
-            }
-        })
+        status
+            .data
+            .with(|status| status.as_ref().map(classify_outline_status))
     });
     let can_fetch_keys = Signal::derive(move || {
         is_local_admin.get()
@@ -1145,10 +1136,24 @@ pub(super) fn OutlineSettings(
             && !not_supported.get()
             && view_state.get() == Some(OutlineState::Running)
     });
-    let keys = use_api_when(
+    let keys = use_api_typed_when::<Option<OutlineKeyList>>(
         can_fetch_keys,
-        "/api/v1/admin/network/outline/keys".to_string(),
+        Signal::stored("/api/v1/admin/network/outline/keys".to_string()),
     );
+    let with_status = move |read: fn(&OutlineStatus) -> String| {
+        status
+            .data
+            .with(|status| status.as_ref().map(read).unwrap_or_default())
+    };
+    let with_server = move |read: fn(&OutlineServer) -> String| {
+        status.data.with(|status| {
+            status
+                .as_ref()
+                .and_then(|status| status.server.as_ref())
+                .map(read)
+                .unwrap_or_default()
+        })
+    };
 
     // Reload the key list whenever the page Refresh button or 15 s status poll bumps `status.revision`.
     let last_status_rev = StoredValue::new(status.revision.get_untracked());
@@ -1178,7 +1183,7 @@ pub(super) fn OutlineSettings(
     let created_warning = RwSignal::new(None::<String>);
 
     let edit_open = RwSignal::new(false);
-    let selected = RwSignal::new(Value::Null);
+    let selected = RwSignal::new(OutlineKey::default());
     let edit_form = RwSignal::new(FormDraft::new(json!({ "name": "", "limit_gb": "" })));
     let edit_warning = RwSignal::new(None::<String>);
     let revealed_url = RwSignal::new(None::<String>);
@@ -1220,7 +1225,7 @@ pub(super) fn OutlineSettings(
         created_warning.set(None);
         edit_warning.set(None);
         revealed_url.set(None);
-        selected.set(Value::Null);
+        selected.set(OutlineKey::default());
     });
 
     Effect::new(move |_| {
@@ -1307,14 +1312,15 @@ pub(super) fn OutlineSettings(
         creating.set(true);
         let mut busy_guard =
             crate::tabs::busy::BusyGuard::for_generation(creating, create_ticket, modal_ticket);
-        let payload = if validated_name.is_empty() {
-            json!({})
-        } else {
-            json!({ "name": validated_name })
-        };
+        let payload = json!(OutlineCreateKey {
+            name: (!validated_name.is_empty()).then_some(validated_name),
+        });
         spawn_local(async move {
             let result = ApiClient
-                .post("/api/v1/admin/network/outline/keys", Some(&payload))
+                .post_typed::<OutlineCreatedKey>(
+                    "/api/v1/admin/network/outline/keys",
+                    Some(&payload),
+                )
                 .await;
             if creating.try_get_untracked().is_none() || !session_fence.is_valid() {
                 return;
@@ -1323,24 +1329,22 @@ pub(super) fn OutlineSettings(
             let modal_still_open = create_ticket.try_get_untracked() == Some(modal_ticket)
                 && create_open.try_get_untracked() == Some(true);
             match result {
-                Ok(value) => {
+                Ok(created) => {
                     // Always refresh status and key list, even if the modal closed mid-request.
                     refresh_all();
-                    let url = text(&value, "access_url");
-                    let warning = text(&value, "warning");
+                    let warning = created.warning.unwrap_or_default();
                     if modal_still_open {
-                        if !is_safe_outline_access_url(&url) {
+                        let url = created.access_url.expose_secret();
+                        if !is_safe_outline_access_url(url) {
                             context.toast(
                                 tt(context, "Outline server returned an invalid access URL"),
                                 true,
                             );
                             return;
                         }
-                        let key_id = text(&value["key"], "id");
-                        let key_name = text(&value["key"], "name");
-                        created_key_meta.set(Some((key_id, key_name)));
+                        created_key_meta.set(Some((created.key.id, created.key.name)));
                         created_warning.set((!warning.trim().is_empty()).then_some(warning));
-                        created_url.set(Some(url));
+                        created_url.set(Some(url.to_string()));
                         context.toast(tt(context, "Outline access key created"), false);
                     } else if warning.trim() == "OUTLINE_RENAME_FAILED" {
                         context.toast(
@@ -1374,7 +1378,7 @@ pub(super) fn OutlineSettings(
         {
             return;
         }
-        let id = selected.with_untracked(|v| text(v, "id"));
+        let id = selected.with_untracked(|key| key.id.clone());
         if id.is_empty() {
             return;
         }
@@ -1382,7 +1386,7 @@ pub(super) fn OutlineSettings(
         let baseline = edit_form.with_untracked(|d| d.baseline().clone());
         let baseline_name = text(&baseline, "name");
         let baseline_limit_gb = text(&baseline, "limit_gb");
-        let baseline_limit_bytes = selected.with_untracked(|v| v["data_limit_bytes"].as_u64());
+        let baseline_limit_bytes = selected.with_untracked(|key| key.data_limit_bytes);
         let draft_name = text(&sent, "name");
         let draft_limit_gb = text(&sent, "limit_gb");
 
@@ -1393,7 +1397,7 @@ pub(super) fn OutlineSettings(
             &draft_name,
             &draft_limit_gb,
         ) {
-            Ok(Some(body)) => body,
+            Ok(Some(change)) => json!(change),
             Ok(None) => {
                 edit_form.update(FormDraft::reset);
                 return;
@@ -1421,29 +1425,34 @@ pub(super) fn OutlineSettings(
             crate::tabs::busy::BusyGuard::for_generation(edit_busy, edit_ticket, modal_ticket);
         spawn_local(async move {
             let path = format!("/api/v1/admin/network/outline/keys/{}", encode(&id));
-            let result = ApiClient.request(&path, "PUT", Some(&payload)).await;
+            let result = ApiClient
+                .put_typed::<OutlineUpdatedKey>(&path, Some(&payload))
+                .await;
             if edit_busy.try_get_untracked().is_none() || !session_fence.is_valid() {
                 return;
             }
             busy_guard.release();
             let modal_still_open = edit_ticket.try_get_untracked() == Some(modal_ticket)
                 && edit_open.try_get_untracked() == Some(true)
-                && selected.try_with_untracked(|v| text(v, "id")).as_deref() == Some(id.as_str());
+                && selected.try_with_untracked(|key| key.id == id) == Some(true);
             match result {
-                Ok(value) => {
+                Ok(updated) => {
                     // Merge partial/full update into the existing row immediately, then refresh.
-                    let _ = keys
-                        .data
-                        .try_update(|data| apply_key_update_to_list(data, &id, &value));
+                    let _ = keys.data.try_update(|list| {
+                        let rows = list.iter_mut().flat_map(|list| &mut list.keys);
+                        if let Some(row) = rows.into_iter().find(|row| row.id == id) {
+                            updated.key.clone().apply_to(row);
+                        }
+                    });
                     refresh_all();
-                    let warning = text(&value, "warning");
+                    let warning = updated.warning.unwrap_or_default();
                     let has_warning = !warning.trim().is_empty();
                     if modal_still_open {
-                        let next_selected =
-                            selected.with_untracked(|cur| merge_outline_key_update(cur, &value));
+                        let mut next_selected = selected.get_untracked();
+                        updated.key.apply_to(&mut next_selected);
                         let canonical = json!({
-                            "name": text(&next_selected, "name"),
-                            "limit_gb": bytes_to_gb_input(next_selected["data_limit_bytes"].as_u64()),
+                            "name": next_selected.name,
+                            "limit_gb": bytes_to_gb_input(next_selected.data_limit_bytes),
                         });
                         selected.set(next_selected);
                         edit_form.update(|draft| {
@@ -1479,7 +1488,7 @@ pub(super) fn OutlineSettings(
         {
             return;
         }
-        let id = selected.with_untracked(|v| text(v, "id"));
+        let id = selected.with_untracked(|key| key.id.clone());
         if id.is_empty() {
             return;
         }
@@ -1501,15 +1510,15 @@ pub(super) fn OutlineSettings(
                 "/api/v1/admin/network/outline/keys/{}/access-url",
                 encode(&id)
             );
-            let result = ApiClient.post(&path, None).await;
+            let result = ApiClient.post_typed::<OutlineAccessUrl>(&path, None).await;
             if revealing.try_get_untracked().is_none() || !fence.is_valid() {
                 return;
             }
             busy_guard.release();
             match result {
-                Ok(value) => {
-                    let url = text(&value, "access_url");
-                    if !is_safe_outline_access_url(&url) {
+                Ok(revealed) => {
+                    let url = revealed.access_url.expose_secret();
+                    if !is_safe_outline_access_url(url) {
                         context.toast(
                             tt(context, "Outline server returned an invalid access URL"),
                             true,
@@ -1517,9 +1526,9 @@ pub(super) fn OutlineSettings(
                         return;
                     }
                     if edit_open.try_get_untracked() == Some(true)
-                        && selected.with_untracked(|v| text(v, "id")) == id
+                        && selected.with_untracked(|key| key.id == id)
                     {
-                        revealed_url.set(Some(url));
+                        revealed_url.set(Some(url.to_string()));
                     }
                 }
                 Err(error) => {
@@ -1542,7 +1551,7 @@ pub(super) fn OutlineSettings(
         {
             return;
         }
-        let id = selected.with_untracked(|v| text(v, "id"));
+        let id = selected.with_untracked(|key| key.id.clone());
         if id.is_empty() {
             return;
         }
@@ -1562,13 +1571,13 @@ pub(super) fn OutlineSettings(
             crate::tabs::busy::BusyGuard::for_generation(edit_busy, edit_ticket, modal_ticket);
         spawn_local(async move {
             let path = format!("/api/v1/admin/network/outline/keys/{}", encode(&id));
-            let result = ApiClient.delete(&path, None).await;
+            let result = ApiClient.delete_typed::<NetworkMessage>(&path, None).await;
             if edit_busy.try_get_untracked().is_none() || !session_fence.is_valid() {
                 return;
             }
             busy_guard.release();
             let modal_still_open = edit_ticket.try_get_untracked() == Some(modal_ticket)
-                && selected.try_with_untracked(|v| text(v, "id")).as_deref() == Some(id.as_str());
+                && selected.try_with_untracked(|key| key.id == id) == Some(true);
             match result {
                 Ok(_) => {
                     // Always refresh status and key list, even if the modal closed mid-request.
@@ -1578,7 +1587,7 @@ pub(super) fn OutlineSettings(
                         edit_open.set(false);
                         revealed_url.set(None);
                         edit_warning.set(None);
-                        selected.set(Value::Null);
+                        selected.set(OutlineKey::default());
                     }
                     context.toast(tt(context, "Outline access key revoked"), false);
                 }
@@ -1596,27 +1605,11 @@ pub(super) fn OutlineSettings(
     let key_rows = Signal::derive(move || {
         let mut rows = keys
             .data
-            .with(|v| v["keys"].as_array().cloned().unwrap_or_default());
+            .with(|list| list.as_ref().map(|list| list.keys.clone()))
+            .unwrap_or_default();
         rows.sort_by_key(outline_key_sort_key);
         rows.into_iter()
-            .map(|mut key| {
-                let id = text(&key, "id");
-                let raw_name = text(&key, "name");
-                key["display_name"] = json!(if raw_name.trim().is_empty() {
-                    tt_with(context, "Key {id}", &[("id", &id)])
-                } else {
-                    raw_name
-                });
-                key["transfer_30d_label"] = json!(key["transfer_30d_bytes"]
-                    .as_u64()
-                    .map(|bytes| fmt_outline_bytes(context, bytes))
-                    .unwrap_or_default());
-                key["data_limit_label"] = json!(match key["data_limit_bytes"].as_u64() {
-                    Some(bytes) => fmt_outline_bytes(context, bytes),
-                    None => tt(context, "No limit"),
-                });
-                key
-            })
+            .map(|key| KeyRow::new(context, key))
             .collect::<Vec<_>>()
     });
 
@@ -1781,9 +1774,8 @@ pub(super) fn OutlineSettings(
                                                             "Outline VPN is installed, but its Manager configuration is missing or invalid. Open Services or reinstall Outline VPN in Marketplace.",
                                                         )
                                                     } else {
-                                                        let raw_svc = status
-                                                            .data
-                                                            .with(|v| text(v, "service_state"));
+                                                        let raw_svc =
+                                                            with_status(|status| status.service_state.clone());
                                                         tt(context, outline_service_notice_key(&raw_svc))
                                                     }
                                                 }}
@@ -1801,19 +1793,17 @@ pub(super) fn OutlineSettings(
                                         </div>
                                     </div>
                                     <Show when=move || {
-                                        status.data.with(|v| !text(v, "error").trim().is_empty())
+                                        !with_status(|status| outline_error(status).into()).is_empty()
                                     }>
                                         <div role="alert" class="af-v2-callout" data-tone="bad">
                                             <Icon name=IconName::CircleAlert />
                                             <div class="min-w-0">
                                                 <p class="af-v2-callout-body">
                                                     {move || {
-                                                        status.data.with(|v| {
-                                                            localize_outline_error(
-                                                                context,
-                                                                &text(v, "error"),
-                                                            )
-                                                        })
+                                                        localize_outline_error(
+                                                            context,
+                                                            &with_status(|status| outline_error(status).into()),
+                                                        )
                                                     }}
                                                 </p>
                                             </div>
@@ -1844,11 +1834,11 @@ pub(super) fn OutlineSettings(
                                         <div class="min-w-0">
                                             <p class="af-v2-callout-body">
                                                 {move || {
-                                                    let err = status.data.with(|v| text(v, "error"));
-                                                    if err.trim().is_empty() {
-                                                        let raw_svc = status
-                                                            .data
-                                                            .with(|v| text(v, "service_state"));
+                                                    let err =
+                                                        with_status(|status| outline_error(status).into());
+                                                    if err.is_empty() {
+                                                        let raw_svc =
+                                                            with_status(|status| status.service_state.clone());
                                                         tt(context, outline_service_notice_key(&raw_svc))
                                                     } else {
                                                         localize_outline_error(context, &err)
@@ -1924,9 +1914,7 @@ pub(super) fn OutlineSettings(
                                                     </dt>
                                                     <dd class="af-v2-fact-value af-net-fact-text">
                                                         {move || {
-                                                            status.data.with(|v| {
-                                                                fmt_or_dash(&text(&v["server"], "name"))
-                                                            })
+                                                            fmt_or_dash(&with_server(|server| server.name.clone()))
                                                         }}
                                                     </dd>
                                                 </div>
@@ -1936,9 +1924,8 @@ pub(super) fn OutlineSettings(
                                                     </dt>
                                                     <dd class="af-v2-fact-value">
                                                         {move || {
-                                                            let val = status
-                                                                .data
-                                                                .with(|v| text(&v["server"], "version"));
+                                                            let val =
+                                                                with_server(|server| server.version.clone());
                                                             if val.trim().is_empty() {
                                                                 view! { <span>{fmt_or_dash("")}</span> }.into_any()
                                                             } else {
@@ -1957,15 +1944,11 @@ pub(super) fn OutlineSettings(
                                                     </dt>
                                                     <dd class="af-v2-fact-value">
                                                         {move || {
-                                                            let formatted = status.data.with(|v| {
-                                                                let host = text(
-                                                                    &v["server"],
-                                                                    "hostname_for_access_keys",
-                                                                );
-                                                                let port = v["server"]["port_for_new_access_keys"]
-                                                                    .as_u64()
-                                                                    .unwrap_or(0);
-                                                                format_access_key_host(&host, port)
+                                                            let formatted = with_server(|server| {
+                                                                format_access_key_host(
+                                                                    &server.hostname_for_access_keys,
+                                                                    server.port_for_new_access_keys,
+                                                                )
                                                             });
                                                             if formatted.trim().is_empty() {
                                                                 view! { <span>{fmt_or_dash("")}</span> }.into_any()
@@ -1987,14 +1970,17 @@ pub(super) fn OutlineSettings(
                                                     </dt>
                                                     <dd class="af-v2-fact-value tabular-nums">
                                                         {move || {
-                                                            status.data.with(|v| {
-                                                                match v["server"]["access_key_data_limit_bytes"]
-                                                                    .as_u64()
-                                                                {
-                                                                    Some(bytes) => fmt_outline_bytes(context, bytes),
-                                                                    None => tt(context, "No limit"),
-                                                                }
-                                                            })
+                                                            let limit = status.data.with(|status| {
+                                                                status
+                                                                    .as_ref()?
+                                                                    .server
+                                                                    .as_ref()?
+                                                                    .access_key_data_limit_bytes
+                                                            });
+                                                            match limit {
+                                                                Some(bytes) => fmt_outline_bytes(context, bytes),
+                                                                None => tt(context, "No limit"),
+                                                            }
                                                         }}
                                                     </dd>
                                                 </div>
@@ -2006,15 +1992,13 @@ pub(super) fn OutlineSettings(
                                                     </dt>
                                                     <dd class="af-v2-fact-value">
                                                         {move || {
-                                                            status.data.with(|v| {
-                                                                if v["server"]["metrics_enabled"].as_bool()
-                                                                    == Some(true)
-                                                                {
-                                                                    tt(context, "On")
-                                                                } else {
-                                                                    tt(context, "Off")
-                                                                }
-                                                            })
+                                                            let sharing = status.data.with(|status| {
+                                                                status
+                                                                    .as_ref()
+                                                                    .and_then(|status| status.server.as_ref())
+                                                                    .is_some_and(|server| server.metrics_enabled)
+                                                            });
+                                                            tt(context, if sharing { "On" } else { "Off" })
                                                         }}
                                                     </dd>
                                                 </div>
@@ -2025,17 +2009,15 @@ pub(super) fn OutlineSettings(
                                                     <dd
                                                         class="af-v2-fact-value tabular-nums"
                                                         title=move || {
-                                                            status.data.with(|v| text(&v["server"], "created_at"))
+                                                            with_server(|server| server.created_at.clone())
                                                         }
                                                     >
                                                         {move || {
                                                             let loc = crate::tabs::l10n::locale(context);
-                                                            status.data.with(|v| {
-                                                                format_outline_created_date(
-                                                                    &text(&v["server"], "created_at"),
-                                                                    &loc,
-                                                                )
-                                                            })
+                                                            format_outline_created_date(
+                                                                &with_server(|server| server.created_at.clone()),
+                                                                &loc,
+                                                            )
                                                         }}
                                                     </dd>
                                                 </div>
@@ -2045,9 +2027,8 @@ pub(super) fn OutlineSettings(
                                                     </dt>
                                                     <dd class="af-v2-fact-value">
                                                         {move || {
-                                                            let raw = status
-                                                                .data
-                                                                .with(|v| text(v, "service_state"));
+                                                            let raw =
+                                                                with_status(|status| status.service_state.clone());
                                                             let (label, tone) = service_state_v2_meta(&raw);
                                                             view! {
                                                                 <span class="af-v2-status" data-tone=tone>
@@ -2072,7 +2053,7 @@ pub(super) fn OutlineSettings(
                                         />
                                         <OutlineKeysGrid
                                             rows=key_rows
-                                            on_select=Callback::new(move |key: Value| {
+                                            on_select=Callback::new(move |key: OutlineKey| {
                                                 if edit_busy.get_untracked() || runner_down.get_untracked() {
                                                     return;
                                                 }
@@ -2082,13 +2063,10 @@ pub(super) fn OutlineSettings(
                                                 reveal_ticket.update(|ticket| {
                                                     *ticket = ticket.wrapping_add(1)
                                                 });
-                                                let name = text(&key, "name");
-                                                let limit_gb = bytes_to_gb_input(
-                                                    key["data_limit_bytes"].as_u64(),
-                                                );
+                                                let limit_gb = bytes_to_gb_input(key.data_limit_bytes);
                                                 edit_form.update(|draft| {
                                                     draft.mark_saved(json!({
-                                                        "name": name,
+                                                        "name": key.name,
                                                         "limit_gb": limit_gb,
                                                     }));
                                                 });
@@ -2229,7 +2207,7 @@ pub(super) fn OutlineSettings(
                     <Modal open=edit_open title="Edit Outline access key">
                         <p class="text-xs text-[var(--af-fg-muted)] tabular-nums mb-4">
                             {move || {
-                                let id = selected.with(|v| text(v, "id"));
+                                let id = selected.with(|key| key.id.clone());
                                 tt_with(context, "Key ID {id}", &[("id", &id)])
                             }}
                         </p>
@@ -2456,14 +2434,30 @@ mod tests {
         assert!(!is_safe_outline_access_url("ss://"));
         assert!(!is_safe_outline_access_url("ss://bad\nline"));
 
-        let mut rows = [
-            json!({ "id": "3", "name": "" }),
-            json!({ "id": "2", "name": "Zulu" }),
-            json!({ "id": "1", "name": "alpha" }),
-            json!({ "id": "0", "name": "" }),
-        ];
+        let mut rows =
+            [("3", ""), ("2", "Zulu"), ("1", "alpha"), ("0", "")].map(|(id, name)| OutlineKey {
+                id: id.into(),
+                name: name.into(),
+                ..Default::default()
+            });
         rows.sort_by_key(outline_key_sort_key);
-        let ids: Vec<_> = rows.iter().map(|r| text(r, "id")).collect();
+        let ids: Vec<_> = rows.iter().map(|key| key.id.as_str()).collect();
         assert_eq!(ids, vec!["1", "2", "0", "3"]);
+    }
+
+    #[test]
+    fn an_edit_sends_only_what_changed() {
+        let payload = |name: &str, limit: &str| {
+            build_outline_update_payload("Phone", "5", Some(5_000_000_000), name, limit)
+                .unwrap()
+                .map(|change| json!(change))
+        };
+        assert_eq!(payload("Phone", "5.0"), None);
+        assert_eq!(payload("Tablet", "5"), Some(json!({"name":"Tablet"})));
+        assert_eq!(payload("Phone", ""), Some(json!({"data_limit_bytes":null})));
+        assert_eq!(
+            payload("Tablet", "6"),
+            Some(json!({"name":"Tablet","data_limit_bytes":6_000_000_000_u64}))
+        );
     }
 }

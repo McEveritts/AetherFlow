@@ -5,11 +5,16 @@ use super::{
     imports::HistoryEventImport, portability::HistoryPortability,
     reconciliation::HistoryReconciliation,
 };
-use crate::state::{app, use_api_when, PeerArea};
-use crate::tabs::contracts;
+use crate::state::{app, use_api_typed_when, PeerArea};
 use crate::tabs::l10n::{fmt_label, tt, tt_with, Modal};
+use crate::tabs::typed_feedback::is_decode_error;
 use crate::tabs::GrantInvalidationBoundary;
-use af_web_core::api::ApiClient;
+use af_models::api_streaming::imports::{
+    DeleteStreamingUserLinkRequest, ImportStatusResponse, PolicyScopeTarget,
+    StreamingUserLinkRecord, StreamingUserLinksResponse, TrackingPolicyResponse,
+    UpdateTrackingPolicyRequest, UpsertStreamingUserLinkRequest,
+};
+use af_web_core::api::{json_body, ApiClient};
 use af_web_core::draft::FormDraft;
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
@@ -839,15 +844,15 @@ pub(super) fn HistoryAdministration(
     let can_read_services = Signal::derive(move || context.can_read_area(PeerArea::Services));
     let can_read_settings = Signal::derive(move || context.can_read_area(PeerArea::Settings));
     let can_read_users = Signal::derive(move || context.can_read_area(PeerArea::Users));
-    let status = use_api_when(
+    let status = use_api_typed_when::<Option<ImportStatusResponse>>(
         can_read_services,
         Signal::derive(|| "/api/v1/admin/streaming/imports/status".to_string()),
     );
-    let policies = use_api_when(
+    let policies = use_api_typed_when::<Option<TrackingPolicyResponse>>(
         can_read_settings,
         Signal::derive(|| "/api/v1/admin/streaming/policies".to_string()),
     );
-    let links = use_api_when(
+    let links = use_api_typed_when::<Option<StreamingUserLinksResponse>>(
         can_read_users,
         Signal::derive(|| "/api/v1/admin/streaming/user-links".to_string()),
     );
@@ -863,10 +868,6 @@ pub(super) fn HistoryAdministration(
         }
         on_changed.run(());
     });
-    let decoded_policy =
-        Signal::derive(move || contracts::decode::<TrackingPolicy>(&policies.data.get()));
-    let decoded_links =
-        Signal::derive(move || contracts::decode::<UserBindings>(&links.data.get()));
     view! {
         <section class="af-section af-st-admin-root min-w-0 max-w-full">
             <h2 class="sr-only">{move || tt(context, "History administration")}</h2>
@@ -1017,7 +1018,7 @@ pub(super) fn HistoryAdministration(
                                 })
                             }}
                             <GrantInvalidationBoundary areas=&[PeerArea::Settings]>
-                                <StructuredPolicyEditor policy=decoded_policy on_changed=changed />
+                                <StructuredPolicyEditor policy=policies.data on_changed=changed />
                             </GrantInvalidationBoundary>
                         </div>
                     </details>
@@ -1079,7 +1080,7 @@ pub(super) fn HistoryAdministration(
                             </p>
                             <GrantInvalidationBoundary areas=&[PeerArea::Users]>
                                 <StructuredUserBindingsEditor
-                                    links=decoded_links
+                                    links=links.data
                                     servers
                                     on_changed=changed
                                 />
@@ -1197,12 +1198,18 @@ pub(super) fn HistoryAdministration(
     }
 }
 
+/// Longest pause between two plays that still count as one. The server rejects more.
+const MAX_RECONNECT_WINDOW_SECS: i64 = 300;
+
 fn validate_policy_payload(
     minimum_watch_raw: &str,
     reconnect_window_raw: &str,
     excluded_users_raw: &str,
     excluded_libraries_raw: &str,
-) -> Result<Value, String> {
+) -> Result<UpdateTrackingPolicyRequest, String> {
+    let reconnect_error = || {
+        format!("reconnectWindowSecs must be an integer between 0 and {MAX_RECONNECT_WINDOW_SECS}.")
+    };
     let minimum: i64 = minimum_watch_raw
         .trim()
         .parse()
@@ -1210,16 +1217,16 @@ fn validate_policy_payload(
     let reconnect: i64 = reconnect_window_raw
         .trim()
         .parse()
-        .map_err(|_| "reconnectWindowSecs must be an integer between 0 and 3600.".to_string())?;
+        .map_err(|_| reconnect_error())?;
     if !(0..=86400).contains(&minimum) {
         return Err("minimumWatchSecs must be an integer between 0 and 86400.".into());
     }
-    if !(0..=3600).contains(&reconnect) {
-        return Err("reconnectWindowSecs must be an integer between 0 and 3600.".into());
+    if !(0..=MAX_RECONNECT_WINDOW_SECS).contains(&reconnect) {
+        return Err(reconnect_error());
     }
-    let parse_targets = |raw: &str, field: &str| -> Result<Vec<PolicyTarget>, String> {
+    let parse_targets = |raw: &str, field: &str| -> Result<Vec<PolicyScopeTarget>, String> {
         let trimmed = raw.trim();
-        let list: Vec<PolicyTarget> = if trimmed.is_empty() {
+        let list: Vec<PolicyScopeTarget> = if trimmed.is_empty() {
             Vec::new()
         } else {
             serde_json::from_str(trimmed).map_err(|e| format!("{field}: {e}"))?
@@ -1238,27 +1245,38 @@ fn validate_policy_payload(
     };
     let excluded_users = parse_targets(excluded_users_raw, "excludedUsers")?;
     let excluded_libraries = parse_targets(excluded_libraries_raw, "excludedLibraries")?;
-    Ok(json!({
-        "minimumWatchSecs": minimum,
-        "reconnectWindowSecs": reconnect,
-        "excludedUsers": excluded_users,
-        "excludedLibraries": excluded_libraries,
-    }))
+    Ok(UpdateTrackingPolicyRequest {
+        minimum_watch_secs: minimum,
+        reconnect_window_secs: reconnect,
+        excluded_users,
+        excluded_libraries,
+    })
+}
+
+/// The policy as the editor's text fields.
+fn policy_draft(
+    minimum_watch_secs: i64,
+    reconnect_window_secs: i64,
+    excluded_users: &[PolicyScopeTarget],
+    excluded_libraries: &[PolicyScopeTarget],
+) -> Value {
+    let list = |targets| serde_json::to_string_pretty(targets).unwrap_or_else(|_| "[]".into());
+    json!({
+        "minimumWatchSecs": minimum_watch_secs.to_string(),
+        "reconnectWindowSecs": reconnect_window_secs.to_string(),
+        "excludedUsers": list(excluded_users),
+        "excludedLibraries": list(excluded_libraries),
+    })
 }
 
 #[component]
 fn StructuredPolicyEditor(
-    policy: Signal<TrackingPolicy>,
+    policy: RwSignal<Option<TrackingPolicyResponse>>,
     on_changed: Callback<()>,
 ) -> impl IntoView {
     let context = app();
-    let draft = RwSignal::new(FormDraft::new(json!({
-        "minimumWatchSecs": "0",
-        "reconnectWindowSecs": "0",
-        "excludedUsers": "[]",
-        "excludedLibraries": "[]",
-    })));
-    let prepared = RwSignal::new(Value::Null);
+    let draft = RwSignal::new(FormDraft::new(policy_draft(0, 0, &[], &[])));
+    let prepared = RwSignal::new(None::<UpdateTrackingPolicyRequest>);
     let confirm = RwSignal::new(false);
     let confirm_captured = crate::tabs::l10n::guard_modal_server_switch(confirm);
     let busy = RwSignal::new(false);
@@ -1271,7 +1289,7 @@ fn StructuredPolicyEditor(
         exec_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         busy.set(false);
         confirm.set(false);
-        prepared.set(Value::Null);
+        prepared.set(None);
         error_msg.set(None);
     });
     Effect::new(move |_| {
@@ -1282,18 +1300,25 @@ fn StructuredPolicyEditor(
         }
     });
     Effect::new(move |_| {
-        let current = policy.get();
+        let Some(current) = policy.get() else {
+            return;
+        };
         draft.update(|d| {
-            d.apply_server_refresh(json!({
-                "minimumWatchSecs": current.minimum_watch_secs.to_string(),
-                "reconnectWindowSecs": current.reconnect_window_secs.to_string(),
-                "excludedUsers": serde_json::to_string_pretty(&current.excluded_users).unwrap_or_else(|_| "[]".into()),
-                "excludedLibraries": serde_json::to_string_pretty(&current.excluded_libraries).unwrap_or_else(|_| "[]".into()),
-            }));
+            d.apply_server_refresh(policy_draft(
+                current.minimum_watch_secs,
+                current.reconnect_window_secs,
+                &current.excluded_users,
+                &current.excluded_libraries,
+            ));
         });
     });
+    // Until the saved policy is loaded, the fields hold placeholders that must not replace it.
+    let policy_missing = move || policy.with(Option::is_none);
     let review = move |_| {
-        if busy.get_untracked() || !context.can_write_area(crate::state::PeerArea::Settings) {
+        if busy.get_untracked()
+            || policy_missing()
+            || !context.can_write_area(crate::state::PeerArea::Settings)
+        {
             return;
         }
         let val = draft.with_untracked(|d| d.value()).unwrap_or_default();
@@ -1304,7 +1329,7 @@ fn StructuredPolicyEditor(
             &text(&val, "excludedLibraries"),
         ) {
             Ok(body) => {
-                prepared.set(body);
+                prepared.set(Some(body));
                 confirm.set(true);
                 error_msg.set(None);
             }
@@ -1312,10 +1337,12 @@ fn StructuredPolicyEditor(
         }
     };
     let execute = move |_| {
+        let Some(update) = prepared.get_untracked() else {
+            return;
+        };
         if busy.get_untracked()
             || !context.is_admin()
             || !context.can_write_area(crate::state::PeerArea::Settings)
-            || !prepared.with_untracked(Value::is_object)
         {
             return;
         }
@@ -1328,7 +1355,6 @@ fn StructuredPolicyEditor(
                 return;
             }
         }
-        let body = prepared.get_untracked();
         let session_epoch = context.session_epoch.get_untracked();
         let settings_grant = context.area_revocation_epoch_untracked(PeerArea::Settings);
         exec_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
@@ -1338,7 +1364,10 @@ fn StructuredPolicyEditor(
             crate::tabs::busy::BusyGuard::for_generation(busy, exec_ticket, ticket);
         spawn_local(async move {
             let response = ApiClient
-                .request("/api/v1/admin/streaming/policies", "PUT", Some(&body))
+                .put_typed::<TrackingPolicyResponse>(
+                    "/api/v1/admin/streaming/policies",
+                    Some(&json_body(&update)),
+                )
                 .await;
             if busy.try_get_untracked().is_none()
                 || exec_ticket.try_get_untracked() != Some(ticket)
@@ -1352,18 +1381,22 @@ fn StructuredPolicyEditor(
             match response {
                 Ok(_) => {
                     draft.update(|d| {
-                        d.mark_saved(json!({
-                            "minimumWatchSecs": body["minimumWatchSecs"].to_string(),
-                            "reconnectWindowSecs": body["reconnectWindowSecs"].to_string(),
-                            "excludedUsers": serde_json::to_string_pretty(&body["excludedUsers"]).unwrap_or_else(|_| "[]".into()),
-                            "excludedLibraries": serde_json::to_string_pretty(&body["excludedLibraries"]).unwrap_or_else(|_| "[]".into()),
-                        }));
+                        d.mark_saved(policy_draft(
+                            update.minimum_watch_secs,
+                            update.reconnect_window_secs,
+                            &update.excluded_users,
+                            &update.excluded_libraries,
+                        ));
                     });
                     on_changed.run(());
                     context.toast(tt(context, "Tracking policy updated."), false);
                     error_msg.set(None);
                 }
                 Err(e) => {
+                    // The change is saved even when the answer cannot be read.
+                    if is_decode_error(&e) {
+                        on_changed.run(());
+                    }
                     error_msg.set(Some(e.message.clone()));
                     context.toast(tt(context, &e.message), true);
                 }
@@ -1395,7 +1428,7 @@ fn StructuredPolicyEditor(
                     <input
                         type="number"
                         min="0"
-                        max="3600"
+                        max=MAX_RECONNECT_WINDOW_SECS
                         class="af-v2-input tabular-nums"
                         disabled=move || busy.get()
                         prop:value=move || draft.with(|d| d.value().map(|v| text(&v, "reconnectWindowSecs")).unwrap_or_default())
@@ -1455,7 +1488,9 @@ fn StructuredPolicyEditor(
                     type="button"
                     class="af-v2-btn-primary"
                     disabled=move || {
-                        busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
+                        busy.get()
+                            || policy_missing()
+                            || !context.can_write_area(crate::state::PeerArea::Settings)
                     }
                     title=move || {
                         context
@@ -1484,7 +1519,7 @@ fn StructuredPolicyEditor(
                 <div class="af-st-form">
                     <p class="af-st-review-endpoint">{"PUT /api/v1/admin/streaming/policies"}</p>
                     <pre class="af-v2-code af-code af-st-code-preview">
-                        {move || serde_json::to_string_pretty(&prepared.get()).unwrap_or_default()}
+                        {move || prepared.with(|body| body.as_ref().map(pretty_json))}
                     </pre>
                     <div class="af-st-form-foot">
                         // r7 R4.8 [S8, F10]: a ghost Cancel left of the primary, as
@@ -1518,7 +1553,7 @@ fn validate_user_binding_input(
     provider: &str,
     server_id: &str,
     provider_user_id: &str,
-) -> Result<Value, String> {
+) -> Result<UpsertStreamingUserLinkRequest, String> {
     let af_user_id: i64 = af_user_id_raw
         .trim()
         .parse()
@@ -1535,17 +1570,40 @@ fn validate_user_binding_input(
     if clean_server.is_empty() || clean_remote.is_empty() {
         return Err("serverId and providerUserId are required.".into());
     }
-    Ok(json!({
-        "afUserId": af_user_id,
-        "provider": clean_provider,
-        "serverId": clean_server,
-        "providerUserId": clean_remote,
-    }))
+    Ok(UpsertStreamingUserLinkRequest {
+        af_user_id,
+        provider: clean_provider,
+        server_id: clean_server.to_string(),
+        provider_user_id: clean_remote.to_string(),
+    })
+}
+
+/// A user link change waiting for its review.
+#[derive(Clone)]
+enum LinkChange {
+    Save(UpsertStreamingUserLinkRequest),
+    Remove(DeleteStreamingUserLinkRequest),
+}
+
+impl LinkChange {
+    fn method(&self) -> &'static str {
+        match self {
+            Self::Save(_) => "PUT",
+            Self::Remove(_) => "DELETE",
+        }
+    }
+
+    fn body(&self) -> Value {
+        match self {
+            Self::Save(link) => json_body(link),
+            Self::Remove(link) => json_body(link),
+        }
+    }
 }
 
 #[component]
 fn StructuredUserBindingsEditor(
-    links: Signal<UserBindings>,
+    links: RwSignal<Option<StreamingUserLinksResponse>>,
     servers: Signal<Vec<ProviderStatus>>,
     on_changed: Callback<()>,
 ) -> impl IntoView {
@@ -1554,7 +1612,7 @@ fn StructuredUserBindingsEditor(
     let provider = RwSignal::new("jellyfin".to_string());
     let server_id = RwSignal::new(String::new());
     let provider_user_id = RwSignal::new(String::new());
-    let pending_request = RwSignal::new(None::<(&'static str, Value)>);
+    let pending_request = RwSignal::new(None::<LinkChange>);
     let confirm = RwSignal::new(false);
     let confirm_captured = crate::tabs::l10n::guard_modal_server_switch(confirm);
     let busy = RwSignal::new(false);
@@ -1588,7 +1646,7 @@ fn StructuredUserBindingsEditor(
             &provider_user_id.get_untracked(),
         ) {
             Ok(body) => {
-                pending_request.set(Some(("PUT", body)));
+                pending_request.set(Some(LinkChange::Save(body)));
                 confirm.set(true);
                 error_msg.set(None);
             }
@@ -1596,7 +1654,7 @@ fn StructuredUserBindingsEditor(
         }
     };
     let execute = move |_| {
-        let Some((method, body)) = pending_request.get_untracked() else {
+        let Some(change) = pending_request.get_untracked() else {
             return;
         };
         if busy.get_untracked()
@@ -1623,7 +1681,11 @@ fn StructuredUserBindingsEditor(
             crate::tabs::busy::BusyGuard::for_generation(busy, exec_ticket, ticket);
         spawn_local(async move {
             let response = ApiClient
-                .request("/api/v1/admin/streaming/user-links", method, Some(&body))
+                .request_typed::<StreamingUserLinksResponse>(
+                    "/api/v1/admin/streaming/user-links",
+                    change.method(),
+                    Some(&change.body()),
+                )
                 .await;
             if busy.try_get_untracked().is_none()
                 || exec_ticket.try_get_untracked() != Some(ticket)
@@ -1636,24 +1698,22 @@ fn StructuredUserBindingsEditor(
             }
             match response {
                 Ok(_) => {
-                    if method == "PUT" {
-                        provider_user_id.set(String::new());
-                    }
+                    let done = match change {
+                        LinkChange::Save(_) => {
+                            provider_user_id.set(String::new());
+                            "Explicit user identity link saved."
+                        }
+                        LinkChange::Remove(_) => "User identity link removed.",
+                    };
                     on_changed.run(());
-                    context.toast(
-                        tt(
-                            context,
-                            if method == "DELETE" {
-                                "User identity link removed."
-                            } else {
-                                "Explicit user identity link saved."
-                            },
-                        ),
-                        false,
-                    );
+                    context.toast(tt(context, done), false);
                     error_msg.set(None);
                 }
                 Err(e) => {
+                    // The change is saved even when the answer cannot be read.
+                    if is_decode_error(&e) {
+                        on_changed.run(());
+                    }
                     error_msg.set(Some(e.message.clone()));
                     context.toast(tt(context, &e.message), true);
                 }
@@ -1764,7 +1824,9 @@ fn StructuredUserBindingsEditor(
                     </thead>
                     <tbody>
                         {move || {
-                            let rows = links.with(|b| b.links.clone());
+                            let rows = links
+                                .with(|links| links.as_ref().map(|links| links.links.clone()))
+                                .unwrap_or_default();
                             if rows.is_empty() {
                                 vec![view! {
                                     <tr>
@@ -1776,13 +1838,13 @@ fn StructuredUserBindingsEditor(
                                 .into_any()]
                             } else {
                                 rows.into_iter()
-                                    .map(|lnk: UserBinding| {
-                                        let payload = json!({
-                                            "afUserId": lnk.af_user_id,
-                                            "provider": lnk.provider.clone(),
-                                            "serverId": lnk.server_id.clone(),
-                                            "providerUserId": lnk.provider_user_id.clone(),
-                                        });
+                                    .map(|lnk: StreamingUserLinkRecord| {
+                                        let removal = DeleteStreamingUserLinkRequest {
+                                            af_user_id: lnk.af_user_id,
+                                            provider: lnk.provider.clone(),
+                                            server_id: lnk.server_id.clone(),
+                                            provider_user_id: lnk.provider_user_id.clone(),
+                                        };
                                         let user_display = lnk
                                             .af_username
                                             .as_deref()
@@ -1844,7 +1906,7 @@ fn StructuredUserBindingsEditor(
                                                                 .unwrap_or_default()
                                                         }
                                                         on:click=move |_| {
-                                                            pending_request.set(Some(("DELETE", payload.clone())));
+                                                            pending_request.set(Some(LinkChange::Remove(removal.clone())));
                                                             confirm.set(true);
                                                         }
                                                     >
@@ -1879,17 +1941,14 @@ fn StructuredUserBindingsEditor(
                     <p class="af-st-review-endpoint">
                         {move || {
                             pending_request
-                                .get()
-                                .map(|(method, _)| format!("{method} /api/v1/admin/streaming/user-links"))
-                                .unwrap_or_default()
+                                .with(|change| change.as_ref().map(LinkChange::method))
+                                .map(|method| format!("{method} /api/v1/admin/streaming/user-links"))
                         }}
                     </p>
                     <pre class="af-v2-code af-code af-st-code-preview">
                         {move || {
                             pending_request
-                                .get()
-                                .and_then(|(_, body)| serde_json::to_string_pretty(&body).ok())
-                                .unwrap_or_default()
+                                .with(|change| change.as_ref().map(|change| pretty_json(&change.body())))
                         }}
                     </pre>
                     <div class="af-st-form-foot">
@@ -1916,5 +1975,59 @@ fn StructuredUserBindingsEditor(
                 </div>
             </Modal>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_accepts_the_reconnect_windows_the_server_accepts() {
+        let validate = |reconnect: &str| validate_policy_payload("60", reconnect, "[]", "[]");
+        assert_eq!(validate("300").unwrap().reconnect_window_secs, 300);
+        assert_eq!(validate("0").unwrap().minimum_watch_secs, 60);
+        for rejected in ["301", "3600", "-1", "soon"] {
+            assert_eq!(
+                validate(rejected).unwrap_err(),
+                "reconnectWindowSecs must be an integer between 0 and 300.",
+            );
+        }
+    }
+
+    #[test]
+    fn a_loaded_policy_survives_the_trip_through_the_editor() {
+        let targets: Vec<PolicyScopeTarget> = serde_json::from_value(json!([
+            { "provider": "jellyfin", "serverId": "jf-1", "id": "u1" }
+        ]))
+        .unwrap();
+        let draft = policy_draft(60, 30, &targets, &[]);
+        let field = |key: &str| draft[key].as_str().unwrap_or_default().to_string();
+        let update = validate_policy_payload(
+            &field("minimumWatchSecs"),
+            &field("reconnectWindowSecs"),
+            &field("excludedUsers"),
+            &field("excludedLibraries"),
+        )
+        .unwrap();
+        assert_eq!(update.minimum_watch_secs, 60);
+        assert_eq!(update.reconnect_window_secs, 30);
+        assert_eq!(update.excluded_users, targets);
+        assert!(update.excluded_libraries.is_empty());
+    }
+
+    #[test]
+    fn link_changes_name_the_method_and_body_they_send() {
+        let link = json!({
+            "afUserId": 3,
+            "provider": "jellyfin",
+            "serverId": "jf-1",
+            "providerUserId": "u1",
+        });
+        let save =
+            LinkChange::Save(validate_user_binding_input("3", "jellyfin", " jf-1 ", "u1").unwrap());
+        assert_eq!((save.method(), save.body()), ("PUT", link.clone()));
+        let remove = LinkChange::Remove(serde_json::from_value(link.clone()).unwrap());
+        assert_eq!((remove.method(), remove.body()), ("DELETE", link));
     }
 }

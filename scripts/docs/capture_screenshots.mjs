@@ -367,6 +367,11 @@ function buildAvatarSvg() {
 </svg>`;
 }
 
+/** `GET /api/v1/auth/services`: the server keys each service by its display name. */
+function serviceInventory(services) {
+  return Object.fromEntries(Object.values(services).map(({ name, ...service }) => [name, service]));
+}
+
 function buildFixtures(options = {}) {
   const streamingVariant = normalizeStreamingVariant(options.streamingVariant || 'default');
   const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : CAPTURE_NOW_MS;
@@ -840,8 +845,7 @@ function buildFixtures(options = {}) {
       components: [{ unit: 'af-librespeed.service', status: 'running', role: 'required' }],
     },
     // Opt-in (includeUptimeKuma), so the default fixture keeps the Overview's 16 services.
-    // Production backend DTO shape: omits cpu_pct/memory_mb so Port lands in fact cell 3,
-    // with a 5-digit reassigned port + "def :3004" tag to verify wrapping and containment.
+    // Port lands in fact cell 3, with a 5-digit reassigned port + "def :3004" tag to verify wrapping and containment.
     ...(options.includeUptimeKuma
       ? {
           uptimekuma: {
@@ -2235,6 +2239,7 @@ function buildFixtures(options = {}) {
       enqueued_at: isoAgo(11 * 60_000),
       acknowledged_at: null,
       event: {
+        event_id: 'evt-9041',
         trigger: 'file_saved',
         relative_path: 'Configs/cluster/atlas-cluster-policy.toml',
       },
@@ -2245,6 +2250,7 @@ function buildFixtures(options = {}) {
       enqueued_at: isoAgo(37 * 60_000),
       acknowledged_at: null,
       event: {
+        event_id: 'evt-9040',
         trigger: 'share_created',
         relative_path: 'Documents/runbook-peer-failover.md',
       },
@@ -2255,6 +2261,7 @@ function buildFixtures(options = {}) {
       enqueued_at: isoAgo(2 * 3600_000),
       acknowledged_at: isoAgo(115 * 60_000),
       event: {
+        event_id: 'evt-9039',
         trigger: 'upload_completed',
         relative_path: 'Backups/atlas-snapshot-20261125.tar.zst',
       },
@@ -2852,7 +2859,7 @@ function buildFixtures(options = {}) {
     makeDailyTransfer,
     capacityHistory30d,
     marketplaceApps,
-    servicesMap,
+    serviceInventory: serviceInventory(servicesMap),
     adminServicesList,
     peersSnapshot,
     transcodeConfig,
@@ -2903,17 +2910,15 @@ function buildFixtures(options = {}) {
         model: 'AMD EPYC 7543P 32-Core Processor',
         cores: 32,
         threads: 64,
-        frequency_mhz: 3200,
       },
       memory: {
         type: 'DDR4 ECC 3200 MT/s',
         total_bytes: 128 * 1024 ** 3,
-        total_gb: 128,
         banks: 4,
       },
       gpus: [
-        { name: 'NVIDIA RTX 4000 SFF Ada Generation', product: 'RTX 4000 SFF Ada (20 GB)', vendor: 'NVIDIA' },
-        { name: 'Intel Arc Pro A40', product: 'Arc Pro A40 (6 GB · AV1 QSV)', vendor: 'Intel' },
+        { product: 'RTX 4000 SFF Ada (20 GB)', vendor: 'NVIDIA' },
+        { product: 'Arc Pro A40 (6 GB · AV1 QSV)', vendor: 'Intel' },
       ],
       network: [
         { name: 'enp5s0', mac: '02:42:ac:11:00:10', vendor: 'Mellanox Technologies', product: 'ConnectX-5 25GbE SFP28' },
@@ -2965,7 +2970,7 @@ function buildFixtures(options = {}) {
         read_bytes_sec: Math.round(142.8 * 1_048_576),
         write_bytes_sec: Math.round(58.4 * 1_048_576),
       },
-      disk_partitions: [
+      disks: [
         { mount_point: '/', device: '/dev/md0 (nvme0n1)', fs_type: 'ext4', used_gb: 118.4, total_gb: 500.0, used_pct: 23.7 },
         { mount_point: '/mnt/media', device: 'tank/media', fs_type: 'zfs', used_gb: 28400.0, total_gb: 48000.0, used_pct: 59.2 },
         { mount_point: '/mnt/nvme-cache', device: '/dev/nvme1n1p1', fs_type: 'xfs', used_gb: 412.0, total_gb: 2000.0, used_pct: 20.6 },
@@ -2975,16 +2980,16 @@ function buildFixtures(options = {}) {
         {
           name: 'NVIDIA RTX 4000 SFF Ada Generation',
           usage_pct: 42.5,
-          temperature_c: 54,
-          vram_used_mb: 7420,
-          vram_total_mb: 20480,
+          temp: 54,
+          memory_used: 7420,
+          memory_total: 20480,
         },
         {
           name: 'Intel Arc Pro A40 (AV1 / QuickSync)',
           usage_pct: 19.2,
-          temperature_c: 42,
-          vram_used_mb: 1420,
-          vram_total_mb: 6144,
+          temp: 42,
+          memory_used: 1420,
+          memory_total: 6144,
         },
       ],
       uptime: '42d 11h 18m',
@@ -3033,7 +3038,7 @@ function buildFixtures(options = {}) {
       disk_io_trend: 'increasing',
       network_trend: 'stable',
       predicted_bottleneck: 'Media ZFS pool projected at 65% in ~90 days',
-      confidence_score: '0.94',
+      confidence_score: 0.94,
       trend_summary:
         'Compute, memory, and 25GbE network headroom remain well within nominal envelopes across the 30-day rolling baseline. Offloaded NVENC transcoding on vega.example.com absorbs evening peak load smoothly.',
       warnings: [],
@@ -3131,11 +3136,11 @@ function buildFixtures(options = {}) {
       { name: 'Music-FLAC', size: 0, modTime: isoAgo(19 * 3600_000), extension: '', isDir: true },
       { name: 'Backups', size: 0, modTime: isoAgo(7 * 3600_000), extension: '', isDir: true },
       { name: 'ISOs', size: 0, modTime: isoAgo(4 * 86_400_000), extension: '', isDir: true },
-      { name: 'Interstellar.Horizon.2025.2160p.HEVC.mkv', size: 32_480_192_512, modTime: isoAgo(90 * 60_000), extension: 'mkv', isDir: false },
-      { name: 'Orbital.Drift.S02E07.1080p.AV1.mkv', size: 4_820_418_560, modTime: isoAgo(3 * 3600_000), extension: 'mkv', isDir: false },
-      { name: 'atlas-backup-2026-11-25.tar.zst', size: 1_942_310_912, modTime: isoAgo(7 * 3600_000), extension: 'zst', isDir: false },
-      { name: 'cluster-inventory-2026-11.csv', size: 148_920, modTime: isoAgo(16 * 3600_000), extension: 'csv', isDir: false },
-      { name: 'wireguard-mesh-notes.md', size: 14_320, modTime: isoAgo(2 * 86_400_000), extension: 'md', isDir: false },
+      { name: 'Interstellar.Horizon.2025.2160p.HEVC.mkv', size: 32_480_192_512, modTime: isoAgo(90 * 60_000), extension: '.mkv', isDir: false },
+      { name: 'Orbital.Drift.S02E07.1080p.AV1.mkv', size: 4_820_418_560, modTime: isoAgo(3 * 3600_000), extension: '.mkv', isDir: false },
+      { name: 'atlas-backup-2026-11-25.tar.zst', size: 1_942_310_912, modTime: isoAgo(7 * 3600_000), extension: '.zst', isDir: false },
+      { name: 'cluster-inventory-2026-11.csv', size: 148_920, modTime: isoAgo(16 * 3600_000), extension: '.csv', isDir: false },
+      { name: 'wireguard-mesh-notes.md', size: 14_320, modTime: isoAgo(2 * 86_400_000), extension: '.md', isDir: false },
     ],
     fileshareShares: [
       {
@@ -3714,7 +3719,7 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
 
   // Services & Marketplace & Plugins
   await page.route(/\/api(\/v1)?\/auth\/services(?:\?.*)?$/, (route) =>
-    json(route, fixtures.servicesMap),
+    json(route, fixtures.serviceInventory),
   );
   await page.route(/\/api(\/v1)?\/admin\/services(?:\?.*)?$/, (route) =>
     json(route, fixtures.adminServicesList),
@@ -3722,7 +3727,9 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
   await page.route(/\/api(\/v1)?(\/(public|auth|admin))?\/marketplace(?:\?.*)?$/, (route) =>
     json(route, fixtures.marketplaceApps),
   );
-  await page.route(/\/api(\/v1)?(\/auth)?\/plugins(?:\?.*)?$/, (route) => json(route, []));
+  await page.route(/\/api(\/v1)?(\/auth)?\/plugins(?:\?.*)?$/, (route) =>
+    json(route, { plugins: [], rejected: [] }),
+  );
 
   // Notifications & Pending Approvals
   await page.route(/\/api(\/v1)?(\/auth)?\/notifications(?:\?.*)?$/, (route) =>
@@ -3778,19 +3785,23 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
 
   // FileShare, MediaFlow, Users, Quotas, Backups
   await page.route(/\/api(\/v1)?\/auth\/fileshare(?:\?.*)?$/, (route) => {
-    const url = new URL(route.request().url());
-    return json(route, { path: url.searchParams.get('path') || '/', files: fixtures.fileshareFiles });
+    return json(route, fixtures.fileshareFiles);
   });
   await page.route(/\/api(\/v1)?\/auth\/fs(?:\?.*)?$/, (route) => {
     const url = new URL(route.request().url());
+    const current = url.searchParams.get('path') || '/mnt';
+    const directories = ['af-peers', 'backups', 'media', 'nvme-cache'];
     return json(route, {
-      path: url.searchParams.get('path') || '/mnt',
-      entries: [
-        { name: 'media', is_dir: true },
-        { name: 'nvme-cache', is_dir: true },
-        { name: 'backups', is_dir: true },
-        { name: 'af-peers', is_dir: true },
-      ],
+      current_path: current,
+      parent_path: current.replace(/\/[^/]*$/, ''),
+      directories,
+      entries: directories.map((name) => ({
+        name,
+        path: `${current.replace(/\/$/, '')}/${name}`,
+        is_dir: true,
+        size: 4096,
+        mod_time: new Date(CAPTURE_NOW_MS).toISOString(),
+      })),
     });
   });
   const sharesState = (fixtures.fileshareShares || []).map((s) => ({ ...s }));
@@ -3832,7 +3843,7 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
         const idx = sharesState.findIndex((s) => s.id === id);
         if (idx >= 0) sharesState.splice(idx, 1);
       }
-      return json(route, { ok: true });
+      return json(route, { success: true });
     }
     return json(route, { shares: sharesState });
   });
@@ -4074,9 +4085,14 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
     }
     return json(route, mcbEventSettings);
   });
-  await page.route(/\/api\/v1\/auth\/mcbrowser\/events\/queue\/[^/]+\/ack(?:\?.*)?$/, (route) =>
-    json(route, { ok: true }),
-  );
+  await page.route(/\/api\/v1\/auth\/mcbrowser\/events\/queue\/([^/]+)\/ack(?:\?.*)?$/, (route) => {
+    const id = new URL(route.request().url()).pathname.match(/\/queue\/([^/]+)\/ack$/)?.[1];
+    const task = (fixtures.mcbrowserEventQueue || []).find((task) => task.event_id === id);
+    return json(route, {
+      success: true,
+      task: { ...task, status: 'acknowledged', acknowledged_at: new Date(CAPTURE_NOW_MS).toISOString() },
+    });
+  });
   await page.route(/\/api\/v1\/auth\/mcbrowser\/events\/queue(?:\?.*)?$/, (route) =>
     json(route, { tasks: fixtures.mcbrowserEventQueue || [] }),
   );
@@ -4120,12 +4136,14 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
     const url = new URL(route.request().url());
     const targetPath = url.searchParams.get('path') || 'atlas-cluster-policy.toml';
     return json(route, {
-      path: targetPath,
-      kind: 'file',
-      size: 4820,
-      modified: new Date(CAPTURE_NOW_MS - 45 * 60_000).toISOString(),
-      mode: '0644',
-      sha256: '9f2c1e07b4d9a3e8f1c05b22a4e8c91d7a6b3e12f0c84d5e91a2b3c4d5e6a83d',
+      entry: {
+        name: targetPath.split('/').pop(),
+        path: targetPath,
+        kind: 'file',
+        size: 4820,
+        modified: new Date(CAPTURE_NOW_MS - 45 * 60_000).toISOString(),
+      },
+      checksums: { sha256: '9f2c1e07b4d9a3e8f1c05b22a4e8c91d7a6b3e12f0c84d5e91a2b3c4d5e6a83d' },
     });
   });
   await page.route(/\/api\/v1\/auth\/mcbrowser\/(?:actions|directory|file|rename|copy|delete-recursive|entry)(?:\?.*)?$/, (route) =>

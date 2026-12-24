@@ -1,3 +1,4 @@
+use af_models::api_services::ServiceStatusItem;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -296,6 +297,16 @@ pub fn is_core_service(slug: &str) -> bool {
             | "apache2webserver"
             | "nginx"
     )
+}
+
+/// [`is_service_exception`] for an entry of the service inventory.
+pub fn is_failing_service(service: &ServiceStatusItem) -> bool {
+    matches!(service.status.as_str(), "failed" | "error" | "degraded")
+        || matches!(service.job_status.as_str(), "install_failed" | "failed")
+        || service
+            .last_job
+            .as_ref()
+            .is_some_and(|job| job.status == "failed")
 }
 
 pub fn is_service_exception(info: &Value) -> bool {

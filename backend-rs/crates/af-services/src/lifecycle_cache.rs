@@ -2,9 +2,9 @@
 //! lifecycle entrypoint. Inventory reads only invalidate memory; metadata
 //! refresh runs separately from admission and dead-owner recovery.
 use crate::{PackageJobOutcome, PackageJobSnapshot};
+use af_models::crash::Mutex;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::time::Duration;
 
 #[derive(Default)]
@@ -63,7 +63,7 @@ pub(crate) fn observe(jobs: &PackageJobSnapshot) {
 /// Kept separate from stale-owner reconciliation: upstream update checks must
 /// never delay recovery of abandoned lifecycle reservations.
 pub fn start_worker() {
-    tokio::spawn(async {
+    crate::spawn_supervised("package cache refresh", || async {
         let mut ticker = tokio::time::interval(Duration::from_secs(15));
         loop {
             ticker.tick().await;

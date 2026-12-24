@@ -1,14 +1,15 @@
 use crate::state::{
-    app, json_rows, run_resource_read, use_api_when, ApiResource, PeerArea, ResourceReads, TabId,
+    app, run_resource_read, use_api_typed_when, use_api_when, ApiResource, PeerArea, ResourceReads,
+    TabId,
 };
 use crate::tabs::l10n::{tt, tt_with};
 use crate::tabs::l10n::{ConfirmDialog, DataGrid, Modal, Section, TabPanel};
 use crate::tabs::notifications::NotificationsSettings;
 use crate::tabs::GrantInvalidationBoundary;
 use af_web_core::{
-    api::{storage_get, storage_set, ApiClient, ApiError},
+    api::{json_body, storage_get, storage_set, ApiClient, ApiError},
     draft::FormDraft,
-    models::SelfUpdateJobStatus,
+    models::api_settings::{SettingsResponse, SettingsSaveResponse},
 };
 use af_web_ui::{tab_dom_id, GridColumn, Icon, IconName, QrCodeSvg};
 use futures::future::{select, Either};
@@ -217,6 +218,28 @@ fn route_subtab(target: &str, is_admin: bool) -> (&'static str, Option<&'static 
     }
 }
 
+const API_KEYS: [&str; 3] = ["geminiApiKey", "openaiApiKey", "anthropicApiKey"];
+
+/// Server-provided credentials are only ever presented as configured.
+fn mask_api_keys(settings: &mut Value) {
+    for key in API_KEYS {
+        if !text(settings, key).is_empty() {
+            settings[key] = json!("****");
+        }
+    }
+}
+
+/// What the server said about its settings, for the rest of the dashboard: no
+/// default stands in for a setting it did not send.
+fn settings_snapshot(server: &SettingsResponse) -> Value {
+    let mut snapshot = json_body(server);
+    mask_api_keys(&mut snapshot);
+    snapshot
+}
+
+/// What the form shows: the server's settings, with a default for each one it
+/// did not send. Only [`save_changed_fields`] decides what is saved, so a
+/// default shown here never reaches the server.
 fn settings_value(server: Value) -> Value {
     let mut value = json!({
         "aiModel":"", "localProvider":"", "localModel":"", "systemPrompt":"",
@@ -231,13 +254,7 @@ fn settings_value(server: Value) -> Value {
             value[key] = field.clone();
         }
     }
-    for key in ["geminiApiKey", "openaiApiKey", "anthropicApiKey"] {
-        let stored = text(&value, key);
-        if !stored.is_empty() {
-            // Server-provided credentials are only ever presented as configured.
-            value[key] = json!("****");
-        }
-    }
+    mask_api_keys(&mut value);
     value
 }
 
@@ -245,6 +262,9 @@ fn settings_value(server: Value) -> Value {
 /// result. The payload carries that read's `revision`, so if another save lands
 /// in between, the server refuses the write; then this reads again, reapplies
 /// the same fields and tries once more.
+///
+/// A setting the server did not send is left out of the write, never replaced
+/// by a default, and a read that does not decode stops the save.
 async fn save_changed_fields<Reading, Writing>(
     fields: &[String],
     submitted: &Value,
@@ -252,19 +272,22 @@ async fn save_changed_fields<Reading, Writing>(
     mut write: impl FnMut(Value) -> Writing,
 ) -> Result<(), ApiError>
 where
-    Reading: Future<Output = Result<Value, ApiError>>,
-    Writing: Future<Output = Result<Value, ApiError>>,
+    Reading: Future<Output = Result<SettingsResponse, ApiError>>,
+    Writing: Future<Output = Result<SettingsSaveResponse, ApiError>>,
 {
     let mut retried = false;
     loop {
-        // The backend accepts the complete schema, so everything this device did
-        // not change comes from the server.
-        let mut payload = settings_value(read().await?);
+        // Servers up to v4.1.0 require every setting, so everything this device did
+        // not change is sent back as it was read.
+        let mut payload = settings_snapshot(&read().await?.into_update());
         for field in fields {
-            if let (Some(target), Some(value)) =
-                (payload.pointer_mut(field), submitted.pointer(field))
-            {
-                *target = value.clone();
+            let Some(value) = submitted.pointer(field) else {
+                continue;
+            };
+            match payload.pointer_mut(field) {
+                Some(target) => *target = value.clone(),
+                // The server did not send this setting; the edit still counts.
+                None => payload[field.trim_start_matches('/')] = value.clone(),
             }
         }
         match write(payload).await {
@@ -274,14 +297,18 @@ where
     }
 }
 
+async fn read_settings() -> Result<SettingsResponse, ApiError> {
+    ApiClient.get_typed("/api/v1/auth/settings").await
+}
+
 fn is_save_conflict(error: &ApiError) -> bool {
     error.code.as_deref() == Some("SETTINGS_CHANGED")
 }
 
-fn use_settings_resource(can_read: Signal<bool>) -> ApiResource {
+fn use_settings_resource(can_read: Signal<bool>) -> ApiResource<Option<SettingsResponse>> {
     let context = app();
     let resource = ApiResource {
-        data: RwSignal::new(Value::Null),
+        data: RwSignal::new(None),
         loading: RwSignal::new(false),
         error: RwSignal::new(None),
         revision: RwSignal::new(0),
@@ -299,7 +326,7 @@ fn use_settings_resource(can_read: Signal<bool>) -> ApiResource {
         let ticket = generation.get_untracked();
         if !allowed {
             reads.update_value(|reads| reads.cancel());
-            resource.data.set(Value::Null);
+            resource.data.set(None);
             resource.error.set(None);
             resource.loading.set(false);
             return;
@@ -321,7 +348,7 @@ fn use_settings_resource(can_read: Signal<bool>) -> ApiResource {
                 {
                     return None;
                 }
-                Some(ApiClient.get("/api/v1/auth/settings").await)
+                Some(read_settings().await)
             };
             let Some(Some(result)) = run_resource_read(job, work).await else {
                 return;
@@ -336,10 +363,9 @@ fn use_settings_resource(can_read: Signal<bool>) -> ApiResource {
                 return;
             }
             match result {
-                Ok(value) => {
-                    let normalized = settings_value(value);
-                    if context.finish_settings_request(request, normalized.clone()) {
-                        resource.data.set(normalized);
+                Ok(server) => {
+                    if context.finish_settings_request(request, settings_snapshot(&server)) {
+                        resource.data.set(Some(server));
                     }
                     resource.error.set(None);
                 }
@@ -601,10 +627,11 @@ pub fn SettingsTab() -> impl IntoView {
         if !can_read_settings.get() {
             return;
         }
-        let value = settings.data.get();
-        if value.is_object() {
-            let value = settings_value(value);
-            draft.update(|draft| draft.apply_server_refresh(value));
+        let server = settings
+            .data
+            .with(|server| server.as_ref().map(settings_snapshot));
+        if let Some(server) = server {
+            draft.update(|draft| draft.apply_server_refresh(settings_value(server)));
         }
     });
     let save = Callback::new(move |()| {
@@ -664,7 +691,7 @@ pub fn SettingsTab() -> impl IntoView {
                     &fields,
                     &submitted,
                     || async move {
-                        let server = ApiClient.get("/api/v1/auth/settings").await?;
+                        let server = read_settings().await?;
                         if save_ticket.try_get_untracked() != Some(ticket)
                             || context.session_epoch.try_get_untracked() != Some(session_epoch)
                             || context.server_epoch.try_get_untracked() != Some(server_epoch)
@@ -683,12 +710,12 @@ pub fn SettingsTab() -> impl IntoView {
                     },
                     |payload| async move {
                         ApiClient
-                            .put("/api/v1/admin/settings", Some(&payload))
+                            .put_typed("/api/v1/admin/settings", Some(&payload))
                             .await
                     },
                 )
                 .await?;
-                ApiClient.get("/api/v1/auth/settings").await
+                read_settings().await
             }
             .await;
             if draft.try_get_untracked().is_none()
@@ -704,12 +731,12 @@ pub fn SettingsTab() -> impl IntoView {
             }
             match result {
                 Ok(server) => {
-                    let server = settings_value(server);
+                    let snapshot = settings_snapshot(&server);
                     draft.update(|draft| {
-                        let _ = draft.acknowledge_saved(&sent, server.clone());
+                        let _ = draft.acknowledge_saved(&sent, settings_value(snapshot.clone()));
                     });
-                    context.publish_settings_save(server.clone());
-                    settings.commit(server);
+                    context.publish_settings_save(snapshot);
+                    settings.commit(Some(server));
                     context.toast(tt(context, "Settings saved"), false);
                 }
                 Err(error) if is_save_conflict(&error) => {
@@ -724,7 +751,7 @@ pub fn SettingsTab() -> impl IntoView {
     });
     let ready = Signal::derive(move || {
         can_read_settings.get()
-            && (settings.data.with(Value::is_object) || context.settings.with(Value::is_object))
+            && (settings.data.with(Option::is_some) || context.settings.with(Value::is_object))
     });
     // One subtab is mounted at a time; admin-only ones also require the role.
     let shows = move |subtab: &'static str| active.with(|active| active == subtab);
@@ -781,7 +808,7 @@ pub fn SettingsTab() -> impl IntoView {
                             <SettingsGroup title="FlowAISettings.availableToYou" panel=false>
                                 <SettingsCallout tone="accent" role="status">
                                     <div class="af-set-callout-body">
-                                        <p>{move || tt(context, settings.data.with(crate::tabs::ai_chat::member_chat_help))}</p>
+                                        <p>{move || tt(context, crate::tabs::ai_chat::member_chat_help(&json_body(&settings.data.get())))}</p>
                                         <button
                                             type="button"
                                             class="af-btn af-v2-btn--sm"
@@ -830,6 +857,112 @@ pub fn SettingsTab() -> impl IntoView {
 mod tests {
     use super::*;
 
+    fn server_read(body: Value) -> SettingsResponse {
+        serde_json::from_value(body).unwrap()
+    }
+
+    /// The body written when `fields` of `submitted` are saved over `read`.
+    fn saved_body(fields: &[&str], submitted: Value, read: Value) -> Value {
+        let fields: Vec<String> = fields.iter().map(|field| field.to_string()).collect();
+        let mut written = Value::Null;
+        futures::executor::block_on(save_changed_fields(
+            &fields,
+            &submitted,
+            || std::future::ready(Ok(server_read(read.clone()))),
+            |payload| {
+                written = payload;
+                std::future::ready(Ok(SettingsSaveResponse::default()))
+            },
+        ))
+        .unwrap();
+        written
+    }
+
+    #[test]
+    fn a_save_never_invents_a_value_for_a_setting_it_could_not_read() {
+        // An older server without a revision, a time zone or a base domain.
+        let form = settings_value(json!({"language": "en"}));
+        assert_eq!(form["timezone"], "UTC");
+        assert_eq!(
+            saved_body(&["/language"], form, json!({"language": "de"})),
+            json!({"language": "en"})
+        );
+        // An edit is sent even when the server never reported the setting.
+        assert_eq!(
+            saved_body(
+                &["/timezone"],
+                json!({"language": "en", "timezone": "Europe/Paris"}),
+                json!({"language": "de", "revision": 4}),
+            ),
+            json!({"language": "de", "timezone": "Europe/Paris", "revision": 4})
+        );
+    }
+
+    #[test]
+    fn a_save_returns_unedited_settings_as_they_were_read() {
+        let read = json!({
+            "language": "de", "localModel": "", "baseDomain": "home.example.test",
+            "geminiApiKey": "****1234", "openaiApiKey": "", "ollamaEndpoint": "http://ollama:11434",
+            "configuredAiProviders": ["ollama"], "futureOption": {"enabled": true}, "revision": 9,
+        });
+        assert_eq!(
+            saved_body(&["/language"], json!({"language": "fr"}), read),
+            json!({
+                "language": "fr", "localModel": "", "baseDomain": "home.example.test",
+                "geminiApiKey": "****", "openaiApiKey": "",
+                "ollamaEndpoint": "http://ollama:11434", "futureOption": {"enabled": true},
+                "revision": 9,
+            })
+        );
+        // Blanks that only mean "withheld" are not written back.
+        assert_eq!(
+            saved_body(
+                &["/language"],
+                json!({"language": "fr"}),
+                json!({
+                    "language": "de", "geminiApiKey": "", "openaiApiKey": "",
+                    "anthropicApiKey": "", "lmStudioEndpoint": "", "ollamaEndpoint": "",
+                    "anthropicEndpoint": "", "permittedAiProviders": ["ollama"],
+                }),
+            ),
+            json!({"language": "fr"})
+        );
+    }
+
+    #[test]
+    fn a_settings_read_that_does_not_decode_stops_the_save() {
+        for body in ["null", "[1]", r#"{"language": 5}"#, r#"{"revision": "9"}"#] {
+            let mut writes = 0;
+            let result = futures::executor::block_on(save_changed_fields(
+                &["/language".into()],
+                &json!({"language": "fr"}),
+                || {
+                    std::future::ready(serde_json::from_str(body).map_err(|error| ApiError {
+                        status: 200,
+                        code: None,
+                        message: error.to_string(),
+                    }))
+                },
+                |_| {
+                    writes += 1;
+                    std::future::ready(Ok(SettingsSaveResponse::default()))
+                },
+            ));
+            assert!(result.is_err(), "{body}");
+            assert_eq!(writes, 0, "{body}");
+        }
+    }
+
+    #[test]
+    fn the_dashboard_is_not_told_defaults_the_server_did_not_send() {
+        assert_eq!(
+            settings_snapshot(&server_read(
+                json!({"language": "de", "openaiApiKey": "sk-plaintext"})
+            )),
+            json!({"language": "de", "openaiApiKey": "****"})
+        );
+    }
+
     /// Runs a save against a server that refuses the first `conflicts` writes,
     /// with another administrator changing the timezone before each re-read.
     fn save_against(conflicts: usize) -> (Result<(), ApiError>, usize, Vec<Value>) {
@@ -840,9 +973,9 @@ mod tests {
             &json!({"language":"fr","timezone":"stale"}),
             || {
                 reads += 1;
-                let server =
-                    json!({"language":"en","timezone":format!("zone-{reads}"),"revision":reads});
-                std::future::ready(Ok(server))
+                std::future::ready(Ok(server_read(
+                    json!({"language":"en","timezone":format!("zone-{reads}"),"revision":reads}),
+                )))
             },
             |payload| {
                 writes.push(payload);
@@ -853,7 +986,7 @@ mod tests {
                         message: "changed".into(),
                     })
                 } else {
-                    Ok(Value::Null)
+                    Ok(SettingsSaveResponse::default())
                 })
             },
         ));

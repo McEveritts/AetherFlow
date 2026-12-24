@@ -3,24 +3,9 @@ use super::super::*;
 use super::{
     is_subtitle_directory_name, is_supported_subtitle_extension, is_video_extension, media_headers,
 };
+pub use af_models::api_files::{SubtitleTrackInfo, SubtitlesDiscoveryResponse};
 
 pub const MAX_SUBTITLE_BYTES: u64 = 2 * 1024 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubtitleTrackInfo {
-    pub path: String,
-    pub name: String,
-    pub label: String,
-    pub language: Option<String>,
-    pub format: String,
-    pub url: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SubtitlesDiscoveryResponse {
-    pub path: String,
-    pub subtitles: Vec<SubtitleTrackInfo>,
-}
 
 fn convert_ass_timestamp_to_vtt(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -484,7 +469,10 @@ pub(super) async fn subtitles_discovery(
         let filesystem = open_configured_user_browser_fs_with_conn(&connection, user_id)?;
         let subtitles =
             discover_subtitles_for_user_with_conn(&connection, &filesystem, &user, &path)?;
-        Ok::<_, McBrowserError>(SubtitlesDiscoveryResponse { path, subtitles })
+        Ok::<_, McBrowserError>(SubtitlesDiscoveryResponse {
+            path,
+            subtitles: subtitles.into(),
+        })
     })
     .await;
 

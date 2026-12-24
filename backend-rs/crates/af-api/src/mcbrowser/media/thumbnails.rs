@@ -1,6 +1,8 @@
 use super::super::policy::Permission;
 use super::super::*;
 use super::{is_image_content_type, media_headers, media_type};
+pub use af_models::api_files::ImageResolution;
+use af_models::crash::Mutex as StdMutex;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
@@ -10,7 +12,6 @@ use image::{
 use std::collections::{HashMap, VecDeque};
 use std::io::Cursor;
 use std::os::unix::fs::MetadataExt;
-use std::sync::Mutex as StdMutex;
 
 pub const MAX_THUMBNAIL_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
 pub const MAX_IMAGE_WIDTH: u32 = 10_000;
@@ -24,12 +25,6 @@ const THUMBNAIL_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 static THUMBNAIL_CACHE: Lazy<StdMutex<ThumbnailCache>> =
     Lazy::new(|| StdMutex::new(ThumbnailCache::default()));
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImageResolution {
-    pub width: u32,
-    pub height: u32,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

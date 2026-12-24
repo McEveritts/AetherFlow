@@ -3,6 +3,13 @@ use super::stream_file;
 use super::updater::get_local_version;
 use crate::auth::{api_error, blocking_auth_work, secure_cookie_enabled, AuthUser};
 use crate::ws::{build_set_cookie, extract_client_ip, extract_client_ip_for_peer, extract_cookie};
+use af_models::api_backups::{
+    BackupDeleteResponse, BackupDownloadResponse, BackupFile, BackupOverview,
+    BackupOverviewSchedule, BackupRetention, BackupRunResponse, BackupSchedule, BackupScheduleMode,
+    BackupTotals, LatestBackup, RestoreGuidance, RestoreStep, SetBackupScheduleRequest,
+    BACKUP_KIND_SQLITE_SNAPSHOT,
+};
+use af_models::crash::Mutex;
 use axum::extract::{Path, Query, Request};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
@@ -11,14 +18,12 @@ use once_cell::sync::Lazy;
 use rand::RngCore;
 use regex::Regex;
 use rusqlite::{params, OptionalExtension};
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path as StdPath, PathBuf};
-use std::sync::Mutex;
 use std::time::{Duration as StdDuration, Instant};
 
 static VALID_BACKUP_FILENAME_RE: Lazy<Regex> =
@@ -29,37 +34,6 @@ pub(super) const DEFAULT_BACKUP_CHUNK_SIZE: u64 = 10 * 1024 * 1024; // 10 MiB
 const MAX_RETAINED_BACKUPS: usize = 10;
 const RETENTION_DAYS: i64 = 7;
 const DEFAULT_BACKUP_DIR: &str = "/var/lib/aetherflow/backups";
-/// Dashboard, scheduled, and uploaded backups are all standalone SQLite snapshots.
-const BACKUP_KIND_SQLITE_SNAPSHOT: &str = "sqlite-snapshot";
-
-fn default_backup_kind() -> String {
-    BACKUP_KIND_SQLITE_SNAPSHOT.to_string()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BackupFile {
-    pub filename: String,
-    pub size: i64,
-    pub timestamp: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub checksum: String,
-    /// AetherFlow version recorded in the backup manifest.
-    #[serde(default)]
-    pub app_version: Option<String>,
-    #[serde(default = "default_backup_kind")]
-    pub kind: String,
-    /// Only artifacts that passed checksum and manifest verification are ever listed.
-    #[serde(default)]
-    pub verified: bool,
-    /// When this server created the snapshot. `None` for an imported file, whose real
-    /// creation time is unknown; `timestamp` then repeats the import time.
-    #[serde(default)]
-    pub created_at: Option<String>,
-    /// When the file was uploaded here. `None` for snapshots this server created.
-    #[serde(default)]
-    pub imported_at: Option<String>,
-}
-
 pub fn get_active_db_path() -> PathBuf {
     let has_env_override = [
         "AF_DB_PATH",
@@ -789,7 +763,13 @@ pub async fn prepare_backup_download(Path(filename): Path<String>, req: Request)
         Ok(token) => token,
         Err(error) => return api_error(StatusCode::SERVICE_UNAVAILABLE, "BUSY", error.to_string()),
     };
-    let mut response = Json(serde_json::json!({"url": format!("/api/v1/admin/backup/download/{}", urlencoding::encode(&filename))})).into_response();
+    let mut response = Json(BackupDownloadResponse {
+        url: format!(
+            "/api/v1/admin/backup/download/{}",
+            urlencoding::encode(&filename)
+        ),
+    })
+    .into_response();
     if let Ok(value) = HeaderValue::from_str(&backup_ticket_cookie(&token, 60)) {
         response.headers_mut().append(header::SET_COOKIE, value);
     }
@@ -906,20 +886,20 @@ pub fn perform_system_backup() -> anyhow::Result<BackupFile> {
         imported_at: None,
         timestamp: receipt.manifest.created_at,
         checksum,
-        kind: default_backup_kind(),
+        kind: BACKUP_KIND_SQLITE_SNAPSHOT.to_string(),
         verified: true,
     })
 }
 
 pub async fn run_backup() -> Response {
     match blocking_backup_work(perform_system_backup).await {
-        Ok(Ok(bf)) => Json(serde_json::json!({
-            "message": "Backup completed successfully",
-            "filename": bf.filename,
-            "size": bf.size,
-            "checksum": bf.checksum,
-            "timestamp": bf.timestamp,
-        }))
+        Ok(Ok(bf)) => Json(BackupRunResponse {
+            message: "Backup completed successfully".to_owned(),
+            filename: bf.filename,
+            size: bf.size,
+            checksum: bf.checksum,
+            timestamp: bf.timestamp,
+        })
         .into_response(),
         Ok(Err(e)) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1008,7 +988,7 @@ pub(super) fn scan_backup_inventory(backup_dir: &StdPath) -> std::io::Result<Bac
             timestamp: ts,
             checksum: verification.actual_sha256,
             app_version,
-            kind: default_backup_kind(),
+            kind: BACKUP_KIND_SQLITE_SNAPSHOT.to_string(),
             verified: true,
         });
     }
@@ -1051,7 +1031,7 @@ fn shell_quote(value: &str) -> String {
 /// The host recovery workflow for a dashboard backup, as documented in `docs/RUNBOOK.md`
 /// ("Backup & Staged Restore"). Restores run through the root `af` CLI on the host; the API
 /// never overwrites its own live database.
-pub(super) fn backup_restore_guidance(backup_dir: &StdPath) -> serde_json::Value {
+pub(super) fn backup_restore_guidance(backup_dir: &StdPath) -> RestoreGuidance {
     // `sudo` drops `AETHERFLOW_BACKUP_DIR`, so a non-default directory has to be explicit.
     let dir_flag = if backup_dir == StdPath::new(DEFAULT_BACKUP_DIR) {
         String::new()
@@ -1064,9 +1044,13 @@ pub(super) fn backup_restore_guidance(backup_dir: &StdPath) -> serde_json::Value
     let restore = format!(
         "sudo af backup restore <backup-filename>{dir_flag} --target-root / --allow-overwrite --confirm-destructive-restore --trusted-sqlite-uid \"$(id -u aetherflow)\" --trusted-sqlite-gid \"$(id -g aetherflow)\""
     );
-    let step = |id: &str, description: &str, command: String| serde_json::json!({"id": id, "description": description, "command": command});
-    serde_json::json!({
-        "steps": [
+    let step = |id: &str, description: &str, command: String| RestoreStep {
+        id: id.to_owned(),
+        description: description.to_owned(),
+        command,
+    };
+    RestoreGuidance {
+        steps: vec![
             step(
                 "verify",
                 "Check the backup file against its checksum and manifest.",
@@ -1093,11 +1077,13 @@ pub(super) fn backup_restore_guidance(backup_dir: &StdPath) -> serde_json::Value
                 format!("sudo af backup recover-interrupted{dir_flag} --target-root /"),
             ),
         ],
-        "command": restore,
-    })
+        command: restore,
+    }
 }
 
-fn query_backup_schedule_conn(conn: &rusqlite::Connection) -> rusqlite::Result<serde_json::Value> {
+fn query_backup_schedule_conn(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<BackupOverviewSchedule> {
     let window = query_optimal_backup_window_conn(conn)?;
     // `smart_backup_last_run` is created lazily by the scheduler, so it may not exist yet.
     let last_run: Option<String> = conn
@@ -1108,19 +1094,19 @@ fn query_backup_schedule_conn(conn: &rusqlite::Connection) -> rusqlite::Result<s
         )
         .ok()
         .filter(|value: &String| !value.trim().is_empty());
-    Ok(serde_json::json!({
-        "mode": window["mode"],
-        "optimalWindow": window["optimal_window"],
-        "nextRunAt": window.get("next_backup_at").cloned().unwrap_or(serde_json::Value::Null),
-        "lastRunAt": last_run,
-        "running": window["running"],
-    }))
+    Ok(BackupOverviewSchedule {
+        mode: window.mode,
+        optimal_window: window.optimal_window,
+        next_run_at: window.next_backup_at,
+        last_run_at: last_run,
+        running: window.running,
+    })
 }
 
 pub(super) fn build_backup_overview(
     conn: &rusqlite::Connection,
     backup_dir: &StdPath,
-) -> anyhow::Result<serde_json::Value> {
+) -> anyhow::Result<BackupOverview> {
     let schedule = query_backup_schedule_conn(conn)?;
     let inventory = scan_backup_inventory(backup_dir)?;
     let bytes: i64 = inventory
@@ -1139,30 +1125,31 @@ pub(super) fn build_backup_overview(
                 backup.filename.as_str(),
             )
         })
-        .map(|backup| {
-            serde_json::json!({
-                "filename": backup.filename,
-                "timestamp": backup.timestamp,
-                "size": backup.size,
-            })
+        .map(|backup| LatestBackup {
+            filename: backup.filename.clone(),
+            timestamp: backup.timestamp.clone(),
+            size: backup.size,
         });
-    Ok(serde_json::json!({
-        "directory": backup_dir.to_string_lossy(),
-        "retention": {
-            "maxBackups": MAX_RETAINED_BACKUPS,
-            "maxAgeDays": RETENTION_DAYS,
-        },
-        "schedule": schedule,
-        "totals": {"count": inventory.backups.len(), "bytes": bytes},
-        "latest": latest,
-        "skipped": inventory.skipped,
-        "restore": backup_restore_guidance(backup_dir),
-    }))
+    Ok(BackupOverview {
+        directory: Some(backup_dir.to_string_lossy().into_owned()),
+        retention: Some(BackupRetention {
+            max_backups: MAX_RETAINED_BACKUPS,
+            max_age_days: RETENTION_DAYS,
+        }),
+        schedule: Some(schedule),
+        totals: Some(BackupTotals {
+            count: inventory.backups.len(),
+            bytes,
+        }),
+        latest,
+        skipped: inventory.skipped,
+        restore: backup_restore_guidance(backup_dir),
+    })
 }
 
 pub async fn get_backup_overview() -> Response {
     let _inventory = BACKUP_INVENTORY_LOCK.lock().await;
-    let result = blocking_backup_work(|| -> anyhow::Result<serde_json::Value> {
+    let result = blocking_backup_work(|| -> anyhow::Result<BackupOverview> {
         let conn = af_db::get_read_conn()?;
         build_backup_overview(&conn, &get_backup_dir())
     })
@@ -1383,10 +1370,11 @@ pub async fn delete_backup(
     })
     .await;
     match result {
-        Ok(Ok(filename)) => {
-            Json(serde_json::json!({"message": "Backup deleted", "filename": filename}))
-                .into_response()
-        }
+        Ok(Ok(filename)) => Json(BackupDeleteResponse {
+            message: "Backup deleted".to_owned(),
+            filename,
+        })
+        .into_response(),
         Ok(Err(error)) => error.into_response(),
         Err(error) => error.into_response(),
     }
@@ -1567,7 +1555,7 @@ pub async fn download_backup(
 
 pub(super) fn query_optimal_backup_window_conn(
     conn: &rusqlite::Connection,
-) -> rusqlite::Result<serde_json::Value> {
+) -> rusqlite::Result<BackupSchedule> {
     let (mode, next_run): (String, String) = conn
         .query_row(
             "SELECT COALESCE(backup_schedule_mode, 'manual'), COALESCE(backup_next_run_at, '') FROM settings WHERE id = 1",
@@ -1577,19 +1565,18 @@ pub(super) fn query_optimal_backup_window_conn(
         .optional()?
         .unwrap_or_else(|| ("manual".to_string(), String::new()));
     let analysis = af_services::workers::analyze_optimal_backup_window(conn);
-    let mut payload = serde_json::json!({
-        "mode": mode,
-        "running": mode == "smart",
-        "optimal_window": analysis,
-    });
-    if !next_run.is_empty() {
-        payload["next_backup_at"] = serde_json::Value::String(next_run);
-    }
-    Ok(payload)
+    let mode = BackupScheduleMode::from(mode);
+    Ok(BackupSchedule {
+        message: None,
+        running: mode == BackupScheduleMode::Smart,
+        mode: Some(mode),
+        optimal_window: Some(analysis),
+        next_backup_at: Some(next_run).filter(|next_run| !next_run.is_empty()),
+    })
 }
 
 pub async fn get_optimal_backup_window() -> Response {
-    let result = tokio::task::spawn_blocking(|| -> anyhow::Result<serde_json::Value> {
+    let result = tokio::task::spawn_blocking(|| -> anyhow::Result<BackupSchedule> {
         let conn = af_db::get_read_conn()?;
         Ok(query_optimal_backup_window_conn(&conn)?)
     })
@@ -1616,15 +1603,17 @@ pub async fn get_optimal_backup_window() -> Response {
 }
 
 pub async fn set_backup_schedule(Json(req): Json<serde_json::Value>) -> Response {
-    let Some(mode @ ("manual" | "smart")) = req.get("mode").and_then(|v| v.as_str()) else {
+    let Ok(SetBackupScheduleRequest {
+        mode: mode @ (BackupScheduleMode::Manual | BackupScheduleMode::Smart),
+    }) = serde_json::from_value(req)
+    else {
         return api_error(
             StatusCode::BAD_REQUEST,
             "BAD_REQUEST",
             "Mode must be 'manual' or 'smart'",
         );
     };
-    let mode = mode.to_owned();
-    tokio::task::spawn_blocking(move || set_backup_schedule_blocking(&mode))
+    tokio::task::spawn_blocking(move || set_backup_schedule_blocking(mode))
         .await
         .unwrap_or_else(|_| {
             api_error(
@@ -1635,7 +1624,7 @@ pub async fn set_backup_schedule(Json(req): Json<serde_json::Value>) -> Response
         })
 }
 
-fn set_backup_schedule_blocking(mode: &str) -> Response {
+fn set_backup_schedule_blocking(mode: BackupScheduleMode) -> Response {
     af_services::workers::ensure_smart_backup_columns();
     let analysis = {
         let Ok(conn) = af_db::get_read_conn() else {
@@ -1654,7 +1643,7 @@ fn set_backup_schedule_blocking(mode: &str) -> Response {
             "Database unavailable",
         );
     };
-    let (next_run, window_json, smart_enabled) = if mode == "smart" {
+    let (next_run, window_json, smart_enabled) = if mode == BackupScheduleMode::Smart {
         let aligned =
             af_services::workers::compute_next_optimal_backup_at(Utc::now(), analysis.optimal_hour)
                 .to_rfc3339();
@@ -1673,7 +1662,7 @@ fn set_backup_schedule_blocking(mode: &str) -> Response {
              smart_backup_hour = ?5
          WHERE id = 1",
             params![
-                mode,
+                mode.as_str(),
                 next_run,
                 window_json,
                 smart_enabled,
@@ -1688,12 +1677,12 @@ fn set_backup_schedule_blocking(mode: &str) -> Response {
             "Failed to persist backup schedule",
         );
     }
-    Json(serde_json::json!({
-        "message": "Backup schedule mode updated",
-        "mode": mode,
-        "running": mode == "smart",
-        "optimal_window": analysis,
-        "next_backup_at": next_run,
-    }))
+    Json(BackupSchedule {
+        message: Some("Backup schedule mode updated".to_owned()),
+        running: mode == BackupScheduleMode::Smart,
+        mode: Some(mode),
+        optimal_window: Some(analysis),
+        next_backup_at: Some(next_run),
+    })
     .into_response()
 }

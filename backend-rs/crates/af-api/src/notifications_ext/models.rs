@@ -1,66 +1,26 @@
-use serde::{Deserialize, Serialize};
+use std::fmt;
 
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct RegenerateRecoveryReq {
-    #[serde(default)]
-    pub code: String,
-    #[serde(default)]
-    pub password: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct CreateRuleReq {
-    #[serde(default)]
-    pub name: String,
-    #[serde(default)]
-    pub condition_type: String,
-    #[serde(default)]
-    pub condition_value: String,
-    #[serde(default = "default_rule_level")]
-    pub level: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct UpdateRuleReq {
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub condition_type: Option<String>,
-    #[serde(default)]
-    pub condition_value: Option<String>,
-    #[serde(default)]
-    pub level: Option<String>,
-    #[serde(default)]
-    pub enabled: Option<bool>,
-}
-
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct CreateChannelReq {
-    #[serde(default)]
-    pub name: String,
-    #[serde(rename = "type", default)]
-    pub channel_type: String,
-    #[serde(default)]
-    pub config: serde_json::Value,
-    #[serde(default = "default_enabled")]
-    pub enabled: bool,
-}
-
-fn default_enabled() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A delivery channel as stored, with its config as JSON text.
+#[derive(Clone)]
 pub struct StoredChannel {
     pub id: i64,
     pub name: String,
-    #[serde(rename = "type")]
     pub channel_type: String,
+    /// Holds webhook URLs and tokens, so `Debug` does not print it.
     pub config: String,
     pub enabled: bool,
     pub created_at: String,
 }
 
-fn default_rule_level() -> String {
-    "warning".into()
+impl fmt::Debug for StoredChannel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredChannel")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("channel_type", &self.channel_type)
+            .field("config", &"[redacted]")
+            .field("enabled", &self.enabled)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
 }

@@ -4,21 +4,25 @@ Browser verification for the 4-crate Leptos Rust WebAssembly dashboard (`fronten
 
 See [Testing AetherFlow](../../../docs/testing.md) for the broader Rust, Python, and release-bundle test suite.
 
-## Test Suites (22 Specs Total · 68 Tests)
+## Test Suites
 
-`e2e/tests/e2e/` contains **22** Playwright spec files (**68** tests) split into live/mixed-stream API integration specs and deterministic fixture-backed contract & security specs:
+List the current specs with `git ls-files 'e2e/tests/e2e/*.spec.ts'` from the repository root, or every test with `npx playwright test --list` from `e2e/` (no running API needed). When you add or remove a spec, update this list.
 
-- **Live & Mixed-Stream E2E (`7` `*.live.spec.ts` specs · `23` tests)**:
+- **Live & Mixed-Stream E2E (`*.live.spec.ts`)**:
   - `embedded.live.spec.ts`: Core end-to-end verification against a live `aetherflow-api` and disposable SQLite database (cold WASM startup, bundled OpenAPI viewer CSP, selected WASM bundle/worker/CSP/caching/encoding invariants, HttpOnly session login, telemetry history & WebSocket reconnect, cross-tab account-switch upload cancellation on injected `403 CSRF_INVALID`, public WAV share audio preview under production CSP, persisted backups/avatar/OIDC app management, live service-worker cache boundaries, and unmarked plugin-proxy 401 behavior).
+  - `wasm.marketplace.live.spec.ts`: The real Marketplace catalog on the real API (every package and icon, search and filters, Nightly channels, and per-app traffic on Overview). It never sends a package install, update, repair, or removal.
   - `wasm.body.live.spec.ts`, `wasm.cache.live.spec.ts`, `wasm.persistence.live.spec.ts`, `wasm.share-body.live.spec.ts`, `wasm.upload.live.spec.ts`, `wasm.worker.live.spec.ts`: Focused suites covering real streamed portability archive abort/completion (`wasm.body`), service-worker cache & UA boundaries (`wasm.cache`), SQLite Users/Notifications persistence (`wasm.persistence`), public share streamed preview caps & URL revocation (`wasm.share-body`), resumable TUS overwrite/error policy uploads (`wasm.upload`), and dedicated WASM worker native-error fallback (`wasm.worker`). Note that `wasm.body.live.spec.ts` and `wasm.share-body.live.spec.ts` combine mocked JSON metadata (`support/mockAetherFlow.ts`) with real streamed HTTP responses from an ephemeral same-origin loopback proxy.
-- **Deterministic API-Fixture Security, Functional & Parity Specs (`15` specs · `45` tests)**:
+- **Deterministic API-Fixture Security, Functional & Parity Specs (every other `*.spec.ts`)**:
   - **Core & Auth**: `login.spec.ts`, `oauth.spec.ts`, `wasm.oidc-device-inbox.spec.ts`, `wasm.recovery.spec.ts`, `wasm.session.spec.ts`.
   - **Peer Clustering & Server Switching**: `wasm.cluster.spec.ts` (endpoint updates, confirmed link revocation, grant editor security contracts, local-storage confinement) and `wasm.peer-switching.spec.ts` (active-server switcher, `SERVER_EPOCH` active-server epoch token / `AreaFence` per-tab stale-response discard guard, WebSocket close code 4403 revocation, TUS Location SSRF validation, remote public-origin share enforcement, and upload abort across Write→Read→Write transitions).
-  - **Dashboard Contracts, Security & Parity**: `wasm.history.spec.ts`, `wasm.mcbrowser-parity.spec.ts`, `wasm.network.spec.ts`, `wasm.operator-parity.spec.ts`, `wasm.parity.spec.ts`, `wasm.settings.spec.ts`, `wasm.share.spec.ts`, `wasm.workflows.spec.ts`.
+  - **Marketplace**: `wasm.marketplace.spec.ts` (catalog states, install, update, repair, and removal, busy hosts and failed jobs, Stable/Nightly switching, and Overview traffic).
+  - **Dashboard Contracts, Security & Parity**: `wasm.assistant.spec.ts` (chat, notification and AI provider answers the dashboard cannot read), `wasm.history.spec.ts`, `wasm.inbox.spec.ts` (approval requests that cannot be fully read offer no Approve), `wasm.mcbrowser-parity.spec.ts`, `wasm.network.spec.ts`, `wasm.operator-parity.spec.ts` (restart receipts, app launch links, and live telemetry, transcode progress and blueprint sync answers the dashboard cannot read), `wasm.parity.spec.ts`, `wasm.settings.spec.ts` (settings saves that lose a race, 2FA enrollment, session revocation, an update launch with an unreadable answer, and account, backup, scan, user and audit answers the dashboard cannot read), `wasm.share.spec.ts`, `wasm.workflows.spec.ts`.
+
+There are no screenshot, accessibility, or design-rule specs. They were deleted in December 2026; see [Design System: Enforcement](../../../docs/design-system.md#enforcement).
 
 ## Browser Matrix
 
-`e2e/playwright.config.ts` defines three projects (`chromium`, `firefox`, `webkit`). In `.github/workflows/ci.yml`:
+`e2e/playwright.config.ts` defines three projects (`chromium`, `firefox`, `webkit`). `.gitlab-ci.yml` and `.github/workflows/ci.yml` both run these two jobs:
 
 - **`embedded-e2e`** runs `[.]live[.]spec[.]ts$` across `chromium`, `firefox`, and `webkit` against the live isolated Rust API and external WASM bundle.
 - **`embedded-contracts`** runs non-live contract specs on `chromium` (`1/1`, `--workers=2`).
@@ -35,13 +39,13 @@ From the repository root:
 npm ci
 (cd e2e && npx playwright install --with-deps chromium firefox webkit)
 
-# Default: runs the 7 *.live.spec.ts specs (E2E_PLAYWRIGHT_SPECS defaults via :- to [.]live[.]spec[.]ts$)
+# Default: runs the *.live.spec.ts specs (E2E_PLAYWRIGHT_SPECS defaults via :- to [.]live[.]spec[.]ts$)
 bash scripts/run_embedded_e2e.sh \
   --binary /path/to/release/aetherflow-api \
   --static-dir /path/to/release/web/dist \
   --port 18080 --playwright
 
-# Run all 22 specs (pass a non-empty filter/path relative to e2e/; empty "" falls back to [.]live[.]spec[.]ts$)
+# Run every spec (pass a non-empty filter/path relative to e2e/; empty "" falls back to [.]live[.]spec[.]ts$)
 E2E_PLAYWRIGHT_SPECS="tests/e2e" bash scripts/run_embedded_e2e.sh \
   --binary /path/to/release/aetherflow-api \
   --static-dir /path/to/release/web/dist \
@@ -57,7 +61,7 @@ bash scripts/run_embedded_e2e.sh \
 
 ### Direct Playwright & npm Scripts Inside `e2e/`
 
-With an isolated Rust API already serving `web/dist` (note: `npm run test:e2e` includes `*.live.spec.ts`, which require harness-injected environment variables from `scripts/run_embedded_e2e.sh --playwright`; against a standalone server, invoke fixture-backed specs explicitly):
+With an isolated Rust API already serving `web/dist` (note: `npm run test:e2e` includes `*.live.spec.ts`, which require harness-injected environment variables from `scripts/run_embedded_e2e.sh --playwright`; against a standalone server, invoke fixture-backed specs explicitly; `test:e2e:visual` and `test:e2e:update` select tests tagged `@visual`, and no test has that tag):
 
 ```bash
 cd e2e

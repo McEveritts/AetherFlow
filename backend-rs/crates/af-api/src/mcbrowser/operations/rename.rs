@@ -2,7 +2,9 @@ use super::copy::{
     allocate_version_suffix_path, validate_conflict_destination,
     validate_distinct_non_nested_paths, MAX_VERSION_SUFFIX_ATTEMPTS,
 };
-use super::types::{CopyMoveResponse, OperationConflictPolicy, RenameMoveRequest};
+use super::types::{
+    requested_conflict_policy, CopyMoveRequest, CopyMoveResponse, OperationConflictPolicy,
+};
 use super::MAX_SEARCH_ENTRIES;
 use crate::auth::AuthUser;
 use crate::mcbrowser::{
@@ -486,12 +488,12 @@ pub(super) fn execute_rename_for_user_with_accounting_conn(
 
 pub(crate) async fn execute_rename_request(
     auth_user: AuthUser,
-    req: RenameMoveRequest,
+    req: CopyMoveRequest,
 ) -> Result<CopyMoveResponse, McBrowserError> {
     let user_id = validate_mcbrowser_user(&auth_user)?;
     let from_path = normalize_relative_path(&req.from, false)?;
     let to_path = normalize_relative_path(&req.to, false)?;
-    let conflict_policy = req.resolved_conflict_policy()?;
+    let conflict_policy = requested_conflict_policy(&req)?;
     let _ = validate_conflict_destination(&from_path, &to_path, "move", conflict_policy)?;
 
     let from_for_task = from_path.clone();

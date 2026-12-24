@@ -62,7 +62,7 @@ function buildRichNetworkStatus(nowMs = Date.now(), overrides: {
               public_key: 'DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=',
               allowed_ips: '10.66.66.5/32',
               endpoint: '',
-              latest_handshake: 0,
+              latest_handshake: '0',
               transfer_rx: '0',
               transfer_tx: '0',
               persistent_keepalive: 25,
@@ -74,7 +74,7 @@ function buildRichNetworkStatus(nowMs = Date.now(), overrides: {
               public_key: 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=',
               allowed_ips: '10.66.66.4/32',
               endpoint: '192.0.2.19:51820',
-              latest_handshake: Math.floor((nowMs - 2 * 3600_000) / 1000),
+              latest_handshake: String(Math.floor((nowMs - 2 * 3600_000) / 1000)),
               transfer_rx: String(214_748_364_800),
               transfer_tx: String(310_421_123_456),
               persistent_keepalive: 25,
@@ -86,7 +86,7 @@ function buildRichNetworkStatus(nowMs = Date.now(), overrides: {
               public_key: 'EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE=',
               allowed_ips: '10.66.66.6/32',
               endpoint: '198.51.100.77:51820',
-              latest_handshake: Math.floor((nowMs - 65_000) / 1000),
+              latest_handshake: String(Math.floor((nowMs - 65_000) / 1000)),
               transfer_rx: String(314_572_800),
               transfer_tx: String(125_829_120),
               persistent_keepalive: 25,
@@ -98,7 +98,7 @@ function buildRichNetworkStatus(nowMs = Date.now(), overrides: {
               public_key: 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=',
               allowed_ips: '10.66.66.2/32, fd42:42:42::2/128',
               endpoint: '198.51.100.14:53142',
-              latest_handshake: Math.floor((nowMs - 14_000) / 1000),
+              latest_handshake: String(Math.floor((nowMs - 14_000) / 1000)),
               transfer_rx: String(48_318_382_080),
               transfer_tx: String(192_414_534_860),
               persistent_keepalive: 25,
@@ -110,7 +110,7 @@ function buildRichNetworkStatus(nowMs = Date.now(), overrides: {
               public_key: 'FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF=',
               allowed_ips: '10.66.66.3/32',
               endpoint: '203.0.113.88:41904',
-              latest_handshake: Math.floor((nowMs - 42_000) / 1000),
+              latest_handshake: String(Math.floor((nowMs - 42_000) / 1000)),
               transfer_rx: String(12_884_901_888),
               transfer_tx: String(64_424_509_440),
               persistent_keepalive: 25,
@@ -573,3 +573,36 @@ test.describe('Outline VPN key management', () => {
 
 });
 
+test.describe('Network answers the page cannot read', () => {
+
+  test('show an error and leave the last good peers on screen', async ({ page }) => {
+    await installRichNetworkFixtures(page);
+    const good = buildRichNetworkStatus();
+    const renamed = {
+      ...good,
+      wireguard: {
+        ...good.wireguard,
+        peers: good.wireguard.peers.map(({ public_key, ...peer }) => ({ ...peer, pubkey: public_key })),
+      },
+    };
+    let answer: Record<string, unknown> = renamed;
+    await page.route('**/api/v1/admin/network/status', (route) => json(route, answer));
+
+    await page.goto('/?tab=network');
+    const alert = page.getByRole('alert').filter({ hasText: 'Invalid API response' });
+    await expect(alert).toBeVisible();
+    await expect(alert).toContainText('public_key');
+
+    answer = good;
+    await alert.getByRole('button', { name: 'Retry', exact: true }).click();
+    const peer = page.getByText('alex-workstation', { exact: true }).first();
+    await expect(peer).toBeVisible();
+    await expect(alert).toHaveCount(0);
+
+    answer = renamed;
+    await page.getByRole('button', { name: 'Refresh network', exact: true }).click();
+    await expect(alert).toBeVisible();
+    await expect(peer).toBeVisible();
+  });
+
+});

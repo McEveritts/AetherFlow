@@ -1712,8 +1712,21 @@ mod p3_backup_tests {
         let _ = fs::remove_dir_all(&tmp_root);
     }
 
+    /// One read of `/proc/locks` can miss a lock that is held: the kernel hands the list out in
+    /// pieces, and locks released elsewhere in between move the rest up. So the lock only counts
+    /// as gone when ten reads in a row do not show it.
     #[cfg(target_os = "linux")]
     fn pid_holds_proc_posix_lock(pid: u32, dev: u64, ino: u64, byte_offset: u64) -> bool {
+        (0..10).any(|attempt| {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            proc_locks_shows_posix_lock(pid, dev, ino, byte_offset)
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn proc_locks_shows_posix_lock(pid: u32, dev: u64, ino: u64, byte_offset: u64) -> bool {
         let Ok(locks_txt) = fs::read_to_string("/proc/locks") else {
             return false;
         };

@@ -1,12 +1,21 @@
 use super::settings::{
-    draft_value, encode, poll_resource, poll_resource_when, text, DraftButtons, DraftCheck,
-    DraftInput, DraftSelect, ResourceFeedback, SettingsCallout, SettingsEmpty, SettingsGroup,
+    draft_value, poll_resource, poll_resource_when, text, DraftButtons, DraftCheck, DraftInput,
+    DraftSelect, ResourceFeedback, SettingsCallout, SettingsEmpty, SettingsGroup,
 };
-use crate::state::{app, json_rows, use_api, use_api_when, ApiResource, PeerArea};
+use crate::state::{app, use_api_typed, use_api_typed_when, ApiResource, PeerArea};
 use crate::tabs::l10n::{tt, tt_with};
 use crate::tabs::l10n::{ActionMenu, ConfirmDialog, DataGrid, Modal};
+use crate::tabs::typed_feedback::{feedback_of, is_decode_error};
 use crate::tabs::GrantInvalidationBoundary;
-use af_web_core::{api::ApiClient, draft::FormDraft};
+use af_models::api_notifications::{
+    ChannelConfig, CreateNotificationChannelRequest, CreateNotificationRuleRequest, Notification,
+    NotificationAck, NotificationChannel, NotificationChannelsList, NotificationCreated,
+    NotificationRule, NotificationRulesList, NotificationsPage, UpdateNotificationRuleRequest,
+};
+use af_web_core::{
+    api::{json_body, ApiClient, ApiError},
+    draft::FormDraft,
+};
 use af_web_ui::{GridColumn, Icon, IconName};
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -48,11 +57,11 @@ fn mask_middle(raw: &str) -> String {
 /// The delivery target a channel row may show. The API replaces every secret
 /// (webhook URL, tokens, password) with a mask, so a target comes only from
 /// Telegram's readable chat id; other channels show their provider alone.
-fn channel_target(channel: &Value) -> Option<String> {
-    if channel["type"] != "telegram" {
+fn channel_target(channel: &NotificationChannel) -> Option<String> {
+    if channel.channel_type != "telegram" {
         return None;
     }
-    let chat = channel["config"]["chat_id"].as_str()?.trim();
+    let chat = channel.config.0["chat_id"].as_str()?.trim();
     (!chat.is_empty() && !chat.contains('•')).then(|| mask_middle(chat))
 }
 
@@ -108,20 +117,27 @@ fn format_rule_threshold(condition_type: &str, condition_value: &str) -> String 
 }
 
 /// An alert rule as the grid shows it: the stored fields plus localized labels.
-fn rule_grid_row(context: crate::state::AppContext, mut row: Value) -> Value {
-    let condition_type = text(&row, "condition_type");
-    let threshold = format_rule_threshold(&condition_type, &text(&row, "condition_value"));
-    row["condition_type_label"] = json!(tt(context, rule_trigger_label(&condition_type)));
-    row["condition_value_label"] = json!(threshold);
-    row["level_label"] = json!(tt(context, rule_severity_label(&text(&row, "level"))));
-    row
+fn rule_grid_row(context: crate::state::AppContext, rule: &NotificationRule) -> Value {
+    json!({
+        "id": rule.id,
+        "name": rule.name,
+        "enabled": rule.enabled,
+        "level": rule.level,
+        "condition_type_label": tt(context, rule_trigger_label(&rule.condition_type)),
+        "condition_value_label":
+            format_rule_threshold(&rule.condition_type, &rule.condition_value),
+        "level_label": tt(context, rule_severity_label(&rule.level)),
+    })
 }
 
 /// The inline switch changes only `enabled`. The endpoint is a partial update:
 /// sending the cached row back could undo another admin's edit, or be refused
 /// by the name and severity checks.
-fn rule_toggle_payload(enabled: bool) -> Value {
-    json!({ "enabled": enabled })
+fn rule_toggle_request(enabled: bool) -> UpdateNotificationRuleRequest {
+    UpdateNotificationRuleRequest {
+        enabled: Some(enabled),
+        ..Default::default()
+    }
 }
 
 /// Whether the clicked element is the one that has keyboard focus.
@@ -167,103 +183,187 @@ fn chip_cell(label: String, tone: Option<&'static str>) -> Option<AnyView> {
     })
 }
 
-fn severity_of(row: &Value) -> &str {
-    row["level"]
-        .as_str()
-        .or_else(|| row["severity"].as_str())
-        .unwrap_or_default()
-}
-
 fn channel_form() -> Value {
     json!({"name":"","type":"discord","webhook_url":"","bot_token":"","chat_id":"","token":"","enabled":true})
 }
-fn rule_form() -> Value {
-    json!({"name":"","condition_type":"service_down","condition_value":"","level":"warning","enabled":true})
+
+/// The editable part of an alert rule. The editor keeps it as a JSON draft.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RuleForm {
+    name: String,
+    condition_type: String,
+    condition_value: String,
+    level: String,
+    /// `None` when the server did not say. It is then left as stored.
+    enabled: Option<bool>,
 }
-fn saved_rule(previous_id: Option<i64>, sent: &Value, response: &Value) -> Option<(i64, Value)> {
-    let id = previous_id
-        .or_else(|| response["id"].as_i64())
-        .filter(|id| *id > 0)?;
-    let mut baseline = sent.clone();
-    if previous_id.is_none() {
-        // The create endpoint returns an ID and normalizes these fields;
-        // subsequent updates preserve the values in their submitted body.
-        baseline["name"] = json!(text(sent, "name").trim());
-        baseline["condition_value"] = json!(text(sent, "condition_value").trim());
-        let level = text(sent, "level");
-        baseline["level"] = json!(if level.trim().is_empty() {
-            "warning"
-        } else {
-            level.trim()
-        });
-        baseline["enabled"] = json!(true);
-    }
-    Some((id, baseline))
-}
-fn validate_rule(value: &Value) -> Result<(), &'static str> {
-    let rule = super::contracts::decode::<super::contracts::NotificationRule>(value);
-    if rule.name.trim().is_empty() || rule.condition_value.trim().is_empty() {
-        return Err("Rule name and condition value are required");
-    }
-    if rule.condition_type != "service_down"
-        && !rule
-            .condition_value
-            .trim()
-            .parse::<f64>()
-            .is_ok_and(|v| v.is_finite() && v > 0.0 && v <= 100.0)
-    {
-        return Err("Choose a percentage threshold between 0 and 100");
-    }
-    Ok(())
-}
-/// The stored read state: `read`, `unread`, or whatever status the row reports.
-fn read_state(row: &Value) -> &str {
-    match &row["read"] {
-        Value::Bool(true) => "read",
-        Value::Bool(false) => "unread",
-        Value::Number(value) => {
-            if value.as_u64() == Some(1) {
-                "read"
-            } else {
-                "unread"
-            }
+
+impl RuleForm {
+    fn blank() -> Self {
+        Self {
+            name: String::new(),
+            condition_type: "service_down".into(),
+            condition_value: String::new(),
+            level: "warning".into(),
+            enabled: Some(true),
         }
-        Value::String(value) => match value.as_str() {
-            "true" | "1" => "read",
-            "false" | "0" => "unread",
-            other => other,
-        },
-        _ => row["status"].as_str().unwrap_or("unread"),
+    }
+
+    fn from_rule(rule: &NotificationRule) -> Self {
+        Self {
+            name: rule.name.clone(),
+            condition_type: rule.condition_type.clone(),
+            condition_value: rule.condition_value.clone(),
+            level: rule.level.clone(),
+            enabled: rule.enabled,
+        }
+    }
+
+    fn from_draft(draft: &Value) -> Self {
+        Self {
+            name: text(draft, "name"),
+            condition_type: text(draft, "condition_type"),
+            condition_value: text(draft, "condition_value"),
+            level: text(draft, "level"),
+            enabled: draft["enabled"].as_bool(),
+        }
+    }
+
+    fn to_draft(&self) -> Value {
+        json!({
+            "name": self.name,
+            "condition_type": self.condition_type,
+            "condition_value": self.condition_value,
+            "level": self.level,
+            "enabled": self.enabled,
+        })
+    }
+
+    /// A new rule always starts enabled, so the request has no such field.
+    fn create_request(&self) -> CreateNotificationRuleRequest {
+        CreateNotificationRuleRequest {
+            name: self.name.clone(),
+            condition_type: self.condition_type.clone(),
+            condition_value: self.condition_value.clone(),
+            level: self.level.clone(),
+        }
+    }
+
+    fn update_request(&self) -> UpdateNotificationRuleRequest {
+        UpdateNotificationRuleRequest {
+            name: Some(self.name.clone()),
+            condition_type: Some(self.condition_type.clone()),
+            condition_value: Some(self.condition_value.clone()),
+            level: Some(self.level.clone()),
+            enabled: self.enabled,
+        }
+    }
+
+    /// What the server stores for a new rule: it trims these fields, fills in a
+    /// blank severity and enables the rule. An update is stored as sent.
+    fn as_created(&self) -> Self {
+        let level = self.level.trim();
+        Self {
+            name: self.name.trim().into(),
+            condition_type: self.condition_type.clone(),
+            condition_value: self.condition_value.trim().into(),
+            level: if level.is_empty() { "warning" } else { level }.into(),
+            enabled: Some(true),
+        }
+    }
+
+    fn apply_to(&self, rule: &mut NotificationRule) {
+        rule.name = self.name.clone();
+        rule.condition_type = self.condition_type.clone();
+        rule.condition_value = self.condition_value.clone();
+        rule.level = self.level.clone();
+        if self.enabled.is_some() {
+            rule.enabled = self.enabled;
+        }
+    }
+
+    fn validate(&self) -> Result<(), &'static str> {
+        let value = self.condition_value.trim();
+        if self.name.trim().is_empty() || value.is_empty() {
+            return Err("Rule name and condition value are required");
+        }
+        if self.condition_type != "service_down"
+            && !value
+                .parse::<f64>()
+                .is_ok_and(|v| v.is_finite() && v > 0.0 && v <= 100.0)
+        {
+            return Err("Choose a percentage threshold between 0 and 100");
+        }
+        Ok(())
     }
 }
-/// Unread stands out; a read item is the least important state.
-fn read_chip_tone(row: &Value) -> Option<&'static str> {
-    (read_state(row) == "unread").then_some("accent")
+
+/// What the confirmation dialog is about to delete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemovalTarget {
+    Channel(i64),
+    Rule(i64),
 }
-fn notification_row(context: crate::state::AppContext, mut row: Value) -> Value {
-    row["level_label"] = json!(tt(context, severity_of(&row)));
-    row["read_label"] = json!(tt(context, read_state(&row)));
-    row
+
+impl RemovalTarget {
+    fn path(self) -> String {
+        match self {
+            Self::Channel(id) => format!("/api/v1/admin/notifications/channels/{id}"),
+            Self::Rule(id) => format!("/api/v1/admin/notifications/rules/{id}"),
+        }
+    }
 }
+
+/// Catalog key of the stored read state.
+fn read_state(read: Option<bool>) -> &'static str {
+    match read {
+        Some(true) => "read",
+        Some(false) => "unread",
+        None => "Unknown",
+    }
+}
+
+/// A notification as the grid shows it.
+fn notification_row(context: crate::state::AppContext, item: &Notification) -> Value {
+    json!({
+        "id": item.id,
+        "created_at": item.created_at,
+        "title": item.title,
+        "message": item.message,
+        "level": item.level,
+        "read": item.read,
+        "level_label": tt(context, &item.level),
+        "read_label": tt(context, read_state(item.read)),
+    })
+}
+
 /// Settings → Notifications: recent activity for everyone, plus delivery
 /// channels and alert rules for administrators.
 #[component]
 pub fn NotificationsSettings() -> impl IntoView {
     let context = app();
-    let events = use_api("/api/v1/auth/notifications?limit=100&offset=0".to_string());
-    poll_resource(events, 15_000);
+    let events = use_api_typed::<Option<NotificationsPage>>(Signal::derive(|| {
+        "/api/v1/auth/notifications?limit=100&offset=0".to_string()
+    }));
+    let events_feedback = feedback_of(events);
+    poll_resource(events_feedback, 15_000);
     let activity = Memo::new(move |_| {
         context.locale.get();
         context.catalog_revision.get();
-        let data = events.data.get();
-        let rows = if data.is_null() {
-            context.notifications.get()
-        } else {
-            json_rows(&data)
-        };
-        rows.into_iter()
-            .map(|row| notification_row(context, row))
-            .collect::<Vec<_>>()
+        events.data.with(|page| match page {
+            Some(page) => page
+                .notifications
+                .iter()
+                .map(|item| notification_row(context, item))
+                .collect::<Vec<_>>(),
+            // Until this page's own request answers, show what the header has.
+            None => context.notifications.with(|items| {
+                items
+                    .iter()
+                    .map(|item| notification_row(context, item))
+                    .collect()
+            }),
+        })
     });
     // Without the settings grant an empty list is not shown as "nothing happened".
     let show_recent =
@@ -299,7 +399,7 @@ pub fn NotificationsSettings() -> impl IntoView {
                         }
                     })
                 >
-                    <ResourceFeedback resource=events />
+                    <ResourceFeedback resource=events_feedback />
                     <Show when=move || events.loading.get() || !activity.with(Vec::is_empty)>
                         <div class="af-v2-panel af-set-table-panel af-set-recent-grid">
                             <DataGrid
@@ -316,9 +416,12 @@ pub fn NotificationsSettings() -> impl IntoView {
                                 cell_view=Callback::new(|(key, row): (String, Value)| {
                                     match key.as_str() {
                                         "level_label" => {
-                                            chip_cell(text(&row, &key), severity_chip_tone(severity_of(&row)))
+                                            chip_cell(text(&row, &key), severity_chip_tone(&text(&row, "level")))
                                         }
-                                        "read_label" => chip_cell(text(&row, &key), read_chip_tone(&row)),
+                                        // Unread stands out; a read item is the least important state.
+                                        "read_label" => {
+                                            chip_cell(text(&row, &key), (row["read"] == false).then_some("accent"))
+                                        }
                                         _ => None,
                                     }
                                 })
@@ -327,7 +430,7 @@ pub fn NotificationsSettings() -> impl IntoView {
                     </Show>
                     <Show when=move || {
                         !events.loading.get()
-                            && !events.data.with(Value::is_null)
+                            && events.data.with(Option::is_some)
                             && activity.with(Vec::is_empty)
                     }>
                         <GroupEmpty title="No recent notifications" />
@@ -348,32 +451,71 @@ fn GroupEmpty(title: &'static str) -> impl IntoView {
     }
 }
 
+/// `(state, message)` of a channel test for the log. An answer this build cannot
+/// read is no proof of a failed delivery, so its result is unknown.
+fn test_outcome(result: Result<NotificationAck, ApiError>) -> (&'static str, String) {
+    match result {
+        Ok(ack) if ack.message.is_empty() => ("delivered", "Test delivered".into()),
+        Ok(ack) => ("delivered", ack.message),
+        Err(error) if is_decode_error(&error) => ("unknown", error.message),
+        Err(error) => ("failed", error.message),
+    }
+}
+
+fn find_rule(list: &Option<NotificationRulesList>, id: i64) -> Option<NotificationRule> {
+    list.as_ref()?
+        .rules
+        .iter()
+        .find(|rule| rule.id == id)
+        .cloned()
+}
+
+/// Publish an acknowledged change to one cached rule. The revalidation that
+/// `commit` starts brings in everything else.
+fn update_cached_rule(
+    rules: ApiResource<Option<NotificationRulesList>>,
+    id: i64,
+    change: impl FnOnce(&mut NotificationRule),
+) {
+    let mut cached = rules.data.get_untracked();
+    if let Some(row) = cached
+        .iter_mut()
+        .flat_map(|list| &mut list.rules)
+        .find(|rule| rule.id == id)
+    {
+        change(row);
+    }
+    rules.commit(cached);
+}
+
 #[component]
-fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
+fn NotificationsAdminContent(events: ApiResource<Option<NotificationsPage>>) -> impl IntoView {
     let context = app();
     let can_read_settings = Signal::derive(move || context.can_read_area(PeerArea::Settings));
-    let channels = use_api_when(
+    let channels = use_api_typed_when::<Option<NotificationChannelsList>>(
         can_read_settings,
-        "/api/v1/admin/notifications/channels".to_string(),
+        Signal::derive(|| "/api/v1/admin/notifications/channels".to_string()),
     );
-    let rules = use_api_when(
+    let rules = use_api_typed_when::<Option<NotificationRulesList>>(
         can_read_settings,
-        "/api/v1/admin/notifications/rules".to_string(),
+        Signal::derive(|| "/api/v1/admin/notifications/rules".to_string()),
     );
-    poll_resource_when(channels, 15_000, move || {
+    let channels_feedback = feedback_of(channels);
+    let rules_feedback = feedback_of(rules);
+    poll_resource_when(channels_feedback, 15_000, move || {
         context.can_read_area_untracked(PeerArea::Settings)
     });
-    poll_resource_when(rules, 15_000, move || {
+    poll_resource_when(rules_feedback, 15_000, move || {
         context.can_read_area_untracked(PeerArea::Settings)
     });
     let channel = RwSignal::new(FormDraft::new(channel_form()));
-    let rule = RwSignal::new(FormDraft::new(rule_form()));
+    let rule = RwSignal::new(FormDraft::new(RuleForm::blank().to_draft()));
     let channel_open = RwSignal::new(false);
     let rule_open = RwSignal::new(false);
     let rule_id = RwSignal::new(None::<i64>);
     let busy = RwSignal::new(false);
     let action_ticket = RwSignal::new(0u64);
-    let selected = RwSignal::new(Value::Null);
+    let removal = RwSignal::new(None::<RemovalTarget>);
     let remove = RwSignal::new(false);
     let delivery = RwSignal::new(Vec::<Value>::new());
     Effect::new(move |_| {
@@ -386,7 +528,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
         rule_open.set(false);
         remove.set(false);
         rule_id.set(None);
-        selected.set(Value::Null);
+        removal.set(None);
         delivery.set(vec![]);
     });
     Effect::new(move |_| {
@@ -401,12 +543,8 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
     Effect::new(move |_| {
         let id = rule_id.get();
         if let Some(id) = id {
-            if let Some(value) = rules.data.get()["rules"]
-                .as_array()
-                .and_then(|values| values.iter().find(|v| v["id"] == id))
-                .cloned()
-            {
-                let baseline = json!({"name":value["name"],"condition_type":value["condition_type"],"condition_value":value["condition_value"],"level":value["level"],"enabled":value["enabled"]});
+            if let Some(stored) = rules.data.with(|list| find_rule(list, id)) {
+                let baseline = RuleForm::from_rule(&stored).to_draft();
                 rule.update(|d| d.apply_server_refresh(baseline));
             }
         }
@@ -464,7 +602,16 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
             context.toast(tt(context, "Channel name is required"), true);
             return;
         }
-        let payload = json!({"name":text(&sent,"name").trim(),"type":if kind=="ntfy"{"webhook"}else{&kind},"config":config,"enabled":sent["enabled"]});
+        let payload = json_body(&CreateNotificationChannelRequest {
+            name: text(&sent, "name").trim().into(),
+            channel_type: if kind == "ntfy" {
+                "webhook".into()
+            } else {
+                kind
+            },
+            config: ChannelConfig(config),
+            enabled: sent["enabled"] == true,
+        });
         let session_epoch = context.session_epoch.get_untracked();
         let server_epoch = context.server_epoch.get_untracked();
         let settings_grant = context.area_revocation_epoch_untracked(PeerArea::Settings);
@@ -475,7 +622,10 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
             crate::tabs::busy::BusyGuard::for_generation(busy, action_ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .post("/api/v1/admin/notifications/channels", Some(&payload))
+                .post_typed::<NotificationCreated>(
+                    "/api/v1/admin/notifications/channels",
+                    Some(&payload),
+                )
                 .await;
             if busy.try_get_untracked().is_none()
                 || action_ticket.try_get_untracked() != Some(ticket)
@@ -499,6 +649,13 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                     channels.refresh();
                     context.toast(tt(context, "Delivery channel created"), false);
                 }
+                Err(error) if is_decode_error(&error) => {
+                    // The server created something, so sending it again could
+                    // duplicate it. The refreshed list shows what exists.
+                    channel_open.set(false);
+                    channels.refresh();
+                    context.toast(tt(context, &error.message), true);
+                }
                 Err(error) => context.toast(tt(context, &error.message), true),
             }
             busy_guard.release();
@@ -513,15 +670,10 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
         }
         let sent = draft_value(rule);
         let id = rule_id.get_untracked();
-        if let Err(error) = validate_rule(&sent) {
+        let form = RuleForm::from_draft(&sent);
+        if let Err(error) = form.validate() {
             context.toast(tt(context, error), true);
             return;
-        }
-        let mut payload = sent.clone();
-        if id.is_none() {
-            if let Some(fields) = payload.as_object_mut() {
-                fields.remove("enabled");
-            }
         }
         let session_epoch = context.session_epoch.get_untracked();
         let server_epoch = context.server_epoch.get_untracked();
@@ -532,16 +684,22 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
         let mut busy_guard =
             crate::tabs::busy::BusyGuard::for_generation(busy, action_ticket, ticket);
         spawn_local(async move {
-            let path = id
-                .map(|id| format!("/api/v1/admin/notifications/rules/{id}"))
-                .unwrap_or_else(|| "/api/v1/admin/notifications/rules".into());
-            let result = ApiClient
-                .request(
-                    &path,
-                    if id.is_some() { "PUT" } else { "POST" },
-                    Some(&payload),
-                )
-                .await;
+            let result = match id {
+                Some(id) => ApiClient
+                    .put_typed::<NotificationAck>(
+                        &format!("/api/v1/admin/notifications/rules/{id}"),
+                        Some(&json_body(&form.update_request())),
+                    )
+                    .await
+                    .map(|_| Some(id)),
+                None => ApiClient
+                    .post_typed::<NotificationCreated>(
+                        "/api/v1/admin/notifications/rules",
+                        Some(&json_body(&form.create_request())),
+                    )
+                    .await
+                    .map(|created| created.id),
+            };
             if busy.try_get_untracked().is_none()
                 || action_ticket.try_get_untracked() != Some(ticket)
                 || context.session_epoch.try_get_untracked() != Some(session_epoch)
@@ -552,8 +710,8 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                 return;
             }
             match result {
-                Ok(response) => {
-                    let Some((saved_id, baseline)) = saved_rule(id, &sent, &response) else {
+                Ok(saved_id) => {
+                    let Some(saved_id) = saved_id.filter(|id| *id > 0) else {
                         // A create succeeded, so retrying POST could duplicate
                         // it. Return to the listing if its identity is missing.
                         rule_open.set(false);
@@ -569,40 +727,23 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                         );
                         return;
                     };
+                    let saved = if id.is_some() {
+                        form
+                    } else {
+                        form.as_created()
+                    };
                     let mut has_newer_edits = false;
                     rule.update(|d| {
-                        let _ = d.acknowledge_saved(&sent, baseline.clone());
+                        let _ = d.acknowledge_saved(&sent, saved.to_draft());
                         has_newer_edits = d.is_dirty();
                     });
-                    let mut saved = baseline;
-                    saved["id"] = json!(saved_id);
                     if id.is_some() {
                         // Replace the cached row before rule_id can re-enter the
-                        // draft effect. Preserve other server fields and rows.
-                        let mut cached = rules.data.get_untracked();
-                        if !cached.is_object() {
-                            cached = json!({});
-                        }
-                        if !cached["rules"].is_array() {
-                            cached["rules"] = json!([]);
-                        }
-                        if let Some(rows) = cached["rules"].as_array_mut() {
-                            if let Some(row) = rows.iter_mut().find(|row| row["id"] == saved_id) {
-                                if let (Some(fields), Some(saved_fields)) =
-                                    (row.as_object_mut(), saved.as_object())
-                                {
-                                    fields.extend(saved_fields.clone());
-                                }
-                            } else {
-                                rows.push(saved.clone());
-                            }
-                        }
-                        // commit invalidates old reads before publishing the row
-                        // and starts the usual revalidation.
-                        rules.commit(cached);
+                        // draft effect. commit invalidates old reads before
+                        // publishing the row and starts the usual revalidation.
+                        update_cached_rule(rules, saved_id, |row| saved.apply_to(row));
                     }
                     rule_id.set(Some(saved_id));
-                    selected.set(saved);
                     if !has_newer_edits {
                         rule_open.set(false);
                     }
@@ -611,20 +752,23 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                     }
                     context.toast(tt(context, "Alert rule saved"), false);
                 }
+                Err(error) if is_decode_error(&error) => {
+                    rule_open.set(false);
+                    rules.refresh();
+                    context.toast(tt(context, &error.message), true);
+                }
                 Err(error) => context.toast(tt(context, &error.message), true),
             }
             busy_guard.release();
         });
     });
-    let test_channel = move |value: Value| {
+    let test_channel = move |id: i64, name: String| {
         if busy.get_untracked()
             || !context.is_admin()
             || !context.can_write_area_untracked(crate::state::PeerArea::Settings)
         {
             return;
         }
-        let id = text(&value, "id");
-        let name = text(&value, "name");
         let session_epoch = context.session_epoch.get_untracked();
         let server_epoch = context.server_epoch.get_untracked();
         let settings_grant = context.area_revocation_epoch_untracked(PeerArea::Settings);
@@ -635,8 +779,8 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
             crate::tabs::busy::BusyGuard::for_generation(busy, action_ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .post(
-                    &format!("/api/v1/admin/notifications/channels/{}/test", encode(&id)),
+                .post_typed::<NotificationAck>(
+                    &format!("/api/v1/admin/notifications/channels/{id}/test"),
                     None,
                 )
                 .await;
@@ -649,17 +793,8 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
             {
                 return;
             }
-            let (state, message) = match result {
-                Ok(value) => (
-                    "delivered",
-                    value["message"]
-                        .as_str()
-                        .unwrap_or("Test delivered")
-                        .to_string(),
-                ),
-                Err(error) => ("failed", error.message),
-            };
-            context.toast(tt(context, &message.clone()), state == "failed");
+            let (state, message) = test_outcome(result);
+            context.toast(tt(context, &message), state != "delivered");
             delivery.update(|items|{
                 items.insert(0,json!({"channel":name,"status":state,"message":message,"timestamp":js_sys::Date::new_0().to_iso_string().as_string().unwrap_or_default()}));
                 items.truncate(100);
@@ -675,12 +810,8 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
         {
             return;
         }
-        let target = selected.get_untracked();
-        let id = text(&target, "id");
-        let kind = if target["target_kind"] == "rule" {
-            "rules"
-        } else {
-            "channels"
+        let Some(target) = removal.get_untracked() else {
+            return;
         };
         let session_epoch = context.session_epoch.get_untracked();
         let server_epoch = context.server_epoch.get_untracked();
@@ -692,10 +823,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
             crate::tabs::busy::BusyGuard::for_generation(busy, action_ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .delete(
-                    &format!("/api/v1/admin/notifications/{kind}/{}", encode(&id)),
-                    None,
-                )
+                .delete_typed::<NotificationAck>(&target.path(), None)
                 .await;
             if busy.try_get_untracked().is_none()
                 || action_ticket.try_get_untracked() != Some(ticket)
@@ -706,34 +834,32 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
             {
                 return;
             }
-            match result {
-                Ok(_) => {
-                    remove.set(false);
-                    if kind == "rules" {
-                        rule_open.set(false);
-                        rule_id.set(None);
-                    }
-                    channels.refresh();
-                    rules.refresh();
-                    context.toast(tt(context, "Notification configuration removed"), false);
+            // An unreadable answer still means that the server did it.
+            if result.as_ref().err().is_none_or(is_decode_error) {
+                remove.set(false);
+                if matches!(target, RemovalTarget::Rule(_)) {
+                    rule_open.set(false);
+                    rule_id.set(None);
                 }
+                channels.refresh();
+                rules.refresh();
+            }
+            match result {
+                Ok(_) => context.toast(tt(context, "Notification configuration removed"), false),
                 Err(error) => context.toast(tt(context, &error.message), true),
             }
             busy_guard.release();
         });
     });
     // `refocus`: the switch had focus, so it gets it back once the write settles.
-    let toggle_rule = move |id: Option<i64>, next_enabled: bool, refocus: bool| {
+    let toggle_rule = move |id: i64, next_enabled: bool, refocus: bool| {
         if busy.get_untracked()
             || !context.is_admin()
             || !context.can_write_area_untracked(PeerArea::Settings)
         {
             return;
         }
-        let Some(id) = id.filter(|id| *id > 0) else {
-            return;
-        };
-        let payload = rule_toggle_payload(next_enabled);
+        let payload = json_body(&rule_toggle_request(next_enabled));
         let session_epoch = context.session_epoch.get_untracked();
         let server_epoch = context.server_epoch.get_untracked();
         let settings_grant = context.area_revocation_epoch_untracked(PeerArea::Settings);
@@ -744,9 +870,8 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
             crate::tabs::busy::BusyGuard::for_generation(busy, action_ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .request(
+                .put_typed::<NotificationAck>(
                     &format!("/api/v1/admin/notifications/rules/{id}"),
-                    "PUT",
                     Some(&payload),
                 )
                 .await;
@@ -761,16 +886,15 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
             }
             match result {
                 Ok(_) => {
-                    let mut cached = rules.data.get_untracked();
-                    if let Some(rows) = cached["rules"].as_array_mut() {
-                        if let Some(existing) = rows.iter_mut().find(|item| item["id"] == id) {
-                            existing["enabled"] = json!(next_enabled);
-                        }
-                    }
-                    rules.commit(cached);
+                    update_cached_rule(rules, id, |row| row.enabled = Some(next_enabled));
                     context.toast(tt(context, "Alert rule saved"), false);
                 }
-                Err(error) => context.toast(tt(context, &error.message), true),
+                Err(error) => {
+                    if is_decode_error(&error) {
+                        rules.refresh();
+                    }
+                    context.toast(tt(context, &error.message), true);
+                }
             }
             busy_guard.release();
             if refocus {
@@ -778,52 +902,42 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
             }
         });
     };
-    let open_rule_editor = move |target_id: Value| {
+    let open_rule_editor = move |id: i64| {
         if busy.get_untracked() {
             return;
         }
         // Display labels are localized; edit the original API record.
-        let Some(value) = super::contracts::grid_rows::<super::contracts::NotificationRule>(
-            &rules.data.get_untracked()["rules"],
-        )
-        .into_iter()
-        .find(|row| row["id"] == target_id) else {
+        let Some(stored) = rules.data.with_untracked(|list| find_rule(list, id)) else {
             return;
         };
-        rule_id.set(value["id"].as_i64());
-        rule.update(|d| {
-            d.mark_saved(json!({
-                "name": value["name"],
-                "condition_type": value["condition_type"],
-                "condition_value": value["condition_value"],
-                "level": value["level"],
-                "enabled": value["enabled"],
-            }))
-        });
-        selected.set(value);
+        rule_id.set(Some(id));
+        rule.update(|d| d.mark_saved(RuleForm::from_rule(&stored).to_draft()));
         rule_open.set(true);
     };
     let channel_rows = Memo::new(move |_| {
-        super::contracts::grid_rows::<super::contracts::NotificationChannel>(
-            &channels.data.get()["channels"],
-        )
+        channels
+            .data
+            .with(|list| list.as_ref().map(|list| list.channels.clone()))
+            .unwrap_or_default()
     });
     let rule_rows = Memo::new(move |_| {
         context.locale.get();
         context.catalog_revision.get();
-        super::contracts::grid_rows::<super::contracts::NotificationRule>(
-            &rules.data.get()["rules"],
-        )
-        .into_iter()
-        .map(|row| rule_grid_row(context, row))
-        .collect::<Vec<_>>()
+        rules.data.with(|list| {
+            list.iter()
+                .flat_map(|list| &list.rules)
+                .map(|row| rule_grid_row(context, row))
+                .collect::<Vec<_>>()
+        })
     });
     let rule_cell = Callback::new(move |(key, row): (String, Value)| match key.as_str() {
-        "level_label" => chip_cell(text(&row, &key), severity_chip_tone(severity_of(&row))),
+        "level_label" => chip_cell(text(&row, &key), severity_chip_tone(&text(&row, "level"))),
         "enabled" => {
-            let id = row["id"].as_i64();
+            let id = row["id"].as_i64()?;
+            let Some(enabled) = row["enabled"].as_bool() else {
+                return chip_cell(tt(context, "Unknown"), None);
+            };
             let name = text(&row, "name");
-            let enabled = row["enabled"] == true;
             Some(
                 view! {
                     <div class="af-set-cell-control">
@@ -904,7 +1018,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                             }
                         })
                     >
-                        <ResourceFeedback resource=channels />
+                        <ResourceFeedback resource=channels_feedback />
                         <Show when=move || !channel_rows.with(Vec::is_empty)>
                             <div class="af-v2-panel af-set-list">
                                 {move || {
@@ -912,14 +1026,12 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                                         .get()
                                         .into_iter()
                                         .map(move |channel| {
-                                            let test = channel.clone();
-                                            let mut target = channel.clone();
-                                            target["target_kind"] = json!("channel");
-                                            let menu_name = text(&channel, "name");
-                                            let kind = text(&channel, "type");
-                                            let kind_for_sub = kind.clone();
-                                            let enabled = channel["enabled"] == true;
+                                            let id = channel.id;
                                             let target_text = channel_target(&channel);
+                                            let enabled = channel.enabled;
+                                            let kind = channel.channel_type;
+                                            let test_name = channel.name.clone();
+                                            let menu_name = channel.name.clone();
                                             view! {
                                                 <div class="af-channel-row af-row af-set-item">
                                                     <span class="af-set-item-mark" aria-hidden="true">
@@ -928,18 +1040,22 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                                                     <div class="af-set-item-body min-w-0">
                                                         <div class="af-set-item-name">
                                                             <h5 class="af-set-channel-name">
-                                                                {text(&channel, "name")}
+                                                                {channel.name}
                                                             </h5>
                                                             <span
                                                                 class="af-v2-chip af-v2-chip--sm"
-                                                                data-tone=enabled.then_some("ok")
+                                                                data-tone=(enabled == Some(true)).then_some("ok")
                                                             >
-                                                                {enabled.then(|| {
+                                                                {(enabled == Some(true)).then(|| {
                                                                     view! { <span class="af-v2-dot" aria-hidden="true"></span> }
                                                                 })}
                                                                 {move || tt(
                                                                     context,
-                                                                    if enabled { "Enabled" } else { "Disabled" },
+                                                                    match enabled {
+                                                                        Some(true) => "Enabled",
+                                                                        Some(false) => "Disabled",
+                                                                        None => "Unknown",
+                                                                    },
                                                                 )}
                                                             </span>
                                                         </div>
@@ -947,7 +1063,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                                                             <span>
                                                                 {move || tt(
                                                                     context,
-                                                                    channel_provider_label(&kind_for_sub),
+                                                                    channel_provider_label(&kind),
                                                                 )}
                                                             </span>
                                                             {target_text.clone().map(|target| {
@@ -976,7 +1092,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                                                                     )
                                                                     .unwrap_or_default()
                                                             }
-                                                            on:click=move |_| test_channel(test.clone())
+                                                            on:click=move |_| test_channel(id, test_name.clone())
                                                         >
                                                             {move || tt(context, "Send Test Notification")}
                                                         </button>
@@ -1002,7 +1118,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                                                                         .unwrap_or_default()
                                                                 }
                                                                 on:click=move |_| {
-                                                                    selected.set(target.clone());
+                                                                    removal.set(Some(RemovalTarget::Channel(id)));
                                                                     remove.set(true);
                                                                 }
                                                             >
@@ -1019,7 +1135,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                             </div>
                         </Show>
                         <Show when=move || {
-                            channels.data.with(|value| value["channels"].is_array())
+                            channels.data.with(Option::is_some)
                                 && channel_rows.with(Vec::is_empty)
                         }>
                             <GroupEmpty title="SettingsUi.noChannels" />
@@ -1054,7 +1170,7 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                                     }
                                     on:click=move |_| {
                                         rule_id.set(None);
-                                        rule.update(|d| d.mark_saved(rule_form()));
+                                        rule.update(|d| d.mark_saved(RuleForm::blank().to_draft()));
                                         rule_open.set(true);
                                     }
                                 >
@@ -1064,9 +1180,9 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                             }
                         })
                     >
-                        <ResourceFeedback resource=rules />
+                        <ResourceFeedback resource=rules_feedback />
                         <Show when=move || {
-                            rules.data.with(|value| value["rules"].is_array())
+                            rules.data.with(Option::is_some)
                         }>
                             <div class="af-v2-panel af-set-table-panel af-set-rules-grid">
                                 <div class="af-set-trigger-strip">
@@ -1081,16 +1197,12 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                                                         class="obs-checkbox"
                                                         disabled
                                                         prop:checked=move || {
-                                                            rules
-                                                                .data
-                                                                .get()["rules"]
-                                                                .as_array()
-                                                                .is_some_and(|rows| {
-                                                                    rows.iter().any(|r| {
-                                                                        r["condition_type"] == kind
-                                                                            && r["enabled"] == true
-                                                                    })
+                                                            rules.data.with(|list| {
+                                                                list.iter().flat_map(|list| &list.rules).any(|rule| {
+                                                                    rule.condition_type == kind
+                                                                        && rule.enabled == Some(true)
                                                                 })
+                                                            })
                                                         }
                                                     />
                                                     <span>{move || tt(context, label)}</span>
@@ -1112,7 +1224,9 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                                     ]
                                     rows=Signal::derive(move || rule_rows.get())
                                     on_select=Callback::new(move |row: Value| {
-                                        open_rule_editor(row["id"].clone())
+                                        if let Some(id) = row["id"].as_i64() {
+                                            open_rule_editor(id);
+                                        }
                                     })
                                     cell_view=rule_cell
                                     empty_heading_level=5
@@ -1290,10 +1404,10 @@ fn NotificationsAdminContent(events: ApiResource) -> impl IntoView {
                                         .unwrap_or_default()
                                 }
                                 on:click=move |_| {
-                                    let mut value = selected.get_untracked();
-                                    value["target_kind"] = json!("rule");
-                                    selected.set(value);
-                                    remove.set(true);
+                                    if let Some(id) = rule_id.get_untracked() {
+                                        removal.set(Some(RemovalTarget::Rule(id)));
+                                        remove.set(true);
+                                    }
                                 }
                             >
                                 <Icon name=IconName::Trash />

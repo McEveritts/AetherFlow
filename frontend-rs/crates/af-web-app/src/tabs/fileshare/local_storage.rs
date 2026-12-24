@@ -2,15 +2,17 @@
 use super::directory_picker::DirectoryPicker;
 use super::paths::*;
 use super::storage::host_storage;
-use super::types::*;
+use super::typed::{Loaded, LoadedFeedback, UnreadableRows};
 use super::upload::{browser_error, stream_upload, upload_id, MAX_UPLOAD_BYTES};
-use crate::state::{app, use_api_when, PeerArea};
+use crate::state::{app, use_api_typed_when, PeerArea};
 use crate::tabs::l10n::{tt, tt_with, ActionMenu, ConfirmDialog, EmptyState};
 use crate::tabs::mcbrowser::fx_icons::{
     file_icon_for, is_shown_extension, split_display_name, FxIcon, FxIconName,
 };
-use crate::tabs::settings::{bytes, ResourceFeedback};
+use crate::tabs::settings::bytes;
+use crate::tabs::typed_feedback::is_decode_error;
 use af_web_core::api::{api_url, ApiClient};
+use af_web_core::models::api_files::{RowList, SharedFileDeleteResponse, SharedFileEntry};
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -71,7 +73,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
     let manual_path = RwSignal::new("/".to_owned());
     let picker_open = RwSignal::new(false);
     let details_open = RwSignal::new(false);
-    let listing = use_api_when(
+    let listing = use_api_typed_when::<Loaded<RowList<SharedFileEntry>>>(
         can_read_files,
         Signal::derive(move || {
             format!(
@@ -80,14 +82,24 @@ pub(super) fn LocalStorage() -> impl IntoView {
             )
         }),
     );
-    let files = Memo::new(move |_| parse_files(&listing.data.get()));
-    let rows = Signal::derive(move || {
-        if !can_read_files.get() || listing.loading.get() || listing.error.get().is_some() {
-            Vec::new()
+    // Counts are only meaningful once a listing succeeded; while loading, after an error and
+    // without read access the footer shows "—" instead of "0 items · 0 folders · 0 files".
+    let listed = Signal::derive(move || {
+        can_read_files.get()
+            && !listing.loading.get()
+            && listing.error.get().is_none()
+            && listing.data.with(|files| files.is_some())
+    });
+    let rows = Memo::new(move |_| {
+        if listed.get() {
+            listing
+                .data
+                .with(|files| files.as_ref().cloned().unwrap_or_default())
         } else {
-            files.get().unwrap_or_default()
+            RowList::default()
         }
     });
+    let unreadable = Signal::derive(move || rows.with(RowList::unreadable));
     let observed_bytes = Signal::derive(move || {
         rows.with(|rows| {
             rows.iter()
@@ -96,7 +108,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
                 .fold(0u64, u64::saturating_add)
         })
     });
-    let storage = Memo::new(move |_| host_storage(&context.metrics.get(), observed_bytes.get()));
+    let storage = Memo::new(move |_| host_storage(&context.typed_metrics(), observed_bytes.get()));
     let used = Signal::derive(move || storage.get().used_bytes);
     let used_pct = Signal::derive(move || storage.get().percent().unwrap_or_default());
     let dragging = RwSignal::new(false);
@@ -224,11 +236,13 @@ pub(super) fn LocalStorage() -> impl IntoView {
                             ),
                             false,
                         );
-                        if context.can_read_area_untracked(PeerArea::Files) {
-                            listing.refresh();
-                        }
                     }
                     Err(error) => context.toast(tt(context, &error), true),
+                }
+                // Also after an error: the file may be there although the answer to the
+                // last chunk could not be read.
+                if context.can_read_area_untracked(PeerArea::Files) {
+                    listing.refresh();
                 }
             }
             progress.set(0);
@@ -259,7 +273,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
             crate::tabs::busy::BusyGuard::for_generation(deleting, delete_ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .delete(
+                .delete_typed::<SharedFileDeleteResponse>(
                     &format!(
                         "/api/v1/admin/fileshare/{}?path={}",
                         encode(&name),
@@ -297,7 +311,16 @@ pub(super) fn LocalStorage() -> impl IntoView {
                         listing.refresh();
                     }
                 }
-                Err(error) => context.toast(tt(context, &error.message), true),
+                Err(error) => {
+                    // The file is gone even when the answer cannot be read.
+                    if is_decode_error(&error) {
+                        delete_open.set(false);
+                        if context.can_read_area_untracked(PeerArea::Files) {
+                            listing.refresh();
+                        }
+                    }
+                    context.toast(tt(context, &error.message), true);
+                }
             }
         });
     });
@@ -308,14 +331,6 @@ pub(super) fn LocalStorage() -> impl IntoView {
                 Err(error) => context.toast(tt(context, &error), true),
             },
         );
-    // Counts are only meaningful once a listing succeeded; while loading, after an error and
-    // without read access the footer shows "—" instead of "0 items · 0 folders · 0 files".
-    let listed = Signal::derive(move || {
-        can_read_files.get()
-            && !listing.loading.get()
-            && listing.error.get().is_none()
-            && files.with(Result::is_ok)
-    });
     let count_summary = Memo::new(move |_| {
         rows.with(|rows| {
             let total = rows.len();
@@ -585,27 +600,18 @@ pub(super) fn LocalStorage() -> impl IntoView {
                     </div>
                 </Show>
                 <Show when=move || {
-                    (listing.loading.get() && listing.data.with(serde_json::Value::is_null))
+                    (listing.loading.get() && listing.data.with(|files| files.is_none()))
                         || listing.error.get().is_some()
                 }>
                     <div class="af-fs-feedback">
-                        <ResourceFeedback resource=listing />
+                        <LoadedFeedback resource=listing />
                     </div>
                 </Show>
-                {move || {
-                    files.get().err().map(|error| {
-                        view! {
-                            <div class="af-fs-feedback">
-                                <div role="alert" class="af-fx-callout" data-tone="bad">
-                                    <Icon name=IconName::CircleAlert />
-                                    <span class="af-fx-callout-body">
-                                        {move || tt(context, &error)}
-                                    </span>
-                                </div>
-                            </div>
-                        }
-                    })
-                }}
+                <Show when=move || { unreadable.get() > 0 }>
+                    <div class="af-fs-feedback">
+                        <UnreadableRows count=unreadable />
+                    </div>
+                </Show>
                 <Show when=move || rows.with(|rows| !rows.is_empty())>
                     <div class="af-fx-scroll">
                         <table class="af-fx-table af-fs-table">
@@ -649,9 +655,9 @@ pub(super) fn LocalStorage() -> impl IntoView {
                                             let (stem, ext, ext_upper) =
                                                 display_file_parts(&file.name, &file.extension, is_dir);
                                             let file_icon = file_icon_for(&file.name, is_dir);
-                                            let mod_time_raw = file.mod_time.clone();
+                                            let mod_time_raw = file.mod_time.unwrap_or_default();
                                             let mod_time_display =
-                                                crate::tabs::l10n::fmt_time(context, &file.mod_time);
+                                                crate::tabs::l10n::fmt_time(context, &mod_time_raw);
                                             let size_display = if is_dir {
                                                 af_web_core::format::EMPTY_VALUE.to_owned()
                                             } else {
@@ -816,10 +822,7 @@ pub(super) fn LocalStorage() -> impl IntoView {
                     </div>
                 </Show>
                 <Show when=move || {
-                    !listing.loading.get()
-                        && listing.error.get().is_none()
-                        && files.get().is_ok()
-                        && rows.with(Vec::is_empty)
+                    listed.get() && rows.with(|rows| rows.is_empty()) && unreadable.get() == 0
                 }>
                     <div class="af-fx-state af-fs-empty">
                         <FxIcon name=FxIconName::FolderOpen class="af-fx-state-icon" />
