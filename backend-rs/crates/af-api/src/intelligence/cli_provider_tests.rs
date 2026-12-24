@@ -38,6 +38,7 @@ fn install_fake_claude() -> PathBuf {
     let root = std::env::temp_dir().join(format!("af-cli-provider-{}", uuid::Uuid::new_v4()));
     let home = root.join("home");
     std::fs::create_dir_all(&home).unwrap();
+    crate::test_subprocess::remove_dir_at_exit(root.clone());
     let binary = root.join("claude");
     std::fs::write(
         &binary,
