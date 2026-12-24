@@ -1,4 +1,5 @@
 use super::*;
+use af_models::api_network::WireGuardPeer;
 use gloo_events::{EventListener, EventListenerOptions};
 use std::collections::HashSet;
 use std::hash::Hash;
@@ -15,6 +16,33 @@ pub(super) enum LinkState {
     Never,
 }
 
+/// The network status. `None` until the server has answered.
+pub(super) type StatusResource = ApiResource<Option<NetworkStatus>>;
+
+/// Reads the WireGuard half of the status, or an empty one before the first
+/// answer.
+pub(super) fn with_wireguard<R>(
+    status: StatusResource,
+    read: impl FnOnce(&WireGuardStatus) -> R,
+) -> R {
+    status.data.with(|status| match status {
+        Some(status) => read(&status.wireguard),
+        None => read(&WireGuardStatus::default()),
+    })
+}
+
+/// Reads the Tailscale half of the status, or an empty one before the first
+/// answer.
+pub(super) fn with_tailscale<R>(
+    status: StatusResource,
+    read: impl FnOnce(&TailscaleStatus) -> R,
+) -> R {
+    status.data.with(|status| match status {
+        Some(status) => read(&status.tailscale),
+        None => read(&TailscaleStatus::default()),
+    })
+}
+
 pub(super) fn now_ms() -> f64 {
     #[cfg(target_arch = "wasm32")]
     {
@@ -29,47 +57,30 @@ pub(super) fn now_ms() -> f64 {
     }
 }
 
-/// Parses a unix-seconds timestamp (number or digit string) or an RFC3339 string
+/// Parses a unix-seconds timestamp in digits or an RFC3339 string
 /// and returns its non-negative age in seconds relative to `now_ms`.
 /// Zero, `"0"`, Go's zero time (`0001-01-01T00:00:00Z`), empty or unparseable
 /// values return `None`.
-pub(super) fn age_secs(raw: &Value, now_ms: f64) -> Option<f64> {
+pub(super) fn age_secs(raw: &str, now_ms: f64) -> Option<f64> {
     if !now_ms.is_finite() {
         return None;
     }
-    let ts_ms = match raw {
-        Value::Number(n) => {
-            let secs = n.as_f64()?;
-            if !secs.is_finite() || secs <= 0.0 {
-                return None;
-            }
-            secs * 1000.0
-        }
-        Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() || trimmed == "0" || trimmed.starts_with("0001-01-01") {
-                return None;
-            }
-            if let Ok(secs) = trimmed.parse::<f64>() {
-                if !secs.is_finite() || secs <= 0.0 {
-                    return None;
-                }
-                secs * 1000.0
-            } else {
-                let parsed = af_web_core::charts::parse_utc_timestamp_str_ms(trimmed)?;
-                if !parsed.is_finite() || parsed <= 0.0 {
-                    return None;
-                }
-                parsed
-            }
-        }
-        _ => return None,
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("0001-01-01") {
+        return None;
+    }
+    let ts_ms = match trimmed.parse::<f64>() {
+        Ok(secs) => secs * 1000.0,
+        Err(_) => af_web_core::charts::parse_utc_timestamp_str_ms(trimmed)?,
     };
+    if !ts_ms.is_finite() || ts_ms <= 0.0 {
+        return None;
+    }
     Some(((now_ms - ts_ms) / 1000.0).max(0.0))
 }
 
-pub(super) fn wg_link_state(peer: &Value, now_ms: f64) -> LinkState {
-    match age_secs(&peer["latest_handshake"], now_ms) {
+pub(super) fn wg_link_state(peer: &WireGuardPeer, now_ms: f64) -> LinkState {
+    match age_secs(&peer.latest_handshake, now_ms) {
         None => LinkState::Never,
         Some(age) if age <= WG_CONNECTED_SECS => LinkState::Connected,
         Some(_) => LinkState::Idle,
@@ -103,34 +114,31 @@ pub(super) fn short_dns_label(dns_name: &str) -> String {
     trimmed.split('.').next().unwrap_or("").trim().to_string()
 }
 
-pub(super) fn is_runner_unavailable(status: &Value) -> bool {
-    crate::tabs::contracts::decode::<crate::tabs::contracts::NetworkStatus>(status).runner_available
-        == Some(false)
+pub(super) fn is_runner_unavailable(status: &Option<NetworkStatus>) -> bool {
+    status.as_ref().and_then(|status| status.runner_available) == Some(false)
 }
 
 pub(super) fn fmt_decimal_bytes(context: crate::state::AppContext, bytes: f64) -> String {
     af_web_core::format::format_decimal_bytes(bytes, &crate::tabs::l10n::locale(context))
 }
 
-pub(super) fn wireguard_address_items(value: &Value) -> Vec<String> {
-    crate::tabs::contracts::decode::<crate::tabs::contracts::WireGuardStatus>(value)
-        .addresses
-        .items()
+/// Why the runner is unavailable. The server puts the reason in the error of
+/// both providers.
+pub(super) fn runner_unavailable_message(status: &NetworkStatus) -> &str {
+    [&status.wireguard.error, &status.tailscale.error]
+        .into_iter()
+        .flatten()
+        .map(|error| error.trim())
+        .find(|error| !error.is_empty())
+        .unwrap_or_default()
 }
 
-pub(super) fn runner_unavailable_message(status: &Value) -> String {
-    for candidate in [
-        text(status, "runner_error"),
-        text(status, "error"),
-        text(&status["wireguard"], "error"),
-        text(&status["tailscale"], "error"),
-    ] {
-        let trimmed = candidate.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    String::new()
+/// Whether to show a provider's error in its own section. The page already shows
+/// the reason why the runner is unavailable.
+pub(super) fn has_own_error(status: &NetworkStatus, error: &Option<String>) -> bool {
+    let error = error.as_deref().unwrap_or_default().trim();
+    !error.is_empty()
+        && (status.runner_available != Some(false) || error != runner_unavailable_message(status))
 }
 
 /// Splits a runner error into plain runs and absolute paths (such as the runner
@@ -198,6 +206,16 @@ pub(super) fn copy_to_clipboard(context: crate::state::AppContext, value: String
     });
 }
 
+/// The message a server sent, or `fallback` if it sent none.
+pub(super) fn or_text<'a>(message: &'a str, fallback: &'a str) -> &'a str {
+    let message = message.trim();
+    if message.is_empty() {
+        fallback
+    } else {
+        message
+    }
+}
+
 pub(super) fn strip_controls(value: &str) -> String {
     value
         .chars()
@@ -206,21 +224,12 @@ pub(super) fn strip_controls(value: &str) -> String {
         .trim()
         .to_string()
 }
-pub(super) fn wireguard_listen(value: &Value) -> String {
-    let status = crate::tabs::contracts::decode::<crate::tabs::contracts::WireGuardStatus>(value);
-    if status.listen_port.trim().is_empty() || status.listen_port == "0" {
+pub(super) fn wireguard_listen(status: &WireGuardStatus) -> String {
+    let port = status.listen_port.trim();
+    if port.is_empty() || port == "0" {
         "Not configured".into()
     } else {
-        format!("{} / UDP", status.listen_port)
-    }
-}
-pub(super) fn wireguard_public_key(value: &Value) -> String {
-    let key =
-        crate::tabs::contracts::decode::<crate::tabs::contracts::WireGuardStatus>(value).public_key;
-    if key.trim().is_empty() {
-        "Not generated".into()
-    } else {
-        key
+        format!("{port} / UDP")
     }
 }
 
@@ -327,14 +336,12 @@ impl TailscaleKeyExpiry {
 /// Classifies a Tailscale `self` node's key expiry using the single shared
 /// whole-days rounding (`tailscale_key_expiry_days`).
 pub(super) fn tailscale_key_expiry_status(
-    self_node: &Value,
+    self_node: Option<&TailscaleNode>,
     now_ms: f64,
 ) -> Option<TailscaleKeyExpiry> {
-    if !self_node.is_object() {
-        return None;
-    }
-    let raw = text(self_node, "key_expiry").trim().to_string();
-    if self_node["key_expired"].as_bool() == Some(true) {
+    let self_node = self_node?;
+    let raw = self_node.key_expiry.trim().to_string();
+    if self_node.key_expired {
         return Some(TailscaleKeyExpiry {
             kind: TailscaleKeyExpiryKind::Expired,
             is_warn: true,
@@ -404,25 +411,24 @@ pub(super) fn wg_peer_device_icon(name: &str) -> af_web_ui::IconName {
 /// Sums real reported `transfer_rx` and `transfer_tx` byte counters across
 /// WireGuard peers. Returns `None` when there are no peers or no valid numeric
 /// counters, so the UI never fabricates traffic totals.
-pub(super) fn wg_total_traffic_bytes(peers: &[Value]) -> Option<(f64, f64)> {
-    let mut rx_total = 0.0f64;
-    let mut tx_total = 0.0f64;
-    let mut any_reported = false;
-    for peer in peers {
-        for (field, acc) in [
-            ("transfer_rx", &mut rx_total),
-            ("transfer_tx", &mut tx_total),
-        ] {
-            let raw = text(peer, field);
-            if let Ok(count) = raw.trim().parse::<f64>() {
-                if count.is_finite() && count >= 0.0 {
-                    *acc += count;
-                    any_reported = true;
-                }
-            }
-        }
-    }
-    any_reported.then_some((rx_total, tx_total))
+pub(super) fn wg_total_traffic_bytes(peers: &[WireGuardPeer]) -> Option<(f64, f64)> {
+    let total = |read: fn(&WireGuardPeer) -> &str| {
+        peers
+            .iter()
+            .filter_map(|peer| wg_counter(read(peer)))
+            .reduce(|sum, count| sum + count)
+    };
+    let rx = total(|peer| &peer.transfer_rx);
+    let tx = total(|peer| &peer.transfer_tx);
+    (rx.is_some() || tx.is_some()).then(|| (rx.unwrap_or(0.0), tx.unwrap_or(0.0)))
+}
+
+/// Reads one of the byte counters that WireGuard reports as text.
+pub(super) fn wg_counter(raw: &str) -> Option<f64> {
+    raw.trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|count| count.is_finite() && *count >= 0.0)
 }
 
 /// The shared keyboard-hint renderer (`{arrows}` / `{enter}` keycaps), re-exported
@@ -432,30 +438,20 @@ pub(super) use af_web_ui::render_kbd_hint;
 /// Resolves a configured Tailscale `exit_node` IP/target to the matching
 /// peer's hostname (or short DNS label), falling back to the trimmed target.
 /// Returns an empty string when `exit_node` is blank.
-pub(super) fn resolve_exit_node_label(ts: &Value, exit_node: &str) -> String {
-    let target = exit_node.trim();
+pub(super) fn resolve_exit_node_label(ts: &TailscaleStatus) -> String {
+    let target = ts.exit_node.trim();
     if target.is_empty() {
         return String::new();
     }
-    if let Some(peers) = ts["peers"].as_array() {
-        if let Some(matched) = peers.iter().find(|peer| {
-            text(peer, "tailscale_ip").trim() == target
-                || peer["tailscale_ips"].as_array().is_some_and(|ips| {
-                    ips.iter()
-                        .any(|ip| ip.as_str().map(str::trim) == Some(target))
-                })
-        }) {
-            let host = text(matched, "hostname");
-            if !host.trim().is_empty() {
-                return host.trim().to_string();
-            }
-            let dns = short_dns_label(&text(matched, "dns_name"));
-            if !dns.is_empty() {
-                return dns;
-            }
-        }
-    }
-    target.to_string()
+    ts.peers
+        .iter()
+        .find(|peer| {
+            peer.tailscale_ip.trim() == target
+                || peer.tailscale_ips.iter().any(|ip| ip.trim() == target)
+        })
+        .map(peer_node_name)
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| target.to_string())
 }
 
 /// Builds a collision-free HTML element `id` from a static prefix and a stable
@@ -816,13 +812,14 @@ pub(super) fn safe_login_url(input: &str) -> bool {
             && url.path().len() > 3
     })
 }
-pub(super) fn peer_form(status: &Value) -> Value {
+/// The draft of the peer form, which is JSON like every other form draft.
+pub(super) fn peer_form(status: &WireGuardStatus) -> Value {
     let host = web_sys::window()
         .and_then(|w| w.location().hostname().ok())
         .unwrap_or_default();
-    let port = text(&status["wireguard"], "listen_port");
+    let port = &status.listen_port;
     json!({
-        "name":"","public_key":"","allowed_ips":text(&status["wireguard"],"next_ip"),
+        "name":"","public_key":"","allowed_ips":status.next_ip.clone().flatten().unwrap_or_default(),
         "endpoint":"","keepalive":"25",
         "client_endpoint":if port.is_empty(){String::new()}else{format!("{host}:{port}")},
         "dns":"1.1.1.1, 9.9.9.9","tunnel":"full_ipv4","split":""
@@ -830,12 +827,12 @@ pub(super) fn peer_form(status: &Value) -> Value {
 }
 pub(super) fn client_config(
     sent: &Value,
-    peer: &Value,
+    peer: &WireGuardPeer,
     private: &str,
-    server: &Value,
+    server: &WireGuardStatus,
 ) -> Result<String, String> {
-    let address = strip_controls(&text(peer, "allowed_ips"));
-    let server_key = strip_controls(&text(&server["wireguard"], "public_key"));
+    let address = strip_controls(&peer.allowed_ips);
+    let server_key = strip_controls(&server.public_key);
     if address.is_empty() || server_key.is_empty() || private.is_empty() {
         return Err("The peer was saved but its assigned address or server public key is missing. Refresh network status before exporting.".into());
     }

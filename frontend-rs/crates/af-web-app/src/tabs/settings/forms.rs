@@ -127,8 +127,12 @@ pub fn download_text(content: &str, filename: &str, mime: &str) -> Result<(), St
         .map_err(|_| "Could not prepare the download".to_string())?;
     download_blob(&blob, filename)
 }
+/// The loading line and the error of a resource. A resource that still holds its
+/// default value counts as not loaded yet.
 #[component]
-pub fn ResourceFeedback(resource: ApiResource) -> impl IntoView {
+pub fn ResourceFeedback<T: Default + PartialEq + Send + Sync + 'static>(
+    resource: ApiResource<T>,
+) -> impl IntoView {
     let context = app();
     let v2 = in_settings_v2();
     let retry = move || {
@@ -146,7 +150,7 @@ pub fn ResourceFeedback(resource: ApiResource) -> impl IntoView {
             .map(|error| tt(context, &error.message))
     };
     view! {
-        <Show when=move || resource.loading.get() && resource.data.with(Value::is_null)>
+        <Show when=move || resource.loading.get() && resource.data.with(|data| *data == T::default())>
             <p role="status" class=if v2 { "af-set-loading" } else { V1_LOADING }>
                 {move || tt(context, "Common.loading")}
             </p>

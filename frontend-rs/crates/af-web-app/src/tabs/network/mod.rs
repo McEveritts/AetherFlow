@@ -3,12 +3,16 @@ use super::settings::{
     DraftSelect, JsonDraft, ResourceFeedback,
 };
 use crate::state::{
-    app, json_rows, owned_resource_reads, run_resource_read, use_api, use_api_when, ApiResource,
-    PeerArea, ResourceReads, TabId,
+    app, json_rows, owned_resource_reads, run_resource_read, use_api, use_api_typed_when,
+    use_api_when, ApiResource, PeerArea, ResourceReads, TabId,
 };
 use crate::tabs::l10n::{fmt_or_dash, fmt_time, render_text_with_mono_tokens, tt, tt_with};
 use crate::tabs::l10n::{ConfirmDialog, DataGrid, EmptyState, Modal, TabPanel};
-use af_web_core::{api::ApiClient, draft::FormDraft, models::AppIngressConfig};
+use af_models::api_network::{
+    IngressConfigList, NetworkCheck, NetworkDiagnostics as DiagnosticsReport, NetworkStatus,
+    OutlineStatus, TailscaleNode, TailscaleState, TailscaleStatus, WireGuardStatus,
+};
+use af_web_core::{api::ApiClient, draft::FormDraft};
 use af_web_ui::{GridColumn, GridCountLabel, Icon, IconName, QrCodeSvg, TabCount, TabsBar};
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -151,71 +155,29 @@ fn default_network_tab(
     }
 }
 
-fn tailscale_state_v2_meta(state: &str) -> (&'static str, &'static str) {
-    match state.trim() {
-        "running" => ("Running", "ok"),
-        "needs_login" => ("Needs login", "warn"),
-        "needs_approval" => ("Needs approval", "warn"),
-        "stopped" => ("Stopped", "idle"),
-        "error" => ("Error", "bad"),
-        "not_installed" => ("Not installed", "idle"),
-        _ => ("Unknown", "idle"),
+fn tailscale_state_v2_meta(state: &TailscaleState) -> (&'static str, &'static str) {
+    match state {
+        TailscaleState::Running => ("Running", "ok"),
+        TailscaleState::NeedsLogin => ("Needs login", "warn"),
+        TailscaleState::NeedsApproval => ("Needs approval", "warn"),
+        TailscaleState::Stopped => ("Stopped", "idle"),
+        TailscaleState::Error => ("Error", "bad"),
+        TailscaleState::NotInstalled => ("Not installed", "idle"),
+        TailscaleState::Other(_) => ("Unknown", "idle"),
     }
 }
 
-fn tailscale_self_parts(ts: &Value) -> Vec<String> {
-    let self_node = &ts["self"];
-    if !self_node.is_object() {
+fn tailscale_self_parts(ts: &TailscaleStatus) -> Vec<String> {
+    let Some(node) = &ts.self_node else {
         return Vec::new();
-    }
-    let short_name = {
-        let dns = short_dns_label(&text(self_node, "dns_name"));
-        if dns.is_empty() {
-            text(self_node, "hostname").trim().to_string()
-        } else {
-            dns
-        }
     };
-    let first_ip = {
-        let single = text(self_node, "tailscale_ip");
-        if !single.trim().is_empty() {
-            single.trim().to_string()
-        } else {
-            self_node["tailscale_ips"]
-                .as_array()
-                .and_then(|ips| ips.iter().find_map(Value::as_str))
-                .map(str::trim)
-                .unwrap_or("")
-                .to_string()
-        }
-    };
-    [short_name, first_ip]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect()
-}
-
-fn tailscale_pending_route_count(ts: &Value) -> usize {
-    let Some(approved_arr) = ts.get("approved_routes").and_then(Value::as_array) else {
-        return 0;
-    };
-    let Some(advertised_arr) = ts.get("advertised_routes").and_then(Value::as_array) else {
-        return 0;
-    };
-    let approved: Vec<String> = approved_arr
-        .iter()
-        .filter_map(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let mut seen = std::collections::HashSet::new();
-    advertised_arr
-        .iter()
-        .filter_map(Value::as_str)
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|route| !route.is_empty() && seen.insert(route.clone()))
-        .filter(|route| !approved.iter().any(|entry| entry == route))
-        .count()
+    [
+        tailscale_self_short_name(node),
+        tailscale_self_primary_ip(node),
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty())
+    .collect()
 }
 
 fn pending_routes_key(count: usize) -> &'static str {
@@ -226,53 +188,25 @@ fn pending_routes_key(count: usize) -> &'static str {
     }
 }
 
-fn tailscale_warning_count(ts: &Value, now_ms: f64) -> usize {
-    if !ts.is_object() {
-        return 0;
-    }
-    let pending = tailscale_pending_route_count(ts);
+fn tailscale_warning_count(ts: &TailscaleStatus, now_ms: f64) -> usize {
     let expiry = usize::from(
-        tailscale_key_expiry_status(&ts["self"], now_ms).is_some_and(|status| status.is_warn),
+        tailscale_key_expiry_status(ts.self_node.as_ref(), now_ms)
+            .is_some_and(|status| status.is_warn),
     );
     let state_warn = usize::from(matches!(
-        text(ts, "state").trim(),
-        "needs_login" | "needs_approval" | "error"
+        ts.state,
+        TailscaleState::NeedsLogin | TailscaleState::NeedsApproval | TailscaleState::Error
     ));
-    pending + expiry + state_warn
+    tailscale_pending_routes(ts).len() + expiry + state_warn
 }
 
-fn diagnostic_check_meta(check: &Value) -> (&'static str, &'static str) {
-    match check.get("ok").and_then(Value::as_bool) {
+fn diagnostic_check_meta(check: &NetworkCheck) -> (&'static str, &'static str) {
+    match check.ok {
         Some(true) => return ("ok", "Passed"),
         Some(false) => return ("bad", "Failed"),
         None => {}
     }
-    for field in ["state", "status", "severity", "level"] {
-        if let Some(raw) = check.get(field).and_then(Value::as_str) {
-            match raw.trim().to_ascii_lowercase().as_str() {
-                "pending" | "awaiting_approval" | "awaiting-approval" => {
-                    return ("warn", "Pending");
-                }
-                "warn" | "warning" | "degraded" => {
-                    return ("warn", "Warning");
-                }
-                "ok" | "pass" | "passed" => {
-                    return ("ok", "Passed");
-                }
-                "fail" | "failed" | "error" => {
-                    return ("bad", "Failed");
-                }
-                _ => {}
-            }
-        }
-    }
-    if check.get("pending").and_then(Value::as_bool) == Some(true) {
-        return ("warn", "Pending");
-    }
-    if check.get("warn").and_then(Value::as_bool) == Some(true) {
-        return ("warn", "Warning");
-    }
-    let detail = text(check, "detail").to_ascii_lowercase();
+    let detail = check.detail.to_ascii_lowercase();
     if detail.contains("awaiting approval") || detail.contains("pending") {
         return ("warn", "Pending");
     }
@@ -280,6 +214,13 @@ fn diagnostic_check_meta(check: &Value) -> (&'static str, &'static str) {
         return ("warn", "Warning");
     }
     ("idle", "Info")
+}
+
+/// Which providers the server has. `None` for each until it has answered.
+fn provider_availability(status: &Option<NetworkStatus>) -> (Option<bool>, Option<bool>) {
+    status.as_ref().map_or((None, None), |status| {
+        (status.wireguard_available, status.tailscale_available)
+    })
 }
 
 /// A tile meta line built from several parts. Multiple parts use `.af-v2-inline-list` so
@@ -333,15 +274,17 @@ fn runner_down_tile(context: crate::state::AppContext) -> AnyView {
     .into_any()
 }
 
-fn render_lede(context: crate::state::AppContext, v: &Value) -> AnyView {
-    let decoded = crate::tabs::contracts::decode::<crate::tabs::contracts::NetworkStatus>(v);
+fn render_lede(context: crate::state::AppContext, status: &Option<NetworkStatus>) -> AnyView {
+    let Some(status) = status else {
+        return view! { <span>{fmt_or_dash("")}</span> }.into_any();
+    };
     let mut items: Vec<AnyView> = Vec::new();
-    let os = decoded.platform.trim();
+    let os = status.platform.trim();
     if !os.is_empty() {
         let os = os.to_string();
         items.push(view! { <span>{os}</span> }.into_any());
     }
-    match decoded.runner_available {
+    match status.runner_available {
         Some(true) => items.push(
             view! {
                 <span class="af-v2-status" data-tone="ok">
@@ -360,7 +303,7 @@ fn render_lede(context: crate::state::AppContext, v: &Value) -> AnyView {
             }
             .into_any(),
         ),
-        None if v.is_object() => items.push(
+        None => items.push(
             view! {
                 <span class="af-v2-status" data-tone="idle">
                     <span class="af-v2-dot" data-tone="idle" aria-hidden="true"></span>
@@ -369,15 +312,11 @@ fn render_lede(context: crate::state::AppContext, v: &Value) -> AnyView {
             }
             .into_any(),
         ),
-        None => {}
     }
-    let updated = fmt_time(context, &decoded.checked_at);
+    let updated = fmt_time(context, &status.checked_at);
     if !updated.trim().is_empty() {
         let label = tt_with(context, "Updated {time}", &[("time", updated.trim())]);
         items.push(view! { <span>{label}</span> }.into_any());
-    }
-    if items.is_empty() {
-        return view! { <span>{fmt_or_dash("")}</span> }.into_any();
     }
     let mut joined: Vec<AnyView> = Vec::with_capacity(items.len() * 2 - 1);
     for (idx, item) in items.into_iter().enumerate() {
@@ -413,14 +352,17 @@ fn NetworkAdminContent() -> impl IntoView {
     let can_read_outline = Signal::derive(move || {
         context.is_admin() && !context.is_remote() && context.can_read_area(PeerArea::Network)
     });
-    let status = use_api_when(can_read_network, "/api/v1/admin/network/status".to_string());
-    let configs = use_api_when(
+    let status: StatusResource = use_api_typed_when(
         can_read_network,
-        "/api/v1/admin/ingress/configs".to_string(),
+        Signal::stored("/api/v1/admin/network/status".to_string()),
     );
-    let outline = use_api_when(
+    let configs = use_api_typed_when::<Option<IngressConfigList>>(
+        can_read_network,
+        Signal::stored("/api/v1/admin/ingress/configs".to_string()),
+    );
+    let outline = use_api_typed_when::<Option<OutlineStatus>>(
         can_read_outline,
-        "/api/v1/admin/network/outline/status".to_string(),
+        Signal::stored("/api/v1/admin/network/outline/status".to_string()),
     );
     poll_resource_when(status, 10_000, move || {
         context.can_read_area_untracked(PeerArea::Network)
@@ -460,15 +402,8 @@ fn NetworkAdminContent() -> impl IntoView {
         context.pending_subtab.track();
         if let Some(raw) = context.take_pending_subtab(TabId::Network) {
             let is_remote = context.is_remote_untracked();
-            let (wg_avail, ts_avail, status_ready) = status.data.with_untracked(|v| {
-                let decoded =
-                    crate::tabs::contracts::decode::<crate::tabs::contracts::NetworkStatus>(v);
-                (
-                    decoded.wireguard_available,
-                    decoded.tailscale_available,
-                    v.is_object(),
-                )
-            });
+            let (wg_avail, ts_avail) = status.data.with_untracked(provider_availability);
+            let status_ready = status.data.with_untracked(Option::is_some);
             if let Some((tab_id, app_target)) =
                 resolve_pending_subtab(&raw, is_remote, wg_avail, ts_avail)
             {
@@ -492,19 +427,9 @@ fn NetworkAdminContent() -> impl IntoView {
                 active.set("wireguard".to_string());
                 initial_tab_settled.set(false);
             } else {
-                let (preferred, status_ready) = status.data.with_untracked(|v| {
-                    let decoded =
-                        crate::tabs::contracts::decode::<crate::tabs::contracts::NetworkStatus>(v);
-                    (
-                        default_network_tab(
-                            decoded.wireguard_available,
-                            decoded.tailscale_available,
-                        ),
-                        v.is_object(),
-                    )
-                });
-                active.set(preferred.to_string());
-                if !status_ready {
+                let (wg_avail, ts_avail) = status.data.with_untracked(provider_availability);
+                active.set(default_network_tab(wg_avail, ts_avail).to_string());
+                if status.data.with_untracked(Option::is_none) {
                     initial_tab_settled.set(false);
                 }
             }
@@ -512,7 +437,7 @@ fn NetworkAdminContent() -> impl IntoView {
     });
 
     Effect::new(move |_| {
-        let ready = status.data.with(Value::is_object);
+        let ready = status.data.with(Option::is_some);
         if !ready || initial_tab_settled.get_untracked() {
             return;
         }
@@ -520,11 +445,8 @@ fn NetworkAdminContent() -> impl IntoView {
         if active.get_untracked() != "wireguard" {
             return;
         }
-        let decoded = status
-            .data
-            .with(crate::tabs::contracts::decode::<crate::tabs::contracts::NetworkStatus>);
-        let preferred =
-            default_network_tab(decoded.wireguard_available, decoded.tailscale_available);
+        let (wg_avail, ts_avail) = status.data.with(provider_availability);
+        let preferred = default_network_tab(wg_avail, ts_avail);
         if preferred != "wireguard" {
             active.set(preferred.to_string());
         }
@@ -569,15 +491,9 @@ fn NetworkAdminContent() -> impl IntoView {
         let _ = window.request_animation_frame(callback.unchecked_ref());
     });
 
-    let runner_unavailable = Memo::new(move |_| {
-        status.data.with(|v| {
-            crate::tabs::contracts::decode::<crate::tabs::contracts::NetworkStatus>(v)
-                .runner_available
-                == Some(false)
-        })
-    });
+    let runner_unavailable = Memo::new(move |_| status.data.with(is_runner_unavailable));
     let vpn_summary_ready = Memo::new(move |_| {
-        can_read_network.get() && !runner_unavailable.get() && status.data.with(Value::is_object)
+        can_read_network.get() && !runner_unavailable.get() && status.data.with(Option::is_some)
     });
     // Tile body while VPN data cannot be shown: a bare dash, or a dash that says
     // why when the runner is down.
@@ -605,15 +521,9 @@ fn NetworkAdminContent() -> impl IntoView {
     let tab_counts = Signal::derive(move || {
         let mut counts = Vec::new();
         if vpn_summary_ready.get() {
-            if let Some(n) = status
-                .data
-                .with(|v| v["wireguard"]["peers"].as_array().map(Vec::len))
-            {
-                counts.push(("wireguard".to_string(), TabCount::neutral(n)));
-            }
-            let ts_warnings = status
-                .data
-                .with(|v| tailscale_warning_count(&v["tailscale"], now_ms()));
+            let peers = with_wireguard(status, |wg| wg.peers.len());
+            counts.push(("wireguard".to_string(), TabCount::neutral(peers)));
+            let ts_warnings = with_tailscale(status, |ts| tailscale_warning_count(ts, now_ms()));
             if ts_warnings > 0 {
                 counts.push(("tailscale".to_string(), TabCount::warn(ts_warnings)));
             }
@@ -623,18 +533,25 @@ fn NetworkAdminContent() -> impl IntoView {
             && !runner_unavailable.get()
             && outline.error.with(Option::is_none)
         {
-            if let Some(n) = outline.data.with(|v| v["key_count"].as_u64()) {
+            if let Some(n) = outline
+                .data
+                .with(|outline| outline.as_ref().and_then(|outline| outline.key_count))
+            {
                 counts.push(("outline".to_string(), TabCount::neutral(n)));
             }
         }
-        if can_read_network.get() && !configs.data.with(Value::is_null) {
-            let public = configs.data.with(|v| {
-                ingress_rows(v)
-                    .iter()
-                    .filter(|r| r["externalAccessEnabled"].as_bool() == Some(true))
-                    .count()
+        if can_read_network.get() {
+            let public = configs.data.with(|list| {
+                list.as_ref().map(|list| {
+                    list.configs
+                        .iter()
+                        .filter(|config| config.external_access_enabled)
+                        .count()
+                })
             });
-            counts.push(("access".to_string(), TabCount::neutral(public)));
+            if let Some(public) = public {
+                counts.push(("access".to_string(), TabCount::neutral(public)));
+            }
         }
         counts
     });
@@ -656,9 +573,14 @@ fn NetworkAdminContent() -> impl IntoView {
                         </h2>
                         <div
                             class="af-v2-lede"
-                            title=move || status.data.with(|v| text(v, "checked_at"))
+                            title=move || status.data.with(|status| {
+                                status
+                                    .as_ref()
+                                    .map(|status| status.checked_at.clone())
+                                    .unwrap_or_default()
+                            })
                         >
-                            {move || status.data.with(|v| render_lede(context, v))}
+                            {move || status.data.with(|status| render_lede(context, status))}
                         </div>
                     </div>
                     <div class="af-v2-page-actions">
@@ -708,12 +630,18 @@ fn NetworkAdminContent() -> impl IntoView {
                             </p>
                             <p class="af-v2-callout-body">
                                 {move || {
-                                    let message = status.data.with(runner_unavailable_message);
-                                    let message = if message.is_empty() {
-                                        tt(context, "Privileged VPN runner is unavailable.")
-                                    } else {
-                                        message
-                                    };
+                                    let message = status
+                                        .data
+                                        .with(|status| {
+                                            status
+                                                .as_ref()
+                                                .map(runner_unavailable_message)
+                                                .filter(|message| !message.is_empty())
+                                                .map(str::to_string)
+                                        })
+                                        .unwrap_or_else(|| {
+                                            tt(context, "Privileged VPN runner is unavailable.")
+                                        });
                                     split_path_runs(&message)
                                         .into_iter()
                                         .map(|(run, is_path)| {
@@ -751,10 +679,7 @@ fn NetworkAdminContent() -> impl IntoView {
                             if !vpn_summary_ready.get() {
                                 return unready_vpn_tile();
                             }
-                            let (label, tone, meta) = status.data.with(|v| {
-                                let wg = crate::tabs::contracts::decode::<
-                                    crate::tabs::contracts::WireGuardStatus,
-                                >(&v["wireguard"]);
+                            let (label, tone, meta) = with_wireguard(status, |wg| {
                                 let (label, tone) = wireguard_state_v2_meta(&wg.state);
                                 let mut parts = Vec::new();
                                 if !wg.interface.trim().is_empty() {
@@ -797,12 +722,9 @@ fn NetworkAdminContent() -> impl IntoView {
                             if !vpn_summary_ready.get() {
                                 return unready_vpn_tile();
                             }
-                            let (value_text, sub_text) = status.data.with(|v| {
+                            let (value_text, sub_text) = with_wireguard(status, |wg| {
                                 let now = now_ms();
-                                let peers = v["wireguard"]["peers"]
-                                    .as_array()
-                                    .map(Vec::as_slice)
-                                    .unwrap_or(&[]);
+                                let peers = &wg.peers;
                                 let total = peers.len();
                                 let connected = peers
                                     .iter()
@@ -831,7 +753,7 @@ fn NetworkAdminContent() -> impl IntoView {
                                 } else {
                                     let latest = peers
                                         .iter()
-                                        .filter_map(|p| age_secs(&p["latest_handshake"], now))
+                                        .filter_map(|p| age_secs(&p.latest_handshake, now))
                                         .reduce(f64::min);
                                     match latest {
                                         Some(age) => tt_with(
@@ -869,14 +791,10 @@ fn NetworkAdminContent() -> impl IntoView {
                             if !vpn_summary_ready.get() {
                                 return unready_vpn_tile();
                             }
-                            let (label, tone, meta, expiry_alert) = status.data.with(|v| {
-                                let ts_val = &v["tailscale"];
-                                let ts = crate::tabs::contracts::decode::<
-                                    crate::tabs::contracts::TailscaleStatus,
-                                >(ts_val);
+                            let (label, tone, meta, expiry_alert) = with_tailscale(status, |ts| {
                                 let (label, tone) = tailscale_state_v2_meta(&ts.state);
-                                let meta = tailscale_self_parts(ts_val).join(" · ");
-                                let alert = tailscale_key_expiry_status(&ts_val["self"], now_ms())
+                                let meta = tailscale_self_parts(ts).join(" · ");
+                                let alert = tailscale_key_expiry_status(ts.self_node.as_ref(), now_ms())
                                     .filter(|expiry| expiry.is_warn)
                                     .map(|expiry| {
                                         (
@@ -932,20 +850,9 @@ fn NetworkAdminContent() -> impl IntoView {
                             if !vpn_summary_ready.get() {
                                 return unready_vpn_tile();
                             }
-                            let (value_text, meta, pending_alert) = status.data.with(|v| {
-                                let ts_val = &v["tailscale"];
-                                let ts = crate::tabs::contracts::decode::<
-                                    crate::tabs::contracts::TailscaleStatus,
-                                >(ts_val);
-                                let peers = ts_val["peers"]
-                                    .as_array()
-                                    .map(Vec::as_slice)
-                                    .unwrap_or(&[]);
-                                let total = peers.len();
-                                let online = peers
-                                    .iter()
-                                    .filter(|p| p["online"].as_bool() == Some(true))
-                                    .count();
+                            let (value_text, meta, pending_alert) = with_tailscale(status, |ts| {
+                                let total = ts.peers.len();
+                                let online = ts.peers.iter().filter(|peer| peer.online).count();
                                 let value = tt_with(
                                     context,
                                     "{online} of {total} online",
@@ -954,17 +861,17 @@ fn NetworkAdminContent() -> impl IntoView {
                                         ("total", &total.to_string()),
                                     ],
                                 );
-                                let routing = if !ts.exit_node.trim().is_empty() {
-                                    let target = resolve_exit_node_label(ts_val, &ts.exit_node);
-                                    tt_with(context, "Exit node: {target}", &[("target", &target)])
-                                } else {
+                                let target = resolve_exit_node_label(ts);
+                                let routing = if target.is_empty() {
                                     tt(context, "Direct routing")
+                                } else {
+                                    tt_with(context, "Exit node: {target}", &[("target", &target)])
                                 };
                                 let mut parts = vec![routing];
                                 if ts.advertise_exit_node {
                                     parts.push(tt(context, "Offers exit node"));
                                 }
-                                let pending = tailscale_pending_route_count(ts_val);
+                                let pending = tailscale_pending_routes(ts).len();
                                 let pending_alert = (pending > 0).then(|| {
                                     let key = pending_routes_key(pending);
                                     if pending == 1 {
@@ -1041,22 +948,17 @@ fn NetworkAdminContent() -> impl IntoView {
                                     }
                                     .into_any();
                                 }
-                                if outline.data.with(Value::is_null) {
-                                    return view! {
-                                        <span class="af-v2-tile-value">{fmt_or_dash("")}</span>
-                                    }
-                                    .into_any();
-                                }
-                                let (label, tone, parts) = outline.data.with(|v| {
-                                    let state = classify_outline_status(v);
+                                let Some((label, tone, parts)) = outline.data.with(|outline| {
+                                    let outline = outline.as_ref()?;
+                                    let state = classify_outline_status(outline);
                                     let (label, tone_cls) = outline_state_meta(state);
                                     let tone = v2_tone_from_badge_class(tone_cls);
                                     if state == OutlineState::NotInstalled {
                                         let hint = tt(context, "Available in Marketplace");
-                                        return (label, tone, vec![hint]);
+                                        return Some((label, tone, vec![hint]));
                                     }
                                     let mut parts = Vec::new();
-                                    if let Some(count) = v["key_count"].as_u64() {
+                                    if let Some(count) = outline.key_count {
                                         let key = outline_key_count_key(count);
                                         parts.push(if count == 1 {
                                             tt(context, key)
@@ -1064,7 +966,7 @@ fn NetworkAdminContent() -> impl IntoView {
                                             tt_with(context, key, &[("n", &count.to_string())])
                                         });
                                     }
-                                    if let Some(bytes) = v["transfer_30d_bytes"].as_u64() {
+                                    if let Some(bytes) = outline.transfer_30d_bytes {
                                         parts.push(tt_with(
                                             context,
                                             "{bytes} / 30 d",
@@ -1074,8 +976,13 @@ fn NetworkAdminContent() -> impl IntoView {
                                             )],
                                         ));
                                     }
-                                    (label, tone, parts)
-                                });
+                                    Some((label, tone, parts))
+                                }) else {
+                                    return view! {
+                                        <span class="af-v2-tile-value">{fmt_or_dash("")}</span>
+                                    }
+                                    .into_any();
+                                };
                                 view! {
                                     <span class="af-v2-tile-value">
                                         <span
@@ -1103,24 +1010,13 @@ fn NetworkAdminContent() -> impl IntoView {
                             <span>{move || tt(context, "External access")}</span>
                         </span>
                         {move || {
-                            if !can_read_network.get() || configs.data.with(Value::is_null) {
-                                return view! {
-                                    <span class="af-v2-tile-value">{fmt_or_dash("")}</span>
-                                }
-                                .into_any();
-                            }
-                            let (value_text, sub_text) = configs.data.with(|v| {
-                                let rows = ingress_rows(v);
+                            let texts = configs.data.with(|list| {
+                                let rows = &list.as_ref().filter(|_| can_read_network.get())?.configs;
                                 let total = rows.len();
-                                let public = rows
-                                    .iter()
-                                    .filter(|r| r["externalAccessEnabled"].as_bool() == Some(true))
-                                    .count();
-                                let tls = rows
-                                    .iter()
-                                    .filter(|r| r["tlsEnabled"].as_bool() == Some(true))
-                                    .count();
-                                (
+                                let public =
+                                    rows.iter().filter(|row| row.external_access_enabled).count();
+                                let tls = rows.iter().filter(|row| row.tls_enabled).count();
+                                Some((
                                     tt_with(
                                         context,
                                         "{public} public",
@@ -1134,8 +1030,14 @@ fn NetworkAdminContent() -> impl IntoView {
                                             ("total", &total.to_string()),
                                         ],
                                     ),
-                                )
+                                ))
                             });
+                            let Some((value_text, sub_text)) = texts else {
+                                return view! {
+                                    <span class="af-v2-tile-value">{fmt_or_dash("")}</span>
+                                }
+                                .into_any();
+                            };
                             let sub_title = sub_text.clone();
                             view! {
                                 {render_metric_value(value_text)}
@@ -1188,6 +1090,10 @@ fn NetworkAdminContent() -> impl IntoView {
         </section>
     }
 }
+fn runner_availability(status: &Option<NetworkStatus>) -> Option<bool> {
+    status.as_ref()?.runner_available
+}
+
 fn diagnostics_allowed(runner_available: Option<bool>, requested: u64) -> bool {
     runner_available == Some(true) || requested > 0
 }
@@ -1200,12 +1106,12 @@ fn diagnostics_empty_checks_key(runner_available: Option<bool>) -> &'static str 
     }
 }
 #[component]
-fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
+fn NetworkDiagnostics(status: StatusResource) -> impl IntoView {
     let context = app();
     let hardware = use_api("/api/v1/auth/system/hardware".to_string());
     let provider = RwSignal::new("wireguard".to_string());
     let diagnostics = ApiResource {
-        data: RwSignal::new(Value::Null),
+        data: RwSignal::new(None::<DiagnosticsReport>),
         loading: RwSignal::new(false),
         error: RwSignal::new(None),
         revision: RwSignal::new(0),
@@ -1222,7 +1128,7 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
         if last_epochs.get_value() != (auth, server_epoch) {
             last_epochs.set_value((auth, server_epoch));
             reads.with_value(ResourceReads::cancel);
-            diagnostics.data.set(Value::Null);
+            diagnostics.data.set(None);
             diagnostics.error.set(None);
             diagnostics.loading.set(false);
             if diagnostics.revision.get_untracked() != 0 {
@@ -1231,10 +1137,7 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
             }
         }
         let can_read_network = context.can_read_area(crate::state::PeerArea::Network);
-        let available = crate::tabs::contracts::decode::<crate::tabs::contracts::NetworkStatus>(
-            &status.data.get(),
-        )
-        .runner_available;
+        let available = status.data.with(runner_availability);
         let requested = diagnostics.revision.get();
         let provider = provider.get();
         generation.update(|ticket| *ticket += 1);
@@ -1244,7 +1147,7 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
             diagnostics.loading.set(false);
             diagnostics.error.set(None);
             if !can_read_network {
-                diagnostics.data.set(Value::Null);
+                diagnostics.data.set(None);
             }
             return;
         }
@@ -1256,7 +1159,7 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
             crate::tabs::busy::BusyGuard::for_generation(diagnostics.loading, generation, ticket);
         spawn_local(async move {
             let path = format!("/api/v1/admin/network/diagnostics?provider={provider}");
-            let Some(result) = run_resource_read(job, ApiClient.get(&path)).await else {
+            let Some(result) = run_resource_read(job, ApiClient.get_typed(&path)).await else {
                 return;
             };
             if generation.try_get_untracked() != Some(ticket)
@@ -1267,7 +1170,7 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
             }
             match result {
                 Ok(data) => {
-                    diagnostics.data.set(data);
+                    diagnostics.data.set(Some(data));
                     diagnostics.error.set(None);
                 }
                 Err(error)
@@ -1290,9 +1193,20 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
             .unwrap_or_default()
     });
     let checks = Signal::derive(move || {
-        diagnostics
-            .data
-            .with(|v| v["checks"].as_array().cloned().unwrap_or_default())
+        diagnostics.data.with(|report| {
+            report
+                .as_ref()
+                .map(|report| report.checks.clone())
+                .unwrap_or_default()
+        })
+    });
+    let logs = Memo::new(move |_| {
+        diagnostics.data.with(|report| {
+            report
+                .as_ref()
+                .map(|report| report.logs.clone())
+                .unwrap_or_default()
+        })
     });
     view! {
         <div class="min-w-0 max-w-full">
@@ -1350,12 +1264,7 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
                     {move || {
                         let list = checks.get();
                         if list.is_empty() {
-                            let runner_available = status.data.with(|v| {
-                                crate::tabs::contracts::decode::<
-                                    crate::tabs::contracts::NetworkStatus,
-                                >(v)
-                                .runner_available
-                            });
+                            let runner_available = status.data.with(runner_availability);
                             return view! {
                                 <div class="af-v2-empty">
                                     {tt(context, diagnostics_empty_checks_key(runner_available))}
@@ -1370,12 +1279,12 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
                                     .map(|check| {
                                         let (tone, status_key) = diagnostic_check_meta(&check);
                                         let status_label = tt(context, status_key);
-                                        let name = fmt_or_dash(&text(&check, "name"));
-                                        let detail = text(&check, "detail");
-                                        let detail_display = if detail.trim().is_empty() {
+                                        let name = fmt_or_dash(&check.name);
+                                        let detail = check.detail.trim();
+                                        let detail_display = if detail.is_empty() {
                                             String::new()
                                         } else {
-                                            fmt_time(context, detail.trim())
+                                            fmt_time(context, detail)
                                         };
                                         view! {
                                             <div class="af-v2-row af-net-check-row">
@@ -1429,7 +1338,7 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
                 </div>
             </section>
 
-            <Show when=move || diagnostics.data.with(|v| !text(v, "logs").trim().is_empty())>
+            <Show when=move || logs.with(|logs| !logs.trim().is_empty())>
                 <section class="af-v2-section min-w-0 max-w-full">
                     <div class="af-v2-panel af-net-log-panel">
                         <details class="af-v2-disclosure af-net-log-details">
@@ -1438,7 +1347,7 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
                                 <span>{move || tt(context, "Daemon log")}</span>
                             </summary>
                             <pre class="af-code af-v2-scroll af-net-log-pre">
-                                {move || diagnostics.data.with(|v| text(v, "logs"))}
+                                {move || logs.get()}
                             </pre>
                         </details>
                     </div>
@@ -1447,9 +1356,8 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
 
             <p class="af-net-diag-footnote">
                 {move || {
-                    status.data.with(|v| {
-                        let port = text(&v["wireguard"], "listen_port");
-                        let port = port.trim();
+                    with_wireguard(status, |wg| {
+                        let port = wg.listen_port.trim();
                         if !port.is_empty() && port != "0" {
                             tt_with(
                                 context,
@@ -1472,6 +1380,7 @@ fn NetworkDiagnostics(status: ApiResource) -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use af_models::api_network::WireGuardPeer;
 
     #[test]
     fn tailscale_login_links_and_ingress_domains_are_validated() {
@@ -1492,16 +1401,115 @@ mod tests {
 
     #[test]
     fn peer_export_requires_server_identity_and_explicit_split_routes() {
-        let peer = json!({"allowed_ips":"10.0.0.2/32"});
-        let server = json!({"wireguard":{"public_key":"server-key"}});
+        let peer = WireGuardPeer {
+            allowed_ips: "10.0.0.2/32".into(),
+            ..Default::default()
+        };
+        let server = WireGuardStatus {
+            public_key: "server-key".into(),
+            ..Default::default()
+        };
         let sent = json!({"tunnel":"full_ipv4","client_endpoint":"vpn.example.com:51820","dns":"1.1.1.1","keepalive":"25"});
         let config = client_config(&sent, &peer, "client-private", &server).unwrap();
         assert!(config.contains("Address = 10.0.0.2/32"));
         assert!(config.contains("AllowedIPs = 0.0.0.0/0"));
         assert!(!config.contains("::/0"));
         assert!(client_config(&sent, &peer, "", &server).is_err());
-        assert!(client_config(&sent, &peer, "client-private", &json!({})).is_err());
+        assert!(
+            client_config(&sent, &peer, "client-private", &WireGuardStatus::default()).is_err()
+        );
         let split = json!({"tunnel":"split","split":"","client_endpoint":"vpn.example.com:51820"});
         assert!(client_config(&split, &peer, "client-private", &server).is_err());
+    }
+
+    fn status(value: serde_json::Value) -> NetworkStatus {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn wireguard_without_a_configuration_is_not_shown_as_unknown() {
+        for (state, label) in [
+            ("unconfigured", "Not configured"),
+            ("running", "Running"),
+            ("a-state-of-a-newer-server", "Unknown"),
+        ] {
+            let status = status(json!({"wireguard":{"state":state}}));
+            assert_eq!(wireguard_state_v2_meta(&status.wireguard.state).0, label);
+        }
+    }
+
+    #[test]
+    fn a_provider_error_is_shown_unless_it_is_why_the_runner_is_down() {
+        let mut status = status(json!({
+            "runner_available":false,
+            "wireguard":{"error":"The runner is down."},
+            "tailscale":{"error":"The runner is down."}
+        }));
+        assert_eq!(runner_unavailable_message(&status), "The runner is down.");
+        assert!(!has_own_error(&status, &status.tailscale.error));
+        status.runner_available = Some(true);
+        assert!(has_own_error(&status, &status.tailscale.error));
+        assert!(!has_own_error(&status, &None));
+    }
+
+    #[test]
+    fn routes_count_as_pending_only_if_the_server_says_what_was_approved() {
+        let mut ts = status(json!({"tailscale":{
+            "state":"running",
+            "advertised_routes":["10.0.0.0/24","10.1.0.0/24"],
+            "approved_routes":["10.0.0.0/24"]
+        }}))
+        .tailscale;
+        assert_eq!(tailscale_pending_routes(&ts), ["10.1.0.0/24"]);
+        assert_eq!(tailscale_warning_count(&ts, 0.0), 1);
+        ts.approved_routes = None;
+        assert_eq!(subnet_route_approvals(&ts), None);
+        assert_eq!(tailscale_warning_count(&ts, 0.0), 0);
+        ts.state = TailscaleState::NeedsLogin;
+        assert_eq!(tailscale_warning_count(&ts, 0.0), 1);
+    }
+
+    #[test]
+    fn a_diagnostic_check_without_a_result_is_judged_by_its_text() {
+        for (check, label) in [
+            (
+                json!({"name":"Service","detail":"pending","ok":true}),
+                "Passed",
+            ),
+            (json!({"name":"Service","detail":"","ok":false}), "Failed"),
+            (
+                json!({"name":"Route","detail":"Awaiting approval"}),
+                "Pending",
+            ),
+            (json!({"name":"Key","detail":"Expired"}), "Warning"),
+            (json!({"name":"Address","detail":"10.66.66.1/24"}), "Info"),
+        ] {
+            let check: NetworkCheck = serde_json::from_value(check).unwrap();
+            assert_eq!(diagnostic_check_meta(&check).1, label, "{}", check.name);
+        }
+    }
+
+    #[test]
+    fn the_age_of_a_handshake_is_read_from_seconds_and_dates() {
+        let now = 1_700_000_100_000.0;
+        assert_eq!(age_secs("1700000000", now), Some(100.0));
+        assert_eq!(age_secs("2023-11-14T22:13:20Z", now), Some(100.0));
+        for never in ["", "0", "0001-01-01T00:00:00Z", "soon"] {
+            assert_eq!(age_secs(never, now), None, "{never}");
+        }
+    }
+
+    #[test]
+    fn traffic_is_summed_only_from_counters_that_were_sent() {
+        let peer = |rx: &str| WireGuardPeer {
+            transfer_rx: rx.into(),
+            ..Default::default()
+        };
+        assert_eq!(wg_total_traffic_bytes(&[]), None);
+        assert_eq!(wg_total_traffic_bytes(&[peer("")]), None);
+        assert_eq!(
+            wg_total_traffic_bytes(&[peer("5"), peer(""), peer("7")]),
+            Some((12.0, 0.0))
+        );
     }
 }
