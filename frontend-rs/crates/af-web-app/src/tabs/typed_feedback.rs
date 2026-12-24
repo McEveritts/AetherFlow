@@ -16,9 +16,17 @@ pub(crate) fn is_decode_error(error: &ApiError) -> bool {
 pub(crate) fn feedback_of<T: Send + Sync + 'static>(
     resource: ApiResource<Option<T>>,
 ) -> ApiResource {
+    feedback_when(resource, Option::is_some)
+}
+
+/// [`feedback_of`] for a document that says in another way whether it has loaded.
+pub(crate) fn feedback_when<T: Send + Sync + 'static>(
+    resource: ApiResource<T>,
+    loaded: fn(&T) -> bool,
+) -> ApiResource {
     let data = RwSignal::new(Value::Null);
     Effect::new(move |_| {
-        data.set(if resource.data.with(Option::is_some) {
+        data.set(if resource.data.with(loaded) {
             json!(true)
         } else {
             Value::Null

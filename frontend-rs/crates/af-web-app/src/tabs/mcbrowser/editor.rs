@@ -1,5 +1,6 @@
 use super::fx_icons::split_display_name;
 use super::*;
+use af_web_core::models::api_files::{ContentResponse, PutContentRequest, PutContentResponse};
 use af_web_ui::{editor_theme_label, Icon, IconName, McBrowserCodeEditor, MAX_TEXT_EDITOR_BYTES};
 
 /// The line ending a file is saved with. The editor itself always works in LF, because
@@ -288,6 +289,11 @@ mod title_fit {
     }
 }
 
+/// The version of a file: its `ETag` header, or the copy in the body when a proxy dropped it.
+fn file_version(header: Option<String>, body: String) -> Option<String> {
+    header.or(Some(body)).filter(|etag| !etag.is_empty())
+}
+
 /// Whether the editor opens a file of these raw bytes: up to 10 MiB as stored. A file with one
 /// line ending saves with exactly its raw bytes (`saved_len` of the LF text), so this is the
 /// count the edit guard uses. A mixed file can save larger; the edit guard then only lets
@@ -386,22 +392,16 @@ impl Editor {
                 if !fence.is_valid() {
                     return Err(error("Session ended"));
                 }
-                let (data, etag) = response_value(context, response).await?;
-                let content = data["content"]
-                    .as_str()
-                    .ok_or_else(|| error("Server returned no UTF-8 file content"))?
-                    .to_owned();
+                let (ContentResponse { content, etag, .. }, header) =
+                    response_body(context, response).await?;
                 if !opens_in_editor(&content) {
                     return Err(error(
                         "The editor supports files up to 10 MiB. Download this file instead.",
                     ));
                 }
-                let etag = etag
-                    .or_else(|| data["etag"].as_str().map(str::to_owned))
-                    .filter(|tag| !tag.is_empty())
-                    .ok_or_else(|| {
-                        error("Content has no ETag; editing is unavailable until reloaded.")
-                    })?;
+                let etag = file_version(header, etag).ok_or_else(|| {
+                    error("Content has no ETag; editing is unavailable until reloaded.")
+                })?;
                 Ok::<_, ApiError>((content, etag))
             }
             .await;
@@ -478,13 +478,12 @@ impl Editor {
                     if !fence.is_valid() {
                         return Err(error("Session ended"));
                     }
-                    let (data, header) = response_value(context, response).await?;
+                    let (current, header) =
+                        response_body::<ContentResponse>(context, response).await?;
                     if !fence.is_valid() {
                         return Err(error("Session ended"));
                     }
-                    header
-                        .or_else(|| data["etag"].as_str().map(str::to_owned))
-                        .unwrap_or_default()
+                    file_version(header, current.etag).unwrap_or_default()
                 } else {
                     original_etag
                 };
@@ -494,8 +493,11 @@ impl Editor {
                 if !fence.is_valid() {
                     return Err(error("Session ended"));
                 }
-                let payload =
-                    JsValue::from_str(&json!({"content": body, "etag": etag}).to_string());
+                let request = PutContentRequest {
+                    content: body,
+                    etag: etag.clone(),
+                };
+                let payload = JsValue::from_str(&json_body(&request).to_string());
                 let response = ApiClient
                     .fetch_raw_body(
                         &format!("{BASE}/content?path={}", encode(&target)),
@@ -508,14 +510,12 @@ impl Editor {
                 if !fence.is_valid() {
                     return Err(error("Session ended"));
                 }
-                let (data, header) = response_value(context, response).await?;
-                let etag = header
-                    .or_else(|| data["etag"].as_str().map(str::to_owned))
-                    .filter(|tag| !tag.is_empty())
-                    .ok_or_else(|| {
-                        error("File saved, but no ETag was returned. Reload before saving again.")
-                    })?;
-                Ok::<_, ApiError>((etag, data["accounting_pending"] == true))
+                let (saved, header) =
+                    response_body::<PutContentResponse>(context, response).await?;
+                let etag = file_version(header, saved.etag).ok_or_else(|| {
+                    error("File saved, but no ETag was returned. Reload before saving again.")
+                })?;
+                Ok::<_, ApiError>((etag, saved.accounting_pending))
             }
             .await;
             if self.saving.try_get_untracked().is_none() || !fence.is_valid() {
@@ -545,6 +545,10 @@ impl Editor {
                         || (failure.status == 409 && failure.message.contains("ETag"))
                     {
                         self.conflict.set(true);
+                    }
+                    // The file is saved even when the answer cannot be read.
+                    if is_decode_error(&failure) {
+                        self.on_change.run(());
                     }
                     self.failure.set(failure.to_string());
                 }

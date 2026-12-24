@@ -10,11 +10,16 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::Router;
 use once_cell::sync::Lazy;
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::McBrowserError;
+pub(super) use af_models::api_files::{
+    PathRule, PolicyDocument, PolicyPermissions, PreferencesDocument, RuleExpression,
+    SortDirection, SortField, UnknownFields, UsageResponse, ViewMode,
+};
 
 pub(super) const MAX_POLICY_BODY_BYTES: usize = 65_536;
 pub(super) const MAX_POLICY_RULES: usize = 256;
@@ -58,67 +63,37 @@ impl Permission {
             Self::Execute => "execute",
         }
     }
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct PolicyPermissions {
-    pub read: bool,
-    pub create: bool,
-    pub rename: bool,
-    pub modify: bool,
-    pub delete: bool,
-    pub share: bool,
-    pub download: bool,
-    #[serde(default)]
-    pub execute: bool,
-}
-
-impl Default for PolicyPermissions {
-    fn default() -> Self {
-        Self {
-            read: true,
-            create: true,
-            rename: true,
-            modify: true,
-            delete: true,
-            share: true,
-            download: true,
-            execute: false,
-        }
+    pub(super) fn is_granted_by(self, permissions: &PolicyPermissions) -> bool {
+        let recorded = match self {
+            Self::Read => permissions.read,
+            Self::Create => permissions.create,
+            Self::Rename => permissions.rename,
+            Self::Modify => permissions.modify,
+            Self::Delete => permissions.delete,
+            Self::Share => permissions.share,
+            Self::Download => permissions.download,
+            Self::Execute => permissions.execute,
+        };
+        recorded == Some(true)
     }
 }
 
-impl PolicyPermissions {
-    pub(super) const fn allows(&self, permission: Permission) -> bool {
-        match permission {
-            Permission::Read => self.read,
-            Permission::Create => self.create,
-            Permission::Rename => self.rename,
-            Permission::Modify => self.modify,
-            Permission::Delete => self.delete,
-            Permission::Share => self.share,
-            Permission::Download => self.download,
-            Permission::Execute => self.execute,
-        }
+/// Reads a policy that is about to be saved.
+///
+/// The shared type is lenient so that the dashboard can read other releases. A policy this
+/// server will enforce has to be complete and fully understood.
+fn parse_policy_request(body: &[u8]) -> Result<PolicyDocument, McBrowserError> {
+    let invalid = || {
+        McBrowserError::BadRequest("Invalid policy JSON payload or unsupported fields".to_string())
+    };
+    let mut policy: PolicyDocument = serde_json::from_slice(body).map_err(|_| invalid())?;
+    // Clients written before this permission existed leave it out.
+    policy.permissions.execute.get_or_insert(false);
+    if policy.has_unknown_fields() || !policy.permissions.is_complete() {
+        return Err(invalid());
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct PathRule {
-    pub path: String,
-    pub allow: bool,
-    #[serde(default)]
-    pub regex: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub regexp: Option<RuleExpression>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct RuleExpression {
-    pub raw: String,
+    Ok(policy)
 }
 
 static RULE_REGEX_CACHE: Lazy<Mutex<HashMap<String, Arc<regex::Regex>>>> =
@@ -165,7 +140,11 @@ fn normalize_path_rule(rule: PathRule) -> Result<PathRule, McBrowserError> {
             path: rule.path,
             allow: rule.allow,
             regex: true,
-            regexp: Some(RuleExpression { raw: expression }),
+            regexp: Some(RuleExpression {
+                raw: expression,
+                extra: UnknownFields::new(),
+            }),
+            extra: UnknownFields::new(),
         });
     }
     if rule.regexp.is_some() {
@@ -178,6 +157,7 @@ fn normalize_path_rule(rule: PathRule) -> Result<PathRule, McBrowserError> {
         allow: rule.allow,
         regex: false,
         regexp: None,
+        extra: UnknownFields::new(),
     })
 }
 
@@ -195,101 +175,9 @@ fn rule_matches(rule: &PathRule, normalized_path: &str) -> bool {
     path_has_segment_prefix(normalized_path, &rule.path)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[derive(Default)]
-pub(super) struct PolicyDocument {
-    pub permissions: PolicyPermissions,
-    #[serde(default)]
-    pub rules: Vec<PathRule>,
-    #[serde(default)]
-    pub scope: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum ViewMode {
-    List,
-    #[serde(alias = "mosaic")]
-    Grid,
-    #[serde(alias = "mosaic gallery", alias = "mosaic_gallery")]
-    Gallery,
-}
-
-impl ViewMode {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::List => "list",
-            Self::Grid => "grid",
-            Self::Gallery => "gallery",
-        }
-    }
-
-    fn from_db_str(raw: &str) -> Result<Self, McBrowserError> {
-        match raw {
-            "list" => Ok(Self::List),
-            "grid" | "mosaic" => Ok(Self::Grid),
-            "gallery" | "mosaic gallery" | "mosaic_gallery" => Ok(Self::Gallery),
-            _ => Err(McBrowserError::Internal(
-                "Invalid persisted view preference".to_string(),
-            )),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum SortField {
-    Name,
-    Size,
-    Modified,
-}
-
-impl SortField {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Name => "name",
-            Self::Size => "size",
-            Self::Modified => "modified",
-        }
-    }
-
-    fn from_db_str(raw: &str) -> Result<Self, McBrowserError> {
-        match raw {
-            "name" => Ok(Self::Name),
-            "size" => Ok(Self::Size),
-            "modified" => Ok(Self::Modified),
-            _ => Err(McBrowserError::Internal(
-                "Invalid persisted sort preference".to_string(),
-            )),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum SortDirection {
-    Asc,
-    Desc,
-}
-
-impl SortDirection {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Asc => "asc",
-            Self::Desc => "desc",
-        }
-    }
-
-    fn from_db_str(raw: &str) -> Result<Self, McBrowserError> {
-        match raw {
-            "asc" => Ok(Self::Asc),
-            "desc" => Ok(Self::Desc),
-            _ => Err(McBrowserError::Internal(
-                "Invalid persisted sort direction preference".to_string(),
-            )),
-        }
-    }
+/// A persisted choice this build does not know means the row is damaged.
+fn known_preference<T>(parsed: Option<T>, what: &str) -> Result<T, McBrowserError> {
+    parsed.ok_or_else(|| McBrowserError::Internal(format!("Invalid persisted {what} preference")))
 }
 
 const fn default_natural_sort() -> bool {
@@ -300,44 +188,62 @@ fn default_editor_theme() -> String {
     "chrome".to_string()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct PreferencesDocument {
-    pub view: ViewMode,
-    pub sort: SortField,
-    pub direction: SortDirection,
-    pub show_hidden: bool,
-    pub single_click: bool,
+/// Reads [`PreferencesDocument`] from a save request: every original field is required, and
+/// an unknown field or choice is refused. The shared type itself accepts other releases.
+#[derive(Deserialize)]
+#[serde(remote = "PreferencesDocument", deny_unknown_fields)]
+struct StrictPreferences {
+    #[serde(deserialize_with = "known_view")]
+    view: ViewMode,
+    #[serde(deserialize_with = "known_sort")]
+    sort: SortField,
+    #[serde(deserialize_with = "known_direction")]
+    direction: SortDirection,
+    show_hidden: bool,
+    single_click: bool,
     #[serde(default = "default_natural_sort")]
-    pub natural_sort: bool,
+    natural_sort: bool,
     #[serde(default)]
-    pub redirect_after_copy_move: bool,
+    redirect_after_copy_move: bool,
     #[serde(default)]
-    pub date_format: bool,
+    date_format: bool,
     #[serde(
         default = "default_editor_theme",
         alias = "ace_editor_theme",
         alias = "aceEditorTheme"
     )]
-    pub editor_theme: String,
-    pub locale: String,
+    editor_theme: String,
+    locale: String,
+    #[serde(skip)]
+    extra: UnknownFields,
 }
 
-impl Default for PreferencesDocument {
-    fn default() -> Self {
-        Self {
-            view: ViewMode::List,
-            sort: SortField::Name,
-            direction: SortDirection::Asc,
-            show_hidden: false,
-            single_click: false,
-            natural_sort: true,
-            redirect_after_copy_move: false,
-            date_format: false,
-            editor_theme: default_editor_theme(),
-            locale: "en".to_string(),
-        }
-    }
+fn known_view<'de, D: Deserializer<'de>>(deserializer: D) -> Result<ViewMode, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    ViewMode::known(&raw).ok_or_else(|| de::Error::custom("unknown view"))
+}
+
+fn known_sort<'de, D: Deserializer<'de>>(deserializer: D) -> Result<SortField, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    SortField::known(&raw).ok_or_else(|| de::Error::custom("unknown sort field"))
+}
+
+fn known_direction<'de, D: Deserializer<'de>>(deserializer: D) -> Result<SortDirection, D::Error> {
+    let raw = String::deserialize(deserializer)?;
+    SortDirection::known(&raw).ok_or_else(|| de::Error::custom("unknown sort direction"))
+}
+
+fn parse_preferences_request(body: &[u8]) -> Result<PreferencesDocument, McBrowserError> {
+    #[derive(Deserialize)]
+    struct Request(#[serde(with = "StrictPreferences")] PreferencesDocument);
+
+    serde_json::from_slice(body)
+        .map(|Request(preferences)| preferences)
+        .map_err(|_| {
+            McBrowserError::BadRequest(
+                "Invalid preferences JSON payload or unsupported fields".to_string(),
+            )
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,13 +272,6 @@ impl Default for ExtraPreferencesJson {
             editor_theme: default_editor_theme(),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct UsageResponse {
-    pub used_bytes: u64,
-    pub quota_bytes: u64,
-    pub status: String,
 }
 
 pub(super) fn tracked_router() -> crate::routes::TrackedRouter {
@@ -606,6 +505,7 @@ pub(super) fn validate_and_normalize_policy(
         permissions: input.permissions,
         rules: normalized_rules,
         scope: normalized_scope,
+        extra: UnknownFields::new(),
     })
 }
 
@@ -645,6 +545,7 @@ pub(super) fn validate_preferences(
         date_format: prefs.date_format,
         editor_theme,
         locale,
+        extra: UnknownFields::new(),
     })
 }
 
@@ -738,7 +639,7 @@ pub(super) fn authorize_with_policy(
 ) -> Result<(), McBrowserError> {
     let normalized_path = normalize_target_path(raw_path, true)?;
 
-    if !policy.permissions.allows(permission) {
+    if !permission.is_granted_by(&policy.permissions) {
         return Err(McBrowserError::Forbidden(format!(
             "McBrowser '{}' permission is disabled for this account",
             permission.as_str()
@@ -770,7 +671,7 @@ pub(super) fn can_read_or_traverse_directory(
     policy: &PolicyDocument,
     normalized_dir_path: &str,
 ) -> bool {
-    if !policy.permissions.read {
+    if !Permission::Read.is_granted_by(&policy.permissions) {
         return false;
     }
     is_path_allowed_by_rules(&policy.rules, normalized_dir_path)
@@ -782,7 +683,7 @@ pub(super) fn is_entry_visible(
     normalized_entry_path: &str,
     is_directory: bool,
 ) -> bool {
-    if !policy.permissions.read {
+    if !Permission::Read.is_granted_by(&policy.permissions) {
         return false;
     }
     if is_path_allowed_by_rules(&policy.rules, normalized_entry_path) {
@@ -793,7 +694,7 @@ pub(super) fn is_entry_visible(
 
 #[cfg(test)]
 pub(super) fn filter_visible_entries(policy: &PolicyDocument, entries: Vec<Entry>) -> Vec<Entry> {
-    if !policy.permissions.read {
+    if !Permission::Read.is_granted_by(&policy.permissions) {
         return Vec::new();
     }
     entries
@@ -897,14 +798,15 @@ pub(super) fn load_user_policy_conn(
             |r| {
                 Ok((
                     PolicyPermissions {
-                        read: r.get::<_, i64>(0)? != 0,
-                        create: r.get::<_, i64>(1)? != 0,
-                        rename: r.get::<_, i64>(2)? != 0,
-                        modify: r.get::<_, i64>(3)? != 0,
-                        delete: r.get::<_, i64>(4)? != 0,
-                        share: r.get::<_, i64>(5)? != 0,
-                        download: r.get::<_, i64>(6)? != 0,
-                        execute: r.get::<_, i64>(8)? != 0,
+                        read: Some(r.get::<_, i64>(0)? != 0),
+                        create: Some(r.get::<_, i64>(1)? != 0),
+                        rename: Some(r.get::<_, i64>(2)? != 0),
+                        modify: Some(r.get::<_, i64>(3)? != 0),
+                        delete: Some(r.get::<_, i64>(4)? != 0),
+                        share: Some(r.get::<_, i64>(5)? != 0),
+                        download: Some(r.get::<_, i64>(6)? != 0),
+                        execute: Some(r.get::<_, i64>(8)? != 0),
+                        extra: UnknownFields::new(),
                     },
                     r.get::<_, String>(7)?,
                 ))
@@ -914,7 +816,7 @@ pub(super) fn load_user_policy_conn(
         .map_err(|_| McBrowserError::Internal("Failed to read user file policy".to_string()))?;
 
     let Some((permissions, raw_scope)) = policy_row else {
-        return Ok(PolicyDocument::default());
+        return Ok(PolicyDocument::standard());
     };
 
     let scope = normalize_scope_path(&raw_scope).map_err(|_| {
@@ -949,7 +851,11 @@ pub(super) fn load_user_policy_conn(
             path: raw_path,
             allow,
             regex,
-            regexp: expression.map(|raw| RuleExpression { raw }),
+            regexp: expression.map(|raw| RuleExpression {
+                raw,
+                extra: UnknownFields::new(),
+            }),
+            extra: UnknownFields::new(),
         })
         .map_err(|_| McBrowserError::Internal("Persisted policy rule is invalid".to_string()))?;
         rules.push(rule);
@@ -959,6 +865,7 @@ pub(super) fn load_user_policy_conn(
         permissions,
         rules,
         scope,
+        extra: UnknownFields::new(),
     })
 }
 
@@ -1071,6 +978,8 @@ pub(super) fn save_user_policy_conn(
         }
 
         super::lifecycle::reject_if_peer_account(conn, target_user_id)?;
+        let granted =
+            |permission: Permission| i64::from(permission.is_granted_by(&validated.permissions));
         conn.execute(
             "INSERT INTO mcbrowser_policies (
                 user_id, perm_read, perm_create, perm_rename, perm_modify,
@@ -1089,15 +998,15 @@ pub(super) fn save_user_policy_conn(
                 updated_at = CURRENT_TIMESTAMP",
             params![
                 target_user_id,
-                i64::from(validated.permissions.read),
-                i64::from(validated.permissions.create),
-                i64::from(validated.permissions.rename),
-                i64::from(validated.permissions.modify),
-                i64::from(validated.permissions.delete),
-                i64::from(validated.permissions.share),
-                i64::from(validated.permissions.download),
+                granted(Permission::Read),
+                granted(Permission::Create),
+                granted(Permission::Rename),
+                granted(Permission::Modify),
+                granted(Permission::Delete),
+                granted(Permission::Share),
+                granted(Permission::Download),
                 &validated.scope,
-                i64::from(validated.permissions.execute),
+                granted(Permission::Execute),
             ],
         )
         .map_err(|_| McBrowserError::Internal("Failed to persist user policy".to_string()))?;
@@ -1235,7 +1144,7 @@ pub(super) fn authorize_directory_listing_with_conn(
     let normalized_dir = normalize_target_path(dir_path, true)?;
     let _ = verify_active_user_and_quota_conn(conn, user_id)?;
     let policy = load_user_policy_conn(conn, user_id)?;
-    if !policy.permissions.read {
+    if !Permission::Read.is_granted_by(&policy.permissions) {
         return Err(McBrowserError::Forbidden(
             "McBrowser 'read' permission is disabled for this account".to_string(),
         ));
@@ -1334,9 +1243,9 @@ pub(super) fn load_user_preferences_conn(
     };
 
     let prefs = PreferencesDocument {
-        view: ViewMode::from_db_str(&view_str)?,
-        sort: SortField::from_db_str(&sort_str)?,
-        direction: SortDirection::from_db_str(&dir_str)?,
+        view: known_preference(ViewMode::known(&view_str), "view")?,
+        sort: known_preference(SortField::known(&sort_str), "sort")?,
+        direction: known_preference(SortDirection::known(&dir_str), "sort direction")?,
         show_hidden,
         single_click,
         natural_sort: extra.natural_sort,
@@ -1344,6 +1253,7 @@ pub(super) fn load_user_preferences_conn(
         date_format: extra.date_format,
         editor_theme: extra.editor_theme,
         locale,
+        extra: UnknownFields::new(),
     };
 
     validate_preferences(prefs).map_err(|_| {
@@ -1535,14 +1445,9 @@ async fn put_user_policy(
             .into_response();
     }
 
-    let parsed: PolicyDocument = match serde_json::from_slice(&body) {
+    let parsed = match parse_policy_request(&body) {
         Ok(doc) => doc,
-        Err(_) => {
-            return McBrowserError::BadRequest(
-                "Invalid policy JSON payload or unsupported fields".to_string(),
-            )
-            .into_response();
-        }
+        Err(e) => return e.into_response(),
     };
 
     let validated = match validate_and_normalize_policy(parsed) {
@@ -1616,14 +1521,9 @@ async fn put_own_preferences(auth_ext: Option<Extension<AuthUser>>, body: Bytes)
         .into_response();
     }
 
-    let parsed: PreferencesDocument = match serde_json::from_slice(&body) {
+    let parsed = match parse_preferences_request(&body) {
         Ok(doc) => doc,
-        Err(_) => {
-            return McBrowserError::BadRequest(
-                "Invalid preferences JSON payload or unsupported fields".to_string(),
-            )
-            .into_response();
-        }
+        Err(e) => return e.into_response(),
     };
 
     let validated = match validate_preferences(parsed) {

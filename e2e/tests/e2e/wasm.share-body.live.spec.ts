@@ -381,11 +381,11 @@ async function openShare(page: Page, fixture: ShareFixture, files: string[]) {
       const entries = files.flatMap(file => {
         const parts = file.split('/');
         const name = parts.pop();
-        return parts.join('/') === path ? [{ name, path: file, is_directory: false }] : [];
+        return parts.join('/') === path ? [{ name, path: file, kind: 'file', size: 0 }] : [];
       });
       return route.fulfill({ json: {
         path,
-        entries: path ? entries : [...entries, { name: 'docs', path: 'docs', is_directory: true }],
+        entries: path ? entries : [...entries, { name: 'docs', path: 'docs', kind: 'directory', size: 0 }],
       } });
     }
     return route.fulfill({ json: {

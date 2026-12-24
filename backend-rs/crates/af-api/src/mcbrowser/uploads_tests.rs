@@ -860,14 +860,14 @@ async fn policy_authorize_create_permission_is_enforced_on_post_patch_and_head_r
 
     // 1. Configure path rule denying `restricted` while allowing `allowed`
     let policy_doc = crate::mcbrowser::policy::PolicyDocument {
-        permissions: crate::mcbrowser::policy::PolicyPermissions::default(),
+        permissions: crate::mcbrowser::policy::PolicyPermissions::standard(),
         rules: vec![crate::mcbrowser::policy::PathRule {
             path: "restricted".to_string(),
             allow: false,
-            regex: false,
-            regexp: None,
+            ..Default::default()
         }],
         scope: String::new(),
+        ..Default::default()
     };
     crate::mcbrowser::policy::save_user_policy_conn(&conn, &admin, 1, policy_doc).unwrap();
 
@@ -896,8 +896,8 @@ async fn policy_authorize_create_permission_is_enforced_on_post_patch_and_head_r
     assert_eq!(queried_used_bytes(&conn, 1), 1008);
 
     // 2. Revoke Alice's `Permission::Create` mid-upload
-    let mut no_create_policy = crate::mcbrowser::policy::PolicyDocument::default();
-    no_create_policy.permissions.create = false;
+    let mut no_create_policy = crate::mcbrowser::policy::PolicyDocument::standard();
+    no_create_policy.permissions.create = Some(false);
     crate::mcbrowser::policy::save_user_policy_conn(&conn, &admin, 1, no_create_policy).unwrap();
 
     // PATCH is rejected with 403 Forbidden while `Permission::Create` is revoked
@@ -917,7 +917,7 @@ async fn policy_authorize_create_permission_is_enforced_on_post_patch_and_head_r
         &conn,
         &admin,
         1,
-        crate::mcbrowser::policy::PolicyDocument::default(),
+        crate::mcbrowser::policy::PolicyDocument::standard(),
     )
     .unwrap();
     let patch_ok = apply_patch_at(
@@ -972,7 +972,7 @@ async fn scope_remap_or_directory_replacement_fails_closed_on_discover_head_and_
     // 1. Configure Alice's scope to `scope_a`
     let policy_a = crate::mcbrowser::policy::PolicyDocument {
         scope: "scope_a".to_string(),
-        ..Default::default()
+        ..crate::mcbrowser::policy::PolicyDocument::standard()
     };
     crate::mcbrowser::policy::save_user_policy_conn(&conn, &admin, 1, policy_a).unwrap();
 
@@ -1004,7 +1004,7 @@ async fn scope_remap_or_directory_replacement_fails_closed_on_discover_head_and_
     // 2. Admin remaps Alice's scope from `scope_a` to `scope_b`
     let policy_b = crate::mcbrowser::policy::PolicyDocument {
         scope: "scope_b".to_string(),
-        ..Default::default()
+        ..crate::mcbrowser::policy::PolicyDocument::standard()
     };
     crate::mcbrowser::policy::save_user_policy_conn(&conn, &admin, 1, policy_b).unwrap();
 
