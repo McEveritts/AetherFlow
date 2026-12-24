@@ -9,7 +9,8 @@ pub mod storage;
 pub mod transcode;
 
 use crate::state::{
-    app, owned_resource_reads, run_resource_read, AppContext, ResourceReads, TabId,
+    app, owned_resource_reads, poll_while_visible_or, run_resource_read, AppContext, ResourceReads,
+    TabId,
 };
 use crate::tabs::busy::BusyGuard;
 use crate::tabs::l10n::{fmt_or_dash, tt, tt_with, EmptyState};
@@ -1269,14 +1270,16 @@ fn ClusterAdminContent() -> impl IntoView {
         });
     });
 
-    let poll_timer = StoredValue::new_local(Some(gloo_timers::callback::Interval::new(
-        10_000,
-        move || {
-            if !loading.get_untracked() && context.is_admin() {
-                revision.update(|rev| *rev += 1);
-            }
-        },
-    )));
+    // A pairing is finished on the other server, so this tab is usually in the background.
+    let pairing = move || {
+        opened_window.with_untracked(Option::is_some)
+            || initiated_pairing.with_untracked(Option::is_some)
+    };
+    poll_while_visible_or(10_000, pairing, move || {
+        if !loading.get_untracked() && context.is_admin() {
+            revision.update(|rev| *rev += 1);
+        }
+    });
     let countdown_timer = StoredValue::new_local(Some(gloo_timers::callback::Interval::new(
         1_000,
         move || {
@@ -1297,10 +1300,7 @@ fn ClusterAdminContent() -> impl IntoView {
             }
         },
     )));
-    on_cleanup(move || {
-        poll_timer.set_value(None);
-        countdown_timer.set_value(None);
-    });
+    on_cleanup(move || countdown_timer.set_value(None));
 
     let detected_endpoints = Memo::new(move |_| {
         snapshot

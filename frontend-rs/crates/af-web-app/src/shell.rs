@@ -1,6 +1,6 @@
 use crate::state::{
-    app, clamp_tab_for_role, current_path, navigate, query_param, stroke_icon, ActivePeerHealth,
-    AppContext, PeerArea, TabId,
+    app, clamp_tab_for_role, current_path, navigate, poll_while_visible, query_param, stroke_icon,
+    ActivePeerHealth, AppContext, PeerArea, TabId,
 };
 use crate::tabs::typed_feedback::is_decode_error;
 use af_models::api_notifications::{NotificationsPage, PendingActionsPage};
@@ -325,15 +325,11 @@ fn AuthenticatedShell() -> impl IntoView {
     if context.is_admin() {
         context.refresh_peers_snapshot();
     }
-    let peer_polling = StoredValue::new_local(Some(gloo_timers::callback::Interval::new(
-        15_000,
-        move || {
-            if context.is_admin() {
-                context.refresh_peers_snapshot();
-            }
-        },
-    )));
-    on_cleanup(move || peer_polling.set_value(None));
+    poll_while_visible(15_000, move || {
+        if context.is_admin() {
+            context.refresh_peers_snapshot();
+        }
+    });
     let initial_server_epoch = context.server_epoch.get_untracked();
     let settings_abort = StoredValue::new_local(None::<AbortHandle>);
     let connection = StoredValue::new_local(None::<BrowserConnection>);
@@ -470,11 +466,8 @@ fn AuthenticatedShell() -> impl IntoView {
             refresh_shell(context, revisions);
         }
     });
-    let polling = StoredValue::new_local(Some(gloo_timers::callback::Interval::new(
-        30_000,
-        move || refresh_shell(context, revisions),
-    )));
-    on_cleanup(move || polling.set_value(None));
+    // New notifications also reach a background tab: the live connection stays open.
+    poll_while_visible(30_000, move || refresh_shell(context, revisions));
     let main = NodeRef::<leptos::html::Main>::new();
     Effect::new(move |_| {
         context.tab.track();

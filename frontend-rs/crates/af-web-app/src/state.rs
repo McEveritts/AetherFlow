@@ -1,3 +1,4 @@
+mod polling;
 mod preferences;
 mod resources;
 pub mod server;
@@ -13,6 +14,7 @@ pub use server::{
 use server::{peer_area_read_mask, peer_snapshot_allows_area_read, ServerStateSnapshot};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use polling::{poll_while_visible, poll_while_visible_or};
 pub(crate) use preferences::fallback_locale;
 pub(crate) use preferences::hydrate_preferences_with;
 pub(crate) use preferences::media_query;

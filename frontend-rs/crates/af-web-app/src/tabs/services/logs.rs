@@ -2,6 +2,7 @@
 use super::helpers::{copy_text, LogTarget};
 use crate::state::{app, use_api_typed_when, PeerArea};
 use crate::tabs::l10n::{tt, tt_with, Badge, Modal, SearchInput};
+use crate::tabs::settings::poll_resource_when;
 use af_web_core::{
     api::{json_body, ApiClient},
     models::{
@@ -353,21 +354,13 @@ pub(crate) fn ServiceLogsModal(
             }
         });
     });
-    let interval = StoredValue::new_local(Some(gloo_timers::callback::Interval::new(
-        2000,
-        move || {
-            if following.get_untracked()
-                && open.get_untracked()
-                && context.is_admin_untracked()
-                && context.can_read_area_untracked(PeerArea::Services)
-                && stream_state.get_untracked() == LogStreamState::Fallback
-                && !logs.loading.get_untracked()
-            {
-                logs.refresh();
-            }
-        },
-    )));
-    on_cleanup(move || interval.set_value(None));
+    poll_resource_when(logs, 2000, move || {
+        following.get_untracked()
+            && open.get_untracked()
+            && context.is_admin_untracked()
+            && context.can_read_area_untracked(PeerArea::Services)
+            && stream_state.get_untracked() == LogStreamState::Fallback
+    });
     let rows = Signal::derive(move || {
         let count = lines.get().parse::<usize>().unwrap_or(100);
         logs.data.with(|journal| {

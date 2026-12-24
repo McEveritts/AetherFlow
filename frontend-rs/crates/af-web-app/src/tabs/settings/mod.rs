@@ -1,6 +1,6 @@
 use crate::state::{
-    app, run_resource_read, use_api_typed_when, use_api_when, ApiResource, PeerArea, ResourceReads,
-    TabId,
+    app, poll_while_visible, poll_while_visible_or, run_resource_read, use_api_typed_when,
+    use_api_when, ApiResource, PeerArea, ResourceReads, TabId,
 };
 use crate::tabs::l10n::{tt, tt_with};
 use crate::tabs::l10n::{ConfirmDialog, DataGrid, Modal, Section, TabPanel};

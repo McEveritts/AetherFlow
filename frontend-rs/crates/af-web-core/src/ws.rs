@@ -28,6 +28,13 @@ pub fn fallback_poll_paths(can_poll_services: bool) -> &'static [&'static str] {
     }
 }
 
+/// True while the tab is in the background or its window is minimised.
+pub fn tab_is_hidden() -> bool {
+    web_sys::window()
+        .and_then(|window| window.document())
+        .is_some_and(|document| document.hidden())
+}
+
 fn telemetry_ticket_path() -> String {
     crate::api::api_url(TELEMETRY_WS_TICKET_PATH)
 }
@@ -276,7 +283,10 @@ impl ConnectionEngine {
         });
         self.poll_at = now;
     }
-    pub fn tick(&mut self, now: u64) -> Vec<TransportAction> {
+    /// A background tab stays connected, or keeps trying to, because that is how
+    /// notifications arrive. It does not poll. A poll that became due meanwhile is
+    /// returned by the first tick after the tab is visible again.
+    pub fn tick(&mut self, now: u64, visible: bool) -> Vec<TransportAction> {
         let mut actions = Vec::new();
         if self.state == ConnectionState::Offline {
             return actions;
@@ -295,7 +305,8 @@ impl ConnectionEngine {
                 self.connecting(now);
                 actions.push(TransportAction::Connect);
             }
-            if (self.state == ConnectionState::Fallback || self.failures >= MAX_FAILURES)
+            if visible
+                && (self.state == ConnectionState::Fallback || self.failures >= MAX_FAILURES)
                 && now >= self.poll_at
             {
                 self.poll_at = now.saturating_add(POLL_INTERVAL_MS);
@@ -575,7 +586,7 @@ mod browser {
                     return;
                 }
                 expire_connect_attempt(&inner, inner.generation.get());
-                let actions = inner.engine.borrow_mut().tick(now());
+                let actions = inner.engine.borrow_mut().tick(now(), !tab_is_hidden());
                 for action in actions {
                     match action {
                         TransportAction::Connect => connect(inner.clone()),
@@ -832,13 +843,13 @@ mod tests {
     #[test]
     fn stalled_attempts_have_deadlines_and_reach_fallback_polling() {
         let mut engine = ConnectionEngine::new(false);
-        assert_eq!(engine.tick(0), vec![TransportAction::Connect]);
+        assert_eq!(engine.tick(0, true), vec![TransportAction::Connect]);
         let mut started_at = 0;
         for attempt in 1..=MAX_FAILURES_BEFORE_POLLING {
             let deadline = started_at + CONNECT_DEADLINE_MS;
             assert_eq!(engine.connect_deadline_at, deadline);
             assert!(!engine.poll_connect_timeout(deadline - 1));
-            assert!(engine.tick(deadline - 1).is_empty());
+            assert!(engine.tick(deadline - 1, true).is_empty());
             assert!(engine.poll_connect_timeout(deadline));
             assert_eq!(engine.failures, attempt);
             assert_eq!(engine.connect_deadline_at, u64::MAX);
@@ -852,15 +863,17 @@ mod tests {
                     (backoff_delay(attempt - 1, 0.0)..=backoff_delay(attempt - 1, 1.0))
                         .contains(&delay)
                 );
-                assert!(engine.tick(retry_at - 1).is_empty());
-                assert_eq!(engine.tick(retry_at), vec![TransportAction::Connect]);
+                assert!(engine.tick(retry_at - 1, true).is_empty());
+                assert_eq!(engine.tick(retry_at, true), vec![TransportAction::Connect]);
                 started_at = retry_at;
             } else {
                 assert_eq!(engine.state, ConnectionState::Fallback);
-                assert_eq!(engine.tick(deadline), vec![TransportAction::Poll]);
-                assert!(engine.tick(deadline + POLL_INTERVAL_MS - 1).is_empty());
+                assert_eq!(engine.tick(deadline, true), vec![TransportAction::Poll]);
+                assert!(engine
+                    .tick(deadline + POLL_INTERVAL_MS - 1, true)
+                    .is_empty());
                 assert_eq!(
-                    engine.tick(deadline + POLL_INTERVAL_MS),
+                    engine.tick(deadline + POLL_INTERVAL_MS, true),
                     vec![TransportAction::Poll]
                 );
             }
@@ -874,28 +887,39 @@ mod tests {
         }
         let retry_at = engine.reconnect_at;
         assert_eq!(
-            engine.tick(retry_at),
+            engine.tick(retry_at, true),
             vec![TransportAction::Connect, TransportAction::Poll]
         );
         assert_eq!(
-            engine.tick(retry_at + POLL_INTERVAL_MS),
+            engine.tick(retry_at + POLL_INTERVAL_MS, true),
             vec![TransportAction::Poll]
         );
         assert!(engine.poll_connect_timeout(retry_at + CONNECT_DEADLINE_MS));
         assert_eq!(engine.state, ConnectionState::Fallback);
     }
     #[test]
+    fn a_background_tab_reconnects_without_polling_and_polls_once_visible() {
+        let mut engine = ConnectionEngine::new(false);
+        for _ in 0..MAX_FAILURES_BEFORE_POLLING {
+            engine.failed(0, 0.5);
+        }
+        let retry_at = engine.reconnect_at;
+        assert!(engine.tick(retry_at - 1, false).is_empty());
+        assert_eq!(engine.tick(retry_at, false), vec![TransportAction::Connect]);
+        assert_eq!(engine.tick(retry_at + 1, true), vec![TransportAction::Poll]);
+    }
+    #[test]
     fn heartbeat_ping_timeout_and_pong() {
         let mut e = ConnectionEngine::new(false);
         e.opened(0);
-        assert!(e.tick(29999).is_empty());
-        assert_eq!(e.tick(30000), vec![TransportAction::SendPing]);
-        assert!(e.tick(39999).is_empty());
-        assert_eq!(e.tick(40000), vec![TransportAction::CloseZombie]);
+        assert!(e.tick(29999, true).is_empty());
+        assert_eq!(e.tick(30000, true), vec![TransportAction::SendPing]);
+        assert!(e.tick(39999, true).is_empty());
+        assert_eq!(e.tick(40000, true), vec![TransportAction::CloseZombie]);
         e.opened(50000);
-        e.tick(80000);
+        e.tick(80000, true);
         e.received();
-        assert!(e.tick(90000).is_empty());
+        assert!(e.tick(90000, true).is_empty());
     }
 
     fn events(frame: Value) -> Vec<TransportEvent> {
