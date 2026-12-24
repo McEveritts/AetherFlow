@@ -1,4 +1,4 @@
-use crate::auth::{api_error, AuthUser};
+use crate::auth::{api_error, is_refresh_without_token, missing_session_token, AuthUser};
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::Request;
 use axum::http::{header, HeaderValue, StatusCode};
@@ -155,6 +155,11 @@ fn extract_request_ip(req: &Request) -> String {
 }
 
 pub async fn auth_rate_limit_middleware(req: Request, next: Next) -> Response {
+    // Every signed-out visit asks for a refresh. That must not use up the limit it shares with
+    // sign-in. There is no token to check, so answer here and never pass the request on.
+    if is_refresh_without_token(&req) {
+        return missing_session_token();
+    }
     if rate_limit_disabled() {
         return next.run(req).await;
     }

@@ -25,7 +25,9 @@ pub use mfa::{
 };
 
 pub use middleware::{admin_only_middleware, auth_middleware, csrf_middleware, issue_csrf_token};
-pub(crate) use middleware::{is_production_or_release_env, require_admin};
+pub(crate) use middleware::{
+    is_production_or_release_env, is_refresh_without_token, require_admin,
+};
 
 #[cfg(test)]
 pub(crate) use revocation::insert_session_successor;
@@ -41,6 +43,7 @@ pub(crate) use revocation::{
 };
 pub use revocation::{spawn_rotation_state_sweeper, sweep_expired_rotation_state};
 
+pub(crate) use sessions::missing_session_token;
 #[cfg(test)]
 pub use sessions::refresh_session;
 pub use sessions::{

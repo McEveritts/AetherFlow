@@ -45,7 +45,7 @@ Handles initial admin bootstrap, CSRF token issuance, login, TOTP 2FA verificati
 | `GET` | `/api/v1/public/swagger/` | Serves the zero-CDN interactive OpenAPI viewer. |
 | `GET` | `/api/v1/auth/ready` | Authenticated readiness probe returning control-plane status, SQLite `database` health, and privileged `runner` health (`ok`, `unreachable`, or `disabled`) with `Cache-Control: no-store` on both `200` (`status: "ready"`) and `503` (`status: "not_ready"`). Unauthenticated probe: `/health/ready`. |
 | `GET` | `/api/v1/auth/session` | Returns the authenticated user's session profile, role, and 2FA status. |
-| `POST` | `/api/v1/auth/refresh` | Rotates the current session (rate-limited at 10 req/min/IP alongside legacy `/api/auth/refresh` and `/api/v1/public/auth/refresh`; fails closed with `401` if `active_sessions` row was deleted). Cookie clients send `X-Requested-With: XMLHttpRequest`. |
+| `POST` | `/api/v1/auth/refresh` | Rotates the current session (rate-limited at 10 req/min/IP alongside legacy `/api/auth/refresh` and `/api/v1/public/auth/refresh`; requests without a session token get `401` and do not count; fails closed with `401` if `active_sessions` row was deleted). Cookie clients send `X-Requested-With: XMLHttpRequest`. |
 | `GET` | `/api/v1/auth/sessions` | Lists active sessions for the authenticated user (`DELETE /api/v1/auth/sessions/{jti}` revokes a specific session). |
 | `PUT` | `/api/v1/auth/profile` | Updates the authenticated user's profile details (`PUT /api/v1/auth/profile/password`, `PUT`/`DELETE /api/v1/auth/profile/avatar`). |
 | `POST` | `/api/v1/auth/user/2fa/setup` | Initiates TOTP 2FA enrollment (`POST /api/v1/auth/user/2fa/verify`, `POST /api/v1/auth/user/2fa/disable`, `POST /api/v1/auth/user/2fa/recovery/regenerate`). |

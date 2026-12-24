@@ -77,7 +77,7 @@ pub(super) fn FileTitle(
     Effect::new(move |_| {
         parts.track();
         request_animation_frame(move || {
-            if let Some(heading) = heading.get_untracked() {
+            if let Some(heading) = heading.try_get_untracked().flatten() {
                 title_fit::fit(heading.as_ref());
             }
         });

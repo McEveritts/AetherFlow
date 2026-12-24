@@ -11,6 +11,11 @@ pub fn dispatch(request: WorkerEnvelope<WorkerRequest>) -> WorkerEnvelope<Worker
 #[cfg(target_arch = "wasm32")]
 pub fn start() {
     use wasm_bindgen::{closure::Closure, JsCast, JsValue};
+    // Without a hook a panic only reads "unreachable executed". The abort that
+    // follows reaches the page as an error event, and the pool replaces the worker.
+    std::panic::set_hook(Box::new(|info| {
+        web_sys::console::error_1(&JsValue::from_str(&info.to_string()));
+    }));
     let global = js_sys::global().unchecked_into::<web_sys::DedicatedWorkerGlobalScope>();
     let scope = global.clone();
     let handler =

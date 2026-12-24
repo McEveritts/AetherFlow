@@ -656,9 +656,10 @@ fn build_v1_tracked_router_with_options(include_peer_routes: bool) -> TrackedRou
         .layer(middleware::from_fn(csrf_middleware))
         .layer(middleware::from_fn(auth_middleware))
         // SEC-10: `/auth/refresh` lives in a dedicated sub-router whose OUTERMOST layer is the
-        // auth rate limiter (layers added later wrap earlier ones). Unauthenticated / invalid-token
-        // floods are therefore throttled before `auth_middleware`, `csrf_middleware`, JWT
-        // verification, and SQLite revocation lookups. Merged after `auth_routes` is layered so
+        // auth rate limiter (layers added later wrap earlier ones). Floods with an invalid token are
+        // therefore throttled before `auth_middleware`, `csrf_middleware`, JWT verification, and
+        // SQLite revocation lookups. A request without a token never gets that far: the limiter
+        // answers it with a 401 itself and does not count it. Merged after `auth_routes` is layered so
         // the shared auth/CSRF stack is not applied twice, and because `nest` drops default
         // fallbacks the limiter only ever wraps this route (route-layer semantics).
         .merge(

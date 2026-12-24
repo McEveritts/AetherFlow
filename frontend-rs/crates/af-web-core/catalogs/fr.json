@@ -4061,5 +4061,11 @@
     "complete": "Terminé · {done} / {total} ({progress} %)",
     "scanRunningAnnouncement": "Analyse des métadonnées en cours"
   },
+  "Session": {
+    "unreachable": "Impossible de joindre le serveur",
+    "unreachableDetail": "AetherFlow continue d’essayer de se connecter. Cette page reprendra dès que le serveur répondra.",
+    "unreadable": "Impossible de lire la réponse du serveur",
+    "unreadableDetail": "AetherFlow continue d’essayer. Si ce message persiste, rechargez la page ou vérifiez le serveur."
+  },
   "Network.oneDevice": "1 appareil"
 }

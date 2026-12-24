@@ -1,8 +1,10 @@
+use crate::route::{redirect_to_login, Route};
 use crate::state::{
-    app, clamp_tab_for_role, current_path, navigate, query_param, stroke_icon, ActivePeerHealth,
-    AppContext, PeerArea, TabId,
+    app, clamp_tab_for_role, query_param, stroke_icon, ActivePeerHealth, AppContext, PeerArea,
+    TabId,
 };
 use crate::tabs::typed_feedback::is_decode_error;
+use crate::unreachable::ServerUnreachable;
 use af_models::api_notifications::{NotificationsPage, PendingActionsPage};
 use af_web_core::{
     api::{decode_json, invalid_response, ApiClient, ApiError},
@@ -62,18 +64,23 @@ pub fn PublicRouteToolbar() -> impl IntoView {
 #[component]
 pub fn AuthGuard(children: ChildrenFn) -> impl IntoView {
     let context = app();
+    let route = expect_context::<RwSignal<Route>>();
     Effect::new(move |_| {
         if !context.auth_loading.get() && context.user.with(Option::is_none) {
-            navigate(&format!(
-                "/login?returnTo={}",
-                js_sys::encode_uri_component(&current_path())
-            ));
+            redirect_to_login(context, route);
         }
     });
     view! {
         <Show
             when=move || !context.auth_loading.get() && context.user.with(Option::is_some)
-            fallback=|| view! { <div class="p-8"><OverviewSkeleton/></div> }
+            fallback=move || view! {
+                <Show
+                    when=move || context.server_unreachable()
+                    fallback=|| view! { <div class="p-8"><OverviewSkeleton/></div> }
+                >
+                    <main class="min-h-screen grid place-items-center"><ServerUnreachable/></main>
+                </Show>
+            }
         >
             {children()}
         </Show>
@@ -1335,6 +1342,7 @@ pub fn GlobalBanners() -> impl IntoView {
     let context = app();
     view! {
         <div class="min-w-0 max-w-full">
+            <Show when=move || context.server_unreachable()><ServerUnreachable/></Show>
             <Show when=move || matches!(context.connection.get(), ConnectionState::Reconnecting | ConnectionState::Fallback)>
                 <div role="status" class="af-notice af-notice-warn mx-4 md:mx-8 my-4">{move || context.t("Shell.reconnecting")}</div>
             </Show>

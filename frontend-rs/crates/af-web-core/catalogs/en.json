@@ -4061,5 +4061,11 @@
     "complete": "Complete · {done} / {total} ({progress}%)",
     "scanRunningAnnouncement": "Metadata scan running"
   },
+  "Session": {
+    "unreachable": "Can't reach the server",
+    "unreachableDetail": "AetherFlow keeps trying to connect. This page continues when the server answers.",
+    "unreadable": "Can't read the server's answer",
+    "unreadableDetail": "AetherFlow keeps trying. If this message stays, reload the page or check the server."
+  },
   "Network.oneDevice": "1 device"
 }
