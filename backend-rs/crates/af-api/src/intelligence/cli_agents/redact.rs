@@ -137,7 +137,7 @@ mod tests {
 
     #[test]
     fn opaque_tokens_and_addresses_are_removed() {
-        for (secret_case, secret) in [
+        for (case_idx, sample) in [
             "q7Hk29LmPz4Rt8VwX1bNc6Yd",
             "0123456789abcdef0123456789abcdef",
             "3f2b8c1e-9a47-4d0e-bb21-7c5e8f90a1d2",
@@ -150,21 +150,21 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            for (text_case, text) in [
-                format!("upstream said {secret} is invalid"),
-                format!("token:{secret}"),
-                format!("\"{secret}\"."),
-                format!("https://example.test/{secret}"),
-                format!("https://docs.anthropic.com/{secret}"),
+            for (variant_idx, text) in [
+                format!("upstream said {sample} is invalid"),
+                format!("token:{sample}"),
+                format!("\"{sample}\"."),
+                format!("https://example.test/{sample}"),
+                format!("https://docs.anthropic.com/{sample}"),
             ]
             .into_iter()
             .enumerate()
             {
                 let clean = sanitize_detail(&text);
-                // Name the case by number: a failure must not print the token.
+                // Name the case by number: a failure must not print the sample.
                 assert!(
-                    !clean.contains(secret),
-                    "token {secret_case} survived in text {text_case}"
+                    !clean.contains(sample),
+                    "sample #{case_idx} survived in variant #{variant_idx}"
                 );
             }
         }

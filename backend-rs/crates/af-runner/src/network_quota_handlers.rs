@@ -486,21 +486,28 @@ mod tests {
 
     #[tokio::test]
     async fn quota_requests_with_unsafe_values_are_refused_before_any_command_runs() {
-        for (username, size) in [
+        for (case_idx, (acct, size)) in [
             ("--always-resolve", "1GB"),
             ("alice;id", "1GB"),
             ("alice", "1GB;id"),
             ("alice", "--size"),
             ("alice", "99999999TB"),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let (status, Json(response)) = handle_quota(Json(QuotaRunnerRequest {
-                username: username.into(),
+                username: acct.into(),
                 size: size.into(),
             }))
             .await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{username:?} {size:?}");
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "unsafe quota request case #{case_idx}"
+            );
             assert!(!response.success);
-            assert!(execute_set_quota_local(username, size).await.is_err());
+            assert!(execute_set_quota_local(acct, size).await.is_err());
         }
     }
 }

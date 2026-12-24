@@ -1377,37 +1377,35 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("{package} does not snapshot {target}"));
-        for rel in kept {
+        for (idx, rel) in kept.iter().enumerate() {
             assert!(
                 backup.join(rel).is_file(),
-                "{package}: {rel} must be copied"
+                "{package}: kept entry #{idx} must be copied"
             );
             std::fs::write(live.join(rel), "changed").unwrap();
         }
-        for payload in payloads {
+        for (idx, payload) in payloads.iter().enumerate() {
             assert!(
                 !backup.join(payload).exists(),
-                "{package}: {} must not be copied",
-                payload.as_ref().display()
+                "{package}: excluded entry #{idx} must not be copied"
             );
         }
 
         snapshot
             .restore()
             .unwrap_or_else(|e| panic!("{package} {target}: {e}"));
-        for rel in kept {
+        for (idx, rel) in kept.iter().enumerate() {
             assert_eq!(
                 std::fs::read_to_string(live.join(rel)).unwrap(),
                 "original",
-                "{package}: {rel}"
+                "{package}: kept entry #{idx}"
             );
         }
-        for (bulk, inode) in inodes {
+        for (idx, (bulk, inode)) in inodes.into_iter().enumerate() {
             assert_eq!(
                 std::fs::metadata(&bulk).unwrap().ino(),
                 inode,
-                "{package}: {} must stay live",
-                bulk.display()
+                "{package}: excluded entry #{idx} must stay live"
             );
         }
         std::fs::remove_dir_all(root).unwrap();

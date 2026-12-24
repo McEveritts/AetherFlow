@@ -660,11 +660,15 @@ mod tests {
                 .collect();
             drop_hot_query_indexes(conn);
             let mut audit = audit.into_iter();
-            for (action, username) in AUDIT_FILTERS {
+            for (filter_idx, (action, user_filter)) in AUDIT_FILTERS.into_iter().enumerate() {
                 for (limit, offset) in [(50, 0), (7, 3), (50, 5_000)] {
                     let expected =
-                        before::query_audit_log(conn, limit, offset, action, username).unwrap();
-                    assert_eq!(audit.next().unwrap(), expected, "{action:?} {username:?}");
+                        before::query_audit_log(conn, limit, offset, action, user_filter).unwrap();
+                    assert_eq!(
+                        audit.next().unwrap(),
+                        expected,
+                        "audit filter #{filter_idx} (limit={limit}, offset={offset})"
+                    );
                 }
             }
             let mut actions = actions.into_iter();
@@ -717,12 +721,14 @@ mod tests {
             });
             drop_hot_query_indexes(conn);
             let mut totals = [Duration::ZERO; 4];
-            for ((action, username), now) in AUDIT_FILTERS.into_iter().zip(after_audit) {
+            for (filter_idx, ((action, user_filter), now)) in
+                AUDIT_FILTERS.into_iter().zip(after_audit).enumerate()
+            {
                 let was = best(|| {
-                    before::query_audit_log(conn, 50, 0, action, username).unwrap();
+                    before::query_audit_log(conn, 50, 0, action, user_filter).unwrap();
                 });
                 report(
-                    &format!("query_audit_log(action={action:?}, username={username:?})"),
+                    &format!("query_audit_log(filter #{filter_idx}, action={action:?})"),
                     was,
                     now,
                 );
