@@ -252,8 +252,8 @@ pub fn OverviewTab() -> impl IntoView {
                     <div class="af-v2-callout-main">
                         <Icon name=IconName::CircleAlert />
                         <span>
-                            {move || context.live_error.get().map(|reason| {
-                                tt_with(context, "Live updates could not be read: {reason}", &[("reason", &reason)])
+                            {move || context.live_error.get().map(|error| {
+                                tt_with(context, "Live updates could not be read: {reason}", &[("reason", &error.reason)])
                             })}
                         </span>
                     </div>

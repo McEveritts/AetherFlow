@@ -17,7 +17,9 @@ pub use telemetry::{
     broadcast_live_event, broadcast_pending_actions, sanitize_diagnostic_text_fields,
     sanitize_log_line, start_metrics_broadcast_loop,
 };
-pub(crate) use telemetry::{package_diagnostics_allowed, sanitize_services_for_viewer};
+pub(crate) use telemetry::{
+    package_diagnostics_allowed, remember_services, sanitize_services_for_viewer,
+};
 #[cfg(test)]
 use telemetry::{websocket_message_for_peer_session, websocket_message_for_session, Telemetry};
 #[cfg(test)]
@@ -27,6 +29,8 @@ pub use tickets::{
     issue_ws_ticket_for_user, PeerIp, WsTicketQuery,
 };
 
+#[cfg(all(test, target_os = "linux"))]
+mod authorization_tests;
 #[cfg(test)]
 mod client_ip_tests;
 #[cfg(test)]

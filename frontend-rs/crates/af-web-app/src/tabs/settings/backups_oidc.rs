@@ -255,19 +255,15 @@ pub(super) fn BackupsSettings() -> impl IntoView {
     let clock = RwSignal::new(now_ms());
     let schedule_busy = RwSignal::new(false);
     let schedule_ticket = RwSignal::new(0u64);
-    let timer = StoredValue::new_local(Some(gloo_timers::callback::Interval::new(
-        30_000,
-        move || {
-            clock.set(now_ms());
-            if context.can_read_area_untracked(PeerArea::Settings)
-                && !schedule_busy.get_untracked()
-                && !schedule.loading.get_untracked()
-            {
-                schedule.refresh();
-            }
-        },
-    )));
-    on_cleanup(move || timer.set_value(None));
+    poll_while_visible(30_000, move || {
+        clock.set(now_ms());
+        if context.can_read_area_untracked(PeerArea::Settings)
+            && !schedule_busy.get_untracked()
+            && !schedule.loading.get_untracked()
+        {
+            schedule.refresh();
+        }
+    });
     // A next run that moves while the mode is unchanged means a scheduled backup
     // ran, so the inventory is stale.
     let seen_schedule = StoredValue::new(None::<(String, String)>);

@@ -1,14 +1,16 @@
 use super::logs::websocket_origin_matches_host;
 use super::proxy::extract_client_ip_for_peer;
 use super::telemetry::{
-    websocket_message_for_peer_session, websocket_message_for_session, TELEMETRY,
+    websocket_message_for_peer_session, websocket_message_for_session, Broadcast, SentServices,
+    ServicesView, TELEMETRY,
 };
 use crate::auth::{AuthUser, PeerPrincipal};
 use crate::peers::{
-    is_live_link_state, PeerListenerRuntime, PeerRuntime, PeerWsPermit, RevocationEvent,
+    is_live_link_state, PeerDb, PeerListenerRuntime, PeerRuntime, PeerWsPermit, RevocationEvent,
 };
 use af_db::peers::{self as db_peers, AccessMap};
 use af_models::api_session::WsTicket;
+use af_models::SystemMetrics;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Query};
 use axum::http::{HeaderMap, StatusCode};
@@ -87,6 +89,8 @@ pub(super) enum WsPeerScope {
 pub(super) struct WsAuthorizationSnapshot {
     pub(super) diagnostics_allowed: bool,
     pub(super) peer_access: Option<AccessMap>,
+    /// When it ends by itself, in Unix seconds. A grant has no end.
+    pub(super) ends_at: i64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -420,6 +424,7 @@ fn verify_peer_entry_with_conn(
     Some(WsAuthorizationSnapshot {
         diagnostics_allowed,
         peer_access: Some(grant.access),
+        ends_at: i64::MAX,
     })
 }
 
@@ -621,26 +626,107 @@ pub(super) async fn current_ws_authorization_ex(
     }
 
     let mut checked = entry.clone();
-    let (allowed, updated_jti, updated_ver) = tokio::task::spawn_blocking(move || {
+    let (snapshot, updated_jti, updated_ver) = tokio::task::spawn_blocking(move || {
         let connection = af_db::get_read_conn().ok()?;
-        let allowed = refresh_ws_authorization(&connection, &mut checked)?;
-        Some((allowed, checked.session_jti, checked.session_ver))
+        let diagnostics_allowed = refresh_ws_authorization(&connection, &mut checked)?;
+        // A session that was replaced a moment ago is allowed by a grace period in
+        // memory. It has no end here, so that answer is never reused.
+        let ends_at = af_db::active_session_end(&connection, &checked.session_jti, checked.user_id)
+            .ok()
+            .flatten()
+            .unwrap_or(i64::MIN);
+        let snapshot = WsAuthorizationSnapshot {
+            diagnostics_allowed,
+            peer_access: None,
+            ends_at,
+        };
+        Some((snapshot, checked.session_jti, checked.session_ver))
     })
     .await
     .ok()??;
-    entry.diagnostics_allowed = allowed;
+    entry.diagnostics_allowed = snapshot.diagnostics_allowed;
     entry.session_jti = updated_jti;
     entry.session_ver = updated_ver;
-    Some(WsAuthorizationSnapshot {
-        diagnostics_allowed: allowed,
-        peer_access: None,
-    })
+    Some(snapshot)
 }
 
 pub(super) async fn current_ws_authorization(entry: &mut WsTicketEntry) -> Option<bool> {
     current_ws_authorization_ex(entry, WsPeerScope::Logs)
         .await
         .map(|snap| snap.diagnostics_allowed)
+}
+
+/// A full check is repeated at least this often, whatever else holds.
+const AUTHORIZATION_MAX_AGE: Duration = Duration::from_secs(5);
+
+/// The result of a full check, and what it takes to rely on it again.
+struct CheckedAuthorization {
+    snapshot: WsAuthorizationSnapshot,
+    /// Read before the check. A commit during the check then counts as a later one.
+    data_version: Option<af_db::DataVersion>,
+    checked_at: Instant,
+}
+
+impl CheckedAuthorization {
+    fn holds(&self, data_version: Option<af_db::DataVersion>, now: Instant, unix_now: i64) -> bool {
+        data_version.is_some()
+            && self.data_version == data_version
+            && now.duration_since(self.checked_at) < AUTHORIZATION_MAX_AGE
+            && unix_now < self.snapshot.ends_at
+    }
+}
+
+/// Decides before every frame whether a telemetry socket may still receive it.
+///
+/// The full check reads the account and its role, its suspension, the session, revoked
+/// tokens and, for a paired server, the link and the grant. All of that is in SQLite,
+/// so its answer stays right until something is committed, by any process, or until the
+/// session ends by itself. Only then is it read again.
+struct TelemetryAuthorization {
+    entry: WsTicketEntry,
+    checked: Option<CheckedAuthorization>,
+}
+
+impl TelemetryAuthorization {
+    fn new(entry: WsTicketEntry) -> Self {
+        Self {
+            entry,
+            checked: None,
+        }
+    }
+
+    /// `None` means the socket must close.
+    async fn current(&mut self) -> Option<WsAuthorizationSnapshot> {
+        let db = self.entry.peer_runtime.as_ref().map(|runtime| &runtime.db);
+        let data_version = db.unwrap_or(&PeerDb::Production).data_version().await;
+        if let Some(checked) = &self.checked {
+            if checked.holds(data_version, Instant::now(), chrono::Utc::now().timestamp()) {
+                return Some(checked.snapshot.clone());
+            }
+        }
+        self.check(data_version).await
+    }
+
+    /// Like [`Self::current`], but always reads everything again.
+    async fn recheck(&mut self) -> Option<WsAuthorizationSnapshot> {
+        self.check(None).await
+    }
+
+    async fn check(
+        &mut self,
+        data_version: Option<af_db::DataVersion>,
+    ) -> Option<WsAuthorizationSnapshot> {
+        self.checked = None;
+        let checked_at = Instant::now();
+        tracing::trace!("Reading the session of a live connection again");
+        let snapshot = current_ws_authorization_ex(&mut self.entry, WsPeerScope::Telemetry).await?;
+        self.checked = Some(CheckedAuthorization {
+            snapshot: snapshot.clone(),
+            data_version,
+            checked_at,
+        });
+        Some(snapshot)
+    }
 }
 
 fn format_telemetry_message(message: String, auth: &WsAuthorizationSnapshot) -> Option<String> {
@@ -651,40 +737,56 @@ fn format_telemetry_message(message: String, auth: &WsAuthorizationSnapshot) -> 
     }
 }
 
+/// Sends `metrics` with whatever is new about the services. False when the socket is gone.
+async fn send_metrics(
+    socket: &mut WebSocket,
+    metrics: &SystemMetrics,
+    auth: &WsAuthorizationSnapshot,
+    sent_services: &mut SentServices,
+) -> bool {
+    let frame = TELEMETRY
+        .metrics_frame(metrics, ServicesView::from(auth), sent_services)
+        .and_then(|frame| format_telemetry_message(frame, auth));
+    match frame {
+        Some(text) => socket.send(Message::Text(text)).await.is_ok(),
+        None => true,
+    }
+}
+
 async fn handle_ws_socket(
     mut socket: WebSocket,
-    mut entry: WsTicketEntry,
+    entry: WsTicketEntry,
     mut revocation_rx: Option<broadcast::Receiver<RevocationEvent>>,
     _held_ws_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) {
     let mut rx = TELEMETRY.broadcast.subscribe();
     TELEMETRY.service_refresh.notify_one();
 
+    let is_peer = entry.peer.is_some();
+    let mut authorization = TelemetryAuthorization::new(entry);
+    let mut sent_services = SentServices::default();
+
     // Immediate authoritative DB recheck after subscription closes any registration race.
-    let Some(initial_auth) = current_ws_authorization_ex(&mut entry, WsPeerScope::Telemetry).await
-    else {
+    let Some(initial_auth) = authorization.current().await else {
         let _ = socket.send(Message::Close(None)).await;
         return;
     };
 
     let mut metrics_watch = TELEMETRY.subscribe_metrics();
     let mut sent_initial_snapshot = false;
-    if let Some(snapshot) = TELEMETRY.cached_snapshot() {
+    if let Some(metrics) = TELEMETRY.cached_metrics() {
         sent_initial_snapshot = true;
-        if let Some(text) = format_telemetry_message(snapshot, &initial_auth) {
-            if socket.send(Message::Text(text)).await.is_err() {
-                return;
-            }
+        if !send_metrics(&mut socket, &metrics, &initial_auth, &mut sent_services).await {
+            return;
         }
     }
 
-    let is_peer = entry.peer.is_some();
     let mut ping_interval = tokio::time::interval(Duration::from_secs(54));
     ping_interval.tick().await;
     let mut auth_interval = tokio::time::interval(if is_peer {
         Duration::from_millis(500)
     } else {
-        Duration::from_secs(5)
+        AUTHORIZATION_MAX_AGE
     });
     auth_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     auth_interval.tick().await;
@@ -697,14 +799,14 @@ async fn handle_ws_socket(
                     None => std::future::pending().await,
                 }
             } => {
-                if let Some(ref binding) = entry.peer {
+                if let Some(ref binding) = authorization.entry.peer {
                     match classify_revocation_recv(recv, binding) {
                         RevocationWakeOutcome::CloseNow => {
                             let _ = socket.send(Message::Close(None)).await;
                             break;
                         }
                         RevocationWakeOutcome::RecheckDb => {
-                            if current_ws_authorization_ex(&mut entry, WsPeerScope::Telemetry).await.is_none() {
+                            if authorization.recheck().await.is_none() {
                                 let _ = socket.send(Message::Close(None)).await;
                                 break;
                             }
@@ -715,16 +817,14 @@ async fn handle_ws_socket(
             }
             changed = metrics_watch.changed(), if !sent_initial_snapshot => {
                 if changed.is_ok() {
-                    if let Some(snapshot) = TELEMETRY.cached_snapshot() {
+                    if let Some(metrics) = TELEMETRY.cached_metrics() {
                         sent_initial_snapshot = true;
-                        let Some(auth) = current_ws_authorization_ex(&mut entry, WsPeerScope::Telemetry).await else {
+                        let Some(auth) = authorization.current().await else {
                             let _ = socket.send(Message::Close(None)).await;
                             break;
                         };
-                        if let Some(text) = format_telemetry_message(snapshot, &auth) {
-                            if socket.send(Message::Text(text)).await.is_err() {
-                                break;
-                            }
+                        if !send_metrics(&mut socket, &metrics, &auth, &mut sent_services).await {
+                            break;
                         }
                     }
                 } else {
@@ -746,19 +846,28 @@ async fn handle_ws_socket(
             }
             broadcast_res = rx.recv() => {
                 match broadcast_res {
-                    Ok(msg) => {
-                        let Some(auth) = current_ws_authorization_ex(&mut entry, WsPeerScope::Telemetry).await else {
+                    Ok(message) => {
+                        let Some(auth) = authorization.current().await else {
                             let _ = socket.send(Message::Close(None)).await;
                             break;
                         };
-                        if let Some(message) = format_telemetry_message(msg, &auth) {
-                            if socket.send(Message::Text(message)).await.is_err() {
-                                break;
+                        let sent = match message {
+                            Broadcast::Metrics(metrics) => {
+                                send_metrics(&mut socket, &metrics, &auth, &mut sent_services).await
                             }
+                            Broadcast::Event(text) => match format_telemetry_message(text, &auth) {
+                                Some(text) => socket.send(Message::Text(text)).await.is_ok(),
+                                None => true,
+                            },
+                        };
+                        if !sent {
+                            break;
                         }
                     }
+                    // Nothing about the services is lost here: the next frame is compared
+                    // with what this socket was sent, not with what was broadcast.
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        if current_ws_authorization_ex(&mut entry, WsPeerScope::Telemetry).await.is_none() {
+                        if authorization.current().await.is_none() {
                             let _ = socket.send(Message::Close(None)).await;
                             break;
                         }
@@ -767,13 +876,13 @@ async fn handle_ws_socket(
                 }
             }
             _ = auth_interval.tick() => {
-                if current_ws_authorization_ex(&mut entry, WsPeerScope::Telemetry).await.is_none() {
+                if authorization.current().await.is_none() {
                     let _ = socket.send(Message::Close(None)).await;
                     break;
                 }
             }
             _ = ping_interval.tick() => {
-                if current_ws_authorization_ex(&mut entry, WsPeerScope::Telemetry).await.is_none() {
+                if authorization.current().await.is_none() {
                     let _ = socket.send(Message::Close(None)).await;
                     break;
                 }

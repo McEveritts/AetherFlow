@@ -15,6 +15,7 @@ pub(super) async fn get_services(Extension(auth_user): Extension<AuthUser>) -> R
     match read_service_inventory().await {
         Some(services) => {
             let services: ServiceInventory = services.into_iter().collect();
+            crate::ws::remember_services(&services);
             if diagnostics_allowed {
                 return Json(services).into_response();
             }

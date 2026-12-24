@@ -2,7 +2,8 @@
 use super::contracts::use_api_typed_when;
 use crate::shell::pending_total;
 use crate::state::{
-    app, owned_resource_reads, run_resource_read, AppContext, PeerArea, ResourceReads,
+    app, owned_resource_reads, poll_while_visible_or, run_resource_read, AppContext, PeerArea,
+    ResourceReads,
 };
 use crate::tabs::l10n::{tt, tt_with};
 use crate::tabs::l10n::{Badge, ConfirmDialog, EmptyState, Modal, TabPanel, TabsBar};
@@ -550,8 +551,24 @@ fn ApprovalInbox() -> impl IntoView {
             }
         });
     });
-    let interval = StoredValue::new_local(Some(gloo_timers::callback::Interval::new(
+    // The open request, while its approved work is still running.
+    let running_action = move || {
+        if !open.get_untracked() || detail_loading.get_untracked() {
+            return None;
+        }
+        selected.with_untracked(|action| {
+            action
+                .as_ref()
+                .filter(|action| {
+                    matches!(action.status.as_str(), "queued" | "unavailable")
+                        && action_job_unit(action, None).is_some()
+                })
+                .map(|action| action.id)
+        })
+    };
+    poll_while_visible_or(
         15_000,
+        move || running_action().is_some(),
         move || {
             if !context.can_read_area_untracked(PeerArea::Services) {
                 return;
@@ -562,23 +579,11 @@ fn ApprovalInbox() -> impl IntoView {
             if !pending.loading.get_untracked() {
                 pending.refresh();
             }
-            if open.get_untracked() && !detail_loading.get_untracked() {
-                let receipt_action = selected.with_untracked(|action| {
-                    action
-                        .as_ref()
-                        .filter(|action| {
-                            matches!(action.status.as_str(), "queued" | "unavailable")
-                                && action_job_unit(action, None).is_some()
-                        })
-                        .map(|action| action.id)
-                });
-                if let Some(id) = receipt_action {
-                    refresh_selected.run(id);
-                }
+            if let Some(id) = running_action() {
+                refresh_selected.run(id);
             }
         },
-    )));
-    on_cleanup(move || interval.set_value(None));
+    );
     let risk_counts = Memo::new(move |_| {
         let mut critical_high = 0usize;
         let mut medium = 0usize;

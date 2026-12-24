@@ -1,23 +1,38 @@
+use super::telemetry::{Broadcast, SentServices, ServiceCache, ServicesView, TELEMETRY};
 use super::Telemetry;
 use af_models::api_services::{
-    ServiceComponentStatus, ServiceInventory, ServiceStatusItem, TelemetryUpdate,
+    ServiceComponentStatus, ServiceInventory, ServiceStatusItem, ServicesUpdate, TelemetryUpdate,
 };
 use af_models::live_events::LiveEvent;
 use af_models::{PackageJobOutcomeRecord, SystemMetrics};
 use serde_json::{json, Value};
 use std::future::Future;
 use std::sync::{mpsc, Arc};
-use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, oneshot};
 
 /// Everything the server broadcasts from now on, before it is reduced for each viewer.
-pub(crate) fn subscribe_to_live_events() -> broadcast::Receiver<String> {
-    super::telemetry::TELEMETRY.broadcast.subscribe()
+pub(crate) struct LiveEvents(broadcast::Receiver<Broadcast>);
+
+impl LiveEvents {
+    pub(crate) fn subscribe() -> Self {
+        Self(TELEMETRY.broadcast.subscribe())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn next_message(&mut self) -> String {
+        match self.0.try_recv().expect("the server sent an event") {
+            Broadcast::Metrics(metrics) => first_frame(&TELEMETRY, &metrics),
+            Broadcast::Event(text) => text,
+        }
+    }
 }
 
 pub(crate) async fn broadcast_metrics(cpu_usage: f64) {
-    super::telemetry::TELEMETRY
+    TELEMETRY
         .collect_metrics(move || Some(metrics(cpu_usage)))
         .await;
 }
@@ -30,7 +45,7 @@ pub(crate) fn readable_by_peer(message: &str, access: &af_db::peers::AccessMap) 
     super::websocket_message_for_peer_session(message.into(), access)
 }
 
-fn inventory(item: ServiceStatusItem) -> ServiceInventory {
+pub(super) fn inventory(item: ServiceStatusItem) -> ServiceInventory {
     ServiceInventory::from([("Fixture".to_string(), item)])
 }
 
@@ -49,16 +64,23 @@ fn metrics_update(event: LiveEvent) -> TelemetryUpdate {
     }
 }
 
-fn metrics(cpu_usage: f64) -> SystemMetrics {
+pub(super) fn metrics(cpu_usage: f64) -> SystemMetrics {
     SystemMetrics {
         cpu_usage,
         ..Default::default()
     }
 }
 
+/// The first frame for a client that may see everything.
+fn first_frame(telemetry: &Telemetry, metrics: &SystemMetrics) -> String {
+    telemetry
+        .metrics_frame(metrics, ServicesView::Full, &mut SentServices::default())
+        .unwrap()
+}
+
 /// Every field is set and named here on purpose. A new field does not compile until
 /// this test says whether viewers may see it.
-fn complete_service() -> ServiceStatusItem {
+pub(super) fn complete_service() -> ServiceStatusItem {
     ServiceStatusItem {
         id: "fixture".into(),
         status: "running".into(),
@@ -122,7 +144,7 @@ async fn viewers_receive_exactly_the_allowed_service_fields() {
         .try_start_service_refresh(|| Ok(inventory(complete_service())))
         .unwrap();
     watchdog(refresh).await.unwrap();
-    let message = telemetry.metrics_message(&metrics(12.5)).unwrap();
+    let message = first_frame(&telemetry, &metrics(12.5));
 
     let viewer = super::websocket_message_for_session(message.clone(), false).unwrap();
     assert!(!viewer.contains("PRIVATE"), "{viewer}");
@@ -186,7 +208,9 @@ async fn viewers_receive_exactly_the_allowed_service_fields() {
 
     // The dashboard reads the reduced frame with the same type as the full one.
     let decoded = metrics_update(serde_json::from_value(viewer).unwrap());
-    let services = decoded.services.unwrap();
+    let ServicesUpdate::List(services) = decoded.services else {
+        panic!("{:?}", decoded.services);
+    };
     assert_eq!(services["Fixture"].active_port, 18080);
     assert_eq!(services["Fixture"].api_key, "");
     let last_job = services["Fixture"].last_job.as_ref().unwrap();
@@ -202,29 +226,75 @@ async fn viewers_receive_exactly_the_allowed_service_fields() {
     };
     let peer = super::websocket_message_for_peer_session(message, &access).unwrap();
     let peer = metrics_update(serde_json::from_str(&peer).unwrap());
-    assert_eq!(peer.services, None);
+    assert_eq!(peer.services, ServicesUpdate::NotAllowed);
     assert_eq!(peer.system.cpu_usage, 12.5);
 }
 
-#[tokio::test]
-async fn the_metrics_frame_keeps_its_wire_format() {
-    let telemetry = Arc::new(Telemetry::new());
+#[test]
+fn each_client_gets_the_services_only_when_they_are_new_to_it() {
+    let telemetry = Telemetry::new();
     let system = metrics(12.5);
-    let frame = |telemetry: &Telemetry| -> Value {
-        serde_json::from_str(&telemetry.metrics_message(&system).unwrap()).unwrap()
+    let frame = |view, sent: &mut SentServices| -> Value {
+        serde_json::from_str(&telemetry.metrics_frame(&system, view, sent).unwrap()).unwrap()
     };
+    let store = |services| {
+        let mut cache = telemetry.services.lock().unwrap();
+        cache.store(services, Instant::now());
+    };
+    let without = json!({"type": "METRICS_UPDATE", "data": {"system": system}});
+    let with = |services: Value| json!({"type": "METRICS_UPDATE", "data": {"system": system, "services": services}});
+
+    // Older dashboards empty their list for null and keep it when the key is missing,
+    // so services that were not read yet must not be sent as null.
+    let mut full = SentServices::default();
+    assert_eq!(frame(ServicesView::Full, &mut full), without);
+
+    let known = inventory(complete_service());
+    store(known.clone());
+    assert_eq!(frame(ServicesView::Full, &mut full), with(json!(known)));
+    store(known.clone());
+    assert_eq!(frame(ServicesView::Full, &mut full), without);
+
+    // Another client starts from the beginning, also when it may see nothing yet.
+    let mut other = SentServices::default();
+    assert_eq!(frame(ServicesView::Nothing, &mut other), with(Value::Null));
+    let changed = service("stopped");
+    store(changed.clone());
+    assert_eq!(frame(ServicesView::Nothing, &mut other), without);
     assert_eq!(
-        frame(&telemetry),
-        json!({"type": "METRICS_UPDATE", "data": {"system": system, "services": null}})
+        frame(ServicesView::Public, &mut other),
+        with(json!(changed))
     );
-    let services = inventory(complete_service());
-    let expected =
-        json!({"type": "METRICS_UPDATE", "data": {"system": system, "services": services}});
-    let refresh = telemetry
-        .try_start_service_refresh(move || Ok(services))
-        .unwrap();
-    watchdog(refresh).await.unwrap();
-    assert_eq!(frame(&telemetry), expected);
+    assert_eq!(frame(ServicesView::Public, &mut other), without);
+    assert_eq!(frame(ServicesView::Full, &mut other), with(json!(changed)));
+    assert_eq!(frame(ServicesView::Nothing, &mut other), with(Value::Null));
+    assert_eq!(frame(ServicesView::Full, &mut full), with(json!(changed)));
+}
+
+#[test]
+fn a_growing_uptime_alone_replaces_the_list_once_a_minute() {
+    let list = |uptime: &str, status: &str| {
+        inventory(ServiceStatusItem {
+            uptime: uptime.into(),
+            status: status.into(),
+            ..complete_service()
+        })
+    };
+    let start = Instant::now();
+    let after = |seconds| start + Duration::from_secs(seconds);
+    let mut cache = ServiceCache::default();
+    for (seconds, uptime, status, expected) in [
+        (0, "1m", "running", "1m"),
+        (45, "2m", "running", "1m"),
+        (60, "2m", "running", "2m"),
+        // Anything else is stored at once, with the uptime it came with.
+        (75, "3m", "stopped", "3m"),
+        (120, "4m", "stopped", "3m"),
+    ] {
+        cache.store(list(uptime, status), after(seconds));
+        let stored = cache.value.as_deref().unwrap();
+        assert_eq!(*stored, list(expected, status), "after {seconds} s");
+    }
 }
 
 #[test]
@@ -278,7 +348,7 @@ fn admin_ws_metrics_and_marketplace_snapshot_redacts_diagnostic_secrets() {
 async fn failed_service_snapshot_preserves_known_inventory_until_recovery() {
     let telemetry = Arc::new(Telemetry::new());
     let services = |telemetry: &Telemetry| {
-        let frame = telemetry.metrics_message(&metrics(12.0)).unwrap();
+        let frame = first_frame(telemetry, &metrics(12.0));
         metrics_update(serde_json::from_str(&frame).unwrap()).services
     };
     let known = service("running");
@@ -294,7 +364,7 @@ async fn failed_service_snapshot_preserves_known_inventory_until_recovery() {
         .try_start_service_refresh(|| anyhow::bail!("journal unavailable"))
         .unwrap();
     watchdog(failed).await.unwrap();
-    assert_eq!(services(&telemetry), Some(known));
+    assert_eq!(services(&telemetry), ServicesUpdate::List(known));
     telemetry.services.lock().unwrap().last_finished = None;
     let recovered = service("stopped");
     let refresh = telemetry
@@ -304,7 +374,7 @@ async fn failed_service_snapshot_preserves_known_inventory_until_recovery() {
         })
         .unwrap();
     watchdog(refresh).await.unwrap();
-    assert_eq!(services(&telemetry), Some(recovered));
+    assert_eq!(services(&telemetry), ServicesUpdate::List(recovered));
     let initial = Arc::new(Telemetry::new());
     watchdog(
         initial
@@ -313,7 +383,7 @@ async fn failed_service_snapshot_preserves_known_inventory_until_recovery() {
     )
     .await
     .unwrap();
-    assert_eq!(services(&initial), None);
+    assert_eq!(services(&initial), ServicesUpdate::Unchanged);
 }
 
 async fn watchdog<F: Future>(future: F) -> F::Output {
@@ -322,9 +392,11 @@ async fn watchdog<F: Future>(future: F) -> F::Output {
         .expect("telemetry operation did not make progress")
 }
 
-async fn receive_message(receiver: &mut broadcast::Receiver<String>) -> Value {
-    let text = watchdog(receiver.recv()).await.expect("broadcast closed");
-    serde_json::from_str(&text).expect("valid telemetry JSON")
+async fn receive_metrics(receiver: &mut broadcast::Receiver<Broadcast>) -> Arc<SystemMetrics> {
+    match watchdog(receiver.recv()).await.expect("broadcast closed") {
+        Broadcast::Metrics(metrics) => metrics,
+        Broadcast::Event(text) => panic!("unexpected event {text}"),
+    }
 }
 
 #[tokio::test]
@@ -333,27 +405,26 @@ async fn a_missing_reading_sends_no_frame_and_keeps_the_last_values() {
     let mut receiver = telemetry.broadcast.subscribe();
     telemetry.collect_metrics(|| None).await;
     assert!(receiver.is_empty());
-    assert!(telemetry.cached_snapshot().is_none());
+    assert!(telemetry.cached_metrics().is_none());
 
     telemetry.collect_metrics(|| Some(metrics(12.0))).await;
-    let sent = receive_message(&mut receiver).await;
+    let sent = receive_metrics(&mut receiver).await;
     telemetry.collect_metrics(|| None).await;
     assert!(receiver.is_empty());
-    let snapshot: Value = serde_json::from_str(&telemetry.cached_snapshot().unwrap()).unwrap();
-    assert_eq!(snapshot, sent);
+    assert_eq!(telemetry.cached_metrics(), Some(sent));
 }
 
 #[test]
-fn stalled_services_do_not_block_metrics_or_initial_snapshot() {
+fn stalled_services_do_not_block_metrics() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
         .build()
         .expect("test runtime");
-    runtime.block_on(assert_stalled_services_do_not_block_metrics_or_initial_snapshot());
+    runtime.block_on(assert_stalled_services_do_not_block_metrics());
 }
 
-async fn assert_stalled_services_do_not_block_metrics_or_initial_snapshot() {
+async fn assert_stalled_services_do_not_block_metrics() {
     let telemetry = Arc::new(Telemetry::new());
     let mut receiver = telemetry.broadcast.subscribe();
     let (started_sender, started_receiver) = oneshot::channel();
@@ -375,40 +446,19 @@ async fn assert_stalled_services_do_not_block_metrics_or_initial_snapshot() {
             .is_none());
     }
 
-    let snapshot = telemetry.initial_snapshot();
-    tokio::pin!(snapshot);
-    assert!(matches!(futures::poll!(&mut snapshot), Poll::Pending));
-
     let metrics_loop =
         tokio::spawn(Arc::clone(&telemetry).metrics_loop(|| Some(SystemMetrics::default())));
-    let first_broadcast = receive_message(&mut receiver).await;
-    let first_snapshot: Value = serde_json::from_str(&watchdog(snapshot).await).unwrap();
-    assert_eq!(first_snapshot, first_broadcast);
-    assert_eq!(first_snapshot["type"], "METRICS_UPDATE");
-    assert_eq!(
-        first_snapshot["data"]["system"],
-        json!(SystemMetrics::default())
-    );
-    assert!(first_snapshot["data"]["services"].is_null());
-
+    let broadcast = receive_metrics(&mut receiver).await;
+    assert_eq!(*broadcast, SystemMetrics::default());
+    assert_eq!(telemetry.cached_metrics(), Some(broadcast));
     metrics_loop.abort();
     let _ = metrics_loop.await;
-    let mut receiver = telemetry.broadcast.subscribe();
-    watchdog(telemetry.collect_metrics(|| Some(metrics(42.0)))).await;
-    let next_broadcast = receive_message(&mut receiver).await;
-    assert_eq!(next_broadcast["data"]["system"]["cpu_usage"], 42.0);
-    assert!(next_broadcast["data"]["services"].is_null());
 
     release_sender.send(()).expect("scan still waiting");
     watchdog(refresh).await.expect("scan task completed");
     assert!(telemetry
         .try_start_service_refresh(|| panic!("fresh cache was rescanned"))
         .is_none());
-    watchdog(telemetry.collect_metrics(|| Some(metrics(43.0)))).await;
-    let updated_broadcast = receive_message(&mut receiver).await;
-    assert_eq!(updated_broadcast["data"]["system"]["cpu_usage"], 43.0);
-    assert_eq!(updated_broadcast["data"]["services"], expected_services);
-    let snapshot: Value =
-        serde_json::from_str(&watchdog(telemetry.initial_snapshot()).await).unwrap();
-    assert_eq!(snapshot["data"]["services"], expected_services);
+    let frame: Value = serde_json::from_str(&first_frame(&telemetry, &metrics(43.0))).unwrap();
+    assert_eq!(frame["data"]["services"], expected_services);
 }

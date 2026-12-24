@@ -101,14 +101,32 @@ fn an_unreadable_update_is_shown_until_the_next_good_one_and_keeps_the_values() 
         context.publish_metrics(metrics(12.0));
         // The same mismatch, quoting a new reading each time.
         for reading in ["12.5", "12.6"] {
-            context.publish_unreadable(format!("invalid type: string {reading:?}"));
-            assert_eq!(
-                context.live_error.get_untracked().as_deref(),
-                Some("invalid type: string \"12.5\"")
-            );
+            context.publish_unreadable(format!("invalid type: string {reading:?}"), false);
+            let shown = context.live_error.get_untracked().unwrap();
+            assert_eq!(shown.reason, "invalid type: string \"12.5\"");
         }
         assert_eq!(context.metrics.get_untracked(), Some(metrics(12.0)));
         context.publish_metrics(metrics(13.0));
+        assert_eq!(context.live_error.get_untracked(), None);
+    });
+}
+
+/// The server sends a list once, so the next measurement says nothing about it.
+#[test]
+fn an_unreadable_services_list_is_shown_until_a_list_can_be_read() {
+    Owner::new().with(|| {
+        let context = AppContext::new();
+        context.user.set(Some(json!({"id": 1})));
+        context.publish_unreadable("metrics".into(), false);
+        context.publish_unreadable("list".into(), true);
+        context.publish_metrics(metrics(12.0));
+        assert!(context.live_error.get_untracked().is_some());
+        context.publish_live_services(service("probe", "running"));
+        assert_eq!(context.live_error.get_untracked(), None);
+
+        context.publish_unreadable("list".into(), true);
+        let refresh = context.begin_services_request();
+        assert!(context.finish_services_request(refresh, service("probe", "running")));
         assert_eq!(context.live_error.get_untracked(), None);
     });
 }

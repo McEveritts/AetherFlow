@@ -285,10 +285,20 @@ Every message is a JSON object with a `type`. `af-models/src/live_events.rs` def
 
 | `type` | Content | Sent | Who receives it |
 | :--- | :--- | :--- | :--- |
-| `METRICS_UPDATE` | `data.system`, `data.services` | About once a second | Every account; administrators get the full service details. Peers get `services: null` without `services: read`. |
+| `METRICS_UPDATE` | `data.system`, and `data.services` when it is new to this client | About once a second | Every account; administrators get the full service details. Peers get `services: null` without `services: read`. |
 | `NOTIFICATION` | `data`: the new notification | When an alert rule raises a notification | Every account and peer |
 | `package:progress` | `package_id`, `job_id`, `action`, `status`, `progress`, `line`, `started_at`; `finished_at` only on the last message of a job | For every step of a package job | Every account, with a general `line` unless it is an administrator. Peers need `marketplace: read`. |
 | `PENDING_ACTIONS` | `data.total`: the `total` of `GET /api/v1/admin/actions/pending` | When an action is queued, approved, or rejected | Administrators, and peers with `services: read` |
 | `LOG_ENTRY` | `data`: one log line | Log stream only | Administrators, and peers with `services: read` |
 
 Messages can be lost when a client is too slow, so treat them as a hint and keep reading the API now and then.
+
+Each `METRICS_UPDATE` has `data.system`; `data.services` is only there when it is new to this client:
+
+| `data.services` | Meaning |
+| :--- | :--- |
+| An object | The complete services list. It replaces the one before. It is sent once after connecting, and again when a service or the client's access changes. A change in `uptime` alone is sent at most once a minute. |
+| Missing | Nothing new. Keep the last list. Before the first list it means that the services have not been read yet. |
+| `null` | This connection has no access to services (a peer grant without `services: read`). Servers up to `v4.1.0` send the list in every frame, and `null` also while the services have not been read yet. |
+
+Before a message of any `type`, the server checks the account, session, and peer grant again if anything was written to its database since the last check, if the session has expired, or if the last check is 5 seconds old. A revoked session is closed without another message.

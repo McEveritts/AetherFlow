@@ -57,20 +57,17 @@ pub fn edit(draft: JsonDraft, key: &str, value: Value) {
 pub fn poll_resource(resource: ApiResource, milliseconds: u32) {
     poll_resource_when(resource, milliseconds, || true);
 }
+/// Rests while the tab is in the background. See [`poll_while_visible`].
 pub fn poll_resource_when<T: 'static>(
     resource: ApiResource<T>,
     milliseconds: u32,
     can_poll: impl Fn() -> bool + 'static,
 ) {
-    let timer = StoredValue::new_local(Some(gloo_timers::callback::Interval::new(
-        milliseconds,
-        move || {
-            if can_poll() && !resource.loading.get_untracked() {
-                resource.refresh();
-            }
-        },
-    )));
-    on_cleanup(move || timer.set_value(None));
+    poll_while_visible(milliseconds, move || {
+        if can_poll() && !resource.loading.get_untracked() {
+            resource.refresh();
+        }
+    });
 }
 pub fn encode(value: &str) -> String {
     js_sys::encode_uri_component(value)

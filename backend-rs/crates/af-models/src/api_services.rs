@@ -9,7 +9,7 @@
 //! Types that can hold a password, a token or a ticket do not derive `Debug`.
 
 use crate::{PackageJobOutcomeRecord, SystemMetrics, MARKETPLACE_FALLBACK_PORT_RANGE};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -159,9 +159,50 @@ pub struct OutlineManagerConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct TelemetryUpdate<System = SystemMetrics, Services = ServiceInventory> {
     pub system: System,
-    /// Null until the server has read the services once, and for a paired server
-    /// that may not read them.
-    pub services: Option<Services>,
+    // A named default, because a plain one would also ask for `Services: Default`.
+    #[serde(
+        default = "ServicesUpdate::default",
+        skip_serializing_if = "ServicesUpdate::is_unchanged"
+    )]
+    pub services: ServicesUpdate<Services>,
+}
+
+/// What a telemetry frame says about the services.
+///
+/// Only [`Self::List`] replaces the list a dashboard has. In particular null does not
+/// clear it: up to 4.1.0 a server also sends null before its first reading.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum ServicesUpdate<Services = ServiceInventory> {
+    /// The field is missing: nothing is new since the last list on this connection, or
+    /// the server has not read the services yet. This is never null, because up to 4.1.0
+    /// a dashboard empties its list on null.
+    #[default]
+    Unchanged,
+    /// Null: this connection may not read the services.
+    NotAllowed,
+    /// The complete list. It can be empty.
+    List(Services),
+}
+
+impl<Services> ServicesUpdate<Services> {
+    pub fn is_unchanged(&self) -> bool {
+        matches!(self, Self::Unchanged)
+    }
+}
+
+impl<Services: Serialize> Serialize for ServicesUpdate<Services> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Unchanged | Self::NotAllowed => serializer.serialize_none(),
+            Self::List(services) => serializer.serialize_some(services),
+        }
+    }
+}
+
+impl<'de, Services: Deserialize<'de>> Deserialize<'de> for ServicesUpdate<Services> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(Option::deserialize(deserializer)?.map_or(Self::NotAllowed, Self::List))
+    }
 }
 
 /// One line of the live log.

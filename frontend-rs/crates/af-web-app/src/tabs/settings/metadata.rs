@@ -88,15 +88,23 @@ pub(super) fn MetadataSettings() -> impl IntoView {
             .data
             .with(|status| status.as_ref().is_some_and(|status| status.scanning))
     };
-    poll_resource_when(status, 2000, move || {
-        context.can_read_area_untracked(PeerArea::Settings)
-    });
     let draft = RwSignal::new(FormDraft::new(json!({"path":""})));
     let picker = RwSignal::new(false);
     let current_path = RwSignal::new("/".to_string());
     let busy = RwSignal::new(false);
     let scan_ticket = RwSignal::new(0u64);
     let was_scanning = RwSignal::new(false);
+    poll_while_visible_or(
+        2000,
+        move || was_scanning.get_untracked(),
+        move || {
+            if context.can_read_area_untracked(PeerArea::Settings)
+                && !status.loading.get_untracked()
+            {
+                status.refresh();
+            }
+        },
+    );
     Effect::new(move |_| {
         context.session_epoch.track();
         context.server_epoch.track();

@@ -1,16 +1,15 @@
 use super::*;
 use crate::peers::scopes::{access_allows, canonicalize, classify, RouteDecision};
 use crate::ws::telemetry_tests::{
-    broadcast_metrics, readable_by_account, readable_by_peer, subscribe_to_live_events,
+    broadcast_metrics, readable_by_account, readable_by_peer, LiveEvents,
 };
 use af_db::peers::{AccessLevel, AccessMap};
 use af_models::api_notifications::{CreateNotificationRuleRequest, PendingActionsPage};
 use af_models::live_events::LiveEvent;
-use tokio::sync::broadcast::Receiver;
 
 /// The next event as it is sent, and as the dashboard reads it.
-fn next_event(events: &mut Receiver<String>) -> (String, LiveEvent) {
-    let message = events.try_recv().expect("the server sent an event");
+fn next_event(events: &mut LiveEvents) -> (String, LiveEvent) {
+    let message = events.next_message();
     let event = serde_json::from_str(&message).unwrap();
     (message, event)
 }
@@ -62,7 +61,7 @@ async fn the_server_sends_every_live_event_to_those_who_can_read_it_in_the_api()
     let (root, connection) = lifecycle_status_fixture();
     af_db::init_db().unwrap();
     af_db::observe_pending_actions(crate::ws::broadcast_pending_actions);
-    let mut events = subscribe_to_live_events();
+    let mut events = LiveEvents::subscribe();
 
     // Each of these is the code that sends the event in production.
     let rule =
@@ -149,7 +148,7 @@ async fn every_change_to_the_approvals_sends_the_total_that_the_api_reports() {
     }
     crate::plugins::tests::ensure_shared_test_db();
     af_db::observe_pending_actions(crate::ws::broadcast_pending_actions);
-    let mut events = subscribe_to_live_events();
+    let mut events = LiveEvents::subscribe();
 
     async fn total_in_the_api() -> u64 {
         let response = list_pending_actions(None, Query(HashMap::new())).await;
@@ -161,7 +160,7 @@ async fn every_change_to_the_approvals_sends_the_total_that_the_api_reports() {
             .total
             .unwrap()
     }
-    async fn assert_sent(events: &mut Receiver<String>, expected: u64) {
+    async fn assert_sent(events: &mut LiveEvents, expected: u64) {
         let (_, event) = next_event(events);
         let LiveEvent::PendingActions { data } = event else {
             panic!("unexpected event {event:?}");

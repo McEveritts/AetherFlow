@@ -42,7 +42,8 @@ pub enum LiveEvent<System = SystemMetrics, Services = ServiceInventory> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{from_value, json, to_value};
+    use crate::api_services::ServicesUpdate;
+    use serde_json::{from_str, from_value, json, to_value};
 
     #[test]
     fn events_keep_their_wire_format() {
@@ -56,13 +57,7 @@ mod tests {
             started_at: "2026-12-01T10:00:00Z".into(),
             ..Default::default()
         };
-        let metrics = json!(SystemMetrics {
-            cpu_usage: 12.5,
-            ..Default::default()
-        });
         for wire in [
-            json!({"type": "METRICS_UPDATE", "data": {"system": metrics, "services": {}}}),
-            json!({"type": "METRICS_UPDATE", "data": {"system": metrics, "services": null}}),
             json!({"type": "LOG_ENTRY", "data": {
                 "timestamp": "2026-12-01T10:00:00+0000", "source": "journald", "unit": "sonarr",
                 "priority": "info", "message": "ready", "hostname": "media",
@@ -93,6 +88,37 @@ mod tests {
         assert_eq!(wire["finished_at"], "2026-12-01T10:01:00Z");
         assert_eq!(wire["expected_target_version"], "4.1");
         assert_eq!(wire["achieved_version"], "4.1");
+    }
+
+    /// Serde keeps the whole message aside while it looks for `type`. That must not turn
+    /// a missing list into null, because the two mean different things.
+    #[test]
+    fn a_metrics_update_tells_missing_refused_and_empty_services_apart() {
+        let system = SystemMetrics {
+            cpu_usage: 12.5,
+            ..Default::default()
+        };
+        for (services, data) in [
+            (ServicesUpdate::Unchanged, json!({"system": system})),
+            (
+                ServicesUpdate::NotAllowed,
+                json!({"system": system, "services": null}),
+            ),
+            (
+                ServicesUpdate::List(ServiceInventory::new()),
+                json!({"system": system, "services": {}}),
+            ),
+        ] {
+            let wire = json!({"type": "METRICS_UPDATE", "data": data});
+            let event = LiveEvent::Metrics {
+                data: Box::new(TelemetryUpdate {
+                    system: system.clone(),
+                    services,
+                }),
+            };
+            assert_eq!(to_value(&event).unwrap(), wire);
+            assert_eq!(from_str::<LiveEvent>(&wire.to_string()).unwrap(), event);
+        }
     }
 
     #[test]

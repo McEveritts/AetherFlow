@@ -41,7 +41,7 @@ fn a_logged_service_does_not_contain_its_api_key() {
     };
     let update = TelemetryUpdate {
         system: SystemMetrics::default(),
-        services: Some(ServiceInventory::from([(text("Sonarr"), service)])),
+        services: ServicesUpdate::List(ServiceInventory::from([(text("Sonarr"), service)])),
     };
     let logged = format!("{update:?}");
     assert!(logged.contains("sonarr"));
