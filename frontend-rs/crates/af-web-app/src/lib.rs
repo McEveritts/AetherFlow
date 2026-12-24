@@ -1,5 +1,7 @@
 //! Browser application boundary. Wave 2 builders own individual tabs; context,
 //! request resources, worker pool and design-system components are shared APIs.
+#[cfg(target_arch = "wasm32")]
+pub mod crash;
 pub mod route;
 pub mod routes;
 pub mod shell;

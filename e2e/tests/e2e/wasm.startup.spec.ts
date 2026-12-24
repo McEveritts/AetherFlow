@@ -232,3 +232,92 @@ test.describe('a page that closes before its next animation frame', () => {
     });
   }
 });
+
+test.describe('crash page', () => {
+  const crashed = (page: Page) => page.getByRole('heading', { name: 'Something went wrong' });
+
+  /** Make the renderer's next `createElement` fail, which it unwraps. */
+  async function breakRenderer(page: Page, failures: number) {
+    await page.evaluate((failures) => {
+      const create = Document.prototype.createElement;
+      let left = failures;
+      Document.prototype.createElement = function (this: Document, ...args: [string]) {
+        if (left > 0) {
+          left -= 1;
+          throw new Error('fixture: element refused');
+        }
+        return create.apply(this, args);
+      } as typeof create;
+    }, failures);
+  }
+
+  function trackPanics(page: Page) {
+    const panics: string[] = [];
+    page.on('console', (message) => {
+      if (message.type() === 'error' && message.text().includes('panicked at')) panics.push(message.text());
+    });
+    return panics;
+  }
+
+  test('a panic is logged and replaced by a page that can reload', async ({ page }) => {
+    await installAetherFlowMocks(page, { authenticated: true });
+    const panics = trackPanics(page);
+    await page.goto('/');
+    await expect(badge(page)).toHaveText('admin');
+    await breakRenderer(page, 1);
+    await page.keyboard.press('Control+k');
+    await expect(crashed(page)).toBeVisible();
+    await expect(page.locator('body > *')).toHaveCount(1);
+    expect(panics[0]).toContain('fixture: element refused');
+    const reload = page.getByRole('button', { name: 'Reload' });
+    await expect(reload).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(badge(page)).toHaveText('admin');
+    await expect(crashed(page)).toHaveCount(0);
+  });
+
+  test('the hook survives a document it cannot draw on', async ({ page }) => {
+    await installAetherFlowMocks(page, { authenticated: true });
+    const panics = trackPanics(page);
+    await page.goto('/');
+    await expect(badge(page)).toHaveText('admin');
+    await breakRenderer(page, Number.POSITIVE_INFINITY);
+    await page.keyboard.press('Control+k');
+    await expect.poll(() => panics.length).toBeGreaterThan(0);
+    // A panic inside the hook would be reported in these words instead.
+    expect(panics.join('\n')).not.toContain('while processing panic');
+    await expect(badge(page)).toHaveText('admin');
+  });
+
+  test('a panic in the background worker is logged and reported to the page', async ({ page }) => {
+    await installAetherFlowMocks(page, { authenticated: false });
+    const panics = trackPanics(page);
+    await page.goto('/login');
+    await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
+    const created = page.waitForEvent('worker');
+    await page.evaluate(() => new Promise<void>((resolve) => {
+      const url = document.querySelector<HTMLMetaElement>('meta[name="af-worker-url"]')!.content;
+      const worker = new Worker(url, { type: 'module' });
+      (window as Window & { fixtureWorker?: Worker }).fixtureWorker = worker;
+      worker.addEventListener('message', () => resolve(), { once: true }); // "af-worker-ready"
+    }));
+    // The hashing code asserts that a slice has the length it asked for. Only
+    // the job's own eight bytes are cut short; the bindings slice WASM memory.
+    await (await created).evaluate(() => {
+      const slice = Uint8Array.prototype.subarray;
+      Uint8Array.prototype.subarray = function (this: Uint8Array, begin?: number, end?: number) {
+        return this.buffer.byteLength === 8 ? new Uint8Array(0) : slice.call(this, begin, end);
+      } as typeof slice;
+    });
+    const reported = await page.evaluate(() => new Promise<string>((resolve) => {
+      const worker = (window as Window & { fixtureWorker?: Worker }).fixtureWorker!;
+      worker.onerror = (event) => { event.preventDefault(); resolve(event.message); };
+      const buffer = new Uint8Array(8).buffer;
+      worker.postMessage({ id: 1, type: 'Sha256ChunkTransfer', buffer }, [buffer]);
+    }));
+    expect(reported).toMatch(/unreachable/i);
+    await expect.poll(() => panics.length).toBe(1);
+    expect(panics[0]).toContain('assertion `left == right` failed');
+    await expect(page.getByRole('heading', { name: 'Something went wrong' })).toHaveCount(0);
+  });
+});
