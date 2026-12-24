@@ -370,25 +370,6 @@ pub struct AuditLog {
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
-pub struct UserQuota {
-    #[serde(alias = "userId")]
-    pub user_id: i64,
-    pub username: String,
-    #[serde(alias = "quotaBytes", deserialize_with = "integer_opt")]
-    pub quota_bytes: Option<i64>,
-    #[serde(alias = "usedBytes", deserialize_with = "integer_opt")]
-    pub used_bytes: Option<i64>,
-    pub soft_limit_bytes: Option<f64>,
-    pub configured: bool,
-    pub status: String,
-    pub source: String,
-    pub grace_status: Option<String>,
-    pub updated_at: String,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
-}
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
 pub struct ActionApprovalRequest {
     pub id: i64,
     pub action: String,

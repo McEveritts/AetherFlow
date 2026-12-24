@@ -57,8 +57,8 @@ pub fn edit(draft: JsonDraft, key: &str, value: Value) {
 pub fn poll_resource(resource: ApiResource, milliseconds: u32) {
     poll_resource_when(resource, milliseconds, || true);
 }
-pub fn poll_resource_when(
-    resource: ApiResource,
+pub fn poll_resource_when<T: 'static>(
+    resource: ApiResource<T>,
     milliseconds: u32,
     can_poll: impl Fn() -> bool + 'static,
 ) {

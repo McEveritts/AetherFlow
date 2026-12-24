@@ -1,9 +1,9 @@
-use super::contracts::{decode, grid_resource, grid_rows, use_api_typed_when, Records, UserQuota};
 use super::settings::{bytes, draft_value, edit, poll_resource_when, text};
-use crate::state::{app, ActivePeerHealth, ApiResource, AppContext, PeerArea};
+use crate::state::{app, use_api_typed_when, ActivePeerHealth, ApiResource, AppContext, PeerArea};
 use crate::tabs::l10n::{
     fmt_label, fmt_time, format_count, tt, tt_with, EmptyState, StatUnavailable,
 };
+use af_models::api_quotas::{QuotaList, QuotaOperationResponse, UpdateQuotaRequest, UserQuota};
 use af_web_core::{api::ApiClient, draft::FormDraft};
 use af_web_ui::{use_worker_rows, Icon, IconName, SkeletonBox};
 use leptos::prelude::*;
@@ -20,13 +20,9 @@ const QUOTA_PAGE_SIZE: usize = 25;
 
 static NEXT_QUOTA_DOM_ID: AtomicU32 = AtomicU32::new(1);
 
-/// Reads the normalized row (`grid_rows::<UserQuota>` re-serializes integers)
-/// directly instead of cloning and decoding a whole `UserQuota` per render [N4].
-fn quota_percentage(value: &Value) -> f64 {
-    let hard = value["quota_bytes"].as_i64().unwrap_or_default();
-    let used = value["used_bytes"].as_i64().unwrap_or_default();
-    if hard > 0 {
-        (used as f64 / hard as f64 * 100.0).max(0.0)
+fn quota_percentage(quota: &UserQuota) -> f64 {
+    if quota.quota_bytes > 0 {
+        (quota.used_bytes as f64 / quota.quota_bytes as f64 * 100.0).max(0.0)
     } else {
         0.0
     }
@@ -135,11 +131,11 @@ fn quota_input_bytes(input: &str) -> Option<i64> {
     i64::try_from(bytes).ok().filter(|&amount| amount > 0)
 }
 
-fn quota_state(value: &Value) -> (&str, &str) {
-    let status = value["status"].as_str().unwrap_or_default();
-    let used = value["used_bytes"].as_i64().unwrap_or_default();
-    let hard_limit = value["quota_bytes"].as_i64().unwrap_or_default();
-    let soft_limit = value["soft_limit_bytes"].as_f64().unwrap_or_default();
+fn quota_state(quota: &UserQuota) -> (&str, &str) {
+    let status = quota.status.as_str();
+    let used = quota.used_bytes;
+    let hard_limit = quota.quota_bytes;
+    let soft_limit = quota.soft_limit_bytes.unwrap_or_default();
     if matches!(
         status,
         "exceeded" | "over_quota" | "critical" | "blocked" | "suspended" | "hard_limit"
@@ -149,7 +145,7 @@ fn quota_state(value: &Value) -> (&str, &str) {
         ("danger", "Quotas.hardReached")
     } else if matches!(status, "warning" | "soft_limit" | "grace") {
         ("warning", status)
-    } else if soft_limit > 0.0 && used as f64 >= soft_limit {
+    } else if soft_limit > 0 && used >= soft_limit {
         ("warning", "Quotas.softReached")
     } else {
         (
@@ -171,17 +167,15 @@ enum QuotaStatusKind {
     Faint,
 }
 
-fn quota_status_display(value: &Value) -> (QuotaStatusKind, &'static str, String) {
-    let (tone, raw_label) = quota_state(value);
+fn quota_status_display(quota: &UserQuota) -> (QuotaStatusKind, &'static str, String) {
+    let (tone, raw_label) = quota_state(quota);
     match tone {
         "danger" => (QuotaStatusKind::Bad, "bad", raw_label.to_owned()),
         "warning" => (QuotaStatusKind::Warn, "warn", raw_label.to_owned()),
         _ => {
-            let status = value["status"].as_str().unwrap_or_default().trim();
+            let status = quota.status.trim();
             if status.is_empty() {
-                let configured = value["configured"].as_bool().unwrap_or(false);
-                let quota_bytes = value["quota_bytes"].as_i64().unwrap_or(0);
-                let fallback = if !configured && quota_bytes <= 0 {
+                let fallback = if !quota.configured && quota.quota_bytes <= 0 {
                     "Not configured"
                 } else {
                     "Not reported"
@@ -205,15 +199,15 @@ fn quota_status_display(value: &Value) -> (QuotaStatusKind, &'static str, String
 /// then costs nothing for the ~975 rows not on the current page [N4].
 fn row_status_memo(
     visible: Signal<bool>,
-    row: Signal<Value>,
+    row: Signal<UserQuota>,
     label: impl Fn(&str) -> String + Send + Sync + 'static,
 ) -> Memo<(QuotaStatusKind, String)> {
     Memo::new(move |_| {
         if !visible.get() {
             return (QuotaStatusKind::Plain, String::new());
         }
-        row.with(|value| {
-            let (kind, _, raw_label) = quota_status_display(value);
+        row.with(|quota| {
+            let (kind, _, raw_label) = quota_status_display(quota);
             (kind, label(&raw_label))
         })
     })
@@ -411,24 +405,21 @@ struct QuotaSummary {
 }
 
 impl QuotaSummary {
-    fn from_rows(rows: &[Value]) -> Self {
+    fn from_rows(rows: &[UserQuota]) -> Self {
         let mut summary = Self {
             total_tenants: rows.len(),
             ..Self::default()
         };
-        for value in rows {
-            let quota = decode::<UserQuota>(value);
-            let hard = quota.quota_bytes.unwrap_or(0).max(0);
-            let used = i128::from(quota.used_bytes.unwrap_or(0).max(0));
+        for quota in rows {
+            let hard = quota.quota_bytes.max(0);
+            let used = i128::from(quota.used_bytes.max(0));
             summary.allocated_bytes += i128::from(hard);
             summary.used_bytes += used;
             if hard > 0 {
                 summary.limited_used_bytes += used;
-            }
-            if quota.quota_bytes.unwrap_or(0) > 0 {
                 summary.configured_tenants += 1;
             }
-            match quota_state(value).0 {
+            match quota_state(quota).0 {
                 "danger" => summary.hard_attention += 1,
                 "warning" => summary.soft_attention += 1,
                 _ => {}
@@ -535,22 +526,36 @@ fn hide_popover(element: &web_sys::HtmlElement) {
     }
 }
 
-fn refresh_quota_draft(draft: &mut FormDraft<Value>, value: &Value) {
-    let quota = decode::<UserQuota>(value);
-    let amount = quota.quota_bytes.unwrap_or(0);
-    draft.apply_server_refresh(json!({"quota": editable_quota(amount)}));
+fn refresh_quota_draft(draft: &mut FormDraft<Value>, quota: &UserQuota) {
+    draft.apply_server_refresh(json!({"quota": editable_quota(quota.quota_bytes)}));
 }
 
-fn quota_snapshot(data: Signal<Value>) -> (Memo<Vec<Value>>, Memo<BTreeMap<i64, Value>>) {
-    let rows = Memo::new(move |_| grid_rows::<UserQuota>(&data.get()));
+fn quota_snapshot(
+    data: Signal<QuotaList>,
+) -> (Memo<Vec<UserQuota>>, Memo<BTreeMap<i64, UserQuota>>) {
+    let rows = Memo::new(move |_| data.with(|list| list.quotas.clone()));
     let indexed = Memo::new(move |_| {
         rows.with(|rows| {
             rows.iter()
-                .filter_map(|row| Some((row["user_id"].as_i64()?, row.clone())))
+                .map(|quota| (quota.user_id, quota.clone()))
                 .collect()
         })
     });
     (rows, indexed)
+}
+
+/// The search worker matches on JSON rows. These hold only what it searches,
+/// and the ID that leads back to the typed row.
+fn quota_search_rows(rows: &[UserQuota]) -> Vec<Value> {
+    rows.iter()
+        .map(|quota| {
+            json!({
+                "user_id": quota.user_id,
+                "username": quota.username,
+                "status": quota.status,
+            })
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -612,10 +617,10 @@ pub fn QuotasTab() -> impl IntoView {
 fn QuotasAdminContent() -> impl IntoView {
     let context = app();
     let can_read_users = Signal::derive(move || context.can_read_area(PeerArea::Users));
-    let quotas = grid_resource(use_api_typed_when::<Records<UserQuota>>(
+    let quotas = use_api_typed_when::<QuotaList>(
         can_read_users,
         Signal::derive(|| "/api/v1/admin/quotas".to_string()),
-    ));
+    );
     poll_resource_when(quotas, 15_000, move || {
         context.can_read_area_untracked(PeerArea::Users)
     });
@@ -675,8 +680,9 @@ fn QuotasAdminContent() -> impl IntoView {
             has_query.get(),
         )
     });
+    let search_rows = Memo::new(move |_| rows.with(|rows| quota_search_rows(rows)));
     let filtered = use_worker_rows(
-        rows.into(),
+        search_rows.into(),
         query.into(),
         vec!["username".into(), "user_id".into(), "status".into()],
     );
@@ -752,11 +758,12 @@ fn QuotasAdminContent() -> impl IntoView {
                 if !fence.is_current(alive.load(Ordering::SeqCst)) {
                     return;
                 }
-                let Some(id) = user["user_id"].as_i64() else {
-                    continue;
-                };
+                let id = user.user_id;
                 let result = ApiClient
-                    .post(&format!("/api/v1/admin/quotas/{id}/refresh"), None)
+                    .post_typed::<QuotaOperationResponse>(
+                        &format!("/api/v1/admin/quotas/{id}/refresh"),
+                        None,
+                    )
                     .await;
                 if !fence.is_current(alive.load(Ordering::SeqCst))
                     || result.as_ref().is_err_and(|error| {
@@ -769,7 +776,7 @@ fn QuotasAdminContent() -> impl IntoView {
                     return;
                 }
                 if let Err(error) = result {
-                    failures.push((text(&user, "username"), error.message));
+                    failures.push((user.username, error.message));
                 }
             }
             if !fence.is_current(alive.load(Ordering::SeqCst)) {
@@ -1298,7 +1305,7 @@ fn QuotasAdminContent() -> impl IntoView {
                                     rows.with(|rows| {
                                         ids.extend(
                                             rows.iter()
-                                                .filter_map(|row| row["user_id"].as_i64())
+                                                .map(|quota| quota.user_id)
                                                 .filter(|id| !matches.contains(id)),
                                         );
                                     });
@@ -1308,8 +1315,7 @@ fn QuotasAdminContent() -> impl IntoView {
                             key=|id| *id
                             children=move |id| {
                                 let row = Signal::derive(move || {
-                                    indexed
-                                        .with(|rows| rows.get(&id).cloned().unwrap_or(Value::Null))
+                                    indexed.with(|rows| rows.get(&id).cloned())
                                 });
                                 let visible = Signal::derive(move || {
                                     visible_ids.with(|ids| ids.contains(&id))
@@ -1432,8 +1438,10 @@ fn QuotasAdminContent() -> impl IntoView {
 
 #[component]
 fn QuotaRow(
-    row: Signal<Value>,
-    quotas: ApiResource,
+    /// `None` for the moment between the account leaving the list and this row
+    /// being removed.
+    row: Signal<Option<UserQuota>>,
+    quotas: ApiResource<QuotaList>,
     sync_busy: RwSignal<bool>,
     visible: Signal<bool>,
 ) -> impl IntoView {
@@ -1478,9 +1486,8 @@ fn QuotaRow(
         }
     });
     Effect::new(move |_| {
-        let value = row.get();
-        if !value.is_null() {
-            draft.update(|d| refresh_quota_draft(d, &value));
+        if let Some(quota) = row.get() {
+            draft.update(|d| refresh_quota_draft(d, &quota));
         }
     });
 
@@ -1492,7 +1499,7 @@ fn QuotaRow(
         {
             return;
         }
-        let Some(id) = row.get_untracked()["user_id"].as_i64() else {
+        let Some(id) = row.with_untracked(|quota| quota.as_ref().map(|quota| quota.user_id)) else {
             return;
         };
         let sent = draft_value(draft);
@@ -1510,9 +1517,16 @@ fn QuotaRow(
         busy.set(true);
         let mut busy_guard = crate::tabs::busy::BusyGuard::for_generation(busy, row_ticket, ticket);
         spawn_local(async move {
-            let payload = json!({"quota_bytes": amount, "source": "manual"});
+            let payload = json!(UpdateQuotaRequest {
+                quota_bytes: Some(amount.into()),
+                source: Some("manual".into()),
+                ..Default::default()
+            });
             let result = ApiClient
-                .put(&format!("/api/v1/admin/quotas/{id}"), Some(&payload))
+                .put_typed::<QuotaOperationResponse>(
+                    &format!("/api/v1/admin/quotas/{id}"),
+                    Some(&payload),
+                )
                 .await;
             if busy.try_get_untracked().is_none()
                 || row_ticket.try_get_untracked() != Some(ticket)
@@ -1553,7 +1567,7 @@ fn QuotaRow(
         {
             return;
         }
-        let Some(id) = row.get_untracked()["user_id"].as_i64() else {
+        let Some(id) = row.with_untracked(|quota| quota.as_ref().map(|quota| quota.user_id)) else {
             return;
         };
         let session_epoch = context.session_epoch.get_untracked();
@@ -1565,7 +1579,10 @@ fn QuotaRow(
         let mut busy_guard = crate::tabs::busy::BusyGuard::for_generation(busy, row_ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .post(&format!("/api/v1/admin/quotas/{id}/refresh"), None)
+                .post_typed::<QuotaOperationResponse>(
+                    &format!("/api/v1/admin/quotas/{id}/refresh"),
+                    None,
+                )
                 .await;
             if busy.try_get_untracked().is_none()
                 || row_ticket.try_get_untracked() != Some(ticket)
@@ -1587,8 +1604,9 @@ fn QuotaRow(
         });
     };
 
-    let percentage = Signal::derive(move || row.with(quota_percentage));
-    let status_info = row_status_memo(visible, row, move |raw_label| {
+    let quota = Signal::derive(move || row.get().unwrap_or_default());
+    let percentage = Signal::derive(move || quota.with(quota_percentage));
+    let status_info = row_status_memo(visible, quota, move |raw_label| {
         fmt_label(&tt(context, raw_label))
     });
     let show_error = Memo::new(move |_| {
@@ -1619,36 +1637,35 @@ fn QuotaRow(
                 <div class="af-qt-row">
                     <div class="af-qt-who">
                         <span class="af-v2-avatar af-v2-avatar--md" aria-hidden="true">
-                            {move || row.with(|v| avatar_initial(&text(v, "username")))}
+                            {move || quota.with(|quota| avatar_initial(&quota.username))}
                         </span>
                         <div class="af-qt-who-text">
                             <h3 id=name_id.get_value() class="af-qt-name">
-                                {move || row.with(|v| text(v, "username"))}
+                                {move || quota.with(|quota| quota.username.clone())}
                                 <span class="sr-only">
-                                    {move || row.with(|v| format!(" · #{}", text(v, "user_id")))}
+                                    {move || quota.with(|quota| format!(" · #{}", quota.user_id))}
                                 </span>
                             </h3>
                             <p class="af-qt-sub" aria-hidden="true">
                                 {move || {
-                                    row.with(|v| {
-                                        let id_str = text(v, "user_id");
-                                        let raw_source = text(v, "source");
-                                        let source = if raw_source.trim().is_empty() {
+                                    quota.with(|quota| {
+                                        let raw_source = quota.source.trim();
+                                        let source = if raw_source.is_empty() {
                                             String::new()
                                         } else {
-                                            fmt_label(&tt(context, raw_source.trim()))
+                                            fmt_label(&tt(context, raw_source))
                                         };
-                                        format_tenant_sub(&id_str, &source)
+                                        format_tenant_sub(&quota.user_id.to_string(), &source)
                                     })
                                 }}
                             </p>
                             {move || {
-                                row.with(|v| {
-                                    let raw_source = text(v, "source");
-                                    let source = if raw_source.trim().is_empty() {
+                                quota.with(|quota| {
+                                    let raw_source = quota.source.trim();
+                                    let source = if raw_source.is_empty() {
                                         String::new()
                                     } else {
-                                        fmt_label(&tt(context, raw_source.trim()))
+                                        fmt_label(&tt(context, raw_source))
                                     };
                                     format_sr_source_label(&tt(context, "Source"), &source)
                                         .map(|label| view! { <span class="sr-only">{label}</span> })
@@ -1682,18 +1699,16 @@ fn QuotaRow(
                             <span class="af-qt-usage-amounts">
                                 <b class="af-qt-num">
                                     {move || {
-                                        row.with(|v| {
-                                            format_quota_bytes(
-                                                v["used_bytes"].as_f64().unwrap_or(0.0).max(0.0),
-                                            )
+                                        quota.with(|quota| {
+                                            format_quota_bytes(quota.used_bytes.max(0) as f64)
                                         })
                                     }}
                                 </b>
                                 {move || {
-                                    row.with(|v| {
-                                        let hard = v["quota_bytes"].as_f64().unwrap_or(0.0);
-                                        if hard > 0.0 {
-                                            let limit = format_quota_bytes(hard);
+                                    quota.with(|quota| {
+                                        if quota.quota_bytes > 0 {
+                                            let limit =
+                                                format_quota_bytes(quota.quota_bytes as f64);
                                             format!(
                                                 " {}",
                                                 tt_with(
@@ -1712,12 +1727,12 @@ fn QuotaRow(
                             <span
                                 class="af-qt-pct af-qt-num"
                                 data-empty=move || {
-                                    row.with(|v| v["quota_bytes"].as_i64().unwrap_or(0) <= 0)
+                                    quota.with(|quota| quota.quota_bytes <= 0)
                                         .then_some("true")
                                 }
                             >
                                 {move || {
-                                    if row.with(|v| v["quota_bytes"].as_i64().unwrap_or(0) > 0) {
+                                    if quota.with(|quota| quota.quota_bytes > 0) {
                                         format!("{:.1}%", percentage.get())
                                     } else {
                                         "—".to_owned()
@@ -1728,11 +1743,11 @@ fn QuotaRow(
                         <div
                             role="progressbar"
                             aria-label=move || {
-                                row.with(|v| {
+                                quota.with(|quota| {
                                     tt_with(
                                         context,
                                         "{user} storage utilization",
-                                        &[("user", &text(v, "username"))],
+                                        &[("user", &quota.username)],
                                     )
                                 })
                             }
@@ -1749,7 +1764,7 @@ fn QuotaRow(
                             class="af-v2-meter"
                             data-tone=move || {
                                 let kind = status_info.with(|(kind, _)| *kind);
-                                let hard = row.with(|v| v["quota_bytes"].as_i64().unwrap_or(0));
+                                let hard = quota.with(|quota| quota.quota_bytes);
                                 meter_tone_for(kind, hard)
                             }
                         >
@@ -1794,9 +1809,10 @@ fn QuotaRow(
                             {move || format_sr_cell_label(&tt(context, "Quotas.colSoftLimit"))}
                         </span>
                         {move || {
-                            row.with(|v| match v["soft_limit_bytes"].as_f64() {
-                                Some(soft) if soft > 0.0 => {
-                                    view! { <span>{format_quota_bytes(soft)}</span> }.into_any()
+                            quota.with(|quota| match quota.soft_limit_bytes {
+                                Some(soft) if soft > 0 => {
+                                    view! { <span>{format_quota_bytes(soft as f64)}</span> }
+                                        .into_any()
                                 }
                                 _ => view! {
                                     <span class="af-qt-faint">
@@ -1813,9 +1829,10 @@ fn QuotaRow(
                             {move || format_sr_cell_label(&tt(context, "Quotas.colGrace"))}
                         </span>
                         {move || {
-                            row.with(|v| {
-                                let raw = v["grace_status"]
-                                    .as_str()
+                            quota.with(|quota| {
+                                let raw = quota
+                                    .grace_status
+                                    .as_deref()
                                     .map(str::trim)
                                     .filter(|s| !s.is_empty());
                                 match raw {
@@ -1838,12 +1855,11 @@ fn QuotaRow(
                             {move || format_sr_cell_label(&tt(context, "Quotas.colLastScan"))}
                         </span>
                         {move || {
-                            row.with(|v| {
-                                let raw = text(v, "updated_at");
-                                if raw.trim().is_empty() {
+                            quota.with(|quota| {
+                                if quota.updated_at.trim().is_empty() {
                                     tt(context, "Not reported")
                                 } else {
-                                    fmt_time(context, &raw)
+                                    fmt_time(context, &quota.updated_at)
                                 }
                             })
                         }}
@@ -1851,14 +1867,15 @@ fn QuotaRow(
 
                     <div class="af-qt-meta-sm af-qt-facts">
                         {move || {
-                            row.with(|v| {
-                                let soft = v["soft_limit_bytes"]
-                                    .as_f64()
-                                    .filter(|val| *val > 0.0)
-                                    .map(format_quota_bytes)
+                            quota.with(|quota| {
+                                let soft = quota
+                                    .soft_limit_bytes
+                                    .filter(|soft| *soft > 0)
+                                    .map(|soft| format_quota_bytes(soft as f64))
                                     .unwrap_or_else(|| tt(context, "Not reported"));
-                                let grace = v["grace_status"]
-                                    .as_str()
+                                let grace = quota
+                                    .grace_status
+                                    .as_deref()
                                     .map(str::trim)
                                     .filter(|s| !s.is_empty())
                                     .map(|s| tt(context, s))
@@ -1927,20 +1944,20 @@ fn QuotaRow(
                                 aria-expanded=move || menu_open.get().to_string()
                                 aria-controls=menu_id.get_value()
                                 aria-label=move || {
-                                    row.with(|v| {
+                                    quota.with(|quota| {
                                         tt_with(
                                             context,
                                             "More actions for {name}",
-                                            &[("name", &text(v, "username"))],
+                                            &[("name", &quota.username)],
                                         )
                                     })
                                 }
                                 title=move || {
-                                    row.with(|v| {
+                                    quota.with(|quota| {
                                         tt_with(
                                             context,
                                             "More actions for {name}",
-                                            &[("name", &text(v, "username"))],
+                                            &[("name", &quota.username)],
                                         )
                                     })
                                 }
@@ -1954,11 +1971,11 @@ fn QuotaRow(
                                 role="menu"
                                 tabindex="-1"
                                 aria-label=move || {
-                                    row.with(|v| {
+                                    quota.with(|quota| {
                                         tt_with(
                                             context,
                                             "More actions for {name}",
-                                            &[("name", &text(v, "username"))],
+                                            &[("name", &quota.username)],
                                         )
                                     })
                                 }
@@ -2178,23 +2195,22 @@ fn QuotaRow(
                                 ": "
                                 <b class="af-qt-num">
                                     {move || {
-                                        row.with(|v| {
-                                            let exact =
-                                                v["quota_bytes"].as_i64().unwrap_or_default().max(0)
-                                                    as u64;
-                                            format!("{} B", format_count(exact))
+                                        quota.with(|quota| {
+                                            format!(
+                                                "{} B",
+                                                format_count(quota.quota_bytes.max(0) as u64),
+                                            )
                                         })
                                     }}
                                 </b>
                             </span>
                             <span class="af-qt-fact">
                                 {move || {
-                                    row.with(|v| {
-                                        let raw = text(v, "updated_at");
-                                        let time = if raw.trim().is_empty() {
+                                    quota.with(|quota| {
+                                        let time = if quota.updated_at.trim().is_empty() {
                                             tt(context, "Not reported")
                                         } else {
-                                            fmt_time(context, &raw)
+                                            fmt_time(context, &quota.updated_at)
                                         };
                                         tt_with(context, "Last scan: {time}", &[("time", &time)])
                                     })
@@ -2234,10 +2250,40 @@ mod tests {
             assert_eq!(quota_input_bytes(input), None);
         }
         assert_eq!(
-            quota_state(
-                &json!({"used_bytes":70,"quota_bytes":100,"soft_limit_bytes":65,"status":"warning"})
-            ),
+            quota_state(&UserQuota {
+                used_bytes: 70,
+                quota_bytes: 100,
+                soft_limit_bytes: Some(65),
+                status: "warning".into(),
+                ..Default::default()
+            }),
             ("warning", "warning")
+        );
+    }
+
+    #[test]
+    fn summary_and_search_rows_come_from_the_shared_type() {
+        let list: QuotaList = serde_json::from_value(json!({"quotas": [
+            {"user_id": 1, "username": "full", "quota_bytes": 100, "used_bytes": 100, "status": "active"},
+            {"user_id": 2, "username": "half", "quota_bytes": 100, "used_bytes": 50, "status": "active"},
+            {"user_id": 3, "username": "free", "quota_bytes": 0, "used_bytes": 7, "status": "active"},
+        ]}))
+        .unwrap();
+        assert_eq!(
+            QuotaSummary::from_rows(&list.quotas),
+            QuotaSummary {
+                total_tenants: 3,
+                configured_tenants: 2,
+                allocated_bytes: 200,
+                used_bytes: 157,
+                limited_used_bytes: 150,
+                soft_attention: 0,
+                hard_attention: 1,
+            }
+        );
+        assert_eq!(
+            quota_search_rows(&list.quotas)[2],
+            json!({"user_id": 3, "username": "free", "status": "active"})
         );
     }
 }
