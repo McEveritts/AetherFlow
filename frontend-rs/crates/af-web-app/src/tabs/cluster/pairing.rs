@@ -12,94 +12,21 @@ use super::{
 use crate::state::app;
 use crate::tabs::busy::BusyGuard;
 use crate::tabs::l10n::{tt, tt_with, Modal};
+use af_web_core::api::json_body;
 use af_web_core::i18n::{translate, translate_with};
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use wasm_bindgen_futures::spawn_local;
 
+pub use af_models::api_cluster::{
+    CancelPairingResponse, CloseAllPairingWindowsResponse, ClosePairingWindowResponse,
+    ConfirmPairingRequest, ConfirmPairingResponse, OpenPairingWindowRequest,
+    OpenPairingWindowResponse, StartPairingRequest, StartPairingResponse,
+};
+
 pub const ENDPOINT_AUTO: &str = "__auto__";
 pub const ENDPOINT_CUSTOM: &str = "__custom__";
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct OpenPairingWindowRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub endpoint: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub https_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wg_port: Option<u16>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpenPairingWindowResponse {
-    pub window_id: String,
-    pub expires_at: i64,
-    pub ttl_seconds: i64,
-    pub pairing_string: String,
-    pub https_url: String,
-    pub endpoint: String,
-    pub wg_port: u16,
-    pub tunnel_ip: String,
-    pub wg_pubkey: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ClosePairingWindowResponse {
-    pub closed: bool,
-    pub window_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CloseAllPairingWindowsResponse {
-    pub closed: usize,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct StartPairingRequest {
-    pub pairing_string: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub endpoint: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub local_name: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StartPairingResponse {
-    pub link_id: String,
-    pub attempt_id: String,
-    pub name: String,
-    pub remote_server_name: String,
-    pub comparison_code: String,
-    pub expires_at: i64,
-    pub state: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
-pub struct ConfirmPairingRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ConfirmPairingResponse {
-    pub link_id: String,
-    pub name: String,
-    pub state: String,
-    pub attempt_id: String,
-    pub confirmed: bool,
-    #[serde(default)]
-    pub rtt_ms: Option<f64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CancelPairingResponse {
-    pub cancelled: bool,
-    pub attempt_id: String,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReconcileWindow {
@@ -229,7 +156,7 @@ pub fn build_start_pairing_request(
         (!trimmed.is_empty()).then(|| trimmed.to_string())
     };
     Ok(StartPairingRequest {
-        pairing_string: pairing_string.to_string(),
+        pairing_string: pairing_string.into(),
         name,
         endpoint,
         local_name: None,
@@ -544,13 +471,7 @@ pub fn OpenPairingWindowModal(
                 return;
             }
         };
-        let body = match serde_json::to_value(&req) {
-            Ok(val) => val,
-            Err(err) => {
-                error.set(Some(PeerApiError::client(err.to_string())));
-                return;
-            }
-        };
+        let body = json_body(&req);
         error.set(None);
         let (token, mut busy_guard) = gate.begin(context.session_epoch);
         spawn_local(async move {
@@ -785,7 +706,7 @@ pub fn OpenPairingWindowModal(
                     {move || {
                         opened_window.get().map(|window| {
                             let expires_at = window.expires_at;
-                            let copy_value = window.pairing_string.clone();
+                            let copy_value = window.pairing_string.expose_secret().to_string();
                             let endpoint_meta = format!(
                                 "{} · {}",
                                 endpoint_display(&window.endpoint, window.wg_port),
@@ -860,7 +781,7 @@ pub fn OpenPairingWindowModal(
                                             readonly
                                             rows="4"
                                             class="af-v2-input af-v2-input--mono af-cluster-textarea"
-                                            prop:value=window.pairing_string.clone()
+                                            prop:value=window.pairing_string.expose_secret().to_string()
                                         ></textarea>
                                     </div>
 
@@ -1172,13 +1093,7 @@ pub fn StartPairingModal(
                 return;
             }
         };
-        let body = match serde_json::to_value(&req) {
-            Ok(val) => val,
-            Err(err) => {
-                error.set(Some(PeerApiError::client(err.to_string())));
-                return;
-            }
-        };
+        let body = json_body(&req);
         error.set(None);
         let (token, mut busy_guard) = gate.begin(context.session_epoch);
         spawn_local(async move {
@@ -1567,15 +1482,7 @@ pub fn PendingAttemptsPanel(
         let custom_name =
             name_overrides.with_untracked(|map| map.get(&attempt_id).cloned().unwrap_or_default());
         let req = build_confirm_pairing_request(&custom_name);
-        let body = match serde_json::to_value(&req) {
-            Ok(val) => val,
-            Err(err) => {
-                attempt_errors.update(|map| {
-                    map.insert(attempt_id.clone(), PeerApiError::client(err.to_string()));
-                });
-                return;
-            }
-        };
+        let body = json_body(&req);
         let epoch = context.session_epoch.get_untracked();
         let path = pairing_confirm_path(&attempt_id);
         attempt_errors.update(|map| {

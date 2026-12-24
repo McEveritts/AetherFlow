@@ -83,8 +83,6 @@
   "API": "API",
   "API credential detected · wiring unverified": "已检测到 API 凭据 · 连接未验证",
   "API key": "API 密钥",
-  "API wiring confirmed by configuration status": "配置状态已确认 API 连接",
-  "API wiring requires configuration": "API 连接需要配置",
   "API wiring status not reported": "未报告 API 连接状态",
   "Accelerators & NICs": "加速器和网卡",
   "Accept": "接受",
@@ -1386,7 +1384,6 @@
   "FlowAI: find PDFs modified this week…": "FlowAI：查找本周修改的 PDF...",
   "Folders": "文件夹",
   "Font {size}px": "字号 {size}px",
-  "Frame {frame} · {fps} fps · {speed} · {time} · {size}": "帧 {frame} · {fps} fps · {speed} · {time} · {size}",
   "Frame {} · {} fps · {} · {} · {}": "帧 {} · {} fps · {} · {} · {}",
   "From (inclusive)": "从（含）",
   "From (local time)": "从（当地时间）",
@@ -1473,6 +1470,8 @@
     "approveQueueRestart": "批准并排队重启",
     "approvedUnconfirmed": "该操作已获批准，但缺少已确认的执行回执。请检查服务状态和日志，切勿重复执行此命令。",
     "awaitingApprovalCount": "{count} 项操作等待人工审批",
+    "blockedMissingAction": "此请求未指明要执行的操作，因此无法在此批准。",
+    "blockedUnknownRisk": "此仪表板无法识别该请求的风险等级，因此无法在此批准。请更新 AetherFlow 后再审查。",
     "commandBreakdownHeading": "命令与影响范围",
     "coreImpactSummary": "核心控制平面影响",
     "coreImpactWarning": "核心控制平面影响：批准此重启将通过延迟瞬态单元回收 {target}。",
@@ -1485,6 +1484,7 @@
     "queuedBanner": "延迟重启已入队（回执：{receipt}）。正在等待持久回执确认与 API 就绪；请勿重复提交此审批。",
     "receiptLabel": "重启回执",
     "riskLabel": "风险分级",
+    "riskUnknown": "未知",
     "subsystemGate": "子系统提议",
     "summaryCriticalHigh": "严重与高危",
     "summaryLow": "低风险 / 安全",
@@ -1493,6 +1493,8 @@
     "summaryRegion": "审批队列摘要",
     "targetLabel": "目标 / 资源",
     "unavailableBanner": "延迟重启结果不可用。重试前请检查服务状态和日志；切勿假定该重启已经执行。",
+    "unreadableBody": "此仪表板无法完整读取该请求，因此无法在此批准。{error}",
+    "unreadableTitle": "无法读取的请求",
     "unresolved": "等待决定"
   },
   "Include policy-excluded evidence": "包括政策排除的证据",
@@ -3973,6 +3975,9 @@
   "Streaming.playMethodColumn": "播放方式",
   "Record": "记录",
   "1 row": "1 行",
+  "Live updates could not be read: {reason}": "无法读取实时更新：{reason}",
+  "Some apps are not listed because their catalog entry could not be read: {apps}": "部分应用未列出，因为无法读取其目录条目：{apps}",
+  "Some log lines could not be read: {reason}": "无法读取部分日志行：{reason}",
   "Some columns are hidden at this width. Open a row for every field.": "此宽度下部分列已隐藏。打开一行即可查看所有字段。",
   "{available} records, all confirmed plays · {watch_time} watch time · {undated} undated": "{available} 条记录，均为已确认播放 · {watch_time} 观看时长 · {undated} 条无日期",
   "{available} records · {confirmed} confirmed plays · {watch_time} watch time · {undated} undated": "{available} 条记录 · {confirmed} 次已确认播放 · {watch_time} 观看时长 · {undated} 条无日期",
@@ -4056,6 +4061,12 @@
     "scanning": "正在扫描 · {done} / {total} ({progress}%)",
     "complete": "已完成 · {done} / {total} ({progress}%)",
     "scanRunningAnnouncement": "元数据扫描正在运行"
+  },
+  "Session": {
+    "unreachable": "无法连接到服务器",
+    "unreachableDetail": "AetherFlow 会继续尝试连接。服务器响应后，此页面将继续。",
+    "unreadable": "无法读取服务器的响应",
+    "unreadableDetail": "AetherFlow 会继续尝试。如果此消息一直显示，请重新加载页面或检查服务器。"
   },
   "Network.oneDevice": "1 台设备"
 }

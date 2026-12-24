@@ -1,4 +1,13 @@
 use super::*;
+use crate::tabs::typed_feedback::is_decode_error;
+use af_models::{
+    api_session::MessageResponse,
+    api_settings::{
+        GoogleLoginResponse, OidcClient, OidcClientCreate, OidcClientCredentials, OidcClientList,
+        OidcClientUpdate, OidcProvider, UpdateGoogleOAuthRequest,
+    },
+    SecretString,
+};
 use af_web_ui::{ActionMenu, Icon, IconName};
 
 mod google;
@@ -43,48 +52,23 @@ fn client_initial(name: &str) -> String {
 }
 
 /// The facts under a connected app's name, joined from the parts that exist.
-fn client_facts(context: crate::state::AppContext, client: &Value) -> String {
-    let mut facts = Vec::new();
-    if let Some(uris) = client["redirect_uris"].as_array() {
-        facts.push(tt_with(
-            context,
-            "SettingsOidc.redirectCount",
-            &[("count", &uris.len().to_string())],
-        ));
-    }
-    if let Some(created) = client["created_at"].as_str().filter(|raw| !raw.is_empty()) {
+fn client_facts(context: crate::state::AppContext, client: &OidcClient) -> String {
+    let mut facts = vec![tt_with(
+        context,
+        "SettingsOidc.redirectCount",
+        &[("count", &client.redirect_uris.len().to_string())],
+    )];
+    if !client.created_at.is_empty() {
         facts.push(tt_with(
             context,
             "SettingsOidc.createdAt",
-            &[("time", &crate::tabs::l10n::fmt_time(context, created))],
+            &[(
+                "time",
+                &crate::tabs::l10n::fmt_time(context, &client.created_at),
+            )],
         ));
     }
     facts.join(" · ")
-}
-
-fn stored_redirects(client: &Value) -> String {
-    client["redirect_uris"]
-        .as_array()
-        .map(|uris| {
-            uris.iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default()
-}
-
-fn joined_strings(value: &Value, separator: &str) -> String {
-    value
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(separator)
-        })
-        .unwrap_or_default()
 }
 
 /// The translation of a refusal from the client administration routes.
@@ -186,18 +170,33 @@ fn ClientFields(
 /// The secret is not stored anywhere else, so this is the only time it can be read.
 #[component]
 fn ClientCredentials(
-    secret: RwSignal<Value>,
-    provider: ApiResource,
+    secret: RwSignal<Option<OidcClientCredentials>>,
+    provider: ApiResource<Option<OidcProvider>>,
     on_done: Callback<()>,
 ) -> impl IntoView {
     let context = app();
-    let client_id = Signal::derive(move || secret.with(|value| text(value, "client_id")));
-    let client_secret = Signal::derive(move || secret.with(|value| text(value, "client_secret")));
-    let issuer = Signal::derive(move || provider.data.with(|value| text(value, "issuer")));
+    let client_id = Signal::derive(move || {
+        secret.with(|issued| {
+            issued
+                .as_ref()
+                .map(|issued| issued.client_id.clone())
+                .unwrap_or_default()
+        })
+    });
+    let client_secret = Signal::derive(move || {
+        secret.with(|issued| {
+            issued
+                .as_ref()
+                .map(|issued| issued.client_secret.expose_secret().to_string())
+                .unwrap_or_default()
+        })
+    });
+    let issuer = provider_field(provider, |provider| provider.issuer.as_ref());
+    let discovery_url = provider_field(provider, |provider| provider.discovery_url.as_ref());
     let block = Signal::derive(move || {
         config_block(
             &issuer.get(),
-            &provider.data.with(|value| text(value, "discoveryUrl")),
+            &discovery_url.get(),
             &client_id.get(),
             &client_secret.get(),
         )
@@ -266,7 +265,10 @@ fn ClientCredentials(
                     class="af-btn"
                     data-variant="ghost"
                     on:click=move |_| {
-                        let content = secret.get_untracked().to_string();
+                        let content = secret
+                            .with_untracked(|issued| issued.as_ref().map(json_body))
+                            .unwrap_or_default()
+                            .to_string();
                         if let Err(error) = download_text(
                             &content,
                             "aetherflow-oidc-client.json",
@@ -289,25 +291,46 @@ fn ClientCredentials(
 
 /// The server withholds its addresses when the request cannot name it, as over a
 /// peer connection without a configured public URL.
-fn issuer_unavailable(provider: &Value) -> bool {
-    provider["issuerUnavailableReason"].is_string()
+fn issuer_unavailable(provider: &OidcProvider) -> bool {
+    provider.issuer_unavailable_reason.is_some()
+}
+
+/// One value of the provider document, empty while it is not known.
+fn provider_field(
+    provider: ApiResource<Option<OidcProvider>>,
+    read: fn(&OidcProvider) -> Option<&String>,
+) -> Signal<String> {
+    Signal::derive(move || {
+        provider.data.with(|provider| {
+            provider
+                .as_ref()
+                .and_then(read)
+                .cloned()
+                .unwrap_or_default()
+        })
+    })
 }
 
 /// What other apps need to know about AetherFlow as their identity provider.
 #[component]
-fn IdentityProvider(provider: ApiResource) -> impl IntoView {
+fn IdentityProvider(provider: ApiResource<Option<OidcProvider>>) -> impl IntoView {
     let context = app();
-    let field = move |key: &'static str| {
-        Signal::derive(move || provider.data.with(|value| text(value, key)))
-    };
-    let list = move |key: &'static str, separator: &'static str| {
+    let field = move |read: fn(&OidcProvider) -> Option<&String>| provider_field(provider, read);
+    let list = move |read: fn(&OidcProvider) -> &Vec<String>, separator: &'static str| {
         Signal::derive(move || {
-            provider
-                .data
-                .with(|value| joined_strings(&value[key], separator))
+            provider.data.with(|provider| {
+                provider
+                    .as_ref()
+                    .map(|provider| read(provider).join(separator))
+                    .unwrap_or_default()
+            })
         })
     };
-    let addressed = Memo::new(move |_| !provider.data.with(issuer_unavailable));
+    let addressed = Memo::new(move |_| {
+        !provider
+            .data
+            .with(|provider| provider.as_ref().is_some_and(issuer_unavailable))
+    });
     view! {
         <SettingsGroup title="SettingsOidc.providerTitle" panel=false>
                 <ResourceFeedback resource=provider />
@@ -332,7 +355,7 @@ fn IdentityProvider(provider: ApiResource) -> impl IntoView {
                             <CopyField
                                 icon_only=true
                                 label="SettingsOidc.issuer"
-                                value=field("issuer")
+                                value=field(|provider| provider.issuer.as_ref())
                                 testid="oidc-issuer"
                             />
                         </div>
@@ -340,7 +363,7 @@ fn IdentityProvider(provider: ApiResource) -> impl IntoView {
                             <CopyField
                                 icon_only=true
                                 label="SettingsOidc.discoveryUrl"
-                                value=field("discoveryUrl")
+                                value=field(|provider| provider.discovery_url.as_ref())
                                 testid="oidc-discovery-url"
                             />
                         </div>
@@ -363,43 +386,43 @@ fn IdentityProvider(provider: ApiResource) -> impl IntoView {
                                 <CopyField
                                     icon_only=true
                                     label="SettingsOidc.authorizationEndpoint"
-                                    value=field("authorizationEndpoint")
+                                    value=field(|provider| provider.authorization_endpoint.as_ref())
                                 />
                                 <CopyField
                                     icon_only=true
                                     label="SettingsOidc.tokenEndpoint"
-                                    value=field("tokenEndpoint")
+                                    value=field(|provider| provider.token_endpoint.as_ref())
                                 />
                                 <CopyField
                                     icon_only=true
                                     label="SettingsOidc.userinfoEndpoint"
-                                    value=field("userinfoEndpoint")
+                                    value=field(|provider| provider.userinfo_endpoint.as_ref())
                                 />
-                                <CopyField icon_only=true label="SettingsOidc.jwksUri" value=field("jwksUri") />
+                                <CopyField icon_only=true label="SettingsOidc.jwksUri" value=field(|provider| provider.jwks_uri.as_ref()) />
                                 <CopyField
                                     icon_only=true
                                     label="SettingsOidc.revocationEndpoint"
-                                    value=field("revocationEndpoint")
+                                    value=field(|provider| provider.revocation_endpoint.as_ref())
                                 />
                                 <CopyField
                                     icon_only=true
                                     label="SettingsOidc.introspectionEndpoint"
-                                    value=field("introspectionEndpoint")
+                                    value=field(|provider| provider.introspection_endpoint.as_ref())
                                 />
                                 <CopyField
                                     icon_only=true
                                     label="SettingsOidc.deviceEndpoint"
-                                    value=field("deviceAuthorizationEndpoint")
+                                    value=field(|provider| provider.device_authorization_endpoint.as_ref())
                                 />
                             </Show>
-                            <CopyField icon_only=true label="SettingsOidc.scopes" value=list("scopes", " ") />
+                            <CopyField icon_only=true label="SettingsOidc.scopes" value=list(|provider| &provider.scopes, " ") />
                             <CopyField
                                 icon_only=true
                                 label="SettingsOidc.grantTypes"
-                                value=list("grantTypes", ", ")
+                                value=list(|provider| &provider.grant_types, ", ")
                             />
-                            <CopyField icon_only=true label="SettingsOidc.pkce" value=list("pkce", ", ") />
-                            <CopyField icon_only=true label="SettingsOidc.signingAlg" value=field("signingAlg") />
+                            <CopyField icon_only=true label="SettingsOidc.pkce" value=list(|provider| &provider.pkce, ", ") />
+                            <CopyField icon_only=true label="SettingsOidc.signingAlg" value=field(|provider| Some(&provider.signing_alg)) />
                         </div>
                     </details>
                 </div>
@@ -432,7 +455,7 @@ fn GoogleFieldError(message: Signal<Option<String>>, testid: &'static str) -> im
 /// with encrypted storage and optional environment-variable fallback.
 #[component]
 fn GoogleSignIn(
-    provider: ApiResource,
+    provider: ApiResource<Option<OidcProvider>>,
     #[prop(into)] blocked: Signal<bool>,
     #[prop(into)] blocked_reason: Signal<String>,
 ) -> impl IntoView {
@@ -486,11 +509,10 @@ fn GoogleSignIn(
     });
 
     Effect::new(move |_| {
-        let data = provider.data.get();
-        if !data.is_object() {
+        let Some(data) = provider.data.get() else {
             return;
-        }
-        let next = GoogleLoginSnapshot::from_provider(&data);
+        };
+        let next = GoogleLoginSnapshot::from_google_login(data.google_login);
         let was_dirty = dirty.get_untracked();
         baseline.set(next.clone());
         if !was_dirty && !google_busy.get_untracked() {
@@ -519,7 +541,11 @@ fn GoogleSignIn(
         })
     });
 
-    let suggested_redirect = Memo::new(move |_| provider.data.with(suggested_google_redirect_uri));
+    let suggested_redirect = Memo::new(move |_| {
+        provider
+            .data
+            .with(|provider| provider.as_ref().and_then(suggested_google_redirect_uri))
+    });
 
     let client_id_error = Signal::derive(move || {
         let show = edited.get().client_id || !client_id.with(String::is_empty);
@@ -596,28 +622,26 @@ fn GoogleSignIn(
         let sent_redirect = redirect_uri.get_untracked();
         let sent_emails = allowed_emails.get_untracked();
         let sent_domains = allowed_domains.get_untracked();
-        let mut payload = json!({
-            "clientId": sent_id.trim(),
-            "redirectUri": sent_redirect,
-            "allowedEmails": sent_emails,
-            "allowedDomains": sent_domains,
+        let payload = json_body(&UpdateGoogleOAuthRequest {
+            client_id: sent_id.trim().to_string(),
+            client_secret: (!sent_secret.is_empty()).then(|| SecretString::new(sent_secret)),
+            redirect_uri: sent_redirect,
+            allowed_emails: sent_emails,
+            allowed_domains: sent_domains,
         });
-        if !sent_secret.is_empty() {
-            payload["clientSecret"] = json!(sent_secret);
-        }
         let (session, server, grant) = epochs();
         google_busy.set(true);
         let mut busy_guard = crate::tabs::busy::BusyGuard::new(google_busy);
         spawn_local(async move {
             let result = ApiClient
-                .put("/api/v1/admin/oidc/google", Some(&payload))
+                .put_typed::<GoogleLoginResponse>("/api/v1/admin/oidc/google", Some(&payload))
                 .await;
             if !current(session, server, grant) {
                 return;
             }
             match result {
-                Ok(value) => {
-                    let next = GoogleLoginSnapshot::from_google_login(&value["googleLogin"]);
+                Ok(saved) => {
+                    let next = GoogleLoginSnapshot::from_google_login(saved.google_login);
                     apply_snapshot(next);
                     provider.refresh();
                     context.toast(tt(context, "SettingsOidc.googleSaved"), false);
@@ -641,14 +665,16 @@ fn GoogleSignIn(
         google_busy.set(true);
         let mut busy_guard = crate::tabs::busy::BusyGuard::new(google_busy);
         spawn_local(async move {
-            let result = ApiClient.delete("/api/v1/admin/oidc/google", None).await;
+            let result = ApiClient
+                .delete_typed::<GoogleLoginResponse>("/api/v1/admin/oidc/google", None)
+                .await;
             if !current(session, server, grant) {
                 return;
             }
             match result {
-                Ok(value) => {
+                Ok(saved) => {
                     clear_open.set(false);
-                    let next = GoogleLoginSnapshot::from_google_login(&value["googleLogin"]);
+                    let next = GoogleLoginSnapshot::from_google_login(saved.google_login);
                     apply_snapshot(next);
                     provider.refresh();
                     context.toast(tt(context, "SettingsOidc.googleCleared"), false);
@@ -665,7 +691,7 @@ fn GoogleSignIn(
         });
     });
 
-    let has_provider_data = Memo::new(move |_| provider.data.with(Value::is_object));
+    let has_provider_data = Memo::new(move |_| provider.data.with(Option::is_some));
     let env_redirect = Signal::derive(move || {
         baseline.with(|s| {
             if s.source == GoogleLoginSource::Env {
@@ -1101,8 +1127,14 @@ fn GoogleSignIn(
 pub(super) fn OidcSettings() -> impl IntoView {
     let context = app();
     let can_read_settings = Signal::derive(move || context.can_read_area(PeerArea::Settings));
-    let clients = use_api_when(can_read_settings, CLIENTS_PATH.to_string());
-    let provider = use_api_when(can_read_settings, "/api/v1/admin/oidc/provider".to_string());
+    let clients = use_api_typed_when::<Option<OidcClientList>>(
+        can_read_settings,
+        Signal::stored(CLIENTS_PATH.to_string()),
+    );
+    let provider = use_api_typed_when::<Option<OidcProvider>>(
+        can_read_settings,
+        Signal::stored("/api/v1/admin/oidc/provider".to_string()),
+    );
     let busy = RwSignal::new(false);
     // The add-app dialog: pick a preset, fill it in, then read the credentials.
     let add_open = RwSignal::new(false);
@@ -1111,22 +1143,22 @@ pub(super) fn OidcSettings() -> impl IntoView {
     let name = RwSignal::new(String::new());
     let redirects = RwSignal::new(String::new());
     let kind = RwSignal::new("confidential".to_string());
-    let secret = RwSignal::new(Value::Null);
+    let secret = RwSignal::new(None::<OidcClientCredentials>);
     let edit_open = RwSignal::new(false);
     let edit_name = RwSignal::new(String::new());
     let edit_redirects = RwSignal::new(String::new());
     let reveal = RwSignal::new(false);
     let rotate = RwSignal::new(false);
     let remove = RwSignal::new(false);
-    let selected = RwSignal::new(Value::Null);
+    let selected = RwSignal::new(OidcClient::default());
     let close_all = move || {
         add_open.set(false);
         edit_open.set(false);
         reveal.set(false);
         rotate.set(false);
         remove.set(false);
-        selected.set(Value::Null);
-        secret.set(Value::Null);
+        selected.set(OidcClient::default());
+        secret.set(None);
     };
     Effect::new(move |_| {
         context.session_epoch.track();
@@ -1137,7 +1169,7 @@ pub(super) fn OidcSettings() -> impl IntoView {
     Effect::new(move |_| {
         let shown = add_open.get() || reveal.get();
         if !shown {
-            secret.set(Value::Null);
+            secret.set(None);
         }
     });
     // Client administration is local-only: peer grants can never register or
@@ -1173,32 +1205,41 @@ pub(super) fn OidcSettings() -> impl IntoView {
         if !registration_is_valid(&sent_name, &sent_redirects) {
             return;
         }
-        let payload = json!({
-            "name": sent_name.trim(),
-            "redirect_uris": redirect_lines(&sent_redirects),
-            "public": kind.get_untracked() == "public",
+        let payload = json_body(&OidcClientCreate {
+            name: sent_name.trim().to_string(),
+            redirect_uris: redirect_lines(&sent_redirects),
+            public: kind.get_untracked() == "public",
+            token_endpoint_auth_method: None,
         });
         let (session, server, grant) = epochs();
         busy.set(true);
         let mut busy_guard = crate::tabs::busy::BusyGuard::new(busy);
         spawn_local(async move {
-            let result = ApiClient.post(CLIENTS_PATH, Some(&payload)).await;
+            let result = ApiClient
+                .post_typed::<OidcClientCredentials>(CLIENTS_PATH, Some(&payload))
+                .await;
             if !current(session, server, grant) {
                 return;
             }
             match result {
-                Ok(value) => {
-                    secret.set(value);
+                Ok(issued) => {
+                    secret.set(Some(issued));
                     step.set(2);
                     // The secret cannot be read again, so show it even if the
                     // dialog was closed while the request was in flight.
                     add_open.set(true);
                     clients.refresh();
                 }
-                Err(error) => context.toast(
-                    client_error(context, error.code.as_deref(), &error.message),
-                    true,
-                ),
+                Err(error) => {
+                    // The app is registered even when its answer cannot be read.
+                    if is_decode_error(&error) {
+                        clients.refresh();
+                    }
+                    context.toast(
+                        client_error(context, error.code.as_deref(), &error.message),
+                        true,
+                    );
+                }
             }
             busy_guard.release();
         });
@@ -1212,17 +1253,20 @@ pub(super) fn OidcSettings() -> impl IntoView {
         if !registration_is_valid(&sent_name, &sent_redirects) {
             return;
         }
-        let id = selected.with_untracked(|value| text(value, "id"));
-        let payload = json!({
-            "name": sent_name.trim(),
-            "redirect_uris": redirect_lines(&sent_redirects),
+        let id = selected.with_untracked(|client| client.id.clone());
+        let payload = json_body(&OidcClientUpdate {
+            name: Some(sent_name.trim().to_string()),
+            redirect_uris: Some(redirect_lines(&sent_redirects)),
         });
         let (session, server, grant) = epochs();
         busy.set(true);
         let mut busy_guard = crate::tabs::busy::BusyGuard::new(busy);
         spawn_local(async move {
             let result = ApiClient
-                .patch(&format!("{CLIENTS_PATH}/{}", encode(&id)), Some(&payload))
+                .patch_typed::<OidcClient>(
+                    &format!("{CLIENTS_PATH}/{}", encode(&id)),
+                    Some(&payload),
+                )
                 .await;
             if !current(session, server, grant) {
                 return;
@@ -1245,13 +1289,13 @@ pub(super) fn OidcSettings() -> impl IntoView {
         if busy.get_untracked() || context.is_remote_untracked() {
             return;
         }
-        let id = selected.with_untracked(|value| text(value, "id"));
+        let id = selected.with_untracked(|client| client.id.clone());
         let (session, server, grant) = epochs();
         busy.set(true);
         let mut busy_guard = crate::tabs::busy::BusyGuard::new(busy);
         spawn_local(async move {
             let result = ApiClient
-                .post(
+                .post_typed::<OidcClientCredentials>(
                     &format!("{CLIENTS_PATH}/{}/rotate-secret", encode(&id)),
                     None,
                 )
@@ -1260,8 +1304,8 @@ pub(super) fn OidcSettings() -> impl IntoView {
                 return;
             }
             match result {
-                Ok(value) => {
-                    secret.set(value);
+                Ok(issued) => {
+                    secret.set(Some(issued));
                     reveal.set(true);
                     rotate.set(false);
                 }
@@ -1280,13 +1324,13 @@ pub(super) fn OidcSettings() -> impl IntoView {
         if busy.get_untracked() || context.is_remote_untracked() {
             return;
         }
-        let id = selected.with_untracked(|value| text(value, "id"));
+        let id = selected.with_untracked(|client| client.id.clone());
         let (session, server, grant) = epochs();
         busy.set(true);
         let mut busy_guard = crate::tabs::busy::BusyGuard::new(busy);
         spawn_local(async move {
             let result = ApiClient
-                .delete(&format!("{CLIENTS_PATH}/{}", encode(&id)), None)
+                .delete_typed::<MessageResponse>(&format!("{CLIENTS_PATH}/{}", encode(&id)), None)
                 .await;
             if !current(session, server, grant) {
                 return;
@@ -1308,9 +1352,11 @@ pub(super) fn OidcSettings() -> impl IntoView {
     let rows = Memo::new(move |_| {
         clients
             .data
-            .with(|value| value["clients"].as_array().cloned().unwrap_or_default())
+            .get()
+            .map(|list| list.clients)
+            .unwrap_or_default()
     });
-    let selected_name = Signal::derive(move || selected.with(|value| text(value, "name")));
+    let selected_name = Signal::derive(move || selected.with(|client| client.name.clone()));
     view! {
         // Without the settings grant nothing here is known, so nothing is claimed:
         // the pane keeps its head and the one permission callout.
@@ -1339,7 +1385,7 @@ pub(super) fn OidcSettings() -> impl IntoView {
                                 if context.is_remote_untracked() {
                                     return;
                                 }
-                                secret.set(Value::Null);
+                                secret.set(None);
                                 step.set(0);
                                 add_open.set(true);
                             }
@@ -1352,7 +1398,7 @@ pub(super) fn OidcSettings() -> impl IntoView {
             >
                     <ResourceFeedback resource=clients />
                     <Show when=move || {
-                        clients.data.with(|value| value["clients"].is_array())
+                        clients.data.with(Option::is_some)
                             && rows.with(Vec::is_empty)
                     }>
                         <div class="af-v2-panel af-set-empty-panel">
@@ -1372,11 +1418,11 @@ pub(super) fn OidcSettings() -> impl IntoView {
                                     rows.get()
                                         .into_iter()
                                         .map(|client| {
-                                            let client_name = text(&client, "name");
+                                            let client_name = client.name.clone();
                                             let mark = client_initial(&client_name);
                                             let menu_name = client_name.clone();
-                                            let id = text(&client, "id");
-                                            let public = client["public"] == true;
+                                            let id = client.id.clone();
+                                            let public = client.public;
                                             let facts = client.clone();
                                             let edit_client = client.clone();
                                             let rotate_client = client.clone();
@@ -1424,9 +1470,9 @@ pub(super) fn OidcSettings() -> impl IntoView {
                                                                 disabled=move || blocked.get()
                                                                 title=move || blocked_reason.get()
                                                                 on:click=move |_| {
-                                                                    edit_name.set(text(&edit_client, "name"));
+                                                                    edit_name.set(edit_client.name.clone());
                                                                     edit_redirects
-                                                                        .set(stored_redirects(&edit_client));
+                                                                        .set(edit_client.redirect_uris.join("\n"));
                                                                     selected.set(edit_client.clone());
                                                                     edit_open.set(true);
                                                                 }
@@ -1692,10 +1738,10 @@ pub(super) fn OidcSettings() -> impl IntoView {
                         class="af-btn-primary"
                         disabled=move || {
                             let unchanged = selected.with(|client| {
-                                edit_name.with(|name| name.trim() == text(client, "name"))
+                                edit_name.with(|name| name.trim() == client.name)
                                     && edit_redirects.with(|text| {
                                         redirect_lines(text)
-                                            == redirect_lines(&stored_redirects(client))
+                                            == redirect_lines(&client.redirect_uris.join("\n"))
                                     })
                             });
                             busy.get()

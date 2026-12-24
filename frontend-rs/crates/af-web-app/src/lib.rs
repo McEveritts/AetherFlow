@@ -1,11 +1,16 @@
 //! Browser application boundary. Wave 2 builders own individual tabs; context,
 //! request resources, worker pool and design-system components are shared APIs.
+#[cfg(target_arch = "wasm32")]
+pub mod crash;
+pub mod route;
 pub mod routes;
 pub mod shell;
 pub mod state;
 pub mod tabs;
+pub mod unreachable;
 
 use leptos::prelude::*;
+use route::Route;
 use state::AppContext;
 #[component]
 pub fn App() -> impl IntoView {
@@ -22,19 +27,11 @@ pub fn App() -> impl IntoView {
             });
         }
     }
-    let path = web_sys::window()
-        .and_then(|w| w.location().pathname().ok())
-        .unwrap_or_else(|| "/".into());
-    let public_title = match path.trim_end_matches('/') {
-        "/login" => Some("Routes.signIn"),
-        "/oauth/consent" => Some("Routes.consentHeading"),
-        "/oauth/device" => Some("Routes.deviceHeading"),
-        "/share" => Some("Routes.shareHeading"),
-        _ => None,
-    };
+    let route = RwSignal::new(Route::current());
+    provide_context(route);
     Effect::new(move |_| {
         context.catalog_revision.track();
-        let title = match public_title {
+        let title = match route.get().title() {
             Some(key) => context.t(key),
             None => state::clamp_tab_for_role(context.tab.get(), context.is_admin())
                 .localized_label(&context.locale.get()),
@@ -43,17 +40,16 @@ pub fn App() -> impl IntoView {
             document.set_title(&format!("{title} · AetherFlow"));
         }
     });
-    let skip_target = if public_title.is_some() {
-        "#main-content"
-    } else {
-        "#dashboard-content"
+    let skip_target = move || match route.get() {
+        Route::Dashboard => "#dashboard-content",
+        _ => "#main-content",
     };
-    view! {<a href=skip_target class="af-skip-link">{move || context.t("Shell.skipToContent")}</a>{match path.trim_end_matches('/'){
-        "/login"=>view!{<routes::LoginPage/>}.into_any(),
-        "/oauth/consent"=>view!{<routes::ConsentPage/>}.into_any(),
-        "/oauth/device"=>view!{<shell::AuthGuard><routes::DevicePage/></shell::AuthGuard>}.into_any(),
-        "/share"=>view!{<routes::SharePage/>}.into_any(),
-        _=>view!{<shell::AuthGuard><DashboardRoute/></shell::AuthGuard>}.into_any(),
+    view! {<a href=skip_target class="af-skip-link">{move || context.t("Shell.skipToContent")}</a>{move || match route.get(){
+        Route::Login=>view!{<routes::LoginPage/>}.into_any(),
+        Route::Consent=>view!{<routes::ConsentPage/>}.into_any(),
+        Route::Device=>view!{<shell::AuthGuard><routes::DevicePage/></shell::AuthGuard>}.into_any(),
+        Route::Share=>view!{<routes::SharePage/>}.into_any(),
+        Route::Dashboard=>view!{<shell::AuthGuard><DashboardRoute/></shell::AuthGuard>}.into_any(),
     }}<shell::ToastContainer/>}
 }
 

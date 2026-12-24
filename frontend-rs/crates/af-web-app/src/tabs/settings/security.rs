@@ -1,7 +1,18 @@
 use super::*;
 use crate::tabs::l10n::fmt_time;
+use af_models::{
+    api_notifications::{RegenerateRecoveryCodesRequest, RegenerateRecoveryCodesResponse},
+    api_quotas::UserQuota,
+    api_session::{
+        ActiveSession, ActiveSessionList, CodeRequest, Disable2FaRequest, MessageResponse,
+        TwoFactorEnabled, TwoFactorSetup,
+    },
+    api_users::{
+        ChangePasswordRequest, ProfileChangeResponse, UpdateAvatarRequest, UpdateProfileRequest,
+    },
+    SecretString,
+};
 use af_web_ui::{Icon, IconName};
-use serde::Deserialize;
 
 fn session_device_icon(user_agent: &str) -> IconName {
     let lower = user_agent.to_ascii_lowercase();
@@ -175,105 +186,22 @@ mod avatar_tests {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-struct PersonalQuotaContract {
-    #[serde(deserialize_with = "crate::tabs::contracts::number")]
-    quota_bytes: Option<f64>,
-    #[serde(deserialize_with = "crate::tabs::contracts::number")]
-    used_bytes: Option<f64>,
-    #[serde(deserialize_with = "crate::tabs::contracts::number")]
-    available_bytes: Option<f64>,
-    #[serde(deserialize_with = "crate::tabs::contracts::number")]
-    usage_pct: Option<f64>,
-    configured: Option<bool>,
-    #[serde(deserialize_with = "crate::tabs::contracts::string")]
-    status: String,
-    #[serde(deserialize_with = "crate::tabs::contracts::string")]
-    source: String,
-    #[serde(deserialize_with = "crate::tabs::contracts::string")]
-    updated_at: String,
-    #[serde(rename = "usedGB", deserialize_with = "crate::tabs::contracts::number")]
-    used_gb: Option<f64>,
-    #[serde(
-        rename = "totalGB",
-        deserialize_with = "crate::tabs::contracts::number"
-    )]
-    total_gb: Option<f64>,
-    #[serde(deserialize_with = "crate::tabs::contracts::number")]
-    percentage: Option<f64>,
+/// What an account action answered, as far as this page shows it.
+enum AccountAnswer {
+    Enrollment(TwoFactorSetup),
+    Saved {
+        message: String,
+        recovery_codes: Vec<String>,
+    },
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct PersonalQuotaSummary {
-    pub used_bytes: f64,
-    pub quota_bytes: f64,
-    pub available_bytes: f64,
-    pub percentage: f64,
-    pub configured: bool,
-    pub status: String,
-    pub source: String,
-    pub updated_at: String,
-}
-
-pub(super) fn summarize_personal_quota(value: &Value) -> Option<PersonalQuotaSummary> {
-    if !value.is_object() {
-        return None;
+impl AccountAnswer {
+    fn saved(message: String) -> Self {
+        Self::Saved {
+            message,
+            recovery_codes: Vec::new(),
+        }
     }
-    let parsed: PersonalQuotaContract = serde_json::from_value(value.clone()).ok()?;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    let used_bytes = parsed
-        .used_bytes
-        .or_else(|| parsed.used_gb.map(|gb| gb * GIB))
-        .unwrap_or(0.0)
-        .max(0.0);
-    let quota_bytes = parsed
-        .quota_bytes
-        .or_else(|| parsed.total_gb.map(|gb| gb * GIB))
-        .unwrap_or(0.0)
-        .max(0.0);
-    let configured = parsed.configured.unwrap_or(quota_bytes > 0.0) && quota_bytes > 0.0;
-    let available_bytes = parsed
-        .available_bytes
-        .unwrap_or_else(|| {
-            if configured {
-                (quota_bytes - used_bytes).max(0.0)
-            } else {
-                0.0
-            }
-        })
-        .max(0.0);
-    let percentage = parsed
-        .usage_pct
-        .or(parsed.percentage)
-        .unwrap_or_else(|| {
-            if configured {
-                (used_bytes / quota_bytes) * 100.0
-            } else {
-                0.0
-            }
-        })
-        .max(0.0);
-    let status = if parsed.status.trim().is_empty() {
-        "active".to_string()
-    } else {
-        parsed.status
-    };
-    let source = if parsed.source.trim().is_empty() {
-        "manual".to_string()
-    } else {
-        parsed.source
-    };
-    Some(PersonalQuotaSummary {
-        used_bytes,
-        quota_bytes,
-        available_bytes,
-        percentage,
-        configured,
-        status,
-        source,
-        updated_at: parsed.updated_at,
-    })
 }
 
 #[component]
@@ -378,8 +306,15 @@ fn LocalProfileSecurity() -> impl IntoView {
                     let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
                     let data = avatar_data_uri(&file.type_(), &bytes)
                         .ok_or_else(|| "Avatar encoded size must not exceed 2 MiB.".to_string())?;
+                    let request = json_body(&UpdateAvatarRequest {
+                        avatar: data,
+                        ..UpdateAvatarRequest::default()
+                    });
                     ApiClient
-                        .put("/api/v1/auth/profile/avatar", Some(&json!({"avatar":data})))
+                        .put_typed::<ProfileChangeResponse>(
+                            "/api/v1/auth/profile/avatar",
+                            Some(&request),
+                        )
                         .await
                         .map_err(|e| e.message)?;
                 } else {
@@ -387,7 +322,7 @@ fn LocalProfileSecurity() -> impl IntoView {
                         return Ok(());
                     }
                     ApiClient
-                        .delete("/api/v1/auth/profile/avatar", None)
+                        .delete_typed::<ProfileChangeResponse>("/api/v1/auth/profile/avatar", None)
                         .await
                         .map_err(|e| e.message)?;
                 }
@@ -407,13 +342,19 @@ fn LocalProfileSecurity() -> impl IntoView {
         });
     };
     let is_local = Signal::derive(move || !context.is_remote());
-    let sessions = use_api_when(is_local, "/api/v1/auth/sessions".to_string());
+    let sessions = use_api_typed_when::<Option<ActiveSessionList>>(
+        is_local,
+        Signal::stored("/api/v1/auth/sessions".to_string()),
+    );
     poll_resource_when(sessions, 30_000, move || !context.is_remote_untracked());
-    let quota = use_api_when(is_local, "/api/v1/auth/user/quota".to_string());
+    let quota = use_api_typed_when::<Option<UserQuota>>(
+        is_local,
+        Signal::stored("/api/v1/auth/user/quota".to_string()),
+    );
     poll_resource_when(quota, 30_000, move || !context.is_remote_untracked());
-    let enrollment = RwSignal::new(Value::Null);
+    let enrollment = RwSignal::new(TwoFactorSetup::default());
     let enroll_open = RwSignal::new(false);
-    let recovery = RwSignal::new(Vec::<Value>::new());
+    let recovery = RwSignal::new(Vec::<String>::new());
     let recovery_open = RwSignal::new(false);
     let disable = RwSignal::new(false);
     Effect::new(move |_| {
@@ -426,7 +367,7 @@ fn LocalProfileSecurity() -> impl IntoView {
     });
     Effect::new(move |_| {
         if !enroll_open.get() {
-            enrollment.set(Value::Null);
+            enrollment.set(TwoFactorSetup::default());
             edit(draft, "code", json!(""));
         }
         if !recovery_open.get() {
@@ -461,92 +402,123 @@ fn LocalProfileSecurity() -> impl IntoView {
         busy.set(true);
         let mut busy_guard = crate::tabs::busy::BusyGuard::new(busy);
         spawn_local(async move {
-            let (path, method, payload) = match action {
-                "profile" => (
-                    "/api/v1/auth/profile",
-                    "PUT",
-                    json!({"email":sent["email"]}),
-                ),
-                "password" => (
-                    "/api/v1/auth/profile/password",
-                    "PUT",
-                    json!({"current_password":sent["current_password"],"new_password":sent["new_password"]}),
-                ),
-                "setup" => ("/api/v1/auth/user/2fa/setup", "POST", Value::Null),
-                "verify" => (
-                    "/api/v1/auth/user/2fa/verify",
-                    "POST",
-                    json!({"code":sent["code"]}),
-                ),
-                "disable" => (
-                    "/api/v1/auth/user/2fa/disable",
-                    "POST",
-                    json!({"code":sent["code"],"password":sent["password"]}),
-                ),
-                _ => (
-                    "/api/v1/auth/user/2fa/recovery/regenerate",
-                    "POST",
-                    json!({"code":sent["code"],"password":sent["password"]}),
-                ),
+            let code = text(&sent, "code");
+            let password = text(&sent, "password");
+            let result = match action {
+                "profile" => {
+                    let request = json_body(&UpdateProfileRequest {
+                        email: text(&sent, "email"),
+                    });
+                    ApiClient
+                        .put_typed::<MessageResponse>("/api/v1/auth/profile", Some(&request))
+                        .await
+                        .map(|saved| AccountAnswer::saved(saved.message))
+                }
+                "password" => {
+                    let request = json_body(&ChangePasswordRequest {
+                        current_password: SecretString::new(text(&sent, "current_password")),
+                        new_password: SecretString::new(text(&sent, "new_password")),
+                    });
+                    ApiClient
+                        .put_typed::<ProfileChangeResponse>(
+                            "/api/v1/auth/profile/password",
+                            Some(&request),
+                        )
+                        .await
+                        .map(|saved| AccountAnswer::saved(saved.message))
+                }
+                "setup" => ApiClient
+                    .post_typed("/api/v1/auth/user/2fa/setup", None)
+                    .await
+                    .map(AccountAnswer::Enrollment),
+                "verify" => {
+                    let request = json_body(&CodeRequest { code });
+                    ApiClient
+                        .post_typed::<TwoFactorEnabled>(
+                            "/api/v1/auth/user/2fa/verify",
+                            Some(&request),
+                        )
+                        .await
+                        .map(|enabled| AccountAnswer::Saved {
+                            message: enabled.message,
+                            recovery_codes: enabled.recovery_codes,
+                        })
+                }
+                "disable" => {
+                    let request = json_body(&Disable2FaRequest { code, password });
+                    ApiClient
+                        .post_typed::<MessageResponse>(
+                            "/api/v1/auth/user/2fa/disable",
+                            Some(&request),
+                        )
+                        .await
+                        .map(|disabled| AccountAnswer::saved(disabled.message))
+                }
+                _ => {
+                    let request = json_body(&RegenerateRecoveryCodesRequest { code, password });
+                    ApiClient
+                        .post_typed::<RegenerateRecoveryCodesResponse>(
+                            "/api/v1/auth/user/2fa/recovery/regenerate",
+                            Some(&request),
+                        )
+                        .await
+                        .map(|issued| AccountAnswer::Saved {
+                            message: issued.message,
+                            recovery_codes: issued.recovery_codes,
+                        })
+                }
             };
-            let result = ApiClient
-                .request(path, method, (!payload.is_null()).then_some(&payload))
-                .await;
             if busy.try_get_untracked().is_none() {
                 return;
             }
             match result {
-                Ok(value) => {
-                    if action == "setup" {
-                        enrollment.set(value);
-                        enroll_open.set(true);
-                    } else {
-                        let mut baseline = draft.with_untracked(|d| d.baseline().clone());
-                        let fields: &[&str] = match action {
-                            "profile" => &["email"],
-                            "password" => &["current_password", "new_password", "confirm_password"],
-                            _ => &["code", "password"],
+                Ok(AccountAnswer::Enrollment(setup)) => {
+                    enrollment.set(setup);
+                    enroll_open.set(true);
+                }
+                Ok(AccountAnswer::Saved {
+                    message,
+                    recovery_codes,
+                }) => {
+                    let mut baseline = draft.with_untracked(|d| d.baseline().clone());
+                    let fields: &[&str] = match action {
+                        "profile" => &["email"],
+                        "password" => &["current_password", "new_password", "confirm_password"],
+                        _ => &["code", "password"],
+                    };
+                    let mut acknowledged = baseline.clone();
+                    for field in fields {
+                        acknowledged[*field] = sent[*field].clone();
+                        baseline[*field] = if *field == "email" {
+                            sent[*field].clone()
+                        } else {
+                            json!("")
                         };
-                        let mut acknowledged = baseline.clone();
-                        for field in fields {
-                            acknowledged[*field] = sent[*field].clone();
-                            baseline[*field] = if *field == "email" {
-                                sent[*field].clone()
-                            } else {
-                                json!("")
-                            };
-                        }
-                        draft.update(|d| {
-                            let _ = d.acknowledge_saved(&acknowledged, baseline);
-                        });
-                        if action == "verify" || action == "regenerate" {
-                            recovery.set(
-                                value["recovery_codes"]
-                                    .as_array()
-                                    .cloned()
-                                    .unwrap_or_default(),
-                            );
-                            recovery_open.set(true);
-                            enroll_open.set(false);
-                        }
-                        disable.set(false);
-                        context.refresh_session();
-                        sessions.refresh();
-                        context.toast(
-                            tt(
-                                context,
-                                value["message"].as_str().unwrap_or("Account updated"),
-                            ),
-                            false,
-                        );
                     }
+                    draft.update(|d| {
+                        let _ = d.acknowledge_saved(&acknowledged, baseline);
+                    });
+                    if action == "verify" || action == "regenerate" {
+                        recovery.set(recovery_codes);
+                        recovery_open.set(true);
+                        enroll_open.set(false);
+                    }
+                    disable.set(false);
+                    context.refresh_session();
+                    sessions.refresh();
+                    let message = if message.is_empty() {
+                        "Account updated"
+                    } else {
+                        &message
+                    };
+                    context.toast(tt(context, message), false);
                 }
                 Err(error) => context.toast(tt(context, &error.message), true),
             }
             busy_guard.release();
         });
     };
-    let revoke = move |session: Value| {
+    let revoke = move |session: ActiveSession| {
         if busy.get_untracked() {
             return;
         }
@@ -554,8 +526,8 @@ fn LocalProfileSecurity() -> impl IntoView {
         let mut busy_guard = crate::tabs::busy::BusyGuard::new(busy);
         spawn_local(async move {
             match ApiClient
-                .delete(
-                    &format!("/api/v1/auth/sessions/{}", encode(&text(&session, "jti"))),
+                .delete_typed::<MessageResponse>(
+                    &format!("/api/v1/auth/sessions/{}", encode(&session.jti)),
                     None,
                 )
                 .await
@@ -566,7 +538,7 @@ fn LocalProfileSecurity() -> impl IntoView {
                     }
                     sessions.refresh();
                     context.toast(tt(context, "Session family revoked"), false);
-                    if session["is_current"] == true {
+                    if session.is_current == Some(true) {
                         context.refresh_session();
                     }
                 }
@@ -578,18 +550,11 @@ fn LocalProfileSecurity() -> impl IntoView {
         });
     };
     let other_sessions = Memo::new(move |_| {
-        sessions.data.with(|v| {
-            v["sessions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|s| s["is_current"] == false)
-                .filter_map(|s| {
-                    s["jti"]
-                        .as_str()
-                        .filter(|id| !id.is_empty())
-                        .map(str::to_owned)
-                })
+        sessions.data.with(|list| {
+            list.iter()
+                .flat_map(|list| &list.sessions)
+                .filter(|session| session.is_current == Some(false) && !session.jti.is_empty())
+                .map(|session| session.jti.clone())
                 .collect::<Vec<_>>()
         })
     });
@@ -609,7 +574,10 @@ fn LocalProfileSecurity() -> impl IntoView {
                     return;
                 }
                 if let Err(error) = ApiClient
-                    .delete(&format!("/api/v1/auth/sessions/{}", encode(&id)), None)
+                    .delete_typed::<MessageResponse>(
+                        &format!("/api/v1/auth/sessions/{}", encode(&id)),
+                        None,
+                    )
                     .await
                 {
                     context.toast(error.message, true);
@@ -639,17 +607,14 @@ fn LocalProfileSecurity() -> impl IntoView {
             && !text(&draft_value(draft), "confirm_password").is_empty()
     });
     let code_ready = Signal::derive(move || !text(&draft_value(draft), "code").trim().is_empty());
-    let totp_enabled = Signal::derive(move || {
-        context.user.with(|u| {
-            u.as_ref()
-                .is_some_and(|u| u["totp_enabled"] == true || u["totp_enabled"] == 1)
-        })
-    });
+    let totp_enabled =
+        Signal::derive(move || context.typed_user().is_some_and(|user| user.totp_enabled));
     let totp_off_title = move || (!totp_enabled.get()).then(|| tt(context, "TOTP not enabled"));
     let session_rows = Memo::new(move |_| {
         sessions
             .data
-            .with(|data| data["sessions"].as_array().cloned().unwrap_or_default())
+            .with(|list| list.as_ref().map(|list| list.sessions.clone()))
+            .unwrap_or_default()
     });
     view! {
         <div class="af-set-sections min-w-0 max-w-full">
@@ -1001,21 +966,20 @@ fn LocalProfileSecurity() -> impl IntoView {
                                 .get()
                                 .into_iter()
                                 .map(move |session| {
-                                    let is_current = session["is_current"] == true;
-                                    let ip = text(&session, "ip_address");
-                                    let jti = text(&session, "jti");
-                                    let identity = format!("{ip} · {jti}");
+                                    let is_current = session.is_current == Some(true);
+                                    let identity =
+                                        format!("{} · {}", session.ip_address, session.jti);
                                     let current_chip =
                                         current_session_chip_label(&tt(context, " · Current session"));
                                     let activity = tt_with(
                                         context,
                                         "Last active: {last} · Expires: {expires}",
                                         &[
-                                            ("last", &fmt_time(context, &text(&session, "last_active"))),
-                                            ("expires", &fmt_time(context, &text(&session, "expires_at"))),
+                                            ("last", &fmt_time(context, &session.last_active)),
+                                            ("expires", &fmt_time(context, &session.expires_at)),
                                         ],
                                     );
-                                    let agent = text(&session, "user_agent");
+                                    let agent = session.user_agent.clone();
                                     let icon = session_device_icon(&agent);
                                     view! {
                                         <div class="af-row af-set-item">
@@ -1062,8 +1026,7 @@ fn LocalProfileSecurity() -> impl IntoView {
                     </div>
                 </Show>
                 <Show when=move || {
-                    sessions.data.with(|value| value["sessions"].is_array())
-                        && session_rows.with(Vec::is_empty)
+                    sessions.data.with(Option::is_some) && session_rows.with(Vec::is_empty)
                 }>
                     <div class="af-v2-panel af-set-empty-panel">
                         <SettingsEmpty title="SettingsUi.noActiveSessions" />
@@ -1074,27 +1037,27 @@ fn LocalProfileSecurity() -> impl IntoView {
                 <SettingsGroup title="Account Storage Quota" panel=false>
                     <ResourceFeedback resource=quota />
                     {move || {
-                        summarize_personal_quota(&quota.data.get()).map(|summary| {
-                            let used = bytes(summary.used_bytes);
-                            let limit = if summary.configured {
-                                bytes(summary.quota_bytes)
+                        quota.data.get().map(|quota| {
+                            let used = bytes(quota.used_bytes as f64);
+                            let configured = quota.configured && quota.quota_bytes > 0;
+                            let limit = if configured {
+                                bytes(quota.quota_bytes as f64)
                             } else {
                                 tt(context, "No quota limit configured")
                             };
-                            let pct_text = format!("{:.1}", summary.percentage);
+                            let pct_text = format!("{:.1}", quota.usage_pct);
                             let pct_text_for_bar = pct_text.clone();
-                            let avail_text = bytes(summary.available_bytes);
-                            let bar_width_pct = format!("{:.1}%", summary.percentage.clamp(0.0, 100.0));
-                            let meter_tone = quota_meter_tone(summary.percentage);
-                            let updated = if summary.updated_at.trim().is_empty() {
+                            let avail_text = bytes(quota.available_bytes as f64);
+                            let bar_width_pct = format!("{:.1}%", quota.usage_pct.clamp(0.0, 100.0));
+                            let meter_tone = quota_meter_tone(quota.usage_pct);
+                            let updated = if quota.updated_at.trim().is_empty() {
                                 tt(context, "Not reported")
                             } else {
-                                fmt_time(context, &summary.updated_at)
+                                fmt_time(context, &quota.updated_at)
                             };
-                            let configured = summary.configured;
-                            let valuenow = summary.percentage.min(100.0);
-                            let status_text = summary.status.clone();
-                            let source_text = summary.source.clone();
+                            let valuenow = quota.usage_pct.min(100.0);
+                            let status_text = quota.status;
+                            let source_text = quota.source;
                             view! {
                                 <div class="af-v2-panel af-set-quota-panel">
                                     <div class="af-set-quota-head">
@@ -1161,7 +1124,7 @@ fn LocalProfileSecurity() -> impl IntoView {
                     <div class="af-set-qr">
                         <QrCodeSvg
                             payload=Signal::derive(move || {
-                                enrollment.with(|v| text(v, "otpauth_uri"))
+                                enrollment.with(|setup| setup.otpauth_uri.clone())
                             })
                             label="Authenticator enrollment QR code"
                         />
@@ -1191,14 +1154,14 @@ fn LocalProfileSecurity() -> impl IntoView {
                                         role="group"
                                         aria-labelledby="settings-totp-key-label"
                                     >
-                                        {move || enrollment.with(|v| wrapped_value(&text(v, "secret")))}
+                                        {move || enrollment.with(|setup| wrapped_value(&setup.secret))}
                                     </code>
                                     <button
                                         type="button"
                                         class="af-btn af-v2-btn af-v2-btn--sm"
                                         on:click=move |_| {
                                             let secret =
-                                                enrollment.with_untracked(|v| text(v, "secret"));
+                                                enrollment.with_untracked(|setup| setup.secret.clone());
                                             if let Some(window) = web_sys::window() {
                                                 let write =
                                                     window.navigator().clipboard().write_text(&secret);
@@ -1267,7 +1230,6 @@ fn LocalProfileSecurity() -> impl IntoView {
                             recovery
                                 .get()
                                 .into_iter()
-                                .filter_map(|v| v.as_str().map(str::to_owned))
                                 .map(|code| view! { <code class="af-set-recovery-code">{code}</code> })
                                 .collect_view()
                         }}
@@ -1277,12 +1239,7 @@ fn LocalProfileSecurity() -> impl IntoView {
                             type="button"
                             class="af-btn af-v2-btn"
                             on:click=move |_| {
-                                let content = recovery
-                                    .get_untracked()
-                                    .iter()
-                                    .filter_map(Value::as_str)
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
+                                let content = recovery.with_untracked(|codes| codes.join("\n"));
                                 if let Err(error) = download_text(
                                     &content,
                                     "aetherflow-recovery-codes.txt",

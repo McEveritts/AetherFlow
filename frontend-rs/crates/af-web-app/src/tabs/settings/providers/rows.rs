@@ -112,12 +112,14 @@ fn row_hint(panel: Panel, provider: &'static str) -> (String, bool) {
             if panel.badge(provider).0 == "FlowAISettings.statusOff" {
                 return (tt(context, "FlowAISettings.cliOffHint"), false);
             }
-            let entry = panel.entry(provider);
             let mut facts = Vec::new();
-            if entry["installed"] == true {
+            if let Some(entry) = panel
+                .cli_entry(provider)
+                .filter(|entry| entry.installed == Some(true))
+            {
                 facts.push(tt(context, "FlowAISettings.installed"));
-                facts.push(text(&entry, "version"));
-                facts.push(tt(context, sign_in_key(&entry)));
+                facts.push(entry.version.unwrap_or_default());
+                facts.push(tt(context, sign_in_key(entry.auth.state)));
             }
             facts.retain(|fact| !fact.is_empty());
             if facts.is_empty() {
@@ -159,7 +161,12 @@ pub(super) fn ProviderRow(panel: Panel, provider: &'static str) -> impl IntoView
             chip_has_dot(badge.get().0)
         }
     });
-    let login = Signal::derive(move || text(&panel.entry(provider), "loginCommand"));
+    let login = Signal::derive(move || {
+        panel
+            .cli_entry(provider)
+            .map(|entry| entry.login_command)
+            .unwrap_or_default()
+    });
     let testing = Memo::new(move |_| panel.testing.get() == Some(provider));
     let toggle = move |_| {
         panel.expanded.update(|set| {
@@ -326,11 +333,11 @@ fn TestResult(panel: Panel, provider: &'static str) -> impl IntoView {
     let context = app();
     // A result only describes the values it was run with.
     let outcome = Signal::derive(move || {
-        let current = build_test_ai_payload(provider, &draft_value(panel.draft));
+        let current = build_test_ai_request(provider, &draft_value(panel.draft));
         panel.results.with(|results| {
             results
                 .get(provider)
-                .filter(|outcome| outcome.payload == current)
+                .filter(|outcome| outcome.request == current)
                 .cloned()
         })
     });
@@ -642,35 +649,39 @@ fn Fact(
 fn CliFields(panel: Panel, provider: &'static str) -> impl IntoView {
     let context = app();
     let draft = panel.draft;
-    let entry = Memo::new(move |_| panel.entry(provider));
-    let fact = move |read: fn(crate::state::AppContext, &Value) -> String| {
-        Signal::derive(move || entry.with(|entry| read(context, entry)))
+    let entry = Memo::new(move |_| panel.cli_entry(provider));
+    let fact = move |read: fn(crate::state::AppContext, &CliProviderStatus) -> String| {
+        Signal::derive(move || {
+            entry.with(|entry| {
+                entry
+                    .as_ref()
+                    .map(|entry| read(context, entry))
+                    .unwrap_or_default()
+            })
+        })
     };
-    let installed = fact(|context, entry| match entry["installed"].as_bool() {
-        Some(true) => {
-            let version = text(entry, "version");
-            if version.is_empty() {
-                tt(context, "Grid.yes")
-            } else {
-                version
-            }
-        }
+    let installed = fact(|context, entry| match entry.installed {
+        Some(true) => entry
+            .version
+            .clone()
+            .filter(|version| !version.is_empty())
+            .unwrap_or_else(|| tt(context, "Grid.yes")),
         Some(false) => tt(context, "FlowAISettings.statusNotInstalled"),
         None => String::new(),
     });
     let signed_in = fact(|context, entry| {
-        if entry["installed"] != true {
+        if entry.installed != Some(true) {
             return String::new();
         }
-        let method = match text(&entry["auth"], "method").as_str() {
-            "subscription" => tt(context, "FlowAISettings.authSubscription"),
-            "api_key" => tt(context, "FlowAISettings.authApiKey"),
-            _ => String::new(),
+        let method = match entry.auth.method {
+            Some(CliSignInMethod::Subscription) => tt(context, "FlowAISettings.authSubscription"),
+            Some(CliSignInMethod::ApiKey) => tt(context, "FlowAISettings.authApiKey"),
+            Some(CliSignInMethod::Unknown) | None => String::new(),
         };
         [
-            tt(context, sign_in_key(entry)),
+            tt(context, sign_in_key(entry.auth.state)),
             method,
-            text(&entry["auth"], "account"),
+            entry.auth.account.clone().unwrap_or_default(),
         ]
         .into_iter()
         .filter(|part| !part.is_empty())
@@ -678,28 +689,27 @@ fn CliFields(panel: Panel, provider: &'static str) -> impl IntoView {
         .join(" · ")
     });
     let checked = fact(|context, entry| {
-        let raw = text(entry, "checkedAt");
-        if raw.is_empty() {
-            raw
+        if entry.checked_at.is_empty() {
+            String::new()
         } else {
-            fmt_time(context, &raw)
+            fmt_time(context, &entry.checked_at)
         }
     });
     let sandbox = fact(|context, entry| {
-        let key = match text(entry, "sandbox").as_str() {
-            "enforced" => "FlowAISettings.sandboxEnforced",
-            "partial" => "FlowAISettings.sandboxPartial",
-            "unavailable" => "FlowAISettings.sandboxUnavailable",
-            "off" => "FlowAISettings.sandboxOff",
-            _ => return String::new(),
+        let key = match entry.sandbox {
+            CliSandboxState::Enforced => "FlowAISettings.sandboxEnforced",
+            CliSandboxState::Partial => "FlowAISettings.sandboxPartial",
+            CliSandboxState::Unavailable => "FlowAISettings.sandboxUnavailable",
+            CliSandboxState::Off => "FlowAISettings.sandboxOff",
+            CliSandboxState::Unknown => return String::new(),
         };
         tt(context, key)
     });
-    let binary = fact(|_, entry| text(entry, "binary"));
-    let problem = Memo::new(move |_| entry.with(|entry| text(entry, "error")));
+    let binary = fact(|_, entry| entry.binary.clone().unwrap_or_default());
+    let problem = fact(|_, entry| entry.error.clone().unwrap_or_default());
     // `detail` is only sent when the probe was skipped because every CLI slot was busy.
-    let skipped = Memo::new(move |_| entry.with(|entry| !text(entry, "detail").is_empty()));
-    let login = Signal::derive(move || entry.with(|entry| text(entry, "loginCommand")));
+    let skipped = fact(|_, entry| entry.detail.clone().unwrap_or_default());
+    let login = fact(|_, entry| entry.login_command.clone());
     view! {
         <p class="af-set-prov-explain">
             {move || format!(
@@ -733,7 +743,7 @@ fn CliFields(panel: Panel, provider: &'static str) -> impl IntoView {
             <Fact label="FlowAISettings.sandbox" value=sandbox />
             <Fact label="FlowAISettings.lastChecked" value=checked />
         </dl>
-        <Show when=move || skipped.get()>
+        <Show when=move || !skipped.with(String::is_empty)>
             <p class="af-set-prov-note">
                 {move || tt(context, "FlowAISettings.probeSkipped")}
             </p>

@@ -209,7 +209,9 @@ jobs:
           echo "WASM_TOOL_DIR=${tool_dir}" >> "${GITHUB_ENV}"
 
       - name: Build Rust WASM Frontend
-        run: bash scripts/build_wasm_frontend.sh --stage
+        run: |
+          bash scripts/build_wasm_frontend.sh --stage
+          python3 scripts/check_wasm_size.py --report-only web/dist
 
       - name: Upload WASM Frontend Artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

@@ -1,4 +1,9 @@
 use super::*;
+use crate::tabs::typed_feedback::is_decode_error;
+use af_models::api_backups::{
+    BackupDeleteResponse, BackupFile, BackupOverview, BackupRunResponse, BackupSchedule,
+    BackupScheduleMode, BackupUploadResponse, RestoreStep, SetBackupScheduleRequest,
+};
 use af_web_core::api::api_url_for_server;
 use af_web_ui::{ActionMenu, Icon, IconName};
 
@@ -85,14 +90,18 @@ fn parse_backup_staging_response(
     ok: bool,
     status: u16,
     body: &str,
-) -> Result<Value, String> {
+) -> Result<BackupUploadResponse, String> {
     if !ok {
         return Err(backup_staging_error(context, status, body));
     }
-    serde_json::from_str::<Value>(body).map_err(|_| "Invalid staging response".to_string())
+    serde_json::from_str(body).map_err(|_| "Invalid staging response".to_string())
 }
 
-fn created_cell(context: crate::state::AppContext, row: &Value, now_ms: f64) -> (String, String) {
+fn created_cell(
+    context: crate::state::AppContext,
+    row: &BackupFile,
+    now_ms: f64,
+) -> (String, String) {
     created_lines(context, row, now_ms, |raw| {
         crate::tabs::l10n::fmt_time(context, raw)
     })
@@ -227,14 +236,17 @@ pub(super) fn BackupsSettings() -> impl IntoView {
     let can_read_settings = Signal::derive(move || context.can_read_area(PeerArea::Settings));
     // The list and overview verify every archive, so they are read on entry and
     // after a change. Only the small schedule document is polled.
-    let backups = use_api_when(can_read_settings, "/api/v1/admin/backup/list".to_string());
-    let overview = use_api_when(
+    let backups = use_api_typed_when::<Option<Vec<BackupFile>>>(
         can_read_settings,
-        "/api/v1/admin/backup/overview".to_string(),
+        Signal::stored("/api/v1/admin/backup/list".to_string()),
     );
-    let schedule = use_api_when(
+    let overview = use_api_typed_when::<Option<BackupOverview>>(
         can_read_settings,
-        "/api/v1/admin/ai/backup/optimal-window".to_string(),
+        Signal::stored("/api/v1/admin/backup/overview".to_string()),
+    );
+    let schedule = use_api_typed_when::<Option<BackupSchedule>>(
+        can_read_settings,
+        Signal::stored("/api/v1/admin/ai/backup/optimal-window".to_string()),
     );
     let refresh_inventory = move || {
         backups.refresh();
@@ -260,9 +272,12 @@ pub(super) fn BackupsSettings() -> impl IntoView {
     // ran, so the inventory is stale.
     let seen_schedule = StoredValue::new(None::<(String, String)>);
     Effect::new(move |_| {
-        let current = schedule
-            .data
-            .with(|data| (text(data, "mode"), text(data, "next_backup_at")));
+        let current = schedule.data.with(|data| {
+            (
+                schedule_mode(data).to_string(),
+                next_backup_at(data).unwrap_or_default().to_string(),
+            )
+        });
         if current.0.is_empty() {
             return;
         }
@@ -290,11 +305,11 @@ pub(super) fn BackupsSettings() -> impl IntoView {
         let mut guard =
             crate::tabs::busy::BusyGuard::for_generation(schedule_busy, schedule_ticket, ticket);
         spawn_local(async move {
+            let request = json_body(&SetBackupScheduleRequest {
+                mode: BackupScheduleMode::from(mode),
+            });
             let result = ApiClient
-                .post(
-                    "/api/v1/admin/ai/backup/schedule",
-                    Some(&json!({"mode":mode})),
-                )
+                .post_typed::<BackupSchedule>("/api/v1/admin/ai/backup/schedule", Some(&request))
                 .await;
             if schedule_busy.try_get_untracked().is_none()
                 || schedule_ticket.try_get_untracked() != Some(ticket)
@@ -308,13 +323,9 @@ pub(super) fn BackupsSettings() -> impl IntoView {
             match result {
                 Ok(receipt) => {
                     // Keep the reported window until the authoritative refresh completes.
-                    schedule.data.update(|current| {
-                        if let Some(fields) = receipt.as_object() {
-                            for (key, value) in fields {
-                                current[key] = value.clone();
-                            }
-                        }
-                    });
+                    schedule
+                        .data
+                        .update(|current| apply_schedule_receipt(current, receipt));
                     if context.can_read_area_untracked(PeerArea::Settings) {
                         schedule.refresh();
                     }
@@ -325,7 +336,7 @@ pub(super) fn BackupsSettings() -> impl IntoView {
             guard.release();
         });
     });
-    let selected = RwSignal::new(Value::Null);
+    let download_name = RwSignal::new(String::new());
     let download_open = RwSignal::new(false);
     let download_captured = crate::tabs::l10n::guard_modal_server_switch(download_open);
     let password = RwSignal::new(FormDraft::new(json!({"password":""})));
@@ -346,7 +357,7 @@ pub(super) fn BackupsSettings() -> impl IntoView {
         backup_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         schedule_busy.set(false);
         busy.set(false);
-        selected.set(Value::Null);
+        download_name.set(String::new());
         download_open.set(false);
         delete_open.set(false);
         delete_name.set(String::new());
@@ -382,8 +393,11 @@ pub(super) fn BackupsSettings() -> impl IntoView {
         let mut busy_guard =
             crate::tabs::busy::BusyGuard::for_generation(busy, backup_ticket, ticket);
         spawn_local(async move {
-            match ApiClient.post("/api/v1/admin/backup/run", None).await {
-                Ok(value) => {
+            match ApiClient
+                .post_typed::<BackupRunResponse>("/api/v1/admin/backup/run", None)
+                .await
+            {
+                Ok(run) => {
                     if busy.try_get_untracked().is_none()
                         || backup_ticket.try_get_untracked() != Some(ticket)
                         || context.session_epoch.try_get_untracked() != Some(session_epoch)
@@ -394,13 +408,12 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                     {
                         return;
                     }
-                    context.toast(
-                        tt(
-                            context,
-                            value["message"].as_str().unwrap_or("Snapshot created"),
-                        ),
-                        false,
-                    );
+                    let message = if run.message.is_empty() {
+                        "Snapshot created"
+                    } else {
+                        &run.message
+                    };
+                    context.toast(tt(context, message), false);
                     refresh_inventory();
                 }
                 Err(error) => {
@@ -411,6 +424,10 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                             == settings_grant
                         && context.can_write_area_untracked(PeerArea::Settings)
                     {
+                        // The archive exists even when its answer cannot be read.
+                        if is_decode_error(&error) {
+                            refresh_inventory();
+                        }
                         context.toast(tt(context, &error.message), true);
                     }
                 }
@@ -445,7 +462,9 @@ pub(super) fn BackupsSettings() -> impl IntoView {
         let mut busy_guard =
             crate::tabs::busy::BusyGuard::for_generation(busy, backup_ticket, ticket);
         spawn_local(async move {
-            let result = ApiClient.delete(&path, None).await;
+            let result = ApiClient
+                .delete_typed::<BackupDeleteResponse>(&path, None)
+                .await;
             if busy.try_get_untracked().is_none()
                 || backup_ticket.try_get_untracked() != Some(ticket)
                 || context.session_epoch.try_get_untracked() != Some(session_epoch)
@@ -492,9 +511,8 @@ pub(super) fn BackupsSettings() -> impl IntoView {
         let session_epoch = context.session_epoch.get_untracked();
         let settings_grant = context.area_revocation_epoch_untracked(PeerArea::Settings);
         let is_remote = current_server.is_some();
-        let value = selected.get_untracked();
         let sent = draft_value(password);
-        let filename = text(&value, "filename");
+        let filename = download_name.get_untracked();
         let path = backup_download_path_encoded(&encode(&filename));
         let download_href = backup_download_href_for_server(current_server.as_deref(), &path);
         backup_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
@@ -639,8 +657,8 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                     {
                         return Err(tt(context, "PeerSwitch.staleConfirmBlocked"));
                     }
-                    let value = parse_backup_staging_response(context, ok, status, &body)?;
-                    if index + 1 == chunks && value["complete"] != true {
+                    let staged = parse_backup_staging_response(context, ok, status, &body)?;
+                    if index + 1 == chunks && !staged.complete {
                         return Err("Backup verification has not confirmed completion".into());
                     }
                     if progress.try_get_untracked().is_none(){return Ok(());}
@@ -688,9 +706,9 @@ pub(super) fn BackupsSettings() -> impl IntoView {
             .area_block_reason(crate::state::PeerArea::Settings, true)
             .unwrap_or_default()
     });
-    let rows = Memo::new(move |_| newest_first(backups.data.with(json_rows)));
+    let rows = Memo::new(move |_| newest_first(backups.data.get().unwrap_or_default()));
     let only_one = Signal::derive(move || rows.with(|rows| rows.len() <= 1));
-    let mode = Signal::derive(move || schedule.data.with(|data| text(data, "mode")));
+    let mode = Signal::derive(move || schedule.data.with(|data| schedule_mode(data).to_string()));
     let schedule_known = Memo::new(move |_| matches!(mode.get().as_str(), "manual" | "smart"));
     let schedule_label = Signal::derive(move || tt(context, "SettingsBackups.scheduleTitle"));
     view! {
@@ -713,7 +731,7 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                             {move || {
                                 let hint = overview
                                     .data
-                                    .with(|data| optional_time(context, &data["latest"]["timestamp"]));
+                                    .with(|data| optional_time(context, latest_backup_time(data)));
                                 (!hint.is_empty()).then(|| view! { <small>{hint}</small> })
                             }}
                         </dd>
@@ -874,7 +892,7 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                         </SettingsCallout>
                     </Show>
                     <Show when=move || {
-                        backups.data.with(Value::is_array) && rows.with(Vec::is_empty)
+                        backups.data.with(Option::is_some) && rows.with(Vec::is_empty)
                     }>
                         <div class="af-v2-panel af-set-empty-panel">
                             <SettingsEmpty
@@ -919,20 +937,17 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                                         rows.get()
                                             .into_iter()
                                             .map(|row| {
-                                                let filename = text(&row, "filename");
                                                 let first_line = row.clone();
                                                 let second_line = row.clone();
-                                                let size = row["size"].as_f64().unwrap_or(0.0);
-                                                let version = row["app_version"]
-                                                    .as_str()
-                                                    .unwrap_or_default()
-                                                    .to_string();
-                                                let checksum = text(&row, "checksum");
+                                                let BackupFile {
+                                                    filename, size, checksum, app_version, verified, ..
+                                                } = row;
+                                                let size = size as f64;
+                                                let version = app_version.unwrap_or_default();
                                                 let shown_checksum = short_checksum(&checksum);
                                                 let copy_checksum = checksum.clone();
-                                                let verified = row["verified"] == true;
-                                                let download_row = row.clone();
-                                                let download_name = filename.clone();
+                                                let download_file = filename.clone();
+                                                let download_label = filename.clone();
                                                 let menu_name = filename.clone();
                                                 let remove_name = filename.clone();
                                                 let remove_checksum = checksum.clone();
@@ -1016,14 +1031,14 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                                                                         tt_with(
                                                                             context,
                                                                             "SettingsBackups.downloadNamed",
-                                                                            &[("name", &download_name)],
+                                                                            &[("name", &download_label)],
                                                                         )
                                                                     }
                                                                     on:click=move |_| {
                                                                         if write_blocked.get_untracked() {
                                                                             return;
                                                                         }
-                                                                        selected.set(download_row.clone());
+                                                                        download_name.set(download_file.clone());
                                                                         download_open.set(true);
                                                                     }
                                                                 >
@@ -1147,7 +1162,11 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                                 let last = overview
                                     .data
                                     .with(|data| {
-                                        optional_time(context, &data["schedule"]["lastRunAt"])
+                                        let schedule = data.as_ref().and_then(|data| data.schedule.as_ref());
+                                        optional_time(
+                                            context,
+                                            schedule.and_then(|schedule| schedule.last_run_at.as_deref()),
+                                        )
                                     });
                                 if !last.is_empty() {
                                     facts
@@ -1218,13 +1237,11 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                             {move || {
                                 overview
                                     .data
-                                    .with(|data| data["restore"]["steps"].as_array().cloned())
+                                    .with(|data| data.as_ref().map(|data| data.restore.steps.clone()))
                                     .unwrap_or_default()
                                     .into_iter()
                                     .map(|step| {
-                                        let id = text(&step, "id");
-                                        let fallback = text(&step, "description");
-                                        let command = text(&step, "command");
+                                        let RestoreStep { id, description: fallback, command } = step;
                                         let badge = match id.as_str() {
                                             "preflight" => {
                                                 Some(("SettingsBackups.badgeDryRun", None))
@@ -1262,12 +1279,10 @@ pub(super) fn BackupsSettings() -> impl IntoView {
                         <CopyField
                             label="SettingsBackups.directory"
                             value={Signal::<String>::derive(move || {
-                                overview.data.with(|data| {
-                                    data["directory"]
-                                        .as_str()
-                                        .unwrap_or_default()
-                                        .to_string()
-                                })
+                                overview
+                                    .data
+                                    .with(|data| data.as_ref().and_then(|data| data.directory.clone()))
+                                    .unwrap_or_default()
                             })}
                             testid="backup-directory"
                         />
@@ -1293,7 +1308,7 @@ pub(super) fn BackupsSettings() -> impl IntoView {
             <div class="af-set-modal-file">
                 <CopyField
                     label="File"
-                    value=Signal::derive(move || selected.with(|v| text(v, "filename")))
+                    value=download_name
                     testid="backup-download-file"
                 />
             </div>

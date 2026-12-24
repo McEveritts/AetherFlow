@@ -125,12 +125,12 @@ pub async fn process_next_mediaflow_job() -> bool {
 
     let Some(expected_identity) = job.expected_identity else {
         record_mediaflow_needs_rescan(job_id, MEDIAFLOW_MISSING_IDENTITY_MSG);
-        publish_mediaflow_progress(&serde_json::json!({
-            "status": "needs_rescan",
-            "file": file_path,
-            "progress": 0,
-            "message": MEDIAFLOW_MISSING_IDENTITY_MSG,
-        }));
+        publish_file_progress(
+            "needs_rescan",
+            &file_path,
+            0,
+            MEDIAFLOW_MISSING_IDENTITY_MSG,
+        );
         return true;
     };
 
@@ -145,20 +145,10 @@ pub async fn process_next_mediaflow_job() -> bool {
             if needs_rescan {
                 let msg = format!("{reason}; re-scan and re-approve before transcoding");
                 record_mediaflow_needs_rescan(job_id, &msg);
-                publish_mediaflow_progress(&serde_json::json!({
-                    "status": "needs_rescan",
-                    "file": file_path,
-                    "progress": 0,
-                    "message": msg,
-                }));
+                publish_file_progress("needs_rescan", &file_path, 0, msg);
             } else {
                 record_mediaflow_failure(job_id, &reason);
-                publish_mediaflow_progress(&serde_json::json!({
-                    "status": "failed",
-                    "file": file_path,
-                    "progress": 0,
-                    "message": reason,
-                }));
+                publish_file_progress("failed", &file_path, 0, reason);
             }
             return true;
         }
@@ -166,23 +156,18 @@ pub async fn process_next_mediaflow_job() -> bool {
 
     if pinned.identity != expected_identity {
         record_mediaflow_needs_rescan(job_id, MEDIAFLOW_SOURCE_CHANGED_BEFORE_EXEC_MSG);
-        publish_mediaflow_progress(&serde_json::json!({
-            "status": "needs_rescan",
-            "file": file_path,
-            "progress": 0,
-            "message": MEDIAFLOW_SOURCE_CHANGED_BEFORE_EXEC_MSG,
-        }));
+        publish_file_progress(
+            "needs_rescan",
+            &file_path,
+            0,
+            MEDIAFLOW_SOURCE_CHANGED_BEFORE_EXEC_MSG,
+        );
         return true;
     }
 
     if *cancel_rx.borrow() || !is_job_still_processing(job_id) {
         record_mediaflow_cancelled(job_id, MEDIAFLOW_CANCELLED_MSG);
-        publish_mediaflow_progress(&serde_json::json!({
-            "status": "cancelled",
-            "file": file_path,
-            "progress": 0,
-            "message": "Transcode cancelled",
-        }));
+        publish_file_progress("cancelled", &file_path, 0, "Transcode cancelled");
         return true;
     }
 
@@ -198,12 +183,7 @@ pub async fn process_next_mediaflow_job() -> bool {
             out_path.display()
         );
         record_mediaflow_failure(job_id, &msg);
-        publish_mediaflow_progress(&serde_json::json!({
-            "status": "failed",
-            "file": file_path,
-            "progress": 0,
-            "message": msg,
-        }));
+        publish_file_progress("failed", &file_path, 0, msg);
         return true;
     }
 
@@ -223,6 +203,7 @@ pub async fn process_next_mediaflow_job() -> bool {
             Ok(c) => c,
             Err(msg) => {
                 record_mediaflow_failure(job_id, &msg);
+                publish_file_progress("failed", &file_path, 0, msg);
                 return true;
             }
         };
@@ -240,12 +221,7 @@ pub async fn process_next_mediaflow_job() -> bool {
                 std::io::Error::last_os_error()
             );
             record_mediaflow_failure(job_id, &msg);
-            publish_mediaflow_progress(&serde_json::json!({
-                "status": "failed",
-                "file": file_path,
-                "progress": 0,
-                "message": msg,
-            }));
+            publish_file_progress("failed", &file_path, 0, msg);
             return true;
         }
         let temp_file = unsafe { fs::File::from_raw_fd(tfd) };
@@ -256,6 +232,7 @@ pub async fn process_next_mediaflow_job() -> bool {
                 unlinkat_entry(pinned.parent_dir.as_raw_fd(), &temp_fname);
                 let msg = format!("Failed to inspect temporary output file: {err}");
                 record_mediaflow_failure(job_id, &msg);
+                publish_file_progress("failed", &file_path, 0, msg);
                 return true;
             }
         }
@@ -269,6 +246,7 @@ pub async fn process_next_mediaflow_job() -> bool {
     {
         let msg = format!("Failed to create exclusive temporary output file: {err}");
         record_mediaflow_failure(job_id, &msg);
+        publish_file_progress("failed", &file_path, 0, msg);
         return true;
     }
 
@@ -346,12 +324,7 @@ pub async fn process_next_mediaflow_job() -> bool {
         fingerprint = %pinned.identity.fingerprint,
         "mediaflow: starting transcode job"
     );
-    publish_mediaflow_progress(&serde_json::json!({
-        "status": "running",
-        "file": file_path,
-        "progress": 0,
-        "message": "Starting transcode",
-    }));
+    publish_file_progress("running", &file_path, 0, "Starting transcode");
 
     #[cfg(unix)]
     let duration_secs = probe_mediaflow_duration_secs(&input_uri, child_pinned_fd).await;
@@ -361,12 +334,7 @@ pub async fn process_next_mediaflow_job() -> bool {
     if *cancel_rx.borrow() || !is_job_still_processing(job_id) {
         temp_guard.cleanup_now();
         record_mediaflow_cancelled(job_id, MEDIAFLOW_CANCELLED_MSG);
-        publish_mediaflow_progress(&serde_json::json!({
-            "status": "cancelled",
-            "file": file_path,
-            "progress": 0,
-            "message": "Transcode cancelled",
-        }));
+        publish_file_progress("cancelled", &file_path, 0, "Transcode cancelled");
         return true;
     }
 
@@ -399,12 +367,7 @@ pub async fn process_next_mediaflow_job() -> bool {
             temp_guard.cleanup_now();
             let msg = format!("FFmpeg execution error: {}", err);
             record_mediaflow_failure(job_id, &msg);
-            publish_mediaflow_progress(&serde_json::json!({
-                "status": "failed",
-                "file": file_path,
-                "progress": 0,
-                "message": msg,
-            }));
+            publish_file_progress("failed", &file_path, 0, msg);
             return true;
         }
     };
@@ -438,16 +401,16 @@ pub async fn process_next_mediaflow_job() -> bool {
                 if pct != last_pct || last_emit.elapsed() >= Duration::from_secs(2) {
                     last_pct = pct;
                     last_emit = Instant::now();
-                    publish_mediaflow_progress(&serde_json::json!({
-                        "status": "running",
-                        "file": progress_file,
-                        "progress": pct,
-                        "message": if duration_secs.is_some() {
+                    publish_file_progress(
+                        "running",
+                        &progress_file,
+                        pct,
+                        if duration_secs.is_some() {
                             format!("Transcoding ({pct}%)")
                         } else {
                             format!("Transcoding ({out_time_secs:.1}s)")
                         },
-                    }));
+                    );
                 }
             }
         }
@@ -537,24 +500,14 @@ pub async fn process_next_mediaflow_job() -> bool {
                 temp_guard.cleanup_now();
                 let msg = "FFmpeg exited cleanly but produced an empty or missing output file";
                 record_mediaflow_failure(job_id, msg);
-                publish_mediaflow_progress(&serde_json::json!({
-                    "status": "failed",
-                    "file": file_path,
-                    "progress": 0,
-                    "message": msg,
-                }));
+                publish_file_progress("failed", &file_path, 0, msg);
                 return true;
             }
 
             if !try_begin_mediaflow_publication(job_id) || !is_job_still_processing(job_id) {
                 temp_guard.cleanup_now();
                 record_mediaflow_cancelled(job_id, MEDIAFLOW_CANCELLED_MSG);
-                publish_mediaflow_progress(&serde_json::json!({
-                    "status": "cancelled",
-                    "file": file_path,
-                    "progress": 0,
-                    "message": "Transcode cancelled",
-                }));
+                publish_file_progress("cancelled", &file_path, 0, "Transcode cancelled");
                 return true;
             }
 
@@ -565,12 +518,7 @@ pub async fn process_next_mediaflow_job() -> bool {
             if let Err(conflict_msg) = pinned.verify_still_matches_live() {
                 temp_guard.cleanup_now();
                 record_mediaflow_failure(job_id, &conflict_msg);
-                publish_mediaflow_progress(&serde_json::json!({
-                    "status": "failed",
-                    "file": file_path,
-                    "progress": 0,
-                    "message": conflict_msg,
-                }));
+                publish_file_progress("failed", &file_path, 0, conflict_msg);
                 return true;
             }
 
@@ -599,12 +547,7 @@ pub async fn process_next_mediaflow_job() -> bool {
                             std::io::Error::last_os_error()
                         );
                         record_mediaflow_failure(job_id, &msg);
-                        publish_mediaflow_progress(&serde_json::json!({
-                            "status": "failed",
-                            "file": file_path,
-                            "progress": 0,
-                            "message": msg,
-                        }));
+                        publish_file_progress("failed", &file_path, 0, msg);
                         return true;
                     }
                     let chmod_file = unsafe { fs::File::from_raw_fd(chmod_fd) };
@@ -616,12 +559,7 @@ pub async fn process_next_mediaflow_job() -> bool {
                         temp_guard.cleanup_now();
                         let msg = "Temporary output inode changed unexpectedly before publication";
                         record_mediaflow_failure(job_id, msg);
-                        publish_mediaflow_progress(&serde_json::json!({
-                            "status": "failed",
-                            "file": file_path,
-                            "progress": 0,
-                            "message": msg,
-                        }));
+                        publish_file_progress("failed", &file_path, 0, msg);
                         return true;
                     }
                     let pub_mode = compute_published_media_mode(pinned.src_mode);
@@ -631,12 +569,7 @@ pub async fn process_next_mediaflow_job() -> bool {
                         temp_guard.cleanup_now();
                         let msg = format!("Failed applying permissions to output file: {err}");
                         record_mediaflow_failure(job_id, &msg);
-                        publish_mediaflow_progress(&serde_json::json!({
-                            "status": "failed",
-                            "file": file_path,
-                            "progress": 0,
-                            "message": msg,
-                        }));
+                        publish_file_progress("failed", &file_path, 0, msg);
                         return true;
                     }
                     match chmod_file
@@ -649,6 +582,7 @@ pub async fn process_next_mediaflow_job() -> bool {
                         Err(error) => {
                             temp_guard.cleanup_now();
                             record_mediaflow_failure(job_id, &error);
+                            publish_file_progress("failed", &file_path, 0, error);
                             return true;
                         }
                     }
@@ -662,12 +596,7 @@ pub async fn process_next_mediaflow_job() -> bool {
                             temp_guard.cleanup_now();
                             let msg = format!("Failed to create .mediaflow_trash directory: {err}");
                             record_mediaflow_failure(job_id, &msg);
-                            publish_mediaflow_progress(&serde_json::json!({
-                                "status": "failed",
-                                "file": file_path,
-                                "progress": 0,
-                                "message": msg,
-                            }));
+                            publish_file_progress("failed", &file_path, 0, msg);
                             return true;
                         }
                     }
@@ -683,12 +612,7 @@ pub async fn process_next_mediaflow_job() -> bool {
                     temp_guard.cleanup_now();
                     let msg = "Refusing symlink or non-directory .mediaflow_trash";
                     record_mediaflow_failure(job_id, msg);
-                    publish_mediaflow_progress(&serde_json::json!({
-                        "status": "failed",
-                        "file": file_path,
-                        "progress": 0,
-                        "message": msg,
-                    }));
+                    publish_file_progress("failed", &file_path, 0, msg);
                     return true;
                 }
                 let trash_dir_file = unsafe { fs::File::from_raw_fd(raw_trash_fd) };
@@ -706,12 +630,7 @@ pub async fn process_next_mediaflow_job() -> bool {
                     temp_guard.cleanup_now();
                     let msg = "Refusing to clobber existing .mediaflow_trash entry";
                     record_mediaflow_failure(job_id, msg);
-                    publish_mediaflow_progress(&serde_json::json!({
-                        "status": "failed",
-                        "file": file_path,
-                        "progress": 0,
-                        "message": msg,
-                    }));
+                    publish_file_progress("failed", &file_path, 0, msg);
                     return true;
                 }
 
@@ -730,18 +649,14 @@ pub async fn process_next_mediaflow_job() -> bool {
                         temp_guard.cleanup_now();
                         let msg = format!("Failed serializing publish intent: {err}");
                         record_mediaflow_failure(job_id, &msg);
+                        publish_file_progress("failed", &file_path, 0, msg);
                         return true;
                     }
                 };
                 if let Err(msg) = write_dirfd_json_atomic(trash_fd, &intent_fname, &intent_bytes) {
                     temp_guard.cleanup_now();
                     record_mediaflow_failure(job_id, &msg);
-                    publish_mediaflow_progress(&serde_json::json!({
-                        "status": "failed",
-                        "file": file_path,
-                        "progress": 0,
-                        "message": msg,
-                    }));
+                    publish_file_progress("failed", &file_path, 0, msg);
                     return true;
                 }
 
@@ -783,12 +698,7 @@ pub async fn process_next_mediaflow_job() -> bool {
                     unlinkat_entry(trash_fd, &intent_fname);
                     drop(trash_dir_file);
                     record_mediaflow_failure(job_id, &msg);
-                    publish_mediaflow_progress(&serde_json::json!({
-                        "status": "failed",
-                        "file": file_path,
-                        "progress": 0,
-                        "message": msg,
-                    }));
+                    publish_file_progress("failed", &file_path, 0, msg);
                     return true;
                 }
 
@@ -825,12 +735,7 @@ pub async fn process_next_mediaflow_job() -> bool {
                         new_size = new_size,
                         "mediaflow: transcode completed"
                     );
-                    publish_mediaflow_progress(&serde_json::json!({
-                        "status": "completed",
-                        "file": out_str,
-                        "progress": 100,
-                        "message": "Transcode completed",
-                    }));
+                    publish_file_progress("completed", &out_str, 100, "Transcode completed");
                 }
                 Err(db_err) => {
                     tracing::error!(
@@ -838,6 +743,12 @@ pub async fn process_next_mediaflow_job() -> bool {
                         output = %out_str,
                         error = %db_err,
                         "mediaflow: filesystem publication succeeded but SQLite completion update failed after retries; retaining publish intent for startup reconciliation"
+                    );
+                    publish_file_progress(
+                        "failed",
+                        &file_path,
+                        0,
+                        "Transcode finished, but the queue could not be updated",
                     );
                 }
             }
@@ -847,44 +758,24 @@ pub async fn process_next_mediaflow_job() -> bool {
             let err_log = tail_error_log(&stderr_text, 1000);
             let msg = format!("FFmpeg error ({}): {}", status, err_log);
             record_mediaflow_failure(job_id, &msg);
-            publish_mediaflow_progress(&serde_json::json!({
-                "status": "failed",
-                "file": file_path,
-                "progress": 0,
-                "message": msg,
-            }));
+            publish_file_progress("failed", &file_path, 0, msg);
         }
         FfmpegOutcome::Exited(Err(err), _) => {
             temp_guard.cleanup_now();
             let msg = format!("FFmpeg execution error: {}", err);
             record_mediaflow_failure(job_id, &msg);
-            publish_mediaflow_progress(&serde_json::json!({
-                "status": "failed",
-                "file": file_path,
-                "progress": 0,
-                "message": msg,
-            }));
+            publish_file_progress("failed", &file_path, 0, msg);
         }
         FfmpegOutcome::Cancelled => {
             temp_guard.cleanup_now();
             record_mediaflow_cancelled(job_id, MEDIAFLOW_CANCELLED_MSG);
-            publish_mediaflow_progress(&serde_json::json!({
-                "status": "cancelled",
-                "file": file_path,
-                "progress": 0,
-                "message": "Transcode cancelled",
-            }));
+            publish_file_progress("cancelled", &file_path, 0, "Transcode cancelled");
         }
         FfmpegOutcome::TimedOut => {
             temp_guard.cleanup_now();
             let msg = format!("FFmpeg timed out after {}s", timeout.as_secs());
             record_mediaflow_failure(job_id, &msg);
-            publish_mediaflow_progress(&serde_json::json!({
-                "status": "failed",
-                "file": file_path,
-                "progress": 0,
-                "message": msg,
-            }));
+            publish_file_progress("failed", &file_path, 0, msg);
         }
     }
 

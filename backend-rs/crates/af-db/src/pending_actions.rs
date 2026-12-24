@@ -1,31 +1,12 @@
 use chrono::Utc;
 use rusqlite::{params, CachedStatement, Connection};
-use serde::{Deserialize, Serialize};
 
 use crate::pool::{get_conn, get_read_conn};
+pub use af_models::api_notifications::PendingAction;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Action Approval Gates
 // ─────────────────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct PendingAction {
-    pub id: i64,
-    pub classification: String,
-    pub source: String,
-    pub action: String,
-    pub reason: String,
-    pub status: String,
-    pub created_at: String,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub resolved_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub resolved_by: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub execution_log: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none", default)]
-    pub job_unit: Option<String>,
-}
 
 /// A query for every column of [`PendingAction`], in the order that
 /// [`map_pending_action_row`] reads them.
@@ -89,6 +70,7 @@ pub(crate) fn map_pending_action_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<
         resolved_by: r.get(8).ok().flatten(),
         execution_log: r.get(9).ok().flatten(),
         job_unit: r.get(10).ok().flatten(),
+        extra: Default::default(),
     })
 }
 

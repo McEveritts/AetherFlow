@@ -457,3 +457,117 @@ async fn delete_backup_route_validates_authorizes_and_writes_an_audit_entry() {
     assert_eq!(list.as_array().unwrap().len(), 1);
     assert_eq!(list[0]["verified"], true);
 }
+
+#[tokio::test]
+async fn backup_routes_keep_their_wire_format() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
+    crate::plugins::tests::ensure_shared_test_db();
+    let dir = BackupDir::new();
+    env::set_var("AETHERFLOW_BACKUP_DIR", &dir.0);
+    dir.add("first.sqlite", "2026-01-01T00:00:00+00:00");
+    let imported = dir.import("import.sqlite", "imported");
+    async fn read(response: axum::response::Response) -> (StatusCode, serde_json::Value) {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    let (_, list) = read(super::get_backups_list().await).await;
+    let find = |name: &str| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["filename"] == name)
+            .unwrap()
+    };
+    let first = find("first.sqlite");
+    assert_eq!(
+        *first,
+        serde_json::json!({
+            "filename": "first.sqlite",
+            "size": first["size"].as_i64().unwrap(),
+            "timestamp": "2026-01-01T00:00:00+00:00",
+            "checksum": compute_file_sha256(&dir.0.join("first.sqlite")).unwrap(),
+            "app_version": first["app_version"].as_str().unwrap(),
+            "kind": "sqlite-snapshot",
+            "verified": true,
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "imported_at": null,
+        })
+    );
+    let import = find("import.sqlite");
+    assert_eq!(import["checksum"], imported);
+    assert_eq!(import["app_version"], serde_json::Value::Null);
+    assert_eq!(import["created_at"], serde_json::Value::Null);
+    assert_eq!(import["imported_at"], import["timestamp"]);
+
+    let window = |body: &serde_json::Value| {
+        let window = body["optimal_window"].as_object().unwrap().clone();
+        assert_eq!(window.len(), 10, "{body}");
+        serde_json::Value::Object(window)
+    };
+    let (_, schedule) = read(super::get_optimal_backup_window().await).await;
+    assert_eq!(
+        schedule,
+        serde_json::json!({
+            "mode": "manual", "running": false, "optimal_window": window(&schedule),
+        })
+    );
+    for (mode, running) in [("smart", true), ("manual", false)] {
+        let (status, saved) =
+            read(super::set_backup_schedule(axum::Json(serde_json::json!({ "mode": mode }))).await)
+                .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        let next_run = saved["next_backup_at"].as_str().unwrap();
+        assert_eq!(next_run.is_empty(), !running, "{saved}");
+        assert_eq!(
+            saved,
+            serde_json::json!({
+                "message": "Backup schedule mode updated", "mode": mode, "running": running,
+                "optimal_window": window(&saved), "next_backup_at": next_run,
+            })
+        );
+
+        let (_, overview) = read(super::get_backup_overview().await).await;
+        assert_eq!(
+            overview,
+            serde_json::json!({
+                "directory": dir.0.to_string_lossy(),
+                "retention": {"maxBackups": 10, "maxAgeDays": 7},
+                "schedule": {
+                    "mode": mode, "optimalWindow": window(&saved), "running": running,
+                    "nextRunAt": running.then_some(next_run), "lastRunAt": null,
+                },
+                "totals": {
+                    "count": 2,
+                    "bytes": first["size"].as_i64().unwrap() + import["size"].as_i64().unwrap(),
+                },
+                "latest": {
+                    "filename": "first.sqlite", "timestamp": "2026-01-01T00:00:00+00:00",
+                    "size": first["size"],
+                },
+                "skipped": 0,
+                "restore": overview["restore"],
+            })
+        );
+        assert_eq!(overview["restore"]["steps"].as_array().unwrap().len(), 5);
+        assert_eq!(
+            overview["restore"]["steps"][2]["command"],
+            overview["restore"]["command"]
+        );
+    }
+    for body in [
+        serde_json::json!({}),
+        serde_json::json!({"mode": "weekly"}),
+        serde_json::json!({"mode": 1}),
+        serde_json::json!([]),
+    ] {
+        let (status, error) = read(super::set_backup_schedule(axum::Json(body)).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["message"], "Mode must be 'manual' or 'smart'");
+    }
+}

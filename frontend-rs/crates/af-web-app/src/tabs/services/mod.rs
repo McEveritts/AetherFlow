@@ -10,19 +10,19 @@ mod service_credentials;
 pub(in crate::tabs) use self::card::ReleaseVersion;
 use self::card::ServiceCard;
 use self::helpers::*;
-pub(crate) use self::helpers::{
-    external_access_target, launch_url_for_server, mediaflow_launch_url_for_server,
-};
+pub(crate) use self::helpers::{LaunchTarget, LogTarget};
 pub(crate) use self::launch::launch_app;
 pub(crate) use self::logs::ServiceLogsModal;
 pub(crate) use self::outline::OutlineManagerAccess;
 use self::restart::{CoreRestartNotice, CoreRestartPhase, CoreRestartTracker};
 use crate::state::{app, run_resource_read, ApiResource, PeerArea, ResourceReads, TabId};
 use crate::tabs::l10n::{tt, tt_with, SearchInput};
-use af_web_core::api::ApiClient;
-use af_web_ui::{use_worker_rows, Icon, IconName};
+use af_web_core::{
+    api::ApiClient,
+    models::{api_services::ServiceInventory, PackageUpdateList},
+};
+use af_web_ui::{use_worker_rows_indexed, Icon, IconName};
 use leptos::prelude::*;
-use serde_json::Value;
 use wasm_bindgen_futures::spawn_local;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,7 +47,7 @@ const STATUS_FILTERS: [(&str, &str); 6] = [
 
 /// Whether `row` belongs under the status filter `key`. The one predicate behind both
 /// the filtered list and the count on each filter button; unknown keys match every row.
-fn status_filter_matches(key: &str, row: &Value) -> bool {
+fn status_filter_matches(key: &str, row: &ServiceRow) -> bool {
     match key {
         "core" => core_service(row),
         "attention" => attention(row),
@@ -59,7 +59,7 @@ fn status_filter_matches(key: &str, row: &Value) -> bool {
 }
 
 impl FilterCounts {
-    fn from_rows(rows: &[Value]) -> Self {
+    fn from_rows(rows: &[ServiceRow]) -> Self {
         let count = |key: &str| {
             rows.iter()
                 .filter(|row| status_filter_matches(key, row))
@@ -121,10 +121,10 @@ fn split_receipt_line(formatted: &str, job_unit: &str) -> (String, String, Strin
     }
 }
 
-fn use_services_inventory() -> (ApiResource, RwSignal<u64>) {
+fn use_services_inventory() -> (ApiResource<ServiceInventory>, RwSignal<u64>) {
     let context = app();
     let resource = ApiResource {
-        data: RwSignal::new(Value::Null),
+        data: RwSignal::new(ServiceInventory::default()),
         loading: RwSignal::new(false),
         error: RwSignal::new(None),
         revision: RwSignal::new(0),
@@ -143,7 +143,7 @@ fn use_services_inventory() -> (ApiResource, RwSignal<u64>) {
         let ticket = generation.get_untracked();
         if !can_read {
             reads.update_value(|reads| reads.cancel());
-            resource.data.set(Value::Null);
+            resource.data.set(ServiceInventory::default());
             resource.error.set(None);
             resource.loading.set(false);
             return;
@@ -165,7 +165,11 @@ fn use_services_inventory() -> (ApiResource, RwSignal<u64>) {
                 {
                     return None;
                 }
-                Some(ApiClient.get("/api/v1/auth/services").await)
+                Some(
+                    ApiClient
+                        .get_typed::<ServiceInventory>("/api/v1/auth/services")
+                        .await,
+                )
             };
             let Some(Some(result)) = run_resource_read(job, work).await else {
                 return;
@@ -216,26 +220,27 @@ pub fn ServicesTab() -> impl IntoView {
             status.set(target);
         }
     });
-    let selected = RwSignal::new(None::<Value>);
+    let log_target = RwSignal::new(None::<LogTarget>);
     let logs_open = RwSignal::new(false);
     Effect::new(move |_| {
         context.area_revocation_epoch(PeerArea::Services);
         if !context.is_admin() || !context.can_read_area(PeerArea::Services) {
             logs_open.set(false);
-            selected.set(None);
+            log_target.set(None);
         }
     });
-    let rows: Signal<Vec<Value>> = Memo::new(move |_| context.services.with(service_rows)).into();
-    let searched = use_worker_rows(
-        rows,
-        query.into(),
-        vec![
-            "name".into(),
-            "id".into(),
-            "status".into(),
-            "version".into(),
-        ],
-    );
+    let rows: Signal<Vec<ServiceRow>> = Memo::new(move |_| {
+        context
+            .services
+            .with(|inventory| inventory.as_ref().map(service_rows).unwrap_or_default())
+    })
+    .into();
+    let searched = use_worker_rows_indexed(rows, query.into(), |row: &ServiceRow| {
+        let service = &row.service;
+        [&row.name, &service.id, &service.status, &service.version]
+            .map(String::as_str)
+            .join(" ")
+    });
     let filtered = Memo::new(move |_| {
         let status = status.get();
         searched
@@ -247,7 +252,7 @@ pub fn ServicesTab() -> impl IntoView {
     let inventory_available = move || {
         context.can_read_area(PeerArea::Services)
             && inventory.error.with(Option::is_none)
-            && !context.services.with(Value::is_null)
+            && context.services.with(Option::is_some)
     };
     let counts = Memo::new(move |_| rows.with(|list| FilterCounts::from_rows(list)));
     let checking_updates = RwSignal::new(false);
@@ -301,25 +306,17 @@ pub fn ServicesTab() -> impl IntoView {
         );
         spawn_local(async move {
             let result = ApiClient
-                .post("/api/v1/admin/packages/updates/check", None)
+                .post_typed::<PackageUpdateList>("/api/v1/admin/packages/updates/check", None)
                 .await;
             if checking_updates.is_disposed() || !fence.is_valid() {
                 return;
             }
             busy_guard.release();
             match result {
-                Ok(payload) => {
-                    let count = payload["updates_available"].as_u64().unwrap_or_else(|| {
-                        payload["updates"]
-                            .as_array()
-                            .map(|items| {
-                                items
-                                    .iter()
-                                    .filter(|item| item["update_available"] == true)
-                                    .count() as u64
-                            })
-                            .unwrap_or(0)
-                    });
+                Ok(PackageUpdateList {
+                    updates_available: count,
+                    ..
+                }) => {
                     if count > 0 {
                         context.toast(
                             tt_with(
@@ -619,7 +616,7 @@ pub fn ServicesTab() -> impl IntoView {
                                 filtered.with(|rows| {
                                     rows.iter()
                                         .filter(|v| group(v) == key)
-                                        .map(|v| field(v, &["slug", "id", "name"]))
+                                        .map(|row| row.key.clone())
                                         .collect::<Vec<String>>()
                                 })
                             });
@@ -659,7 +656,7 @@ pub fn ServicesTab() -> impl IntoView {
                                                             rows
                                                             refresh
                                                             inventory_loaded_epoch
-                                                            selected
+                                                            log_target
                                                             logs_open
                                                             restarts
                                                             checking_units
@@ -706,11 +703,11 @@ pub fn ServicesTab() -> impl IntoView {
             </Show>
             <Show when=move || {
                 logs_open.get()
-                    && selected.with(Option::is_some)
+                    && log_target.with(Option::is_some)
                     && context.is_admin()
                     && context.can_read_area(PeerArea::Services)
             }>
-                <ServiceLogsModal open=logs_open service=selected />
+                <ServiceLogsModal open=logs_open target=log_target />
             </Show>
         </section>
     }

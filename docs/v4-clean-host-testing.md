@@ -165,6 +165,6 @@ Release drill tags (healthy update, broken candidate, interrupted candidate) are
 
 ## 6. Verification Status & Evidence Boundary
 
-- **Unit & Regression Tests**: `python3 -m unittest tests/test_v4_vm_matrix.py -v` covers **32** tests validating manifest parsing, `/var/tmp` path guardrails, QEMU command/environment isolation, NoCloud seed generation, `DEFAULT_ARTIFACT_CONTRACT` + GLIBC verification, source tarball layout detection, independent `SHA256SUMS` enforcement, mandatory phase evaluation, baseline builder invariants, and remote execution helpers.
+- **Harness Test Coverage**: This harness has no automated tests of its own. Its unit tests were deleted on December 8, 2026, so a change to the script is only checked by running it in a disposable guest.
 - **Clean-Guest Boot Verification**: Official cloud images for `debian-12`, `debian-13`, `ubuntu-22.04`, and `ubuntu-24.04` have been cryptographically verified and boot-checked under QEMU/KVM.
 - **Certification Gate**: Full four-OS install/update/rollback/interrupted-recovery certification requires running `build-baseline-artifact` and `certify-matrix` against the target release commit and confirming `overall_status: "certified"` across all four targets.

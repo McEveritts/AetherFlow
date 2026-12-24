@@ -1,5 +1,9 @@
-use super::models::{CreateRuleReq, UpdateRuleReq};
+use super::alerts;
 use crate::auth::api_error;
+use af_models::api_notifications::{
+    CreateNotificationRuleRequest, NotificationAck, NotificationCreated,
+    UpdateNotificationRuleRequest,
+};
 use axum::extract::Path;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
@@ -36,7 +40,7 @@ fn rule_validation_error(message: &str) -> Response {
     api_error(StatusCode::BAD_REQUEST, "VALIDATION_ERROR", message)
 }
 
-pub async fn create_notification_rule(Json(req): Json<CreateRuleReq>) -> Response {
+pub async fn create_notification_rule(Json(req): Json<CreateNotificationRuleRequest>) -> Response {
     let trimmed_name = req.name.trim();
     if trimmed_name.is_empty() || trimmed_name.len() > 128 {
         return rule_validation_error("Rule name must be between 1 and 128 characters");
@@ -104,17 +108,17 @@ pub async fn create_notification_rule(Json(req): Json<CreateRuleReq>) -> Respons
     }
     (
         StatusCode::CREATED,
-        Json(serde_json::json!({
-            "message": "Rule created",
-            "id": id,
-        })),
+        Json(NotificationCreated {
+            message: "Rule created".into(),
+            id: Some(id),
+        }),
     )
         .into_response()
 }
 
 pub async fn update_notification_rule(
     Path(id): Path<i64>,
-    Json(req): Json<UpdateRuleReq>,
+    Json(req): Json<UpdateNotificationRuleRequest>,
 ) -> Response {
     let mut set_clauses: Vec<String> = Vec::new();
     let mut bind_params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -210,6 +214,18 @@ pub async fn update_notification_rule(
         }
     }
 
+    if alerts::reset_if_condition_changes(
+        &tx,
+        id,
+        req.condition_type.as_deref().map(str::trim),
+        req.condition_value.as_deref().map(str::trim),
+        req.enabled,
+    )
+    .is_err()
+    {
+        return rule_update_failed();
+    }
+
     bind_params.push(Box::new(id));
     let query = format!(
         "UPDATE notification_rules SET {} WHERE id = ?{}",
@@ -220,9 +236,7 @@ pub async fn update_notification_rule(
     let param_refs: Vec<&dyn rusqlite::ToSql> = bind_params.iter().map(|b| b.as_ref()).collect();
     match tx.execute(&query, param_refs.as_slice()) {
         Ok(0) => api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "Rule not found"),
-        Ok(_) if tx.commit().is_ok() => {
-            Json(serde_json::json!({ "message": "Rule updated" })).into_response()
-        }
+        Ok(_) if tx.commit().is_ok() => Json(NotificationAck::new("Rule updated")).into_response(),
         _ => rule_update_failed(),
     }
 }
@@ -246,7 +260,7 @@ pub async fn delete_notification_rule(Path(id): Path<i64>) -> Response {
 
     match conn.execute("DELETE FROM notification_rules WHERE id = ?1", params![id]) {
         Ok(0) => api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "Rule not found"),
-        Ok(_) => Json(serde_json::json!({ "message": "Rule deleted" })).into_response(),
+        Ok(_) => Json(NotificationAck::new("Rule deleted")).into_response(),
         Err(_) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "INTERNAL_ERROR",

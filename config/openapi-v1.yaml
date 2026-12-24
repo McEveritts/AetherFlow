@@ -3552,7 +3552,8 @@ paths:
         - System
       summary: Update settings
       description: >-
-        Send the `revision` returned by GET to reject the save with 409
+        Changes only the settings the request names; an omitted or `null` one
+        keeps its stored value. Send the `revision` returned by GET to reject the save with 409
         SETTINGS_CHANGED if the settings changed in between. A request without
         `revision` is not checked.
       responses:
@@ -3564,6 +3565,13 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/GenericObject'
+        '400':
+          description: >-
+            A setting is not valid, or NO_SETTINGS if the request names none.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '401':
           $ref: '#/components/responses/Error'
         '403':
@@ -4241,7 +4249,9 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/GenericObject'
+                type: array
+                items:
+                  $ref: '#/components/schemas/UserRecord'
         '401':
           $ref: '#/components/responses/Error'
         '403':
@@ -8413,6 +8423,16 @@ components:
           type: string
         is_oauth:
           type: boolean
+    UserRecord:
+      allOf:
+        - $ref: '#/components/schemas/User'
+        - type: object
+          properties:
+            totp_enabled:
+              type: boolean
+            created_at:
+              type: string
+              description: When the account was created, in UTC. Absent if not recorded.
     Settings:
       type: object
       properties:

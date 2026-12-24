@@ -3,9 +3,9 @@ use super::*;
 
 /// The providers a member may chat with: the live catalog, else the permission
 /// list in the redacted settings.
-pub(super) fn member_providers(catalog: &Value, settings: &Value) -> Vec<&'static str> {
-    if let Some(catalog) = Catalog::parse(catalog) {
-        return catalog
+pub(super) fn member_providers(catalog: Option<&AiCatalog>, settings: &Value) -> Vec<&'static str> {
+    if let Some(catalog) = catalog {
+        return Catalog::from_api(catalog)
             .providers
             .iter()
             .filter(|provider| provider.selectable)
@@ -24,14 +24,14 @@ pub(super) fn member_providers(catalog: &Value, settings: &Value) -> Vec<&'stati
 #[component]
 pub(super) fn MemberSummary(draft: JsonDraft) -> impl IntoView {
     let context = app();
-    let catalog = use_api_when(
+    let catalog = use_api_typed_when::<Option<AiCatalog>>(
         Signal::derive(move || context.can_read_area(PeerArea::Settings)),
         Signal::derive(|| "/api/v1/auth/ai/catalog".to_string()),
     );
     let providers = Memo::new(move |_| {
         catalog
             .data
-            .with(|c| member_providers(c, &draft_value(draft)))
+            .with(|c| member_providers(c.as_ref(), &draft_value(draft)))
     });
     let open_chat = ViewFn::from(move || {
         view! {
@@ -49,6 +49,7 @@ pub(super) fn MemberSummary(draft: JsonDraft) -> impl IntoView {
             <SettingsCallout tone="accent" class="af-notice af-notice-info">
                 {move || tt(context, crate::tabs::ai_chat::member_chat_help(&draft_value(draft)))}
             </SettingsCallout>
+            <DecodeFeedback resource=catalog />
             <SettingsGroup
                 title="FlowAISettings.availableToYou"
                 tools=open_chat

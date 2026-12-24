@@ -1,4 +1,9 @@
 use crate::auth::{api_error, AuthUser};
+use af_models::api_notifications::{
+    ChannelConfig, Notification, NotificationAck, NotificationChannel, NotificationChannelsList,
+    NotificationRule, NotificationRulesList, NotificationsPage,
+};
+use af_models::api_users::AuditLogPage;
 use axum::extract::{Extension, Path, Query};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
@@ -29,7 +34,7 @@ pub(super) async fn get_notifications(
     let limit = q.limit.clamp(1, 200);
     let offset = q.offset.max(0);
     let res = tokio::task::spawn_blocking(
-        move || -> anyhow::Result<(Vec<af_services::Notification>, i64)> {
+        move || -> anyhow::Result<(Vec<Notification>, i64)> {
             let conn = af_db::get_read_conn()?;
             let unread = af_db::count_unread_notifications_for_user_with_conn(&conn, user_id)?;
             let mut stmt = conn.prepare(
@@ -40,13 +45,13 @@ pub(super) async fn get_notifications(
                  ORDER BY n.created_at DESC LIMIT ?2 OFFSET ?3",
             )?;
             let rows = stmt.query_map(params![user_id, limit, offset], |r| {
-                Ok(af_services::Notification {
+                Ok(Notification {
                     id: r.get(0)?,
                     user_id: r.get(1)?,
                     level: r.get(2)?,
                     title: r.get(3)?,
                     message: r.get(4)?,
-                    read: r.get(5)?,
+                    read: Some(r.get(5)?),
                     created_at: r.get(6)?,
                 })
             })?;
@@ -57,10 +62,10 @@ pub(super) async fn get_notifications(
     .await;
 
     match res {
-        Ok(Ok((notifications, unread_count))) => Json(serde_json::json!({
-            "notifications": notifications,
-            "unread_count": unread_count,
-        }))
+        Ok(Ok((notifications, unread_count))) => Json(NotificationsPage {
+            notifications,
+            unread_count: Some(unread_count),
+        })
         .into_response(),
         Ok(Err(error)) => {
             tracing::warn!(%error, "Failed to load notifications");
@@ -93,9 +98,7 @@ pub(super) async fn mark_notification_read(
     .await;
 
     match res {
-        Ok(Ok(true)) => {
-            Json(serde_json::json!({ "message": "Notification marked as read" })).into_response()
-        }
+        Ok(Ok(true)) => Json(NotificationAck::new("Notification marked as read")).into_response(),
         Ok(Ok(false)) => api_error(StatusCode::NOT_FOUND, "NOT_FOUND", "Notification not found"),
         _ => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -127,9 +130,7 @@ pub(super) async fn dismiss_all_notifications(
     .await;
 
     match res {
-        Ok(Ok(())) => {
-            Json(serde_json::json!({ "message": "All notifications dismissed" })).into_response()
-        }
+        Ok(Ok(())) => Json(NotificationAck::new("All notifications dismissed")).into_response(),
         _ => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "INTERNAL_ERROR",
@@ -140,27 +141,27 @@ pub(super) async fn dismiss_all_notifications(
 
 pub(super) async fn get_notification_rules() -> Response {
     crate::auth::blocking_response(|| {
-        let result = (|| -> anyhow::Result<Vec<serde_json::Value>> {
+        let result = (|| -> anyhow::Result<Vec<NotificationRule>> {
             let conn = af_db::get_read_conn()?;
             let mut stmt = conn.prepare(
                 "SELECT id, name, condition_type, condition_value, COALESCE(level, 'warning'), COALESCE(enabled, 1), COALESCE(CAST(created_at AS TEXT), '') \
                  FROM notification_rules ORDER BY created_at DESC",
             )?;
             let rows = stmt.query_map([], |r| {
-                Ok(serde_json::json!({
-                    "id": r.get::<_, i64>(0)?,
-                    "name": r.get::<_, String>(1)?,
-                    "condition_type": r.get::<_, String>(2)?,
-                    "condition_value": r.get::<_, String>(3)?,
-                    "level": r.get::<_, String>(4)?,
-                    "enabled": r.get::<_, i32>(5)? != 0,
-                    "created_at": r.get::<_, String>(6)?,
-                }))
+                Ok(NotificationRule {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    condition_type: r.get(2)?,
+                    condition_value: r.get(3)?,
+                    level: r.get(4)?,
+                    enabled: Some(r.get::<_, i32>(5)? != 0),
+                    created_at: r.get(6)?,
+                })
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })();
         match result {
-            Ok(rules) => Json(serde_json::json!({ "rules": rules })).into_response(),
+            Ok(rules) => Json(NotificationRulesList { rules }).into_response(),
             Err(error) => {
                 tracing::warn!(%error, "Failed to load notification rules");
                 api_error(
@@ -176,7 +177,7 @@ pub(super) async fn get_notification_rules() -> Response {
 
 pub(super) async fn get_notification_channels() -> Response {
     crate::auth::blocking_response(|| {
-        let result = (|| -> anyhow::Result<Vec<serde_json::Value>> {
+        let result = (|| -> anyhow::Result<Vec<NotificationChannel>> {
             let conn = af_db::get_read_conn()?;
             let mut stmt = conn.prepare(
                 "SELECT id, name, type, COALESCE(config, '{}'), COALESCE(enabled, 1), COALESCE(CAST(created_at AS TEXT), '') \
@@ -197,24 +198,24 @@ pub(super) async fn get_notification_channels() -> Response {
 
             let mut channels = Vec::with_capacity(raw_channels.len());
             for (id, name, channel_type, raw_cfg, enabled, created_at) in raw_channels {
-                let cfg_val = af_db::mask_notification_channel_config_str(&channel_type, &raw_cfg);
+                let config = af_db::mask_notification_channel_config_str(&channel_type, &raw_cfg);
                 let (pending_deliveries, last_delivery) =
                     crate::notifications_ext::channel_delivery_overview_in_conn(&conn, id);
-                channels.push(serde_json::json!({
-                    "id": id,
-                    "name": name,
-                    "type": channel_type,
-                    "config": cfg_val,
-                    "enabled": enabled,
-                    "created_at": created_at,
-                    "pending_deliveries": pending_deliveries,
-                    "last_delivery": last_delivery,
-                }));
+                channels.push(NotificationChannel {
+                    id,
+                    name,
+                    channel_type,
+                    config: ChannelConfig(config),
+                    enabled: Some(enabled),
+                    created_at,
+                    pending_deliveries: Some(pending_deliveries),
+                    last_delivery,
+                });
             }
             Ok(channels)
         })();
         match result {
-            Ok(channels) => Json(serde_json::json!({ "channels": channels })).into_response(),
+            Ok(channels) => Json(NotificationChannelsList { channels }).into_response(),
             Err(error) => {
                 tracing::warn!(%error, "Failed to load notification channels");
                 api_error(
@@ -231,12 +232,12 @@ pub(super) async fn get_notification_channels() -> Response {
 pub(super) async fn get_audit_log(Query(q): Query<PageQuery>) -> Response {
     crate::auth::blocking_response(move || {
         match af_db::list_audit_entries(q.limit, q.offset, &q.action, &q.username) {
-            Ok((entries, total)) => Json(serde_json::json!({
-                "entries": entries,
-                "total": total,
-                "limit": q.limit,
-                "offset": q.offset,
-            }))
+            Ok((entries, total)) => Json(AuditLogPage {
+                entries,
+                total,
+                limit: q.limit,
+                offset: q.offset,
+            })
             .into_response(),
             Err(error) => {
                 tracing::warn!(%error, "Failed to load audit log");

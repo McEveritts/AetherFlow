@@ -13,8 +13,11 @@ use super::cli_agents::{
 };
 use crate::auth::{api_error, AuthUser};
 use af_models::ai_models::{
-    self, ProviderInfo, ProviderKind, PROVIDERS, PROVIDER_ANTHROPIC, PROVIDER_ANTHROPIC_LOCAL,
-    PROVIDER_GEMINI, PROVIDER_LM_STUDIO, PROVIDER_OLLAMA, PROVIDER_OPENAI,
+    self, AiCatalog, AiCatalogModel, AiCatalogProvider, AiProviderSource as Source,
+    AiProviderStatus, AiProvidersStatus, AiRunAs, CliProviderStatus, CliSignIn,
+    CloudProviderStatus, LocalProviderStatus, ProviderInfo, ProviderKind, PROVIDERS,
+    PROVIDER_ANTHROPIC, PROVIDER_ANTHROPIC_LOCAL, PROVIDER_GEMINI, PROVIDER_LM_STUDIO,
+    PROVIDER_OLLAMA, PROVIDER_OPENAI,
 };
 use axum::extract::{Extension, Query};
 use axum::http::StatusCode;
@@ -22,7 +25,7 @@ use axum::response::{IntoResponse, Json, Response};
 use chrono::SecondsFormat;
 use futures::StreamExt as _;
 use once_cell::sync::Lazy;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::env;
 use std::sync::{Arc, Mutex};
@@ -74,17 +77,6 @@ impl ProviderConfig<'_> {
             || self.ai_provider == id
             || self.ai_model.trim().split(':').next() == Some(id)
     }
-}
-
-/// Where a provider's configuration comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Source {
-    Key,
-    Env,
-    Endpoint,
-    Cli,
-    None,
 }
 
 fn from_env(key: &str) -> bool {
@@ -515,30 +507,18 @@ fn effective_default(ps: &ProviderSettings) -> (&'static str, String) {
     }
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CatalogModel {
-    id: String,
-    label: String,
-    default: bool,
-    legacy: bool,
-    discovered: bool,
-}
-
-impl CatalogModel {
-    fn new(id: &str, label: &str, discovered: bool) -> Self {
-        Self {
-            id: id.to_string(),
-            label: label.to_string(),
-            default: false,
-            legacy: LEGACY_CLOUD_MODELS.contains(&id),
-            discovered,
-        }
+fn catalog_model(id: &str, label: &str, discovered: bool) -> AiCatalogModel {
+    AiCatalogModel {
+        id: id.to_string(),
+        label: label.to_string(),
+        default: false,
+        legacy: LEGACY_CLOUD_MODELS.contains(&id),
+        discovered,
     }
 }
 
 /// Mark `default` and add it first when the list does not offer it.
-fn mark_default(models: &mut Vec<CatalogModel>, default: &str) {
+fn mark_default(models: &mut Vec<AiCatalogModel>, default: &str) {
     if default.is_empty() {
         return;
     }
@@ -547,32 +527,11 @@ fn mark_default(models: &mut Vec<CatalogModel>, default: &str) {
             .iter()
             .find(|p| p.id == default)
             .map_or(default, |p| p.label);
-        models.insert(0, CatalogModel::new(default, label, false));
+        models.insert(0, catalog_model(default, label, false));
     }
     for model in models {
         model.default = model.id == default;
     }
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct CatalogProvider {
-    id: &'static str,
-    label: &'static str,
-    kind: &'static str,
-    configured: bool,
-    source: Source,
-    enabled: bool,
-    selectable: bool,
-    models: Vec<CatalogModel>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Catalog {
-    default_provider: String,
-    default_model: String,
-    providers: Vec<CatalogProvider>,
 }
 
 fn load() -> Result<(StoredConfig, ProviderSettings), Box<Response>> {
@@ -626,13 +585,13 @@ pub async fn get_ai_catalog(Extension(user): Extension<AuthUser>) -> Response {
         .collect();
 
     let (default_provider, default_model) = effective_default(&ps);
-    let providers: Vec<CatalogProvider> = permitted
+    let providers: Vec<AiCatalogProvider> = permitted
         .into_iter()
         .map(|(info, source)| {
             let cli = CliProvider::from_id(info.id);
             let enabled = cli.is_none_or(|cli| config.cli_enabled(cli));
             let is_default = info.id == default_provider;
-            let mut models: Vec<CatalogModel>;
+            let mut models: Vec<AiCatalogModel>;
             let preferred: String;
             if let Some(cli) = cli {
                 let status = last_cli_status(cli, config.acp_agent());
@@ -647,7 +606,7 @@ pub async fn get_ai_catalog(Extension(user): Extension<AuthUser>) -> Response {
                     .unwrap_or_default();
                 models = offered
                     .iter()
-                    .map(|m| CatalogModel::new(&m.id, &m.label, discovered))
+                    .map(|m| catalog_model(&m.id, &m.label, discovered))
                     .collect();
             } else if info.kind == ProviderKind::Local {
                 models = discovered
@@ -655,7 +614,7 @@ pub async fn get_ai_catalog(Extension(user): Extension<AuthUser>) -> Response {
                     .and_then(|(_, models)| models.as_ref())
                     .into_iter()
                     .flatten()
-                    .map(|id| CatalogModel::new(id, id, true))
+                    .map(|id| catalog_model(id, id, true))
                     .collect();
                 let selected = (config.local_provider == info.id && !ps.local_model.is_empty())
                     .then(|| ps.local_model.clone());
@@ -664,7 +623,7 @@ pub async fn get_ai_catalog(Extension(user): Extension<AuthUser>) -> Response {
                     .unwrap_or_default();
             } else {
                 models = ai_models::presets_for(info.id)
-                    .map(|p| CatalogModel::new(p.id, p.label, false))
+                    .map(|p| catalog_model(p.id, p.label, false))
                     .collect();
                 preferred = ai_models::default_model_for(info.id)
                     .unwrap_or_default()
@@ -682,13 +641,13 @@ pub async fn get_ai_catalog(Extension(user): Extension<AuthUser>) -> Response {
                 models.sort_by_key(|m| !m.default);
             }
             let configured = source != Source::None;
-            CatalogProvider {
-                id: info.id,
-                label: info.label,
-                kind: info.kind.as_str(),
-                configured,
+            AiCatalogProvider {
+                id: info.id.to_string(),
+                label: info.label.to_string(),
+                kind: info.kind.into(),
+                configured: Some(configured),
                 source,
-                enabled,
+                enabled: Some(enabled),
                 selectable: configured && enabled,
                 models,
             }
@@ -705,13 +664,13 @@ pub async fn get_ai_catalog(Extension(user): Extension<AuthUser>) -> Response {
             .map(|p| {
                 let model = p.models.iter().find(|m| m.default);
                 (
-                    p.id.to_string(),
+                    p.id.clone(),
                     model.map(|m| m.id.clone()).unwrap_or_default(),
                 )
             })
             .unwrap_or_default()
     };
-    Json(Catalog {
+    Json(AiCatalog {
         default_provider,
         default_model,
         providers,
@@ -725,30 +684,57 @@ pub struct StatusQuery {
     refresh: String,
 }
 
-fn cli_status_json(status: &CliStatus, enabled: bool) -> serde_json::Value {
-    let mut entry = serde_json::json!({
-        "id": status.provider.id(),
-        "kind": ProviderKind::Cli.as_str(),
-        "enabled": enabled,
-        "installed": status.binary.is_some(),
-        "binary": status.binary.as_ref().map(|p| p.to_string_lossy()),
-        "version": status.version,
-        // Account identifiers are never reported.
-        "auth": {
-            "state": status.auth.as_str(),
-            "method": status.method.map(|method| method.as_str()),
-            "account": null,
+fn cli_provider_status(status: &CliStatus, enabled: bool) -> AiProviderStatus {
+    AiProviderStatus::Cli(CliProviderStatus {
+        id: status.provider.id().to_string(),
+        enabled: Some(enabled),
+        installed: Some(status.binary.is_some()),
+        binary: status
+            .binary
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        version: status.version.clone(),
+        auth: CliSignIn {
+            state: status.auth,
+            method: status.method,
+            // Account identifiers are never reported.
+            account: None,
         },
-        "loginCommand": status.login_command,
-        "models": status.models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-        "error": status.error,
-        "sandbox": status.sandbox.as_str(),
-        "checkedAt": status.checked_at.to_rfc3339_opts(SecondsFormat::Secs, true),
-    });
-    if status.skipped {
-        entry["detail"] = serde_json::json!(PROBE_SKIPPED_DETAIL);
+        login_command: status.login_command.clone(),
+        models: status.models.iter().map(|m| m.id.clone()).collect(),
+        error: status.error.clone(),
+        sandbox: status.sandbox,
+        checked_at: status.checked_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+        detail: status.skipped.then(|| PROBE_SKIPPED_DETAIL.to_string()),
+    })
+}
+
+/// The status of a provider reached over HTTP. `found` is the result of asking
+/// a local runtime for its models.
+fn http_provider_status(
+    info: &ProviderInfo,
+    source: Source,
+    found: Option<&(String, Option<Vec<String>>)>,
+) -> AiProviderStatus {
+    let id = info.id.to_string();
+    let configured = source != Source::None;
+    if info.kind != ProviderKind::Local {
+        return AiProviderStatus::Cloud(CloudProviderStatus {
+            id,
+            configured: Some(configured),
+            source,
+        });
     }
-    entry
+    AiProviderStatus::Local(LocalProviderStatus {
+        id,
+        configured: Some(configured),
+        source,
+        // An unconfigured runtime was only tried at its default address.
+        endpoint: found
+            .filter(|_| configured)
+            .map(|(endpoint, _)| endpoint.clone()),
+        reachable: Some(found.is_some_and(|(_, models)| models.is_some())),
+    })
 }
 
 /// `GET /api/v1/admin/ai/providers/status[?refresh=1]`
@@ -786,39 +772,22 @@ pub async fn get_ai_providers_status(
         .into_iter()
         .map(|(info, source)| (info, detected_source(info, source, &local)))
         .collect();
-    let providers: Vec<serde_json::Value> = sources
+    let providers = sources
         .into_iter()
-        .filter_map(|(info, source)| {
-            if let Some(provider) = CliProvider::from_id(info.id) {
-                return cli
-                    .iter()
-                    .find(|s| s.provider == provider)
-                    .map(|s| cli_status_json(s, config.cli_enabled(provider)));
-            }
-            let mut entry = serde_json::json!({
-                "id": info.id,
-                "kind": info.kind.as_str(),
-                "configured": source != Source::None,
-                "source": source,
-            });
-            if info.kind == ProviderKind::Local {
-                let found = local.get(info.id);
-                // An unconfigured runtime was only tried at its default address.
-                if let Some((endpoint, _)) = found.filter(|_| source != Source::None) {
-                    entry["endpoint"] = serde_json::json!(endpoint);
-                }
-                entry["reachable"] =
-                    serde_json::json!(found.is_some_and(|(_, models)| models.is_some()));
-            }
-            Some(entry)
+        .filter_map(|(info, source)| match CliProvider::from_id(info.id) {
+            Some(provider) => cli
+                .iter()
+                .find(|s| s.provider == provider)
+                .map(|s| cli_provider_status(s, config.cli_enabled(provider))),
+            None => Some(http_provider_status(info, source, local.get(info.id))),
         })
         .collect();
-    Json(serde_json::json!({
-        "runAs": {
-            "user": cli_agents::service_user_name(),
-            "home": rt.home.to_string_lossy(),
+    Json(AiProvidersStatus {
+        run_as: AiRunAs {
+            user: cli_agents::service_user_name(),
+            home: rt.home.to_string_lossy().into_owned(),
         },
-        "providers": providers,
-    }))
+        providers,
+    })
     .into_response()
 }

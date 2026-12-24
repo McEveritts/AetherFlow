@@ -7,6 +7,7 @@ use super::tokens::{
     SubjectStatusError,
 };
 use crate::ws::{build_set_cookie, extract_client_ip, extract_cookie};
+use af_models::api_session::{ApiErrorBody, CsrfToken};
 use axum::extract::Request;
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
@@ -441,7 +442,7 @@ pub async fn csrf_middleware(req: Request, next: Next) -> Response {
     {
         return (
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "Invalid CSRF token" })),
+            Json(ApiErrorBody::error("Invalid CSRF token")),
         )
             .into_response();
     }
@@ -461,7 +462,7 @@ pub async fn issue_csrf_token() -> Response {
         secure_cookie_enabled(),
         true,
     );
-    let mut resp = Json(serde_json::json!({ "csrf_token": token })).into_response();
+    let mut resp = Json(CsrfToken { csrf_token: token }).into_response();
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, hv);
     }

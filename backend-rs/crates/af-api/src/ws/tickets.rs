@@ -8,6 +8,7 @@ use crate::peers::{
     is_live_link_state, PeerListenerRuntime, PeerRuntime, PeerWsPermit, RevocationEvent,
 };
 use af_db::peers::{self as db_peers, AccessMap};
+use af_models::api_session::WsTicket;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Query};
 use axum::http::{HeaderMap, StatusCode};
@@ -287,11 +288,11 @@ pub async fn handle_issue_ws_ticket(
                 "Active peer grant is required to issue a WebSocket ticket",
             );
         };
-        return Json(serde_json::json!({ "ticket": ticket })).into_response();
+        return Json(WsTicket { ticket }).into_response();
     }
 
     let ticket = issue_ws_ticket_for_session(auth_user.user_id, &auth_user.jti, &ip);
-    Json(serde_json::json!({ "ticket": ticket })).into_response()
+    Json(WsTicket { ticket }).into_response()
 }
 
 pub(super) fn is_loopback_ip(ip: &str) -> bool {
@@ -668,12 +669,9 @@ async fn handle_ws_socket(
 
     let mut metrics_watch = TELEMETRY.subscribe_metrics();
     let mut sent_initial_snapshot = false;
-    if let Some(init_payload) = TELEMETRY.cached_snapshot() {
+    if let Some(snapshot) = TELEMETRY.cached_snapshot() {
         sent_initial_snapshot = true;
-        if let Some(text) = serde_json::to_string(&init_payload)
-            .ok()
-            .and_then(|text| format_telemetry_message(text, &initial_auth))
-        {
+        if let Some(text) = format_telemetry_message(snapshot, &initial_auth) {
             if socket.send(Message::Text(text)).await.is_err() {
                 return;
             }
@@ -717,16 +715,13 @@ async fn handle_ws_socket(
             }
             changed = metrics_watch.changed(), if !sent_initial_snapshot => {
                 if changed.is_ok() {
-                    if let Some(init_payload) = TELEMETRY.cached_snapshot() {
+                    if let Some(snapshot) = TELEMETRY.cached_snapshot() {
                         sent_initial_snapshot = true;
                         let Some(auth) = current_ws_authorization_ex(&mut entry, WsPeerScope::Telemetry).await else {
                             let _ = socket.send(Message::Close(None)).await;
                             break;
                         };
-                        if let Some(text) = serde_json::to_string(&init_payload)
-                            .ok()
-                            .and_then(|text| format_telemetry_message(text, &auth))
-                        {
+                        if let Some(text) = format_telemetry_message(snapshot, &auth) {
                             if socket.send(Message::Text(text)).await.is_err() {
                                 break;
                             }

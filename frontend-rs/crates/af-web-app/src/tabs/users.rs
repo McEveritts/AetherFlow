@@ -1,10 +1,16 @@
-use super::contracts::{grid_resource, use_api_typed_when, Records, UserRecord};
 use super::settings::{draft_value, poll_resource_when, text, DraftSelect};
-use crate::state::{app, json_rows, ActivePeerHealth, AppContext, PeerArea};
+use crate::state::{app, use_api_typed_when, ActivePeerHealth, AppContext, PeerArea};
 use crate::tabs::l10n::{
     format_count, locale, tt, tt_with, ConfirmDialog, DataGrid, Drawer, EmptyState, StatUnavailable,
 };
-use af_web_core::{api::ApiClient, draft::FormDraft, models::User};
+use af_models::{
+    api_session::MessageResponse,
+    api_users::{DeleteUserResponse, UpdateRoleRequest, UserRecord},
+};
+use af_web_core::{
+    api::{json_body, ApiClient},
+    draft::FormDraft,
+};
 use af_web_ui::{GridColumn, GridNoMatch, Icon, IconName, SkeletonBox};
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -49,8 +55,8 @@ struct UserDirectoryStats {
     newest: Option<NewestAccount>,
 }
 
-fn is_oauth_account(record: &UserRecord) -> bool {
-    record.is_oauth || !record.google_id.is_empty()
+fn created_at(record: &UserRecord) -> &str {
+    record.created_at.as_deref().unwrap_or_default()
 }
 
 fn role_catalog_key(role: &str) -> &str {
@@ -323,22 +329,21 @@ fn delete_confirm_message(context: AppContext, selected: &Value) -> String {
     }
 }
 
-fn summarize_users(users: &[Value]) -> UserDirectoryStats {
+fn summarize_users(users: &[UserRecord]) -> UserDirectoryStats {
     let mut stats = UserDirectoryStats {
         total: users.len(),
         ..Default::default()
     };
     let mut newest_candidate: Option<(Option<ParsedCreated>, i64, String)> = None;
 
-    for value in users {
-        let record = super::contracts::decode::<UserRecord>(value);
+    for record in users {
         if record.role == "admin" {
             stats.admins += 1;
         }
         if record.totp_enabled {
             stats.two_factor_enabled += 1;
         }
-        if is_oauth_account(&record) {
+        if record.is_oauth {
             stats.oauth_count += 1;
         }
         let label = if !record.username.trim().is_empty() {
@@ -347,7 +352,7 @@ fn summarize_users(users: &[Value]) -> UserDirectoryStats {
             record.email.trim().to_owned()
         };
         if !label.is_empty() {
-            let created = parse_created_timestamp(&record.created_at);
+            let created = parse_created_timestamp(created_at(record));
             let replaces = match (&newest_candidate, created) {
                 (None, _) => true,
                 (Some((Some(best), best_id, _)), Some(cand)) => {
@@ -445,23 +450,23 @@ fn safe_avatar_url(raw: &str) -> Option<&str> {
     }
 }
 
-fn user_row(value: Value) -> Value {
-    let record = super::contracts::decode::<super::contracts::UserRecord>(&value);
-    let user: User = record.user();
-    let mut row = serde_json::to_value(&record).unwrap_or_default();
-    row["two_factor"] = json!(if user.totp_enabled { "Enabled" } else { "Off" });
-    row["two_factor_tone"] = json!(if user.totp_enabled { "ok" } else { "faint" });
-    row["oauth"] = json!(if is_oauth_account(&record) {
-        "OAuth"
+/// An account as the grid and the inspector show it.
+fn user_row(record: &UserRecord) -> Value {
+    let created = created_at(record);
+    let mut row = json_body(record);
+    row["two_factor"] = json!(if record.totp_enabled {
+        "Enabled"
     } else {
-        "Local"
+        "Off"
     });
-    row["created"] = json!(if record.created_at.is_empty() {
+    row["two_factor_tone"] = json!(if record.totp_enabled { "ok" } else { "faint" });
+    row["oauth"] = json!(if record.is_oauth { "OAuth" } else { "Local" });
+    row["created"] = json!(if created.is_empty() {
         "Not reported"
     } else {
-        &record.created_at
+        created
     });
-    row["created_sort"] = json!(created_sort_value(&record.created_at));
+    row["created_sort"] = json!(created_sort_value(created));
     row
 }
 
@@ -499,15 +504,8 @@ fn users_note_text(first: &str, second: &str) -> String {
     format!("{first}{sep}{second}")
 }
 
-fn last_administrator(selected: &Value, users: &[Value]) -> bool {
-    let selected = super::contracts::decode::<super::contracts::UserRecord>(selected);
-    selected.role == "admin"
-        && users
-            .iter()
-            .map(super::contracts::decode::<super::contracts::UserRecord>)
-            .filter(|user| user.role == "admin")
-            .count()
-            <= 1
+fn last_administrator(selected: &Value, users: &[UserRecord]) -> bool {
+    selected["role"] == "admin" && users.iter().filter(|user| user.role == "admin").count() <= 1
 }
 
 fn is_self_selected_user(is_remote: bool, local_user: Option<&Value>, selected: &Value) -> bool {
@@ -550,11 +548,10 @@ pub fn UsersTab() -> impl IntoView {
 fn UsersAdminContent() -> impl IntoView {
     let context = app();
     let can_read_users = Signal::derive(move || context.can_read_area(PeerArea::Users));
-    let user_records = use_api_typed_when::<Records<UserRecord>>(
+    let users = use_api_typed_when::<Vec<UserRecord>>(
         can_read_users,
-        Signal::derive(|| "/api/v1/admin/users".to_string()),
+        Signal::stored("/api/v1/admin/users".to_string()),
     );
-    let users = grid_resource(user_records);
     poll_resource_when(users, 30_000, move || {
         context.can_read_area_untracked(PeerArea::Users)
     });
@@ -571,14 +568,16 @@ fn UsersAdminContent() -> impl IntoView {
     });
     let load_failed_empty =
         Signal::derive(move || users.error.with(Option::is_some) && !has_loaded.get());
-    let stats = Memo::new(move |_| summarize_users(&json_rows(&users.data.get())));
+    let stats = Memo::new(move |_| users.data.with(|users| summarize_users(users)));
     let rows = Memo::new(move |_| {
         let active_locale = locale(context);
         let not_reported = tt(context, "Not reported");
         let mut created_formatter =
             CreatedDateFormatter::new(active_locale, CreatedFormatStyle::GridDate);
-        json_rows(&users.data.get())
-            .into_iter()
+        users
+            .data
+            .get()
+            .iter()
             .map(user_row)
             .map(|mut row| {
                 for field in ["two_factor", "oauth"] {
@@ -602,7 +601,7 @@ fn UsersAdminContent() -> impl IntoView {
             .with(|user| is_self_selected_user(is_remote, user.as_ref(), &current))
     });
     let last_admin = Signal::derive(move || {
-        selected.with(|user| last_administrator(user, &json_rows(&users.data.get())))
+        selected.with(|user| users.data.with(|users| last_administrator(user, users)))
     });
     let can_write_users = Signal::derive(move || context.can_write_area(PeerArea::Users));
     Effect::new(move |_| {
@@ -636,14 +635,15 @@ fn UsersAdminContent() -> impl IntoView {
         }
     });
     Effect::new(move |_| {
-        let id = selected.with(|value| value["id"].clone());
-        if !id.is_null() {
-            if let Some(user) = json_rows(&users.data.get())
-                .into_iter()
-                .find(|user| user["id"] == id)
-            {
-                draft.update(|d| d.apply_server_refresh(json!({"role":user["role"]})));
-            }
+        let Some(id) = selected.with(|value| value["id"].as_i64()) else {
+            return;
+        };
+        let role = users.data.with(|users| {
+            let user = users.iter().find(|user| user.id == id);
+            user.map(|user| user.role.clone())
+        });
+        if let Some(role) = role {
+            draft.update(|d| d.apply_server_refresh(json!({"role":role})));
         }
     });
     let save_role = Callback::new(move |()| {
@@ -658,7 +658,6 @@ fn UsersAdminContent() -> impl IntoView {
         let Some(id) = id else {
             return;
         };
-        let mut saved_user = selected.with_untracked(super::contracts::decode::<UserRecord>);
         let sent = draft_value(draft);
         if !matches!(sent["role"].as_str(), Some("admin" | "user")) {
             return;
@@ -676,8 +675,13 @@ fn UsersAdminContent() -> impl IntoView {
         let mut busy_guard =
             crate::tabs::busy::BusyGuard::for_generation(busy, action_ticket, ticket);
         spawn_local(async move {
+            let role = text(&sent, "role");
+            let request = json_body(&UpdateRoleRequest { role: role.clone() });
             let result = ApiClient
-                .put(&format!("/api/v1/admin/users/{id}/role"), Some(&sent))
+                .put_typed::<MessageResponse>(
+                    &format!("/api/v1/admin/users/{id}/role"),
+                    Some(&request),
+                )
                 .await;
             if busy.try_get_untracked().is_none()
                 || action_ticket.try_get_untracked() != Some(ticket)
@@ -693,23 +697,14 @@ fn UsersAdminContent() -> impl IntoView {
                     draft.update(|d| {
                         let _ = d.acknowledge_saved(&sent, sent.clone());
                     });
-                    saved_user.role = text(&sent, "role");
-                    let mut cached = user_records.data.get_untracked();
-                    let rows = match &mut cached {
-                        Records::List(rows) => rows,
-                        Records::Envelope(envelope) => &mut envelope.items,
-                    };
-                    if let Some(user) = rows.iter_mut().find(|user| user.id == id) {
-                        user.role = saved_user.role.clone();
-                    } else {
-                        rows.push(saved_user);
+                    // Publish the list before `selected`, whose change re-enters
+                    // the draft effect.
+                    let mut saved = users.data.get_untracked();
+                    if let Some(user) = saved.iter_mut().find(|user| user.id == id) {
+                        user.role = role.clone();
                     }
-                    // The grid is a separate JSON mirror of the typed resource.
-                    // Publish both before selected can re-enter the draft effect.
-                    let grid_data = serde_json::to_value(&cached).unwrap_or_default();
-                    user_records.commit(cached);
-                    users.data.set(grid_data);
-                    selected.update(|value| value["role"] = sent["role"].clone());
+                    users.commit(saved);
+                    selected.update(|value| value["role"] = json!(role));
                     context.toast(tt(context, "User role updated"), false);
                 }
                 Err(error) => context.toast(tt(context, &error.message), true),
@@ -739,7 +734,7 @@ fn UsersAdminContent() -> impl IntoView {
             crate::tabs::busy::BusyGuard::for_generation(busy, action_ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
-                .delete(&format!("/api/v1/admin/users/{id}"), None)
+                .delete_typed::<DeleteUserResponse>(&format!("/api/v1/admin/users/{id}"), None)
                 .await;
             if busy.try_get_untracked().is_none()
                 || action_ticket.try_get_untracked() != Some(ticket)
@@ -755,7 +750,7 @@ fn UsersAdminContent() -> impl IntoView {
                     users.refresh();
                     remove.set(false);
                     inspector.set(false);
-                    let pending = response["cleanup_pending"].as_bool().unwrap_or_default();
+                    let pending = response.cleanup_pending;
                     let message = if pending {
                         "User deleted. Storage cleanup is pending."
                     } else {
@@ -1548,14 +1543,39 @@ mod tests {
 
     #[test]
     fn final_administrator_guard_distinguishes_regular_users() {
+        let users = |body: Value| serde_json::from_value::<Vec<UserRecord>>(body).unwrap();
         let admin = json!({"id":1,"role":"admin"});
         let user = json!({"id":2,"role":"user"});
-        assert!(last_administrator(&admin, &[admin.clone(), user.clone()]));
-        assert!(!last_administrator(&user, &[admin.clone(), user.clone()]));
+        let one_admin = users(json!([admin, user]));
+        assert!(last_administrator(&admin, &one_admin));
+        assert!(!last_administrator(&user, &one_admin));
         assert!(!last_administrator(
             &admin,
-            &[admin.clone(), json!({"id":3,"role":"admin"})]
+            &users(json!([admin, {"id":3,"role":"admin"}]))
         ));
+    }
+
+    #[test]
+    fn accounts_show_their_creation_time_only_when_the_server_sent_it() {
+        let users: Vec<UserRecord> = serde_json::from_value(json!([
+            {"id": 1, "username": "old", "role": "admin", "created_at": "2026-01-01 00:00:00"},
+            {"id": 2, "username": "new", "role": "user", "is_oauth": true, "totp_enabled": true,
+             "created_at": "2026-02-01 00:00:00"},
+            // As an older server reports it.
+            {"id": 3, "username": "unknown", "role": "user"},
+        ]))
+        .unwrap();
+        let row = user_row(&users[1]);
+        assert_eq!(row["created"], "2026-02-01 00:00:00");
+        assert_eq!(
+            (&row["oauth"], &row["two_factor"]),
+            (&json!("OAuth"), &json!("Enabled"))
+        );
+        assert_eq!(user_row(&users[2])["created"], "Not reported");
+
+        let stats = summarize_users(&users);
+        assert_eq!((stats.total, stats.admins, stats.oauth_count), (3, 1, 1));
+        assert_eq!(stats.newest.unwrap().username, "new");
     }
 
     #[test]

@@ -83,8 +83,6 @@
   "API": "API",
   "API credential detected · wiring unverified": "API-legitimationsoplysninger fundet · tilslutning ikke bekræftet",
   "API key": "API-nøgle",
-  "API wiring confirmed by configuration status": "API-tilslutning bekræftet af konfigurationsstatus",
-  "API wiring requires configuration": "API-tilslutning kræver konfiguration",
   "API wiring status not reported": "API-tilslutningsstatus ikke rapporteret",
   "Accelerators & NICs": "Acceleratorer og NIC'er",
   "Accept": "Acceptere",
@@ -1386,7 +1384,6 @@
   "FlowAI: find PDFs modified this week…": "FlowAI: find PDF'er ændret i denne uge...",
   "Folders": "Mapper",
   "Font {size}px": "Skriftstørrelse {size}px",
-  "Frame {frame} · {fps} fps · {speed} · {time} · {size}": "Ramme {frame} · {fps} fps · {speed} · {time} · {size}",
   "Frame {} · {} fps · {} · {} · {}": "Ramme {} · {} fps · {} · {} · {}",
   "From (inclusive)": "Fra (inklusive)",
   "From (local time)": "Fra (lokal tid)",
@@ -1473,6 +1470,8 @@
     "approveQueueRestart": "Godkend og sæt genstart i kø",
     "approvedUnconfirmed": "Handlingen blev godkendt uden en bekræftet udførelseskvittering. Efterse tjenestestatus og logfiler i stedet for at gentage kommandoen.",
     "awaitingApprovalCount": "{count} handlinger afventer menneskelig godkendelse",
+    "blockedMissingAction": "Denne anmodning angiver ingen handling, der skal udføres, og kan derfor ikke godkendes her.",
+    "blockedUnknownRisk": "Dette dashboard kender ikke anmodningens risikoklasse, så den kan ikke godkendes her. Opdater AetherFlow for at gennemgå den.",
     "commandBreakdownHeading": "Kommando og påvirkningsradius",
     "coreImpactSummary": "Påvirkning af kernestyringsplan",
     "coreImpactWarning": "Påvirkning af kernestyringsplan: godkendelse genstarter {target} via en udskudt midlertidig enhed.",
@@ -1485,6 +1484,7 @@
     "queuedBanner": "Udskudt genstart sat i kø (kvittering: {receipt}). Afventer holdbar kvitteringsbekræftelse og API-parathed; gentag ikke denne godkendelse.",
     "receiptLabel": "Genstartskvittering",
     "riskLabel": "Risikoklassificering",
+    "riskUnknown": "UKENDT",
     "subsystemGate": "Undersystemforslag",
     "summaryCriticalHigh": "Kritisk og høj",
     "summaryLow": "Lav / Sikker",
@@ -1493,6 +1493,8 @@
     "summaryRegion": "Oversigt over godkendelseskø",
     "targetLabel": "Mål / Ressource",
     "unavailableBanner": "Resultatet af den udskudte genstart er utilgængeligt. Kontroller tjenestestatus og logfiler før nyt forsøg; antag ikke, at genstarten blev udført.",
+    "unreadableBody": "Dette dashboard kan ikke læse hele anmodningen, så den kan ikke godkendes her. {error}",
+    "unreadableTitle": "Ulæselig anmodning",
     "unresolved": "Afventer beslutning"
   },
   "Include policy-excluded evidence": "Inkluder politik-ekskluderede beviser",
@@ -3973,6 +3975,9 @@
   "Streaming.playMethodColumn": "Afspilning",
   "Record": "Registrering",
   "1 row": "1 række",
+  "Live updates could not be read: {reason}": "Liveopdateringer kunne ikke læses: {reason}",
+  "Some apps are not listed because their catalog entry could not be read: {apps}": "Nogle apps vises ikke, fordi deres katalogpost ikke kunne læses: {apps}",
+  "Some log lines could not be read: {reason}": "Nogle loglinjer kunne ikke læses: {reason}",
   "Some columns are hidden at this width. Open a row for every field.": "Nogle kolonner er skjult ved denne bredde. Åbn en række for at se alle felter.",
   "{available} records, all confirmed plays · {watch_time} watch time · {undated} undated": "{available} poster, alle er bekræftede afspilninger · {watch_time} afspilningstid · {undated} uden dato",
   "{available} records · {confirmed} confirmed plays · {watch_time} watch time · {undated} undated": "{available} poster · {confirmed} bekræftede afspilninger · {watch_time} afspilningstid · {undated} uden dato",
@@ -4056,6 +4061,12 @@
     "scanning": "Scanner · {done} / {total} ({progress}%)",
     "complete": "Fuldført · {done} / {total} ({progress}%)",
     "scanRunningAnnouncement": "Metadatascanning kører"
+  },
+  "Session": {
+    "unreachable": "Kan ikke få forbindelse til serveren",
+    "unreachableDetail": "AetherFlow bliver ved med at prøve at oprette forbindelse. Siden fortsætter, når serveren svarer.",
+    "unreadable": "Serverens svar kan ikke læses",
+    "unreadableDetail": "AetherFlow bliver ved med at prøve. Hvis denne besked ikke forsvinder, så genindlæs siden, eller tjek serveren."
   },
   "Network.oneDevice": "1 enhed"
 }

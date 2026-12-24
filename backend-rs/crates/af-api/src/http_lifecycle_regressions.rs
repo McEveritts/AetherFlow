@@ -1,4 +1,5 @@
 use super::*;
+use af_models::api_settings::SettingsPayload;
 use std::sync::{Arc, Mutex};
 
 #[tokio::test]
@@ -419,13 +420,23 @@ async fn marketplace_failed_reinstall_recovery_gate_preserves_failure_and_blocks
         outcome.recovery_state.as_deref(),
         Some(af_runner::af_release::lifecycle::RECOVERY_STATE_PRIOR_VERIFIED)
     );
-    let admin_payload = package_progress_payload("syncthing", None, Some(outcome.clone()), true);
+    let admin_payload = serde_json::json!(package_progress_payload(
+        "syncthing",
+        None,
+        Some(outcome.clone()),
+        true
+    ));
     assert_eq!(admin_payload["status"], "failed");
     assert_eq!(
         admin_payload["last_job"]["recovery_state"],
         af_runner::af_release::lifecycle::RECOVERY_STATE_PRIOR_VERIFIED
     );
-    let viewer_payload = package_progress_payload("syncthing", None, Some(outcome), false);
+    let viewer_payload = serde_json::json!(package_progress_payload(
+        "syncthing",
+        None,
+        Some(outcome),
+        false
+    ));
     assert!(viewer_payload["last_job"].get("recovery_state").is_none());
 
     assert_eq!(
@@ -688,15 +699,15 @@ async fn admin_settings_base_domain_update_handles_partial_failure_same_value_re
         prompt: &str,
     ) -> (StatusCode, serde_json::Value) {
         let payload = SettingsPayload {
-            ai_model: "gemini-4-argon".into(),
-            system_prompt: prompt.into(),
-            language: "en".into(),
-            timezone: "UTC".into(),
-            update_channel: "stable".into(),
-            default_dashboard: "overview".into(),
-            setup_completed: true,
-            base_domain: domain.into(),
-            openai_api_key: "****9876".into(),
+            ai_model: Some("gemini-4-argon".into()),
+            system_prompt: Some(prompt.into()),
+            language: Some("en".into()),
+            timezone: Some("UTC".into()),
+            update_channel: Some("stable".into()),
+            default_dashboard: Some("overview".into()),
+            setup_completed: Some(true),
+            base_domain: Some(domain.into()),
+            openai_api_key: Some("****9876".into()),
             ..Default::default()
         };
         let req = axum::http::Request::builder()

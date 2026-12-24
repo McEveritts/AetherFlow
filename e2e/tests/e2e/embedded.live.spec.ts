@@ -373,11 +373,12 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
     await page.goto('/login');
     await expect(page.getByRole('heading', { name: 'Sign in', exact: true })).toBeVisible();
     await expect(page.locator('script:not([src])')).toHaveCount(0);
-    const bootstrap = await page.locator('script[src]').first().getAttribute('src');
+    const boot = await page.locator('script[src]:not([type="module"])').getAttribute('src');
+    const bootstrap = await page.locator('script[type="module"][src]').getAttribute('src');
     const appJs = await page.locator('link[rel="modulepreload"][href$=".js"]').first().getAttribute('href');
     const appWasm = await page.locator('meta[name="af-app-wasm-url"]').getAttribute('content');
     const workerLoader = await page.locator('meta[name="af-worker-url"]').getAttribute('content');
-    expect(bootstrap && appJs && appWasm && workerLoader).toBeTruthy();
+    expect(boot && bootstrap && appJs && appWasm && workerLoader).toBeTruthy();
 
     const loaderResponse = await request.get(workerLoader!);
     expect(loaderResponse.ok()).toBeTruthy();
@@ -393,7 +394,7 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
 
     let gzipSidecars = 0;
     let brotliSidecars = 0;
-    for (const path of [bootstrap!, appJs!, appWasm!, workerLoader!, workerJs, workerWasm]) {
+    for (const path of [boot!, bootstrap!, appJs!, appWasm!, workerLoader!, workerJs, workerWasm]) {
       expect(path).toMatch(/[-_][0-9a-f]{8,}\.(?:js|wasm)$/i);
       const diskFile = realpathSync(join(staticDir, path.replace(/^\//, '')));
       expect(diskFile.startsWith(`${staticDir}/`)).toBe(true);

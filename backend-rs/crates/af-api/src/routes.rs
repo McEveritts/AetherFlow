@@ -124,7 +124,7 @@ use account::{
 };
 #[cfg(test)]
 #[allow(unused_imports)]
-use account::{read_users, update_password_blocking, validate_avatar_uri, ChangePasswordReq};
+use account::{read_users, update_password_blocking, validate_avatar_uri};
 use actions::{approve_action, list_pending_actions, reject_action};
 use blueprints_ingress::{
     get_app_blueprint, get_blueprints, get_ingress_configs, sync_app_blueprint,
@@ -164,7 +164,6 @@ use services::{
 };
 #[allow(unused_imports)]
 pub(crate) use settings::is_generated_public_domain;
-pub use settings::SettingsPayload;
 use settings::{get_settings, update_settings};
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -172,12 +171,9 @@ use settings::{
     get_settings_for_role, mask_secret, redact_settings_for_role, should_auto_update_active_domain,
     should_auto_update_retained_domain, BASE_DOMAIN_SYNC_STAGE_HOOK,
 };
-#[cfg(test)]
 #[allow(unused_imports)]
-use streaming::DemoReq;
+pub(crate) use streaming::update_streaming_server;
 use streaming::{get_streaming_dashboard, handle_streaming_demo};
-#[allow(unused_imports)]
-pub(crate) use streaming::{update_streaming_server, UpdateStreamingServerReq};
 
 #[cfg(test)]
 #[allow(unused_imports)]

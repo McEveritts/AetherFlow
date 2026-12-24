@@ -83,8 +83,6 @@
   "API": "API",
   "API credential detected · wiring unverified": "Identifiant API détecté · connexion non vérifiée",
   "API key": "Clé API",
-  "API wiring confirmed by configuration status": "Connexion API confirmée par l’état de configuration",
-  "API wiring requires configuration": "La connexion API doit être configurée",
   "API wiring status not reported": "État de la connexion API non signalé",
   "Accelerators & NICs": "Accélérateurs et cartes réseau",
   "Accept": "Accepter",
@@ -1386,7 +1384,6 @@
   "FlowAI: find PDFs modified this week…": "FlowAI : retrouvez les PDF modifiés cette semaine…",
   "Folders": "Dossiers",
   "Font {size}px": "Police de {size}px",
-  "Frame {frame} · {fps} fps · {speed} · {time} · {size}": "Cadre {frame} · {fps} fps · {speed} · {time} · {size}",
   "Frame {} · {} fps · {} · {} · {}": "Cadre {} · {} fps · {} · {} · {}",
   "From (inclusive)": "À partir de (inclus)",
   "From (local time)": "De (heure locale)",
@@ -1473,6 +1470,8 @@
     "approveQueueRestart": "Approuver et planifier le redémarrage",
     "approvedUnconfirmed": "L’action a été approuvée sans reçu d’exécution confirmé. Vérifiez l’état du service et les journaux plutôt que de relancer cette commande.",
     "awaitingApprovalCount": "{count} actions en attente d’approbation humaine",
+    "blockedMissingAction": "Cette demande n’indique aucune action à exécuter ; elle ne peut donc pas être approuvée ici.",
+    "blockedUnknownRisk": "Ce tableau de bord ne connaît pas la classe de risque de cette demande ; elle ne peut donc pas être approuvée ici. Mettez AetherFlow à jour pour l’examiner.",
     "commandBreakdownHeading": "Commande et périmètre d'impact",
     "coreImpactSummary": "Impact sur le plan de contrôle central",
     "coreImpactWarning": "Impact sur le plan de contrôle central : approuver ce redémarrage recycle {target} via une unité transitoire différée.",
@@ -1485,6 +1484,7 @@
     "queuedBanner": "Redémarrage différé mis en file d’attente (reçu : {receipt}). En attente de confirmation du reçu durable et de la disponibilité de l’API ; ne rejouez pas cette approbation.",
     "receiptLabel": "Reçu de redémarrage",
     "riskLabel": "Classification du risque",
+    "riskUnknown": "INCONNU",
     "subsystemGate": "Proposition de sous-système",
     "summaryCriticalHigh": "Critique et élevé",
     "summaryLow": "Faible / Sûr",
@@ -1493,6 +1493,8 @@
     "summaryRegion": "Résumé de la file d'approbation",
     "targetLabel": "Cible / Ressource",
     "unavailableBanner": "Le résultat du redémarrage différé est indisponible. Vérifiez l’état du service et les journaux avant de réessayer ; ne supposez pas que le redémarrage a été exécuté.",
+    "unreadableBody": "Ce tableau de bord ne peut pas lire toute cette demande ; elle ne peut donc pas être approuvée ici. {error}",
+    "unreadableTitle": "Demande illisible",
     "unresolved": "En attente de décision"
   },
   "Include policy-excluded evidence": "Inclure les preuves exclues par la stratégie",
@@ -3973,6 +3975,9 @@
   "Streaming.playMethodColumn": "Lecture",
   "Record": "Enregistrement",
   "1 row": "1 ligne",
+  "Live updates could not be read: {reason}": "Impossible de lire les mises à jour en direct : {reason}",
+  "Some apps are not listed because their catalog entry could not be read: {apps}": "Certaines applications n'apparaissent pas, car leur entrée du catalogue n'a pas pu être lue : {apps}",
+  "Some log lines could not be read: {reason}": "Certaines lignes du journal n'ont pas pu être lues : {reason}",
   "Some columns are hidden at this width. Open a row for every field.": "Certaines colonnes sont masquées à cette largeur. Ouvrez une ligne pour voir tous les champs.",
   "{available} records, all confirmed plays · {watch_time} watch time · {undated} undated": "{available} enregistrements, tous sont des lectures confirmées · {watch_time} de visionnage · {undated} sans date",
   "{available} records · {confirmed} confirmed plays · {watch_time} watch time · {undated} undated": "{available} enregistrements · {confirmed} lectures confirmées · {watch_time} de visionnage · {undated} sans date",
@@ -4056,6 +4061,12 @@
     "scanning": "Analyse · {done} / {total} ({progress} %)",
     "complete": "Terminé · {done} / {total} ({progress} %)",
     "scanRunningAnnouncement": "Analyse des métadonnées en cours"
+  },
+  "Session": {
+    "unreachable": "Impossible de joindre le serveur",
+    "unreachableDetail": "AetherFlow continue d’essayer de se connecter. Cette page reprendra dès que le serveur répondra.",
+    "unreadable": "Impossible de lire la réponse du serveur",
+    "unreadableDetail": "AetherFlow continue d’essayer. Si ce message persiste, rechargez la page ou vérifiez le serveur."
   },
   "Network.oneDevice": "1 appareil"
 }

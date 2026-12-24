@@ -1,10 +1,13 @@
+use super::config::pinned_server_id;
 use super::models::{
     build_artwork_http_response, is_private_or_local_ip, mask_api_key,
     normalize_artwork_content_type, read_bounded_streaming_body, sanitize_emby_token,
     JELLYFIN_CLIENT, MAX_ARTWORK_PAYLOAD_SIZE, MAX_UPSTREAM_PAYLOAD_SIZE,
 };
 use crate::auth::api_error;
-use af_services::{ActiveStreamSession, StreamingLibraryCounts, StreamingServerStatus};
+use af_models::api_streaming::{
+    ActiveStreamSession, StreamingLibraryCounts, StreamingServerStatus,
+};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
@@ -278,14 +281,7 @@ pub async fn test_plex_connection(
             anyhow::bail!("Plex server identity changed; explicitly reconfigure the connection");
         }
     }
-    let conn = af_db::get_conn()?;
-    let pinned: Option<String> = conn
-        .query_row(
-            "SELECT COALESCE(server_id, '') FROM streaming_servers WHERE provider = 'plex' AND RTRIM(url, '/') = ?1",
-            [&clean_url],
-            |row| row.get(0),
-        )
-        .optional()?;
+    let pinned = pinned_server_id("plex", &clean_url).await?;
     if let Some(pinned) = pinned.filter(|p| !p.is_empty()) {
         if !pinned.eq_ignore_ascii_case(&machine_id) {
             anyhow::bail!("Plex server identity changed; explicitly reconfigure the connection");

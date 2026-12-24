@@ -1,4 +1,4 @@
-use super::config::try_get_stored_jellyfin_config;
+use super::config::{pinned_server_id, try_get_stored_jellyfin_config};
 use super::models::{
     build_artwork_http_response, format_audio_layout, format_resolution_label,
     is_private_or_local_ip, mask_api_key, normalize_artwork_content_type, normalize_media_type,
@@ -8,13 +8,12 @@ use super::models::{
     JELLYFIN_TICKS_PER_SECOND, MAX_ARTWORK_PAYLOAD_SIZE, MAX_UPSTREAM_PAYLOAD_SIZE,
 };
 use super::monitor::{enrich_sessions_with_observed_metrics, verify_monitor_source};
-use af_services::{
+use af_models::api_streaming::{
     ActiveStreamSession, StreamingLibraryCounts, StreamingScheduledTask, StreamingServerStatus,
 };
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
-use rusqlite::OptionalExtension;
 use std::time::Duration;
 
 pub(super) async fn do_jellyfin_request(
@@ -184,14 +183,7 @@ pub async fn test_jellyfin_connection(
         if sys_info.id.trim().is_empty() {
             anyhow::bail!("Missing Jellyfin server identity");
         }
-        let conn = af_db::get_conn()?;
-        let pinned: Option<String> = conn
-            .query_row(
-                "SELECT COALESCE(server_id,'') FROM streaming_servers WHERE provider='jellyfin' AND RTRIM(url,'/')=?1",
-                [&clean_url],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let pinned = pinned_server_id("jellyfin", &clean_url).await?;
         if let Some(pinned) = pinned.filter(|p| !p.is_empty()) {
             if !pinned.eq_ignore_ascii_case(&sys_info.id) {
                 anyhow::bail!(

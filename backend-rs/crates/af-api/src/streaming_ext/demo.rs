@@ -1,4 +1,4 @@
-use af_services::{ActiveStreamSession, StreamingScheduledTask};
+use af_models::api_streaming::{ActiveStreamSession, StreamingScheduledTask};
 use chrono::{DateTime, Utc};
 use once_cell::sync::Lazy;
 use rusqlite::params;

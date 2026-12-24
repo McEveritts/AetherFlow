@@ -361,14 +361,11 @@ pub(crate) fn message_content_hash(message: &Value) -> u64 {
         hash = fnv1a_update(hash, message[field].as_str().unwrap_or_default().as_bytes());
         hash = fnv1a_update(hash, b"\x1f");
     }
-    for field in ["payload", "pending_actions"] {
-        if !message[field].is_null() {
-            hash = fnv1a_update(hash, field.as_bytes());
-            hash = fnv1a_update(hash, b"=");
-            let serialized = serde_json::to_string(&message[field]).unwrap_or_default();
-            hash = fnv1a_update(hash, serialized.as_bytes());
-            hash = fnv1a_update(hash, b"\x1f");
-        }
+    if !message["payload"].is_null() {
+        hash = fnv1a_update(hash, b"payload=");
+        let serialized = serde_json::to_string(&message["payload"]).unwrap_or_default();
+        hash = fnv1a_update(hash, serialized.as_bytes());
+        hash = fnv1a_update(hash, b"\x1f");
     }
     hash
 }

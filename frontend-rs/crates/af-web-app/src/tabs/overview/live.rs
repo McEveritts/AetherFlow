@@ -3,6 +3,7 @@ use super::telemetry::*;
 use crate::state::{app, ApiResource};
 use crate::tabs::l10n::{tt, tt_with};
 use af_web_core::charts::{format_duration_span, lttb, ChartValueFormat, Point};
+use af_web_core::models::MetricsHistoryRow;
 use af_web_ui::{AreaChart, Icon, IconName};
 use leptos::prelude::*;
 
@@ -42,7 +43,7 @@ fn series_value_format(series: &str) -> ChartValueFormat {
 pub(super) fn LiveTelemetry(
     samples: Memo<Vec<Sample>>,
     window: RwSignal<TelemetryWindow>,
-    history: ApiResource,
+    history: ApiResource<Vec<MetricsHistoryRow>>,
 ) -> impl IntoView {
     let context = app();
     let series = RwSignal::new("cpu".to_string());

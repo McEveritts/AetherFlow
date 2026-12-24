@@ -1,5 +1,6 @@
 use super::channels::{parse_custom_webhook_header, WEBHOOK_HEADER_FIELDS};
 use super::models::StoredChannel;
+use af_models::api_notifications::ChannelDelivery;
 use axum::http::{HeaderName, HeaderValue};
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
@@ -596,7 +597,7 @@ pub async fn dispatch_to_channel(
 pub(crate) fn channel_delivery_overview_in_conn(
     conn: &rusqlite::Connection,
     channel_id: i64,
-) -> (i64, Option<serde_json::Value>) {
+) -> (i64, Option<ChannelDelivery>) {
     let pending: i64 = match conn.query_row(
         "SELECT COUNT(*) FROM notification_delivery_log \
          WHERE channel_id = ?1 AND notification_id IS NOT NULL AND status IN ('pending', 'sending')",
@@ -621,15 +622,15 @@ pub(crate) fn channel_delivery_overview_in_conn(
             params![channel_id],
             |r| {
                 let last_error: String = r.get(4)?;
-                Ok(serde_json::json!({
-                    "id": r.get::<_, i64>(0)?,
-                    "notification_id": r.get::<_, Option<i64>>(1)?,
-                    "status": r.get::<_, String>(2)?,
-                    "attempts": r.get::<_, i32>(3)?,
-                    "last_error": sanitize_diagnostic_error(&last_error),
-                    "created_at": r.get::<_, String>(5)?,
-                    "completed_at": r.get::<_, String>(6)?,
-                }))
+                Ok(ChannelDelivery {
+                    id: r.get(0)?,
+                    notification_id: r.get(1)?,
+                    status: r.get(2)?,
+                    attempts: Some(r.get(3)?),
+                    last_error: sanitize_diagnostic_error(&last_error),
+                    created_at: r.get(5)?,
+                    completed_at: r.get(6)?,
+                })
             },
         )
         .optional()
