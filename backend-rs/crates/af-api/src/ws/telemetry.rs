@@ -440,11 +440,11 @@ pub(super) fn websocket_message_for_peer_session(
 }
 
 pub fn start_metrics_broadcast_loop() {
-    let telemetry = Arc::clone(&TELEMETRY);
-    tokio::spawn(telemetry.metrics_loop(af_hardware::get_system_metrics_core));
-
-    let telemetry = Arc::clone(&TELEMETRY);
-    tokio::spawn(
-        telemetry.services_loop(|| Ok(af_services::get_active_services()?.into_iter().collect())),
-    );
+    af_services::spawn_supervised("live metrics", || {
+        Arc::clone(&TELEMETRY).metrics_loop(af_hardware::get_system_metrics_core)
+    });
+    af_services::spawn_supervised("live service status", || {
+        Arc::clone(&TELEMETRY)
+            .services_loop(|| Ok(af_services::get_active_services()?.into_iter().collect()))
+    });
 }

@@ -287,6 +287,7 @@ pub fn reconcile_mediaflow_startup() {
         }
     }
 
+    let interrupted: Vec<i64> = processing_rows.iter().map(|(id, ..)| *id).collect();
     let now_unix = Utc::now().timestamp();
     #[allow(unused_mut)]
     let mut deferred = Vec::<i64>::new();
@@ -433,6 +434,9 @@ pub fn reconcile_mediaflow_startup() {
             "mediaflow: marked stranded PROCESSING job(s) as FAILED after service restart"
         );
     }
+    for job_id in interrupted {
+        publish_interrupted_job_outcome(&conn, job_id);
+    }
 
     let legacy_invalidated = conn
         .execute(
@@ -471,6 +475,28 @@ pub fn reconcile_mediaflow_startup() {
     }
 }
 
+/// Sends the final progress event of an interrupted job, now that its row is settled. A page that
+/// was watching when the worker crashed still waits for it. After a server start nobody watches yet.
+fn publish_interrupted_job_outcome(conn: &rusqlite::Connection, job_id: i64) {
+    let Ok((status, file)) = conn.query_row(
+        "SELECT status, file_path FROM mediaflow_queue WHERE id = ?1",
+        params![job_id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+    ) else {
+        return;
+    };
+    match status.as_str() {
+        "COMPLETED" => publish_file_progress("completed", &file, 100, "Transcode completed"),
+        "NEEDS_RESCAN" => publish_file_progress(
+            "needs_rescan",
+            &file,
+            0,
+            "Transcode interrupted; rescan to approve another attempt",
+        ),
+        _ => publish_file_progress("failed", &file, 0, "Transcode interrupted"),
+    }
+}
+
 /// Spawns the background MediaFlow worker poller (10-second interval) that picks up
 /// `APPROVED` items in `mediaflow_queue`, transitions them to `PROCESSING`, invokes
 /// `ffmpeg` with hardware transcode flags from [`af_hardware::get_gpu_transcode_flags()`],
@@ -480,7 +506,9 @@ pub fn start_mediaflow_poller() {
         return;
     }
 
-    tokio::spawn(async move {
+    crate::spawn_supervised("mediaflow queue", || async move {
+        // Also right after a crash: jobs run only inside this worker, so none is running here, and
+        // nothing else ends the row and the progress stream of the one that crashed.
         reconcile_mediaflow_startup();
         tracing::info!(
             interval_secs = 10,

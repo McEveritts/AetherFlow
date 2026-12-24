@@ -1,5 +1,9 @@
 #![recursion_limit = "256"]
 
+// One crashed request or worker must not end the server for everyone; see `af_models::crash`.
+#[cfg(panic = "abort")]
+compile_error!("aetherflow-api recovers from panics and must be built with panic = \"unwind\"");
+
 mod account_cleanup;
 mod app_launch;
 mod app_network_usage;
@@ -278,9 +282,15 @@ async fn async_main() -> anyhow::Result<()> {
     // Privileged Root Socket Runner Mode (`aetherflow-api runner` / `--runner`)
     if let Some(first_arg) = std::env::args().nth(1) {
         if first_arg == "runner" || first_arg == "--runner" {
+            // The runner changes the system as root. After a crash nobody knows how far a change
+            // got, and unwinding would delete the recovery snapshots that say so. It ends here,
+            // as it always has, and systemd starts it again.
+            af_models::crash::abort_on_panic();
             return af_runner::run_privileged_daemon().await;
         }
     }
+
+    af_models::crash::abort_on_main_thread_panic();
 
     // Fail closed if JWT_SECRET is missing or too short when starting the HTTP control plane
     auth::validate_startup_jwt_secret()?;
@@ -299,7 +309,7 @@ async fn async_main() -> anyhow::Result<()> {
     init_conn.busy_timeout(Duration::from_secs(5))?;
     af_services::initialize_package_jobs(init_conn)?;
     if !disable_workers {
-        tokio::spawn(async {
+        af_services::spawn_supervised("package job reconciliation", || async {
             let mut interval = tokio::time::interval(Duration::from_secs(15));
             loop {
                 interval.tick().await;
@@ -322,7 +332,7 @@ async fn async_main() -> anyhow::Result<()> {
 
     // Background 15-minute expired data pruning loop
     if !disable_workers {
-        tokio::spawn(async move {
+        af_services::spawn_supervised("expired data pruning", || async {
             tokio::time::sleep(Duration::from_secs(30)).await;
             let mut interval = tokio::time::interval(Duration::from_secs(900));
             loop {
@@ -359,15 +369,20 @@ async fn async_main() -> anyhow::Result<()> {
         peers::start().await;
         notifications_ext::start_notification_engine();
         streaming_ext::start_streaming_monitor();
-        tokio::spawn(async move {
+        // These finish. Supervision retries one that crashes instead of waiting for a restart.
+        af_services::spawn_supervised("app subdomain setup", || async {
             af_services::mutators::provision_all_installed_app_subdomains().await;
         });
-        tokio::spawn(async move {
-            plugins::reconcile_managed_plugins_on_startup().await;
-        });
-        tokio::spawn(storage::recover_quota_rollbacks());
-        tokio::spawn(storage::recover_fileshare_pending_publishes());
-        tokio::spawn(account_cleanup::recover());
+        af_services::spawn_supervised(
+            "plugin startup",
+            plugins::reconcile_managed_plugins_on_startup,
+        );
+        af_services::spawn_supervised("quota recovery", storage::recover_quota_rollbacks);
+        af_services::spawn_supervised(
+            "file share recovery",
+            storage::recover_fileshare_pending_publishes,
+        );
+        af_services::spawn_supervised("account cleanup", account_cleanup::recover);
     } else {
         tracing::info!(
             "Background mutating workers disabled via AETHERFLOW_DISABLE_BACKGROUND_WORKERS / AETHERFLOW_DISABLE_WORKERS / AETHERFLOW_E2E_ISOLATED"
@@ -396,6 +411,9 @@ async fn async_main() -> anyhow::Result<()> {
         ))
         .layer(axum::middleware::from_fn(
             normalize_peer_forwarding_middleware,
+        ))
+        .layer(axum::middleware::from_fn(
+            middlewares::crash_response_middleware,
         ));
 
     tracing::info!(
