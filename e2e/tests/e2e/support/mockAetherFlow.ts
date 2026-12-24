@@ -487,7 +487,7 @@ export async function installAetherFlowMocks(page: Page, options: MockOptions = 
   });
 
   await page.route(/\/api(\/v1)?(\/auth)?\/notifications/, async (route: Route) => {
-    await json(route, []);
+    await json(route, { notifications: [], unread_count: 0 });
   });
 
   await page.route(/\/api(\/v1)?\/admin\/notifications\/(channels|rules)$/, async (route: Route) => {

@@ -34,18 +34,6 @@ pub struct RecordEnvelope<T> {
     pub extra: BTreeMap<String, Value>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-#[serde(default)]
-pub struct PendingCount {
-    pub total: Option<u64>,
-    pub count: Option<u64>,
-}
-impl PendingCount {
-    pub fn reported_total(&self) -> Option<u64> {
-        self.total.or(self.count)
-    }
-}
-
 /// Complete a shared model's missing fields while preserving legacy extension
 /// fields (for example memory.total_gb) used by older snapshot producers.
 #[derive(Clone, Debug, Default)]
