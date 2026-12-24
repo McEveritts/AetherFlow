@@ -18,6 +18,12 @@ fn sqlite_snapshot_vacuum_into_and_online_backup_produce_verified_snapshots() {
     writer_conn
         .execute("INSERT INTO users (id, username) VALUES (3, 'alice')", [])
         .unwrap();
+    writer_conn
+        .execute_batch(
+            "CREATE TABLE active_sessions (jti TEXT PRIMARY KEY);
+             INSERT INTO active_sessions VALUES ('signed-in');",
+        )
+        .unwrap();
 
     // 1. Test VACUUM INTO snapshot
     let snap_vacuum = tmp.path().join("backups/aetherflow_vacuum.sqlite");
@@ -68,6 +74,17 @@ fn sqlite_snapshot_vacuum_into_and_online_backup_produce_verified_snapshots() {
     assert_eq!(receipt_online.metadata.capture_method, "online_backup_api");
     assert_eq!(receipt_online.metadata.sqlite_user_version, 42);
     verify_file_with_sidecar(&snap_online).unwrap();
+
+    // Restoring either snapshot must not sign anyone back in.
+    let sessions = |path: &Path| -> i64 {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM active_sessions", [], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(sessions(&live_db), 1);
+    assert_eq!(sessions(&snap_vacuum), 0);
+    assert_eq!(sessions(&snap_online), 0);
 }
 
 #[test]
