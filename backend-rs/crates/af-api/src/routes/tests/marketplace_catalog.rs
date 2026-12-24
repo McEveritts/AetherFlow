@@ -521,19 +521,7 @@ async fn marketplace_catalog_exposes_retained_purge_only_for_authenticated_prove
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let job_id = body["job_id"].as_str().unwrap();
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let mut interval = tokio::time::interval(std::time::Duration::from_millis(5));
-            loop {
-                if let Some(outcome) = af_services::get_package_job_outcome(package) {
-                    if outcome.job_id == job_id {
-                        break outcome;
-                    }
-                }
-                interval.tick().await;
-            }
-        })
-        .await
-        .expect("dispatched lifecycle job did not finish");
+        let outcome = wait_for_package_job(package, job_id).await;
         assert_eq!(outcome.status, "completed", "{outcome:?}");
     }
     async fn fetch_catalog_map(

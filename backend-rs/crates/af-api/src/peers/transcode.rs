@@ -1543,7 +1543,9 @@ pub(crate) async fn refresh_local_capabilities_if_stale(
 }
 
 fn sample_local_worker_load_sync() -> WorkerLoadSnapshot {
-    let metrics = af_hardware::get_system_metrics_core();
+    let Some(metrics) = af_hardware::get_system_metrics_core() else {
+        return WorkerLoadSnapshot::default();
+    };
     let cpu_usage_pct = metrics
         .cpu_usage
         .is_finite()

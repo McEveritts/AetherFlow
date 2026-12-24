@@ -102,6 +102,88 @@ async fn test_streaming_pinned_cached_degraded_telemetry_and_artwork_denial() {
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// Opening the Streaming page once froze the whole server: the dashboard kept the
+/// only writer connection while it waited for the media server, and its posters
+/// waited for that connection on every server thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_media_server_does_not_hold_up_unrelated_requests() {
+    if crate::plugins::tests::run_plugin_test_in_subprocess() {
+        return;
+    }
+    use std::time::{Duration, Instant};
+    let path = init_isolated_streaming_db("slow_media_server");
+    let counts_requested = std::sync::Arc::new(tokio::sync::Notify::new());
+    let requested = counts_requested.clone();
+    let identity = || async { Json(serde_json::json!({"Id":"saved","ServerName":"Synthetic"})) };
+    let router = axum::Router::new()
+        .route("/System/Info", axum::routing::get(identity))
+        .route("/System/Info/Public", axum::routing::get(identity))
+        .route(
+            "/Items/Counts",
+            axum::routing::get(move || async move {
+                requested.notify_one();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                Json(serde_json::json!({}))
+            }),
+        )
+        .route(
+            "/Sessions",
+            axum::routing::get(|| async { Json(serde_json::json!([])) }),
+        )
+        .route(
+            "/Items/:id/Images/Primary",
+            axum::routing::get(|| async { ([("content-type", "image/png")], "poster") }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    af_db::get_conn()
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO streaming_servers(provider,name,url,api_key,server_id,enabled) VALUES('jellyfin','Synthetic',?1,'fixture-key','saved',1)",
+            [&url],
+        )
+        .unwrap();
+    let admin = AuthUser {
+        user_id: 1,
+        username: "admin".into(),
+        role: "admin".into(),
+        jti: "fixture".into(),
+        plugin_id: None,
+        plugin_scopes: vec![],
+    };
+
+    let dashboard = tokio::spawn(cached_provider_telemetry("jellyfin"));
+    counts_requested.notified().await;
+    let posters: Vec<_> = (0..8)
+        .map(|item| {
+            tokio::spawn(get_streaming_artwork(
+                Extension(admin.clone()),
+                Path(format!("item-{item}")),
+                Query(HashMap::new()),
+            ))
+        })
+        .collect();
+    let mut slowest = Duration::ZERO;
+    while !dashboard.is_finished() || posters.iter().any(|poster| !poster.is_finished()) {
+        let asked = Instant::now();
+        tokio::spawn(async {}).await.unwrap();
+        slowest = slowest.max(asked.elapsed());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    assert!(
+        slowest < Duration::from_secs(1),
+        "an unrelated request waited {slowest:?}"
+    );
+    assert!(dashboard.await.unwrap().is_ok());
+    for poster in posters {
+        assert_eq!(poster.await.unwrap().status(), StatusCode::OK);
+    }
+    server.abort();
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
 #[tokio::test]
 async fn test_watch_history_sync_does_not_fabricate_metadata_bytes_or_now_timestamps() {
     if crate::plugins::tests::run_plugin_test_in_subprocess() {

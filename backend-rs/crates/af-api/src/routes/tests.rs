@@ -47,6 +47,30 @@ pub(super) fn lifecycle_status_fixture() -> (std::path::PathBuf, rusqlite::Conne
     (root, rusqlite::Connection::open(path).unwrap())
 }
 
+/// Waits until a dispatched package job has finished and released the lifecycle lock.
+///
+/// The pause starts after each check. A fixed interval catches up on missed ticks, and because every
+/// check opens its own database connection, a busy machine then spends its time on checks and
+/// starves the job.
+pub(super) async fn wait_for_package_job(
+    package: &str,
+    job_id: &str,
+) -> af_services::PackageJobOutcome {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(outcome) = af_services::get_package_job_outcome(package) {
+                if outcome.job_id == job_id {
+                    let _finished = af_services::PACKAGE_LIFECYCLE_MUTEX.lock().await;
+                    return outcome;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("dispatched lifecycle job did not finish")
+}
+
 pub(super) fn progress_test_user(role: &str, plugin: Option<&str>) -> AuthUser {
     AuthUser {
         user_id: 1,

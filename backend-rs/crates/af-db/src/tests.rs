@@ -1,5 +1,5 @@
 use crate::crypto::{encrypt_with_key, AES_MASTER_KEY};
-use crate::pool::{build_read_pool, migrate};
+use crate::pool::{build_read_pool, migrate, prune_expired_data_with_connection};
 use crate::*;
 use chrono::Utc;
 use once_cell::sync::Lazy;
@@ -412,6 +412,62 @@ fn test_per_user_broadcast_notification_reads_isolate_users() {
     assert_eq!(
         count_unread_notifications_for_user_with_conn(&conn, 2).unwrap(),
         0
+    );
+}
+
+#[test]
+fn pruning_runs_on_the_real_schema_and_removes_old_notifications() {
+    let _guard = TEST_DB_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    env::set_var("DB_PATH", ":memory:");
+    init_db().unwrap();
+    let conn = get_conn().unwrap();
+    conn.execute_batch(
+        "DELETE FROM users;
+         INSERT INTO users (id, username, role, account_type) VALUES
+            (1, 'ada', 'admin', 'human'), (2, 'bo', 'user', 'human'),
+            (3, 'peer-1', 'user', 'peer');
+         INSERT INTO notifications (id, user_id, title, message, read, created_at) VALUES
+            (1, 1, 'own, read, 29 days', '', 1, datetime('now', '-29 days')),
+            (2, 1, 'own, read, 31 days', '', 1, datetime('now', '-31 days')),
+            (3, 1, 'own, unread, 89 days', '', 0, datetime('now', '-89 days')),
+            (4, 1, 'own, unread, 91 days', '', 0, datetime('now', '-91 days')),
+            (5, NULL, 'all, read by everyone, 29 days', '', 0, datetime('now', '-29 days')),
+            (6, NULL, 'all, read by everyone, 31 days', '', 0, datetime('now', '-31 days')),
+            (7, NULL, 'all, read by one, 89 days', '', 0, datetime('now', '-89 days')),
+            (8, NULL, 'all, read by one, 91 days', '', 0, datetime('now', '-91 days')),
+            (9, 1, 'not delivered yet', '', 1, datetime('now', '-91 days')),
+            (10, 1, 'delivered', '', 1, datetime('now', '-31 days')),
+            (11, 1, 'RFC 3339 date', '', 1, '2001-01-01T00:00:00Z');
+         INSERT INTO notification_reads (notification_id, user_id) VALUES
+            (5, 1), (5, 2), (6, 1), (6, 2), (7, 1), (8, 1);
+         INSERT INTO notification_delivery_log (channel_id, channel_type, notification_id, status)
+            VALUES (1, 'webhook', 9, 'pending'), (1, 'webhook', 10, 'delivered');",
+    )
+    .unwrap();
+
+    let failures = prune_expired_data_with_connection(&conn);
+    assert!(failures.is_empty(), "{failures:?}");
+
+    let ids = |sql: &str| -> Vec<i64> {
+        let mut stmt = conn.prepare(sql).unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    assert_eq!(
+        ids("SELECT id FROM notifications ORDER BY id"),
+        [1, 3, 5, 7, 9]
+    );
+    assert_eq!(
+        ids("SELECT DISTINCT notification_id FROM notification_reads ORDER BY 1"),
+        [5, 7]
+    );
+    assert_eq!(
+        count_unread_notifications_for_user_with_conn(&conn, 1).unwrap(),
+        1
+    );
+    assert_eq!(
+        count_unread_notifications_for_user_with_conn(&conn, 2).unwrap(),
+        1
     );
 }
 
