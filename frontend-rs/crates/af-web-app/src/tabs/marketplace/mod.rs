@@ -1,14 +1,11 @@
-use super::contracts::{grid_resource, use_api_typed_when, Records, SharedRecord};
-use crate::state::{
-    app, json_rows, json_rows_ref, use_api_when, ApiResource, AppContext, PeerArea,
-};
+use crate::state::{app, use_api_typed_when, ApiResource, AppContext, PeerArea};
 use crate::tabs::l10n::{fmt_label, tt, tt_with};
 use crate::tabs::l10n::{ActionMenu, Badge, Drawer, Modal, SearchInput, TabPanel, TabsBar};
 use af_web_core::{
     api::ApiClient,
-    models::{MarketplaceApp, MarketplaceJobOutcome, PackageLifecycleRecord},
+    models::{api_services::PluginCatalog, MarketplaceApp, MarketplaceJobOutcome},
 };
-use af_web_ui::{use_worker_rows, Icon, IconName, TabCount};
+use af_web_ui::{use_worker_rows_indexed, Icon, IconName, TabCount};
 use gloo_events::EventListener;
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -34,14 +31,14 @@ pub fn MarketplaceTab() -> impl IntoView {
     let context = app();
     let can_read_marketplace = Signal::derive(move || context.can_read_area(PeerArea::Marketplace));
     let can_read_services = Signal::derive(move || context.can_read_area(PeerArea::Services));
-    let catalog = grid_resource(use_api_typed_when::<Records<SharedRecord<MarketplaceApp>>>(
+    let catalog = use_api_typed_when::<MarketplaceCatalog>(
         can_read_marketplace,
         Signal::derive(move || {
             context.marketplace_revision.track();
             "/api/v1/public/marketplace".to_string()
         }),
-    ));
-    let plugins = use_api_when(
+    );
+    let plugins = use_api_typed_when::<Option<PluginCatalog>>(
         can_read_services,
         Signal::derive(move || {
             context.marketplace_revision.track();
@@ -66,39 +63,28 @@ pub fn MarketplaceTab() -> impl IntoView {
     let query = RwSignal::new(String::new());
     let category = RwSignal::new("All".to_string());
     let active = RwSignal::new("catalog".to_string());
-    let rows: Signal<Vec<Value>> = Memo::new(move |_| {
-        let mut rows = catalog
-            .data
-            .with(json_rows)
-            .into_iter()
-            .map(catalog_row)
-            .collect::<Vec<_>>();
-        rows.sort_by_key(|v| field(v, &["name", "id"]).to_lowercase());
+    let rows: Signal<Vec<MarketplaceApp>> = Memo::new(move |_| {
+        let mut rows = catalog.data.with(|catalog| catalog.apps.clone());
+        rows.sort_by_cached_key(|app| app_name(app).to_lowercase());
         rows
     })
     .into();
-    let matches = use_worker_rows(
-        rows,
-        query.into(),
-        vec![
-            "name".into(),
-            "id".into(),
-            "desc".into(),
-            "description".into(),
-            "category".into(),
-        ],
-    );
+    let matches = use_worker_rows_indexed(rows, query.into(), |app: &MarketplaceApp| {
+        [&app.name, &app.id, &app.desc, &app.category]
+            .map(String::as_str)
+            .join(" ")
+    });
     let filtered = Memo::new(move |_| {
         let category = category.get();
         let active = active.get();
         matches
             .get()
             .into_iter()
-            .filter(|v| category == "All" || domain(v) == category)
-            .filter(|v| catalog_tab_matches(&active, v))
+            .filter(|app| category == "All" || domain(app) == category)
+            .filter(|app| catalog_tab_matches(&active, app))
             .collect::<Vec<_>>()
     });
-    let pending = RwSignal::new(None::<(Value, String)>);
+    let pending = RwSignal::new(None::<(MarketplaceApp, &'static str)>);
     let confirm = RwSignal::new(false);
     let channel_pending = RwSignal::new(None::<PendingChannelSwitch>);
     let channel_confirm = RwSignal::new(false);
@@ -125,20 +111,18 @@ pub fn MarketplaceTab() -> impl IntoView {
         let mut finished = Vec::new();
         ops.jobs.update(|jobs| {
             for row in rows {
-                let id = field(&row, &["id"]);
-                let status = field(&row, &["status"]);
-                if id.is_empty() {
-                    continue;
-                }
+                let status = row.status.as_str();
                 if matches!(
-                    status.as_str(),
+                    status,
                     "installing" | "updating" | "uninstalling" | "reinstalling"
-                ) && jobs.get(&id).is_none_or(|job| {
+                ) && jobs.get(&row.id).is_none_or(|job| {
                     !job.active
-                        && !field(&row, &["job_id"]).is_empty()
-                        && field(&row, &["job_id"]) != job.job_id
+                        && row
+                            .job_id
+                            .as_ref()
+                            .is_some_and(|id| !id.is_empty() && *id != job.job_id)
                 }) {
-                    let action = match status.as_str() {
+                    let action = match status {
                         "updating" => "update",
                         "uninstalling" => "uninstall",
                         "reinstalling" => "reinstall",
@@ -147,24 +131,24 @@ pub fn MarketplaceTab() -> impl IntoView {
                     let mut job = PackageJob::new(action, 0, &row);
                     job.accepted = true;
                     job.observed = true;
-                    job.job_id = field(&row, &["job_id"]);
-                    job.started_at = field(&row, &["started_at"]);
-                    job.status = status.clone();
-                    job.progress = row["progress"].as_f64().unwrap_or(0.0).clamp(0.0, 100.0);
-                    job.push_log(field(&row, &["log_line"]));
-                    jobs.insert(id.clone(), job);
+                    job.job_id = row.job_id.clone().unwrap_or_default();
+                    job.started_at = row.started_at.clone().unwrap_or_default();
+                    job.status = status.into();
+                    job.progress = f64::from(row.progress.clamp(0, 100));
+                    job.push_log(row.log_line.clone());
+                    jobs.insert(row.id.clone(), job);
                 }
-                if let Some(job) = jobs.get_mut(&id).filter(|j| j.active && j.accepted) {
-                    let last = &row["last_job"];
+                if let Some(job) = jobs.get_mut(&row.id).filter(|j| j.active && j.accepted) {
                     // Only a matching immutable receipt can resolve an active local operation.
-                    if (!job.job_id.is_empty() && field(last, &["job_id"]) == job.job_id)
-                        || (job.job_id.is_empty()
-                            && !job.started_at.is_empty()
-                            && field(last, &["started_at"]) == job.started_at)
-                    {
-                        job.observe(last);
+                    if let Some(last) = row.last_job.as_ref().filter(|last| {
+                        (!job.job_id.is_empty() && last.job_id == job.job_id)
+                            || (job.job_id.is_empty()
+                                && !job.started_at.is_empty()
+                                && last.started_at == job.started_at)
+                    }) {
+                        job.observe(JobReport::from(last));
                     }
-                    if lifecycle(&status) && status != "running" {
+                    if lifecycle(status) && status != "running" {
                         job.observed = true;
                     }
                     // Older servers can omit job identities. A changed, authenticated
@@ -173,8 +157,7 @@ pub fn MarketplaceTab() -> impl IntoView {
                     if job.active
                         && job.job_id.is_empty()
                         && job.started_at.is_empty()
-                        && row["inventory_authenticated"] != false
-                        && row["inventory_known"] != false
+                        && managed_inventory(&row)
                         && ((job.action == "install"
                             && !job.was_installed
                             && status == "installed")
@@ -191,7 +174,7 @@ pub fn MarketplaceTab() -> impl IntoView {
                         );
                     }
                     if !job.active {
-                        finished.push((id, job.status.clone(), job.error.clone()));
+                        finished.push((row.id, job.status.clone(), job.error.clone()));
                     }
                 }
             }
@@ -271,14 +254,16 @@ pub fn MarketplaceTab() -> impl IntoView {
             can_read_marketplace.get(),
             catalog.loading.get(),
             catalog.error.with(Option::is_some),
-            catalog.data.with(Value::is_null),
+            catalog.data.with(|catalog| catalog.loaded),
             rows.with(Vec::is_empty),
         );
         let include_plugins = can_read_services.get() && plugins.error.with(Option::is_none);
         rows.with(|rows| {
-            plugins.data.with(|plugins_data| {
-                marketplace_tab_counts(rows, plugins_data, include_catalog, include_plugins)
-            })
+            let plugin_count = plugins
+                .data
+                .with(|data| data.as_ref().map(|data| data.plugins.len()))
+                .filter(|_| include_plugins);
+            marketplace_tab_counts(rows, include_catalog, plugin_count)
         })
     });
     // The toolbar always renders; its controls are live, and its "{n} matching"
@@ -288,7 +273,7 @@ pub fn MarketplaceTab() -> impl IntoView {
             can_read_marketplace.get(),
             catalog.loading.get(),
             catalog.error.with(Option::is_some),
-            catalog.data.with(Value::is_null),
+            catalog.data.with(|catalog| catalog.loaded),
             rows.with(Vec::is_empty),
         )
     };
@@ -392,7 +377,7 @@ pub fn MarketplaceTab() -> impl IntoView {
             />
             <TabPanel id_prefix="marketplace" id=Signal::derive(move || active.get())>
                 <Show when=move || active.get() == "plugins">
-                    <PluginCatalog resource=plugins />
+                    <InstalledPlugins resource=plugins />
                 </Show>
                 <Show when=move || active.get() != "plugins">
                     <div class="af-mkt-body">
@@ -416,7 +401,7 @@ pub fn MarketplaceTab() -> impl IntoView {
                         </Show>
                         <Show when=move || {
                             !context.is_admin()
-                                || rows.with(|rows| rows.iter().any(|p| p["inventory_authenticated"] == false))
+                                || rows.with(|rows| rows.iter().any(|app| !app.inventory_authenticated))
                         }>
                             <div
                                 role="status"
@@ -453,6 +438,35 @@ pub fn MarketplaceTab() -> impl IntoView {
                                 >
                                     {move || tt(context, "Retry")}
                                 </button>
+                            </div>
+                        </Show>
+                        <Show when=move || catalog.data.with(|catalog| !catalog.rejected.is_empty())>
+                            <div
+                                role="status"
+                                class="af-v2-callout"
+                                data-tone="warn"
+                                data-testid="catalog-rejected"
+                            >
+                                <div class="af-mkt-callout-row">
+                                    <Icon name=IconName::CircleAlert class="af-mkt-callout-icon" />
+                                    <span>
+                                        {move || {
+                                            let apps = catalog.data.with(|catalog| {
+                                                catalog
+                                                    .rejected
+                                                    .iter()
+                                                    .map(|app| format!("{} ({})", app.id, app.error))
+                                                    .collect::<Vec<_>>()
+                                                    .join(", ")
+                                            });
+                                            tt_with(
+                                                context,
+                                                "Some apps are not listed because their catalog entry could not be read: {apps}",
+                                                &[("apps", &apps)],
+                                            )
+                                        }}
+                                    </span>
+                                </div>
                             </div>
                         </Show>
                         // A disabled fieldset disables the search box and the select
@@ -520,12 +534,11 @@ pub fn MarketplaceTab() -> impl IntoView {
                         >
                             <For
                                 each=move || filtered.get()
-                                key=|v| field(v, &["id"])
-                                children=move |package| {
-                                    let id = field(&package, &["id"]);
+                                key=|app| app.id.clone()
+                                children=move |app| {
                                     view! {
                                         <PackageCard
-                                            id
+                                            id=app.id
                                             rows
                                             ops
                                             pending
@@ -565,56 +578,33 @@ pub fn MarketplaceTab() -> impl IntoView {
                     pending
                         .get()
                         .map(|(package, action)| {
-                            let name = field(&package, &["name", "id"]);
-                            let title = match action.as_str() {
-                                "uninstall" => tt_with(context, "Uninstall {name}", &[("name", &(name).to_string())]),
-                                "purge" => tt_with(context, "Purge retained data for {name}", &[("name", &(name).to_string())]),
-                                "reinstall" => tt_with(context, "Repair {name}", &[("name", &(name).to_string())]),
-                                "update" => tt_with(context, "Update {name}", &[("name", &name)]),
-                                _ => tt_with(context, "Install {name}", &[("name", &(name).to_string())]),
-                            };
-                            let requirements = package["config_schema"]["required"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(Value::as_str)
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            let message = match action.as_str() {
+                            let name = app_name(&package).to_string();
+                            let title = tt_with(
+                                context,
+                                match action {
+                                    "uninstall" => "Uninstall {name}",
+                                    "purge" => "Purge retained data for {name}",
+                                    "reinstall" => "Repair {name}",
+                                    _ => "Update {name}",
+                                },
+                                &[("name", &name)],
+                            );
+                            let message = match action {
                                 "uninstall" => tt(context, "Remove the application and keep its data, configuration, secrets, and allocated port for a later reinstall."),
                                 "purge" => tt(context, "Permanently delete retained AetherFlow-managed data, configuration, secrets, and allocated port for this uninstalled application. This cannot be undone."),
                                 "reinstall" => tt(context, "Reapply the installer using the existing configuration and data. The application may restart."),
-                                "update" => tt_with(context, "Marketplace.forwardOnlyUpdate", &[("name", &name)]),
-                                _ => {
-                                    let details = if requirements.is_empty() {
-                                        tt(context, "Review this package's configuration before continuing.")
-                                    } else {
-                                        tt_with(context, "Required settings: {requirements}.", &[("requirements", &requirements)])
-                                    };
-                                    tt_with(context, "Install {name} using the host's configured installer settings. {details}", &[("name", &name), ("details", &details)])
-                                }
-                            };
-                            let action = if action == "uninstall" {
-                                "uninstall"
-                            } else if action == "purge" {
-                                "purge"
-                            } else if action == "reinstall" {
-                                "reinstall"
-                            } else if action == "update" {
-                                "update"
-                            } else {
-                                "install"
+                                _ => tt_with(context, "Marketplace.forwardOnlyUpdate", &[("name", &name)]),
                             };
                             // Removing an application or its data is the one destructive
                             // confirmation; the others are ordinary main actions.
                             let destructive = matches!(action, "uninstall" | "purge");
-                            let package_id = StoredValue::new(field(&package, &["id"]));
+                            let package_id = StoredValue::new(package.id.clone());
                             let package_snapshot = StoredValue::new(package);
                             let live_package = move || {
                                 let id = package_id.get_value();
                                 rows.with(|rows| {
                                     rows.iter()
-                                        .find(|v| v["id"] == id)
+                                        .find(|app| app.id == id)
                                         .cloned()
                                         .unwrap_or_else(|| package_snapshot.get_value())
                                 })
@@ -623,7 +613,7 @@ pub fn MarketplaceTab() -> impl IntoView {
                                 let id = package_id.get_value();
                                 rows.with_untracked(|rows| {
                                     rows.iter()
-                                        .find(|v| v["id"] == id)
+                                        .find(|app| app.id == id)
                                         .cloned()
                                         .unwrap_or_else(|| package_snapshot.get_value())
                                 })
@@ -836,10 +826,10 @@ fn catalog_counts_available(
     can_read: bool,
     loading: bool,
     has_error: bool,
-    data_is_null: bool,
+    loaded: bool,
     rows_empty: bool,
 ) -> bool {
-    can_read && (!rows_empty || (!has_error && !loading && !data_is_null))
+    can_read && (!rows_empty || (!has_error && !loading && loaded))
 }
 
 /// The no-match panel shows when nothing matches. With rows present that is the
@@ -855,21 +845,21 @@ fn no_match_visible(
     can_read && filtered_empty && (!rows_empty || (!loading && !has_error))
 }
 
-/// Whether `row` belongs under the catalog sub-tab `key`. Shared by both the
+/// Whether `app` belongs under the catalog sub-tab `key`. Shared by both the
 /// filtered grid and the count badge on each tab button; unknown keys match every row.
-fn catalog_tab_matches(key: &str, row: &Value) -> bool {
+fn catalog_tab_matches(key: &str, app: &MarketplaceApp) -> bool {
     match key {
-        "installed" => installed(row),
-        "updates" => update_ready(row),
+        "installed" => installed(app),
+        "updates" => update_ready(app),
         _ => true,
     }
 }
 
+/// `plugins` is `None` until the plugin list can be shown.
 fn marketplace_tab_counts(
-    rows: &[Value],
-    plugins_data: &Value,
+    rows: &[MarketplaceApp],
     include_catalog: bool,
-    include_plugins: bool,
+    plugins: Option<usize>,
 ) -> Vec<(String, TabCount)> {
     let mut counts = Vec::with_capacity(4);
     if include_catalog {
@@ -888,9 +878,8 @@ fn marketplace_tab_counts(
             TabCount::with_tone(updates_count, (updates_count > 0).then_some("warn")),
         ));
     }
-    if include_plugins && !plugins_data.is_null() {
-        let plugin_count = plugin_rows_ref(plugins_data).len();
-        counts.push(("plugins".into(), TabCount::neutral(plugin_count)));
+    if let Some(plugins) = plugins {
+        counts.push(("plugins".into(), TabCount::neutral(plugins)));
     }
     counts
 }
@@ -938,17 +927,24 @@ mod tests {
 
     #[test]
     fn lifecycle_observation_rejects_stale_and_identity_free_terminal_receipts() {
-        let mut job = PackageJob::new("install", 1, &json!({}));
-        assert!(!job.observe(&json!({"status":"completed"})));
+        let report = |job_id, action, status| JobReport {
+            job_id,
+            action,
+            status,
+            ..Default::default()
+        };
+        let mut job = PackageJob::new("install", 1, &MarketplaceApp::default());
+        assert!(!job.observe(report("", "", "completed")));
         job.accepted = true;
-        assert!(!job.observe(&json!({"status":"completed"})));
+        assert!(!job.observe(report("", "", "completed")));
         job.job_id = "current".into();
-        assert!(!job.observe(&json!({"job_id":"old","action":"install","status":"completed"})));
-        assert!(
-            !job.observe(&json!({"job_id":"current","action":"uninstall","status":"completed"}))
-        );
+        assert!(!job.observe(report("old", "install", "completed")));
+        assert!(!job.observe(report("current", "uninstall", "completed")));
         assert!(job.active);
-        assert!(job.observe(&json!({"job_id":"current","action":"install","status":"failed","error":"installer failed"})));
+        assert!(job.observe(JobReport {
+            message: "installer failed",
+            ..report("current", "install", "failed")
+        }));
         assert_eq!(job.error.as_deref(), Some("installer failed"));
     }
 }

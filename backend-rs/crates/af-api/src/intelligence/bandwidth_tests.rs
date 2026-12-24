@@ -1,6 +1,6 @@
 use super::bandwidth::{
-    apply_deluge_bandwidth_to_url, apply_qbittorrent_bandwidth_inner, plan_limits, AdvisorInputs,
-    TorrentRpcApplyError,
+    apply_deluge_bandwidth_to_url, apply_qbittorrent_bandwidth_inner, parse_ai_recommendation,
+    plan_limits, AdvisorInputs, TorrentRpcApplyError,
 };
 use crate::metrics_rollup::Throughput;
 use af_services::network_usage::AppRate;
@@ -220,4 +220,40 @@ fn heavy_load_lowers_limits_but_never_to_unlimited() {
     });
     assert_eq!(busy.0.limit, 102_400.0 * 0.45);
     assert_eq!(busy.1.limit, 5_120.0);
+}
+
+#[test]
+fn an_ai_recommendation_is_used_only_in_the_shape_the_dashboard_reads() {
+    let (down, up) = plan_limits(&AdvisorInputs::default());
+    let parse = |answer: &str| {
+        parse_ai_recommendation(answer, &down, &up)
+            .map(|recommendation| serde_json::to_value(recommendation).unwrap())
+    };
+    assert_eq!(
+        parse(
+            "```json\n{\"recommended_upload_kbps\": 20000, \"recommended_download_kbps\": 40000, \
+             \"reasoning\": \"Room for streams\", \"confidence\": 0.7, \"swarm_health\": \"healthy\", \
+             \"suggestions\": [\"Limit seeding\"], \"thoughts\": \"internal\"}\n```"
+        ),
+        Ok(serde_json::json!({
+            "recommended_upload_kbps": 20000,
+            "recommended_download_kbps": 40000,
+            "reasoning": "Room for streams",
+            "confidence": 0.7,
+            "swarm_health": "healthy",
+            "suggestions": ["Limit seeding"],
+        }))
+    );
+    for rejected in [
+        // Not the promised shape: the calculated plan is used instead.
+        r#"{"upload": 20000, "download": 40000}"#,
+        r#"{"recommended_upload_kbps": 20000, "recommended_download_kbps": 40000, "suggestions": "none"}"#,
+        r#"{"recommended_upload_kbps": 20000, "recommended_download_kbps": 40000, "confidence": "high"}"#,
+        "no idea",
+        // Zero means unlimited, and the other is far above the line speed.
+        r#"{"recommended_upload_kbps": 0, "recommended_download_kbps": 40000}"#,
+        r#"{"recommended_upload_kbps": 20000, "recommended_download_kbps": 99999999}"#,
+    ] {
+        assert!(parse(rejected).is_err(), "{rejected}");
+    }
 }

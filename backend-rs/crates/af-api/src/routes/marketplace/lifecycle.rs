@@ -1,5 +1,6 @@
 use crate::ws::broadcast_ws_message;
-use af_models::AppIngressConfig;
+use af_models::api_services::DiagnosticFailure;
+use af_models::{AppIngressConfig, PackageProgressEvent, PACKAGE_PROGRESS_EVENT};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
 use std::env;
@@ -219,24 +220,19 @@ pub(in crate::routes) fn finish_package_lifecycle_with_recovery_and_retention(
         return;
     };
 
-    let mut ws_payload = serde_json::json!({
-        "type": "package:progress",
-        "package_id": pkg_id,
-        "action": action,
-        "status": outcome.status,
-        "progress": if succeeded { 100 } else { progress.min(95) },
-        "line": message,
-        "started_at": started_at,
-        "job_id": outcome.job_id,
-        "finished_at": outcome.finished_at,
+    broadcast_ws_message(&PackageProgressEvent {
+        kind: PACKAGE_PROGRESS_EVENT.to_string(),
+        package_id: pkg_id.to_string(),
+        job_id: outcome.job_id,
+        action: action.to_string(),
+        status: outcome.status,
+        progress: if succeeded { 100 } else { progress.min(95) },
+        line: message.to_string(),
+        started_at: started_at.to_string(),
+        finished_at: Some(outcome.finished_at),
+        expected_target_version: expected_target_version.map(str::to_string),
+        achieved_version: achieved_version.map(str::to_string),
     });
-    if let Some(target) = expected_target_version {
-        ws_payload["expected_target_version"] = serde_json::json!(target);
-    }
-    if let Some(achieved) = achieved_version {
-        ws_payload["achieved_version"] = serde_json::json!(achieved);
-    }
-    broadcast_ws_message(&ws_payload);
 }
 
 pub(in crate::routes) struct SystemUpdateLifecycleBlock {
@@ -256,9 +252,11 @@ impl IntoResponse for SystemUpdateLifecycleBlock {
     fn into_response(self) -> Response {
         (
             self.status,
-            Json(serde_json::json!({
-                "code": self.code, "message": self.message, "error_id": self.error_id,
-            })),
+            Json(DiagnosticFailure {
+                code: self.code.to_string(),
+                message: self.message.to_string(),
+                error_id: self.error_id,
+            }),
         )
             .into_response()
     }
@@ -494,20 +492,19 @@ pub(in crate::routes) fn emit_package_progress(
         return;
     };
     let progress = info.progress;
-    let mut payload = serde_json::json!({
-        "type": "package:progress",
-        "package_id": pkg_id,
-        "action": action,
-        "status": status,
-        "job_id": job_id,
-        "progress": progress,
-        "line": sanitized_line,
-        "started_at": started_at,
+    broadcast_ws_message(&PackageProgressEvent {
+        kind: PACKAGE_PROGRESS_EVENT.to_string(),
+        package_id: pkg_id.to_string(),
+        job_id: job_id.to_string(),
+        action: action.to_string(),
+        status: status.to_string(),
+        progress,
+        line: sanitized_line,
+        started_at: started_at.to_string(),
+        finished_at: None,
+        expected_target_version: target,
+        achieved_version: None,
     });
-    if let Some(target_ver) = target {
-        payload["expected_target_version"] = serde_json::json!(target_ver);
-    }
-    broadcast_ws_message(&payload);
 }
 
 pub(in crate::routes) fn is_oneshot_service_unit(unit: &str) -> bool {

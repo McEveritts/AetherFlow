@@ -5,7 +5,7 @@ use crate::state::{
 };
 use crate::tabs::l10n::{fmt_label, fmt_or_dash, fmt_time, format_count, tt, tt_with};
 use crate::tabs::l10n::{DataGrid, Drawer, EmptyState};
-use crate::tabs::services::ServiceLogsModal;
+use crate::tabs::services::{LogTarget, ServiceLogsModal};
 use af_web_core::api::ApiClient;
 use af_web_core::worker::{execute_worker_request, WorkerRequest, WorkerResponse};
 use af_web_ui::{use_worker_rows, GridColumn, Icon, IconName, SkeletonBox};
@@ -745,7 +745,7 @@ pub fn AuditTab() -> impl IntoView {
     // Services' logs dialog is Services' component: it is mounted beside the Audit root, not
     // inside it, so the Admin rules and the Audit exclusions of the shared v2 CSS never reach
     // it and it looks as it does on Services.
-    let log_service = RwSignal::new(None::<Value>);
+    let log_service = RwSignal::new(None::<LogTarget>);
     let log_open = RwSignal::new(false);
     view! {
         <section class="af-page af-audit" data-ui="v2">
@@ -771,14 +771,14 @@ pub fn AuditTab() -> impl IntoView {
                 && context.is_admin()
                 && context.can_read_area(PeerArea::Services)
         }>
-            <ServiceLogsModal open=log_open service=log_service />
+            <ServiceLogsModal open=log_open target=log_service />
         </Show>
     }
 }
 
 #[component]
 fn AuditAdminContent(
-    log_service: RwSignal<Option<Value>>,
+    log_service: RwSignal<Option<LogTarget>>,
     log_open: RwSignal<bool>,
 ) -> impl IntoView {
     let context = app();
@@ -1996,11 +1996,7 @@ fn AuditAdminContent(
                                             && context.is_admin()
                                             && context.can_read_area(PeerArea::Services)
                                         {
-                                            log_service.set(Some(json!({
-                                                "id": target.clone(),
-                                                "name": target.clone(),
-                                                "process": target,
-                                            })));
+                                            log_service.set(Some(LogTarget::unit(target)));
                                             drawer.set(false);
                                             log_open.set(true);
                                         }

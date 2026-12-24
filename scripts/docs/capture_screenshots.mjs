@@ -367,6 +367,11 @@ function buildAvatarSvg() {
 </svg>`;
 }
 
+/** `GET /api/v1/auth/services`: the server keys each service by its display name. */
+function serviceInventory(services) {
+  return Object.fromEntries(Object.values(services).map(({ name, ...service }) => [name, service]));
+}
+
 function buildFixtures(options = {}) {
   const streamingVariant = normalizeStreamingVariant(options.streamingVariant || 'default');
   const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : CAPTURE_NOW_MS;
@@ -840,8 +845,7 @@ function buildFixtures(options = {}) {
       components: [{ unit: 'af-librespeed.service', status: 'running', role: 'required' }],
     },
     // Opt-in (includeUptimeKuma), so the default fixture keeps the Overview's 16 services.
-    // Production backend DTO shape: omits cpu_pct/memory_mb so Port lands in fact cell 3,
-    // with a 5-digit reassigned port + "def :3004" tag to verify wrapping and containment.
+    // Port lands in fact cell 3, with a 5-digit reassigned port + "def :3004" tag to verify wrapping and containment.
     ...(options.includeUptimeKuma
       ? {
           uptimekuma: {
@@ -2852,7 +2856,7 @@ function buildFixtures(options = {}) {
     makeDailyTransfer,
     capacityHistory30d,
     marketplaceApps,
-    servicesMap,
+    serviceInventory: serviceInventory(servicesMap),
     adminServicesList,
     peersSnapshot,
     transcodeConfig,
@@ -2903,17 +2907,15 @@ function buildFixtures(options = {}) {
         model: 'AMD EPYC 7543P 32-Core Processor',
         cores: 32,
         threads: 64,
-        frequency_mhz: 3200,
       },
       memory: {
         type: 'DDR4 ECC 3200 MT/s',
         total_bytes: 128 * 1024 ** 3,
-        total_gb: 128,
         banks: 4,
       },
       gpus: [
-        { name: 'NVIDIA RTX 4000 SFF Ada Generation', product: 'RTX 4000 SFF Ada (20 GB)', vendor: 'NVIDIA' },
-        { name: 'Intel Arc Pro A40', product: 'Arc Pro A40 (6 GB · AV1 QSV)', vendor: 'Intel' },
+        { product: 'RTX 4000 SFF Ada (20 GB)', vendor: 'NVIDIA' },
+        { product: 'Arc Pro A40 (6 GB · AV1 QSV)', vendor: 'Intel' },
       ],
       network: [
         { name: 'enp5s0', mac: '02:42:ac:11:00:10', vendor: 'Mellanox Technologies', product: 'ConnectX-5 25GbE SFP28' },
@@ -2965,7 +2967,7 @@ function buildFixtures(options = {}) {
         read_bytes_sec: Math.round(142.8 * 1_048_576),
         write_bytes_sec: Math.round(58.4 * 1_048_576),
       },
-      disk_partitions: [
+      disks: [
         { mount_point: '/', device: '/dev/md0 (nvme0n1)', fs_type: 'ext4', used_gb: 118.4, total_gb: 500.0, used_pct: 23.7 },
         { mount_point: '/mnt/media', device: 'tank/media', fs_type: 'zfs', used_gb: 28400.0, total_gb: 48000.0, used_pct: 59.2 },
         { mount_point: '/mnt/nvme-cache', device: '/dev/nvme1n1p1', fs_type: 'xfs', used_gb: 412.0, total_gb: 2000.0, used_pct: 20.6 },
@@ -2975,16 +2977,16 @@ function buildFixtures(options = {}) {
         {
           name: 'NVIDIA RTX 4000 SFF Ada Generation',
           usage_pct: 42.5,
-          temperature_c: 54,
-          vram_used_mb: 7420,
-          vram_total_mb: 20480,
+          temp: 54,
+          memory_used: 7420,
+          memory_total: 20480,
         },
         {
           name: 'Intel Arc Pro A40 (AV1 / QuickSync)',
           usage_pct: 19.2,
-          temperature_c: 42,
-          vram_used_mb: 1420,
-          vram_total_mb: 6144,
+          temp: 42,
+          memory_used: 1420,
+          memory_total: 6144,
         },
       ],
       uptime: '42d 11h 18m',
@@ -3033,7 +3035,7 @@ function buildFixtures(options = {}) {
       disk_io_trend: 'increasing',
       network_trend: 'stable',
       predicted_bottleneck: 'Media ZFS pool projected at 65% in ~90 days',
-      confidence_score: '0.94',
+      confidence_score: 0.94,
       trend_summary:
         'Compute, memory, and 25GbE network headroom remain well within nominal envelopes across the 30-day rolling baseline. Offloaded NVENC transcoding on vega.example.com absorbs evening peak load smoothly.',
       warnings: [],
@@ -3714,7 +3716,7 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
 
   // Services & Marketplace & Plugins
   await page.route(/\/api(\/v1)?\/auth\/services(?:\?.*)?$/, (route) =>
-    json(route, fixtures.servicesMap),
+    json(route, fixtures.serviceInventory),
   );
   await page.route(/\/api(\/v1)?\/admin\/services(?:\?.*)?$/, (route) =>
     json(route, fixtures.adminServicesList),
@@ -3722,7 +3724,9 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
   await page.route(/\/api(\/v1)?(\/(public|auth|admin))?\/marketplace(?:\?.*)?$/, (route) =>
     json(route, fixtures.marketplaceApps),
   );
-  await page.route(/\/api(\/v1)?(\/auth)?\/plugins(?:\?.*)?$/, (route) => json(route, []));
+  await page.route(/\/api(\/v1)?(\/auth)?\/plugins(?:\?.*)?$/, (route) =>
+    json(route, { plugins: [], rejected: [] }),
+  );
 
   // Notifications & Pending Approvals
   await page.route(/\/api(\/v1)?(\/auth)?\/notifications(?:\?.*)?$/, (route) =>

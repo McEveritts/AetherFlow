@@ -1,15 +1,19 @@
 //! Settings → FlowAI: the default assistant, and one row per provider.
 use super::*;
+use crate::state::use_api_typed_when;
 use crate::tabs::ai_chat::catalog::{kind_label_key, provider_label, Catalog};
 use crate::tabs::ai_chat::errors;
 use crate::tabs::l10n::{fmt_or_dash, fmt_time, ActionMenu};
+use crate::tabs::typed_feedback::{is_decode_error, DecodeFeedback};
 use af_models::ai_models::{
-    cloud_provider_for_model, model_matches_provider, provider_info, ProviderKind,
-    PROVIDERS as PROVIDER_INFO, PROVIDER_ANTHROPIC, PROVIDER_ANTHROPIC_LOCAL, PROVIDER_CLAUDE_CLI,
-    PROVIDER_CODEX_CLI, PROVIDER_GEMINI, PROVIDER_GEMINI_ACP, PROVIDER_LM_STUDIO, PROVIDER_OLLAMA,
-    PROVIDER_OPENAI,
+    cloud_provider_for_model, model_matches_provider, provider_info, AiCatalog, AiProviderSource,
+    AiProviderStatus, AiProvidersStatus, CliAuthState, CliProviderStatus, CliSandboxState,
+    CliSignInMethod, LocalProviderStatus, ProviderKind, TestAiConnectionRequest,
+    TestAiConnectionResponse, PROVIDERS as PROVIDER_INFO, PROVIDER_ANTHROPIC,
+    PROVIDER_ANTHROPIC_LOCAL, PROVIDER_CLAUDE_CLI, PROVIDER_CODEX_CLI, PROVIDER_GEMINI,
+    PROVIDER_GEMINI_ACP, PROVIDER_LM_STUDIO, PROVIDER_OLLAMA, PROVIDER_OPENAI,
 };
-use af_web_core::api::ApiError;
+use af_web_core::api::{json_body, ApiError};
 use af_web_ui::{Icon, IconName};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -50,7 +54,7 @@ const AI_FIELDS: [&str; 14] = [
 /// The result of one "Test", kept with the request it describes.
 #[derive(Clone)]
 struct TestOutcome {
-    payload: Value,
+    request: TestAiConnectionRequest,
     error: Option<ApiError>,
 }
 
@@ -61,8 +65,8 @@ struct Panel {
     /// Captured at mount: click handlers have no reactive owner to look it up in.
     context: crate::state::AppContext,
     draft: JsonDraft,
-    status: ApiResource,
-    catalog: ApiResource,
+    status: ApiResource<Option<AiProvidersStatus>>,
+    catalog: ApiResource<Option<AiCatalog>>,
     /// The unmodified settings payload: key mask suffixes and the capability list.
     server: ApiResource,
     expanded: RwSignal<BTreeSet<&'static str>>,
@@ -72,23 +76,45 @@ struct Panel {
 }
 
 impl Panel {
-    fn entry(self, provider: &str) -> Value {
+    fn cli_entry(self, provider: &str) -> Option<CliProviderStatus> {
         self.status
             .data
-            .with(|status| status_entry(status, provider))
+            .with(|status| match status_entry(status.as_ref(), provider)? {
+                AiProviderStatus::Cli(entry) => Some(entry.clone()),
+                _ => None,
+            })
+    }
+
+    fn local_entry(self, provider: &str) -> Option<LocalProviderStatus> {
+        self.status
+            .data
+            .with(|status| match status_entry(status.as_ref(), provider)? {
+                AiProviderStatus::Local(entry) => Some(entry.clone()),
+                _ => None,
+            })
+    }
+
+    /// Where the server found a cloud key. `Unknown` when it did not say.
+    fn key_source(self, provider: &str) -> AiProviderSource {
+        self.status
+            .data
+            .with(|status| match status_entry(status.as_ref(), provider) {
+                Some(AiProviderStatus::Cloud(entry)) => entry.source,
+                _ => AiProviderSource::Unknown,
+            })
     }
 
     fn catalog(self) -> Catalog {
         self.catalog
             .data
-            .with(Catalog::parse)
+            .with(|catalog| catalog.as_ref().map(Catalog::from_api))
             .unwrap_or_else(|| Catalog::fallback(&draft_value(self.draft), true))
     }
 
     fn catalog_untracked(self) -> Catalog {
         self.catalog
             .data
-            .with_untracked(Catalog::parse)
+            .with_untracked(|catalog| catalog.as_ref().map(Catalog::from_api))
             .unwrap_or_else(|| {
                 let value = self
                     .draft
@@ -115,14 +141,14 @@ impl Panel {
         let Some(field) = key_field(provider) else {
             return KeyStatus::NotConfigured;
         };
-        let entry = self.entry(provider);
+        let source = self.key_source(provider);
         let configured = self.configured_list();
         self.server.data.with(|server| {
             self.draft.with(|d| {
                 let current = d.value().unwrap_or(Value::Null);
                 let environment = environment_supplied(
                     provider,
-                    entry["source"].as_str(),
+                    source,
                     &configured,
                     &text(d.baseline(), "anthropicEndpoint"),
                 );
@@ -146,7 +172,11 @@ impl Panel {
                 if enabled != saved {
                     return ("FlowAISettings.statusUnsaved", "warning");
                 }
-                cli_badge(enabled, &self.entry(provider), self.status.loading.get())
+                cli_badge(
+                    enabled,
+                    self.cli_entry(provider).as_ref(),
+                    self.status.loading.get(),
+                )
             }
             Some(ProviderKind::Local) => {
                 let field = match provider {
@@ -167,7 +197,12 @@ impl Panel {
                     .configured_list()
                     .as_array()
                     .is_some_and(|ids| ids.iter().any(|id| id == provider));
-                local_badge(&endpoint, dirty, configured, &self.entry(provider))
+                local_badge(
+                    &endpoint,
+                    dirty,
+                    configured,
+                    self.local_entry(provider).as_ref(),
+                )
             }
             _ => self.key_status(provider).badge(),
         }
@@ -202,7 +237,7 @@ impl Panel {
         let value = self
             .draft
             .with_untracked(|d| d.value().unwrap_or(Value::Null));
-        let payload = build_test_ai_payload(provider, &value);
+        let request = build_test_ai_request(provider, &value);
         self.test_ticket
             .update(|ticket| *ticket = ticket.wrapping_add(1));
         let ticket = self.test_ticket.get_untracked();
@@ -225,7 +260,10 @@ impl Panel {
         );
         spawn_local(async move {
             let result = ApiClient
-                .post("/api/v1/admin/settings/test-ai", Some(&payload))
+                .post_typed::<TestAiConnectionResponse>(
+                    "/api/v1/admin/settings/test-ai",
+                    Some(&json_body(&request)),
+                )
                 .await;
             if self.testing.try_get_untracked().is_none() || !fence.is_valid() {
                 return;
@@ -235,7 +273,7 @@ impl Panel {
                 results.insert(
                     provider,
                     TestOutcome {
-                        payload,
+                        request,
                         error: result.err(),
                     },
                 );
@@ -362,8 +400,8 @@ fn AdminProviders(
     let panel = Panel {
         context,
         draft,
-        status: use_api_when(can_read, Signal::derive(|| STATUS_PATH.to_string())),
-        catalog: use_api_when(
+        status: use_api_typed_when(can_read, Signal::derive(|| STATUS_PATH.to_string())),
+        catalog: use_api_typed_when(
             can_read,
             Signal::derive(|| "/api/v1/auth/ai/catalog".to_string()),
         ),
@@ -437,7 +475,9 @@ fn AdminProviders(
         let server = context.server_epoch.get_untracked();
         rechecking.set(true);
         spawn_local(async move {
-            let result = ApiClient.get(&format!("{STATUS_PATH}?refresh=1")).await;
+            let result = ApiClient
+                .get_typed::<AiProvidersStatus>(&format!("{STATUS_PATH}?refresh=1"))
+                .await;
             if rechecking.try_get_untracked().is_none() {
                 return;
             }
@@ -449,7 +489,7 @@ fn AdminProviders(
             }
             match result {
                 Ok(status) => {
-                    panel.status.commit(status);
+                    panel.status.commit(Some(status));
                     panel.catalog.refresh();
                 }
                 Err(error) => context.toast(tt(context, &error.message), true),
@@ -474,8 +514,12 @@ fn AdminProviders(
     let cli_description = ViewFn::from(move || {
         view! {
             {move || {
-                let run_as = panel.status.data.with(|status| status["runAs"].clone());
-                let (user, home) = (text(&run_as, "user"), text(&run_as, "home"));
+                let (user, home) = panel.status.data.with(|status| {
+                    status
+                        .as_ref()
+                        .map(|status| (status.run_as.user.clone(), status.run_as.home.clone()))
+                        .unwrap_or_default()
+                });
                 let intro = tt(context, "FlowAISettings.cliIntro");
                 if user.is_empty() || home.is_empty() {
                     view! { <span>{intro}</span> }.into_any()
@@ -546,6 +590,7 @@ fn AdminProviders(
             </div>
         </Show>
         <fieldset class="af-set-prov-stack min-w-0" disabled=move || !can_write.get()>
+            <DecodeFeedback resource=panel.catalog />
             <DefaultAssistant panel busy on_save blocked blocked_reason rebind />
             <SettingsGroup
                 title=kind_label_key(ProviderKind::Cli)
@@ -553,8 +598,11 @@ fn AdminProviders(
                 tools=recheck_tool
                 panel=false
             >
-                <Show when=move || panel.status.error.with(Option::is_some)
-                    && panel.status.data.with(Value::is_null)>
+                <DecodeFeedback resource=panel.status />
+                <Show when=move || panel.status.data.with(Option::is_none)
+                    && panel.status.error.with(|error| {
+                        error.as_ref().is_some_and(|error| !is_decode_error(error))
+                    })>
                     <div role="status" class="af-notice af-notice-info af-v2-callout" data-tone="accent">
                         <Icon name=IconName::Info />
                         <span>{move || tt(context, "FlowAISettings.statusUnavailable")}</span>

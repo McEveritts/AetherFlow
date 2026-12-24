@@ -977,10 +977,16 @@ mod browser {
         if text.trim().is_empty() {
             return Ok(serde_json::Value::Null);
         }
-        serde_json::from_str(text).map_err(|e| ApiError {
-            status,
-            message: format!("Invalid API response: {e}"),
-            code: None,
+        serde_json::from_str(text).map_err(|error| {
+            let unreadable = invalid_response(error);
+            if (200..300).contains(&status) {
+                return unreadable;
+            }
+            ApiError {
+                status,
+                code: None,
+                ..unreadable
+            }
         })
     }
     async fn csrf_token() -> Result<String, ApiError> {

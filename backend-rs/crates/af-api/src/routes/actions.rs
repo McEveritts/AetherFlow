@@ -5,6 +5,9 @@ use super::services::{
 };
 use crate::auth::{api_error, AuthUser, PeerPrincipal};
 use crate::ws::extract_client_ip;
+use af_models::api_notifications::{
+    ActionAlreadyResolved, ActionDecision, ActionReceiptError, PendingActionsPage,
+};
 use axum::extract::{Extension, Path, Query};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
@@ -98,15 +101,14 @@ pub(super) async fn list_pending_actions(
             }
         }
     }
-    let count = actions.len();
-    Json(serde_json::json!({
-        "actions": actions,
-        "filter": status_filter,
-        "count": count,
-        "total": total,
-        "limit": limit,
-        "offset": offset,
-    }))
+    Json(PendingActionsPage {
+        filter: Some(status_filter.to_string()),
+        count: Some(actions.len() as u64),
+        total: Some(total as u64),
+        limit: Some(limit as u64),
+        offset: Some(offset as u64),
+        actions: actions.into_iter().map(Into::into).collect(),
+    })
     .into_response()
 }
 
@@ -206,13 +208,13 @@ pub(super) async fn already_resolved_conflict_response(existing: af_db::PendingA
     };
     (
         StatusCode::CONFLICT,
-        Json(serde_json::json!({
-            "code": "CONFLICT",
-            "message": message,
-            "status": reconciled.status,
-            "job_unit": reconciled.job_unit,
-            "action": reconciled,
-        })),
+        Json(ActionAlreadyResolved {
+            code: "CONFLICT".into(),
+            message,
+            status: reconciled.status.clone(),
+            job_unit: reconciled.job_unit.clone(),
+            action: reconciled,
+        }),
     )
         .into_response()
 }
@@ -319,12 +321,13 @@ pub(super) async fn approve_action(
                         );
                         return (
                             StatusCode::SERVICE_UNAVAILABLE,
-                            Json(serde_json::json!({
-                                "code": "RESTART_RECEIPT_PERSISTENCE_FAILED",
-                                "message": "Deferred restart was scheduled, but saving its receipt failed; poll the receipt and inspect service logs instead of retrying.",
-                                "job_unit": job_unit,
-                                "action": action,
-                            })),
+                            Json(ActionReceiptError {
+                                code: "RESTART_RECEIPT_PERSISTENCE_FAILED".into(),
+                                message: "Deferred restart was scheduled, but saving its receipt failed; poll the receipt and inspect service logs instead of retrying.".into(),
+                                status: None,
+                                job_unit: Some(job_unit),
+                                action,
+                            }),
                         )
                             .into_response();
                     }
@@ -342,12 +345,12 @@ pub(super) async fn approve_action(
                 );
                 return (
                     StatusCode::ACCEPTED,
-                    Json(serde_json::json!({
-                        "status": "queued",
-                        "message": "Action approved; deferred restart queued. Poll its receipt before checking readiness.",
-                        "job_unit": job_unit,
-                        "action": queued_action,
-                    })),
+                    Json(ActionDecision {
+                        status: "queued".into(),
+                        message: "Action approved; deferred restart queued. Poll its receipt before checking readiness.".into(),
+                        job_unit: Some(job_unit),
+                        action: queued_action,
+                    }),
                 )
                     .into_response();
             }
@@ -372,12 +375,13 @@ pub(super) async fn approve_action(
                 );
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
-                    Json(serde_json::json!({
-                        "code": "RESTART_RECEIPT_UNAVAILABLE",
-                        "message": "Deferred restart was accepted without a valid receipt identity; check service state and logs before retrying.",
-                        "status": updated.status,
-                        "action": updated,
-                    })),
+                    Json(ActionReceiptError {
+                        code: "RESTART_RECEIPT_UNAVAILABLE".into(),
+                        message: "Deferred restart was accepted without a valid receipt identity; check service state and logs before retrying.".into(),
+                        status: Some(updated.status.clone()),
+                        job_unit: None,
+                        action: updated,
+                    }),
                 )
                     .into_response();
             }
@@ -425,12 +429,13 @@ pub(super) async fn approve_action(
                     );
                     return (
                         StatusCode::SERVICE_UNAVAILABLE,
-                        Json(serde_json::json!({
-                            "code": "RESTART_RECEIPT_UNAVAILABLE",
-                            "message": "Deferred restart outcome could not be confirmed with a durable receipt; inspect service state and logs instead of retrying.",
-                            "status": updated.status,
-                            "action": updated,
-                        })),
+                        Json(ActionReceiptError {
+                            code: "RESTART_RECEIPT_UNAVAILABLE".into(),
+                            message: "Deferred restart outcome could not be confirmed with a durable receipt; inspect service state and logs instead of retrying.".into(),
+                            status: Some(updated.status.clone()),
+                            job_unit: None,
+                            action: updated,
+                        }),
                     )
                         .into_response();
                 }
@@ -512,11 +517,12 @@ pub(super) async fn approve_action(
         &ip,
         ua,
     );
-    Json(serde_json::json!({
-        "status": "executed",
-        "message": "Action approved and executed successfully.",
-        "action": action,
-    }))
+    Json(ActionDecision {
+        status: "executed".into(),
+        message: "Action approved and executed successfully.".into(),
+        job_unit: None,
+        action,
+    })
     .into_response()
 }
 
@@ -558,11 +564,12 @@ pub(super) async fn reject_action(
         &ip,
         ua,
     );
-    Json(serde_json::json!({
-        "status": "rejected",
-        "message": "Action rejected",
-        "action": action,
-    }))
+    Json(ActionDecision {
+        status: "rejected".into(),
+        message: "Action rejected".into(),
+        job_unit: None,
+        action,
+    })
     .into_response()
 }
 

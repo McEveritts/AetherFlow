@@ -24,9 +24,12 @@ mod seccomp;
 #[cfg(test)]
 mod tests;
 
-use super::ai_providers::ChatMessage;
 use crate::auth::api_error;
-use af_models::ai_models::{self, PROVIDER_CLAUDE_CLI, PROVIDER_CODEX_CLI, PROVIDER_GEMINI_ACP};
+use af_models::ai_models::{
+    self, CliAuthState as AuthState, CliSandboxState, CliSignInMethod as SignInMethod,
+    PROVIDER_CLAUDE_CLI, PROVIDER_CODEX_CLI, PROVIDER_GEMINI_ACP,
+};
+use af_models::api_assistant::ChatMessage;
 use axum::http::StatusCode;
 use axum::response::Response;
 use chrono::{DateTime, Utc};
@@ -41,7 +44,7 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 
 pub(crate) use redact::sanitize_detail;
-pub(crate) use sandbox::{SandboxConfig, SandboxState};
+pub(crate) use sandbox::SandboxConfig;
 
 pub(crate) const DEFAULT_CLI_HOME: &str = "/var/lib/aetherflow/ai-cli";
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -650,41 +653,6 @@ fn timeout_error(rt: &CliRuntime) -> CliError {
     )
 }
 
-/// Sign-in state reported by a probe.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum AuthState {
-    LoggedIn,
-    LoggedOut,
-    #[default]
-    Unknown,
-}
-
-impl AuthState {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::LoggedIn => "logged_in",
-            Self::LoggedOut => "logged_out",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
-/// How a signed-in CLI is billed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SignInMethod {
-    Subscription,
-    ApiKey,
-}
-
-impl SignInMethod {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Subscription => "subscription",
-            Self::ApiKey => "api_key",
-        }
-    }
-}
-
 /// A model offered by a CLI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CliModel {
@@ -718,7 +686,7 @@ pub(crate) struct CliStatus {
     pub(crate) models_discovered: bool,
     pub(crate) login_command: String,
     pub(crate) error: Option<String>,
-    pub(crate) sandbox: SandboxState,
+    pub(crate) sandbox: CliSandboxState,
     /// Set when no probe ran because every CLI slot was in use.
     pub(crate) skipped: bool,
     pub(crate) checked_at: DateTime<Utc>,

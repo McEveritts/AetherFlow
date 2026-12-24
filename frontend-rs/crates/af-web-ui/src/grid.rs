@@ -44,11 +44,12 @@ pub fn use_grid_rows(
     })
 }
 
-fn use_worker_rows_indexed(
-    rows: Signal<Vec<Value>>,
+/// Worker-backed filtering of any row type by the text that `index_row` returns.
+pub fn use_worker_rows_indexed<T: Clone + Send + Sync + 'static>(
+    rows: Signal<Vec<T>>,
     query: Signal<String>,
-    index_row: impl Fn(&Value) -> String + 'static,
-) -> RwSignal<Vec<Value>> {
+    index_row: impl Fn(&T) -> String + 'static,
+) -> RwSignal<Vec<T>> {
     let filtered = RwSignal::new(Vec::new());
     let pool = StoredValue::new_local(WorkerPool::shared());
     let generation = RwSignal::new(0u64);

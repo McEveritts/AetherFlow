@@ -2,8 +2,8 @@ use super::cli_agents::{self, AcpAgent, CliError, CliProvider, CliRuntime, CliTu
 use af_models::ai_models::{
     self, ProviderKind, DEFAULT_CLAUDE, DEFAULT_GEMINI, DEFAULT_OPENAI, MODEL_PRESETS,
 };
+use af_models::api_assistant::ChatMessage;
 use rusqlite::OptionalExtension as _;
-use serde::{Deserialize, Serialize};
 use std::env;
 use std::net::IpAddr;
 
@@ -202,25 +202,6 @@ pub(super) fn split_runtime_prefixed_model(raw: &str) -> (Option<&'static str>, 
         }
     }
     (None, trimmed)
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChatMessage {
-    #[serde(default)]
-    pub role: String,
-    #[serde(default)]
-    pub text: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProposedAction {
-    #[serde(rename = "type")]
-    pub action_type: String,
-    pub action_id: i64,
-    pub title: String,
-    pub description: String,
-    pub danger_level: String,
-    pub impact: String,
 }
 
 /// Resolved AI provider configuration. `Debug` is implemented manually so API keys are never
