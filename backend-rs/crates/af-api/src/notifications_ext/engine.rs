@@ -577,13 +577,13 @@ pub(super) async fn evaluate_active_rules_once() {
     for RuleWithState { rule, state } in rules {
         let reading = alerts::read_condition(&rule, metrics.as_ref(), active_services.as_ref());
         let now_epoch = Utc::now().timestamp();
-        if alerts::is_settled(&rule, &state, &reading, reminder_secs, now_epoch) {
+        if alerts::is_settled(&rule, &state, reading.as_ref(), reminder_secs, now_epoch) {
             continue;
         }
         let rule_id = rule.id;
         let commit_res = tokio::task::spawn_blocking(move || {
             let conn = af_db::get_conn()?;
-            alerts::apply_reading(&conn, &rule, &reading, reminder_secs, now_epoch)
+            alerts::apply_reading(&conn, &rule, reading.as_ref(), reminder_secs, now_epoch)
         })
         .await;
 

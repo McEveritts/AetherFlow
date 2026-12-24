@@ -131,7 +131,7 @@ pub fn ensure_notification_schema_invariants(conn: &Connection) -> anyhow::Resul
             ensure_column(
                 tx_conn,
                 "notification_rules",
-                "alert_changing_since",
+                "alert_pending_since",
                 "INTEGER",
             )?;
         }

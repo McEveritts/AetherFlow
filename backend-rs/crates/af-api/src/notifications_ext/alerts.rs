@@ -8,7 +8,7 @@ use super::engine::{queue_notification, service_down_confirmed, CommittedRuleTri
 use super::rules::percentage_threshold;
 use af_services::{NotificationRule, ServiceStatusItem};
 use rusqlite::{params, OptionalExtension, Row};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// A problem has to stay away this long before it is over.
 pub(super) const RESOLVE_AFTER_SECS: i64 = 15 * 60;
@@ -18,26 +18,27 @@ const DEFAULT_REMINDER_HOURS: u32 = 24;
 
 /// The state columns of `notification_rules`, as `AlertState::from_row` reads them.
 pub(super) const STATE_COLUMNS: &str =
-    "COALESCE(alert_reported, ''), alert_changing_since, last_triggered_at";
+    "COALESCE(alert_reported, ''), alert_pending_since, last_triggered_at";
 
-/// What a rule's condition looks like right now.
-#[derive(Debug, Clone, PartialEq)]
-pub(super) enum Reading {
+/// What a rule's condition looks like right now. Whatever is in neither list is
+/// fine.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct Reading {
     /// What is over the limit, each with its message.
-    Problem(Vec<(String, String)>),
-    /// Under the limit, but too close to it to call a problem over.
-    Near,
-    Clear(String),
-    /// Nobody can tell, for example while a drive hangs.
-    Unknown,
+    pub(super) over: Vec<(String, String)>,
+    /// What is under the limit, but too close to it to call its problem over.
+    pub(super) near: Vec<String>,
+    /// Sent when the last problem is over.
+    pub(super) all_clear: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct AlertState {
-    /// What has been reported and is not over yet. Empty when all is well.
-    reported: Vec<String>,
-    /// Since when the readings have contradicted `reported`.
-    changing_since: Option<i64>,
+    /// What has been reported, and since when it has been fine again. Each one
+    /// ends by itself, so that it can be reported again while another lasts.
+    reported: BTreeMap<String, Option<i64>>,
+    /// Since when a problem has been waiting to be reported.
+    pending_since: Option<i64>,
     last_sent_at: Option<i64>,
 }
 
@@ -54,65 +55,73 @@ impl AlertState {
         let reported: String = row.get(first)?;
         Ok(Self {
             reported: serde_json::from_str(&reported).unwrap_or_default(),
-            changing_since: row.get(first + 1)?,
+            pending_since: row.get(first + 1)?,
             last_sent_at: row.get(first + 2)?,
         })
     }
 
-    /// The state after `reading`, and what to tell people about it.
+    /// The state after `reading`, and what to tell people about it. `None` means
+    /// that nobody can tell, for example while a drive hangs.
     fn after(
         &self,
-        reading: &Reading,
+        reading: Option<&Reading>,
         alert_after_secs: i64,
         reminder_secs: Option<i64>,
         now: i64,
     ) -> (Self, Option<Notice>) {
         let mut next = self.clone();
-        // A clock that was set back starts the wait again.
-        let since = self.changing_since.filter(|at| *at <= now).unwrap_or(now);
-        next.changing_since = None;
-        let notice = match reading {
-            Reading::Problem(problems) => {
-                let messages: Vec<_> = problems.iter().map(|(_, m)| m.as_str()).collect();
-                let message = messages.join("; ");
-                let news = problems
-                    .iter()
-                    .any(|(what, _)| !self.reported.contains(what));
-                if self.reported.is_empty() && now - since < alert_after_secs {
-                    next.changing_since = Some(since);
-                    None
-                } else if news {
-                    for (what, _) in problems {
-                        if !next.reported.contains(what) {
-                            next.reported.push(what.clone());
-                        }
-                    }
-                    Some(Notice::Problem(message))
-                } else {
-                    let due = |every| {
-                        self.last_sent_at
-                            .is_none_or(|last| last > now || now - last >= every)
-                    };
-                    reminder_secs
-                        .is_some_and(due)
-                        .then_some(Notice::Reminder(message))
-                }
+        let Some(reading) = reading else {
+            // Time nobody could see does not count, so every wait starts again.
+            next.pending_since = None;
+            next.reported.values_mut().for_each(|since| *since = None);
+            return (next, None);
+        };
+        // A clock that was set back starts a wait again.
+        let start = |since: Option<i64>| since.filter(|at| *at <= now).unwrap_or(now);
+
+        next.reported.retain(|what, fine_since| {
+            if reading.over.iter().any(|(over, _)| over == what) {
+                *fine_since = None;
+            } else if !reading.near.contains(what) {
+                let since = start(*fine_since);
+                *fine_since = Some(since);
+                return now - since < RESOLVE_AFTER_SECS;
             }
-            Reading::Clear(message) if !self.reported.is_empty() => {
-                if now - since < RESOLVE_AFTER_SECS {
-                    next.changing_since = Some(since);
-                    None
-                } else {
-                    next.reported.clear();
-                    Some(Notice::Resolved(message.clone()))
+            true
+        });
+
+        let messages: Vec<_> = reading.over.iter().map(|(_, m)| m.as_str()).collect();
+        let message = messages.join("; ");
+        let is_news = |(what, _): &(String, String)| !next.reported.contains_key(what);
+        let notice = if reading.over.iter().any(is_news) {
+            let since = start(self.pending_since);
+            if now - since < alert_after_secs {
+                next.pending_since = Some(since);
+                None
+            } else {
+                next.pending_since = None;
+                for (what, _) in &reading.over {
+                    next.reported.entry(what.clone()).or_default();
                 }
+                Some(Notice::Problem(message))
             }
-            Reading::Near => {
-                next.changing_since = self.changing_since;
+        } else {
+            if !reading.over.is_empty() || reading.near.is_empty() {
+                next.pending_since = None;
+            }
+            let due = |every| {
+                self.last_sent_at
+                    .is_none_or(|last| last > now || now - last >= every)
+            };
+            if !reading.over.is_empty() {
+                reminder_secs
+                    .is_some_and(due)
+                    .then_some(Notice::Reminder(message))
+            } else if next.reported.is_empty() && !self.reported.is_empty() {
+                Some(Notice::Resolved(reading.all_clear.clone()))
+            } else {
                 None
             }
-            // Time nobody could see does not count, so a wait starts again.
-            Reading::Clear(_) | Reading::Unknown => None,
         };
         if notice.is_some() {
             next.last_sent_at = Some(now);
@@ -138,18 +147,17 @@ pub(super) fn reminder_secs() -> Option<i64> {
     (hours > 0).then(|| i64::from(hours) * 60 * 60)
 }
 
-/// `metrics` and `services` are `None` while they cannot be read.
+/// `None` when the condition cannot be read, for example without `metrics`.
 pub(super) fn read_condition(
     rule: &NotificationRule,
     metrics: Option<&af_models::SystemMetrics>,
     services: Option<&HashMap<String, ServiceStatusItem>>,
-) -> Reading {
-    let reading = if rule.condition_type == "service_down" {
+) -> Option<Reading> {
+    if rule.condition_type == "service_down" {
         read_service(rule.condition_value.trim(), services)
     } else {
-        metrics.and_then(|metrics| read_usage(rule, metrics))
-    };
-    reading.unwrap_or(Reading::Unknown)
+        read_usage(rule, metrics?)
+    }
 }
 
 fn read_service(
@@ -159,12 +167,15 @@ fn read_service(
     if services.is_none() || target.is_empty() {
         return None;
     }
-    Some(if service_down_confirmed(services, target) {
+    let mut reading = Reading {
+        all_clear: format!("Service {target} is running again"),
+        ..Default::default()
+    };
+    if service_down_confirmed(services, target) {
         let message = format!("Service {target} is down");
-        Reading::Problem(vec![(target.to_string(), message)])
-    } else {
-        Reading::Clear(format!("Service {target} is running again"))
-    })
+        reading.over.push((target.to_string(), message));
+    }
+    Some(reading)
 }
 
 fn read_usage(rule: &NotificationRule, metrics: &af_models::SystemMetrics) -> Option<Reading> {
@@ -201,20 +212,26 @@ fn read_usage(rule: &NotificationRule, metrics: &af_models::SystemMetrics) -> Op
 fn usage_reading(
     usages: Vec<(String, String, f64)>,
     limit: &str,
-    clear_message: &str,
+    all_clear: &str,
 ) -> Option<Reading> {
     let threshold = percentage_threshold(limit).ok()?;
-    let highest = usages.iter().map(|usage| usage.2).reduce(f64::max)?;
+    if usages.is_empty() {
+        return None;
+    }
     // A value that moves around the limit has to drop clearly below it.
     let margin = (threshold / 10.0).min(2.0);
-    Some(if highest >= threshold {
-        let over = usages.into_iter().filter(|usage| usage.2 >= threshold);
-        Reading::Problem(over.map(|(what, message, _)| (what, message)).collect())
-    } else if highest > threshold - margin {
-        Reading::Near
-    } else {
-        Reading::Clear(format!("{clear_message} {limit}% limit"))
-    })
+    let mut reading = Reading {
+        all_clear: format!("{all_clear} {limit}% limit"),
+        ..Default::default()
+    };
+    for (what, message, used_pct) in usages {
+        if used_pct >= threshold {
+            reading.over.push((what, message));
+        } else if used_pct > threshold - margin {
+            reading.near.push(what);
+        }
+    }
+    Some(reading)
 }
 
 /// Whether `reading` leaves nothing to store or send, so the single database
@@ -222,7 +239,7 @@ fn usage_reading(
 pub(super) fn is_settled(
     rule: &NotificationRule,
     state: &AlertState,
-    reading: &Reading,
+    reading: Option<&Reading>,
     reminder_secs: Option<i64>,
     now: i64,
 ) -> bool {
@@ -233,7 +250,7 @@ pub(super) fn is_settled(
 pub(super) fn apply_reading(
     conn: &rusqlite::Connection,
     rule: &NotificationRule,
-    reading: &Reading,
+    reading: Option<&Reading>,
     reminder_secs: Option<i64>,
     now: i64,
 ) -> anyhow::Result<Option<CommittedRuleTrigger>> {
@@ -261,9 +278,9 @@ pub(super) fn apply_reading(
     };
     tx.execute(
         "UPDATE notification_rules
-         SET alert_reported = ?1, alert_changing_since = ?2, last_triggered_at = ?3
+         SET alert_reported = ?1, alert_pending_since = ?2, last_triggered_at = ?3
          WHERE id = ?4",
-        params![reported, next.changing_since, next.last_sent_at, rule.id],
+        params![reported, next.pending_since, next.last_sent_at, rule.id],
     )?;
     let committed = match notice {
         None => None,
@@ -296,7 +313,7 @@ pub(super) fn reset_if_condition_changes(
 ) -> rusqlite::Result<usize> {
     conn.execute(
         "UPDATE notification_rules
-         SET alert_reported = NULL, alert_changing_since = NULL
+         SET alert_reported = NULL, alert_pending_since = NULL
          WHERE id = ?1
            AND (condition_type != COALESCE(?2, condition_type)
                 OR condition_value != COALESCE(?3, condition_value)
@@ -310,7 +327,8 @@ mod tests {
     use super::super::tests::durable_notification_test_db;
     use super::*;
 
-    const DAY: i64 = 24 * 60 * 60;
+    const HOUR: i64 = 60 * 60;
+    const DAY: i64 = 24 * HOUR;
     /// The engine checks every rule this often.
     const TICK: i64 = 30;
 
@@ -359,7 +377,7 @@ mod tests {
         now: i64,
     ) -> Option<String> {
         let reading = read_condition(rule, Some(metrics), None);
-        apply_reading(conn, rule, &reading, Some(DAY), now)
+        apply_reading(conn, rule, reading.as_ref(), Some(DAY), now)
             .unwrap()
             .map(|sent| sent.notification.title)
     }
@@ -417,7 +435,7 @@ mod tests {
             let now = tick * TICK;
             // The disk moves slowly, an hour on each side. The CPU jumps far
             // down and back within minutes.
-            let used = if (now / 3600) % 2 == 0 { 90.2 } else { 89.7 };
+            let used = if (now / HOUR) % 2 == 0 { 90.2 } else { 89.7 };
             let busy = if tick % 20 < 10 { 99.0 } else { 20.0 };
             let metrics = metrics(busy, &[("/", used)]);
             disk_sent.extend(check(&conn, &disk, &metrics, now));
@@ -474,30 +492,60 @@ mod tests {
     }
 
     #[test]
+    fn a_disk_can_fill_up_again_while_another_one_is_always_full() {
+        let conn = durable_notification_test_db();
+        let rule = add_rule(&conn, "disk_usage", "90");
+        // No reminders, so that only news is sent.
+        let at = |root: f64, now| {
+            let metrics = metrics(0.0, &[("/", root), ("/mnt", 95.0)]);
+            let reading = read_condition(&rule, Some(&metrics), None);
+            apply_reading(&conn, &rule, reading.as_ref(), None, now)
+                .unwrap()
+                .map(|sent| sent.notification.title)
+        };
+        assert_eq!(at(40.0, 0).as_deref(), Some("Rule"));
+        assert_eq!(at(91.0, HOUR).as_deref(), Some("Rule"));
+        // Around the limit for a day, an hour on each side.
+        for now in (2 * HOUR..DAY).step_by(TICK as usize) {
+            let used = if (now / HOUR) % 2 == 0 { 89.7 } else { 90.2 };
+            assert_eq!(at(used, now), None);
+        }
+        // Cleaned up. /mnt is still full, so nothing is "Resolved".
+        for now in (DAY..DAY + HOUR).step_by(TICK as usize) {
+            assert_eq!(at(40.0, now), None);
+        }
+        assert_eq!(at(91.0, DAY + HOUR).as_deref(), Some("Rule"));
+        assert_eq!(at(91.0, DAY + HOUR + TICK), None);
+    }
+
+    #[test]
     fn a_hanging_drive_does_not_end_a_problem() {
         let conn = durable_notification_test_db();
         let rule = add_rule(&conn, "disk_usage", "90");
-        let at = |reading: &Reading, now| {
+        let at = |reading: Option<&Reading>, now| {
             apply_reading(&conn, &rule, reading, Some(DAY), now)
                 .unwrap()
                 .map(|sent| sent.notification.title)
         };
-        let paused = read_condition(&rule, None, None);
-        assert_eq!(paused, Reading::Unknown);
-        let full = Reading::Problem(vec![("/".into(), "full".into())]);
-        let fine = Reading::Clear("fine".into());
+        assert_eq!(read_condition(&rule, None, None), None);
+        let paused = None;
+        let full = Reading {
+            over: vec![("/".into(), "full".into())],
+            ..Default::default()
+        };
+        let (full, fine) = (Some(&full), Some(&Reading::default()));
 
-        assert!(at(&full, 0).is_some());
-        assert_eq!(at(&paused, TICK), None);
-        assert_eq!(at(&paused, 2 * DAY), None, "no reminder without a reading");
+        assert!(at(full, 0).is_some());
+        assert_eq!(at(paused, TICK), None);
+        assert_eq!(at(paused, 2 * DAY), None, "no reminder without a reading");
         // Fine for a moment, then an hour without a reading.
-        assert_eq!(at(&fine, 2 * DAY + TICK), None);
-        assert_eq!(at(&paused, 2 * DAY + 2 * TICK), None);
-        let back = 2 * DAY + 3600;
-        assert_eq!(at(&fine, back), None, "the pause does not count as fine");
-        assert_eq!(at(&fine, back + RESOLVE_AFTER_SECS - 1), None);
+        assert_eq!(at(fine, 2 * DAY + TICK), None);
+        assert_eq!(at(paused, 2 * DAY + 2 * TICK), None);
+        let back = 2 * DAY + HOUR;
+        assert_eq!(at(fine, back), None, "the pause does not count as fine");
+        assert_eq!(at(fine, back + RESOLVE_AFTER_SECS - 1), None);
         assert_eq!(
-            at(&fine, back + RESOLVE_AFTER_SECS).as_deref(),
+            at(fine, back + RESOLVE_AFTER_SECS).as_deref(),
             Some("Resolved: Rule")
         );
     }
@@ -507,16 +555,16 @@ mod tests {
         let conn = durable_notification_test_db();
         let disk = add_rule(&conn, "disk_usage", "90");
         let service = add_rule(&conn, "service_down", "netdata");
-        let read = |used| read_condition(&disk, Some(&metrics(0.0, &[("/", used)])), None);
-        assert!(matches!(read(90.0), Reading::Problem(_)));
-        assert_eq!(read(89.9), Reading::Near);
-        assert_eq!(read(88.1), Reading::Near);
-        assert!(matches!(read(88.0), Reading::Clear(_)));
-        let no_disks = metrics(0.0, &[]);
-        assert_eq!(
-            read_condition(&disk, Some(&no_disks), None),
-            Reading::Unknown
-        );
+        let read = |used| {
+            let metrics = metrics(0.0, &[("/", used)]);
+            let reading = read_condition(&disk, Some(&metrics), None).unwrap();
+            (reading.over.len(), reading.near.len())
+        };
+        assert_eq!(read(90.0), (1, 0));
+        assert_eq!(read(89.9), (0, 1));
+        assert_eq!(read(88.1), (0, 1));
+        assert_eq!(read(88.0), (0, 0));
+        assert_eq!(read_condition(&disk, Some(&metrics(0.0, &[])), None), None);
 
         // A service rule does not need the metrics.
         let running = HashMap::from([(
@@ -528,20 +576,23 @@ mod tests {
         )]);
         let down = read_condition(&service, None, Some(&HashMap::new()));
         let up = read_condition(&service, None, Some(&running));
-        assert!(matches!(down, Reading::Problem(_)));
-        assert!(matches!(up, Reading::Clear(_)));
-        assert_eq!(read_condition(&service, None, None), Reading::Unknown);
+        assert_eq!(down.unwrap().over.len(), 1);
+        assert!(up.unwrap().over.is_empty());
+        assert_eq!(read_condition(&service, None, None), None);
     }
 
     #[test]
     fn reminders_can_be_turned_off_and_survive_a_clock_change() {
         let state = AlertState {
-            reported: vec!["/".into()],
-            changing_since: None,
+            reported: BTreeMap::from([("/".into(), None)]),
+            pending_since: None,
             last_sent_at: Some(10 * DAY),
         };
-        let problem = Reading::Problem(vec![("/".into(), "full".into())]);
-        let notice = |reminder, now| state.after(&problem, 0, reminder, now).1;
+        let problem = Reading {
+            over: vec![("/".into(), "full".into())],
+            ..Default::default()
+        };
+        let notice = |reminder, now| state.after(Some(&problem), 0, reminder, now).1;
         let reminder = Some(Notice::Reminder("full".into()));
         assert_eq!(notice(Some(DAY), 11 * DAY - 1), None);
         assert_eq!(notice(Some(DAY), 11 * DAY), reminder);

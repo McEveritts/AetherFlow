@@ -145,7 +145,8 @@ async fn the_engine_reports_a_problem_once_and_then_that_it_is_over() {
     sql("UPDATE notification_rules SET condition_value = '100'");
     evaluate_active_rules_once().await;
     assert_eq!(titles(), ["Memory"]);
-    sql("UPDATE notification_rules SET alert_changing_since = alert_changing_since - 900");
+    // Fine since 1970.
+    sql(r#"UPDATE notification_rules SET alert_reported = '{"memory": 0}'"#);
     for _ in 0..3 {
         evaluate_active_rules_once().await;
     }
@@ -456,8 +457,11 @@ fn report_problem(
     message: &str,
     now_epoch: i64,
 ) -> Option<CommittedRuleTrigger> {
-    let reading = Reading::Problem(vec![("target".into(), message.into())]);
-    apply_reading(conn, rule, &reading, Some(24 * 60 * 60), now_epoch).unwrap()
+    let reading = Reading {
+        over: vec![("target".into(), message.into())],
+        ..Default::default()
+    };
+    apply_reading(conn, rule, Some(&reading), Some(24 * 60 * 60), now_epoch).unwrap()
 }
 
 fn drain_with_fake_sender<F>(
