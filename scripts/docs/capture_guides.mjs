@@ -15,7 +15,6 @@
  *   node scripts/docs/capture_guides.mjs --guides peer-pairing/02-open-window
  */
 
-import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -23,16 +22,21 @@ import { fileURLToPath } from 'node:url';
 import {
   REPO_ROOT,
   VIEWPORT,
-  loadPlaywright,
-  resolveWebDist,
-  startStaticServer,
+  CAPTURE_NOW_MS,
+  DEFAULT_JOBS,
   buildFixtures,
-  installMocks,
+  openPage,
   waitForSettle,
   waitForMarkdownRendered,
   parkPointer,
-  optimizePng,
   commandExists,
+  convertToPalette,
+  optimizePng,
+  parseJobs,
+  parseList,
+  runAll,
+  withDashboard,
+  report,
 } from './capture_screenshots.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -88,42 +92,47 @@ async function clickAction(target) {
   await target.click();
 }
 
+const USAGE = `Usage: node scripts/docs/capture_guides.mjs [options]
+
+Takes the 33 annotated pictures for the operator guides.
+
+  --dist <dir>       Folder with a built web bundle (default: web/dist, else a release download)
+  --out <dir>        Where the pictures go (default: docs/assets/guides)
+  --guides <list>    Only these guides or guide/step names, separated by commas
+  --jobs <number>    Steps open at the same time (default: 4)
+  --release <tag>    Release to download when web/dist has no bundle (default: v4.0.1)
+  --no-optimize      Leave the PNG files as the browser wrote them
+  --keep-temp        Keep the downloaded release
+  --help             Show this message`;
+
 function parseArgs(argv) {
   const opts = {
     dist: process.env.AETHERFLOW_WEB_DIST || '',
     out: path.join(REPO_ROOT, 'docs', 'assets', 'guides'),
     release: 'v4.0.1',
     guides: null,
+    jobs: DEFAULT_JOBS,
     optimize: true,
     keepTemp: false,
   };
-  for (let i = 2; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--dist' && argv[i + 1]) {
-      opts.dist = path.resolve(argv[++i]);
-    } else if (arg === '--out' && argv[i + 1]) {
-      opts.out = path.resolve(argv[++i]);
-    } else if (arg === '--release' && argv[i + 1]) {
-      opts.release = argv[++i];
-    } else if (arg === '--guides' && argv[i + 1]) {
-      opts.guides = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
-    } else if (arg === '--no-optimize') {
-      opts.optimize = false;
-    } else if (arg === '--keep-temp') {
-      opts.keepTemp = true;
-    } else if (arg === '--help' || arg === '-h') {
-      console.log(`Usage: node scripts/docs/capture_guides.mjs [options]
-
-Options:
-  --dist <dir>       Path to compiled web/dist directory
-  --out <dir>        Output directory (default: docs/assets/guides)
-  --release <tag>    GitHub release tag to download if web/dist is absent (default: v4.0.1)
-  --guides <list>    Comma-separated guide slugs or guide/step IDs (default: all 33 steps)
-  --no-optimize      Skip PNG optimization step
-  --help             Show this message
-`);
+  const args = argv.slice(2);
+  while (args.length > 0) {
+    const arg = args.shift();
+    const value = () => {
+      if (args.length === 0) throw new Error(`${arg} needs a value.`);
+      return args.shift();
+    };
+    if (arg === '--dist') opts.dist = path.resolve(value());
+    else if (arg === '--out') opts.out = path.resolve(value());
+    else if (arg === '--release') opts.release = value();
+    else if (arg === '--guides') opts.guides = parseList(value());
+    else if (arg === '--jobs') opts.jobs = parseJobs(value());
+    else if (arg === '--no-optimize') opts.optimize = false;
+    else if (arg === '--keep-temp') opts.keepTemp = true;
+    else if (arg === '--help' || arg === '-h') {
+      console.log(USAGE);
       process.exit(0);
-    }
+    } else throw new Error(`Unknown option ${arg}. See --help.`);
   }
   return opts;
 }
@@ -193,27 +202,10 @@ async function resolveStableBoxes(page, annotations) {
   return previous || [];
 }
 
-function optimizeGuidePng(filePath) {
-  let method = optimizePng(filePath);
-  const maxBytes = 590 * 1024;
-  if (fs.existsSync(filePath) && fs.statSync(filePath).size > maxBytes && commandExists('convert')) {
-    const tmp = `${filePath}.tight.png`;
-    const res = spawnSync('convert', [
-      filePath,
-      '-strip',
-      '-dither', 'FloydSteinberg',
-      '-colors', '160',
-      '-define', 'png:compression-level=9',
-      '-define', 'png:compression-filter=5',
-      `PNG8:${tmp}`,
-    ]);
-    if (res.status === 0 && fs.existsSync(tmp) && fs.statSync(tmp).size < fs.statSync(filePath).size) {
-      fs.renameSync(tmp, filePath);
-      method = 'imagemagick-png8-160';
-    } else {
-      fs.rmSync(tmp, { force: true });
-    }
-  }
+async function optimizeGuidePng(filePath) {
+  const method = await optimizePng(filePath);
+  const tooLarge = fs.statSync(filePath).size > 590 * 1024;
+  if (tooLarge && await commandExists('convert') && await convertToPalette(filePath, 160)) return 'imagemagick-png8-160';
   return method;
 }
 
@@ -501,18 +493,16 @@ async function annotateAndCrop(page, outPath, spec, optimize = true) {
       if (existing.open && typeof existing.close === 'function') existing.close();
       existing.remove();
     }
-    const existingStyle = document.getElementById('af-guide-overlay-style');
-    if (existingStyle) existingStyle.remove();
 
     // An open "More actions" menu is a top-layer popover. A modal overlay would
     // close it, so the overlay joins the top layer as a manual popover instead.
     const openMenu = Boolean(document.querySelector('[popover]:popover-open'));
     const useTopLayer = !openMenu && Boolean(document.querySelector('dialog[open]'));
     if (useTopLayer) {
-      const style = document.createElement('style');
-      style.id = 'af-guide-overlay-style';
-      style.textContent = '#af-guide-overlay::backdrop { background: transparent !important; }';
-      document.head.appendChild(style);
+      // The page's Content-Security-Policy refuses <style> elements, but not this.
+      const backdrop = new CSSStyleSheet();
+      backdrop.replaceSync('#af-guide-overlay::backdrop { background: transparent !important; }');
+      document.adoptedStyleSheets.push(backdrop);
     }
 
     const root = document.createElement(useTopLayer ? 'dialog' : 'div');
@@ -700,35 +690,17 @@ async function annotateAndCrop(page, outPath, spec, optimize = true) {
       if (existing.open && typeof existing.close === 'function') existing.close();
       existing.remove();
     }
-    const existingStyle = document.getElementById('af-guide-overlay-style');
-    if (existingStyle) existingStyle.remove();
   });
 
-  const optimizer = optimize ? optimizeGuidePng(outPath) : 'skipped';
+  const optimizer = optimize ? await optimizeGuidePng(outPath) : 'skipped';
   const bytes = fs.statSync(outPath).size;
   return { bytes, optimizer, clip };
 }
 
 async function openFreshContext(browser, fixtures, unmockedLog, consoleErrors, customSetup = null) {
-  const context = await browser.newContext({
-    viewport: VIEWPORT,
-    deviceScaleFactor: 1,
-    colorScheme: 'dark',
-    reducedMotion: 'no-preference',
-    serviceWorkers: 'block',
-  });
-  const page = await context.newPage();
-  page.on('console', (msg) => {
-    if (msg.type() === 'error') consoleErrors.push(msg.text());
-  });
-  page.on('pageerror', (err) => {
-    consoleErrors.push(`PAGEERROR: ${err.message}`);
-  });
-  await installMocks(page, fixtures, unmockedLog, { theme: 'dark' });
-  if (customSetup) {
-    await customSetup(page, fixtures);
-  }
-  return { context, page };
+  const opened = await openPage(browser, fixtures, { log: { unmocked: unmockedLog, errors: consoleErrors } });
+  await customSetup?.(opened.page, fixtures);
+  return opened;
 }
 
 function fakePubKey(seed) {
@@ -1153,7 +1125,7 @@ const GUIDE_STEPS = [
         unmockedLog,
         consoleErrors,
         async (p, fx) => {
-          const nowSec = Math.floor(Date.now() / 1000);
+          const nowSec = Math.floor(CAPTURE_NOW_MS / 1000);
           let openedWindow = null;
           const pairingPayload = {
             window_id: 'pw-9182',
@@ -1258,7 +1230,7 @@ const GUIDE_STEPS = [
         unmockedLog,
         consoleErrors,
         async (p, fx) => {
-          const nowSec = Math.floor(Date.now() / 1000);
+          const nowSec = Math.floor(CAPTURE_NOW_MS / 1000);
           await p.route(/\/api\/v1\/admin\/peers(?:\?.*)?$/, (route) =>
             route.fulfill({
               status: 200,
@@ -2444,79 +2416,32 @@ const GUIDE_STEPS = [
 
 async function main() {
   const opts = parseArgs(process.argv);
-  const { chromium } = loadPlaywright();
-  fs.mkdirSync(opts.out, { recursive: true });
-
-  const selected = opts.guides
-    ? GUIDE_STEPS.filter((s) =>
-        opts.guides.includes(s.guide) || opts.guides.includes(`${s.guide}/${s.step}`),
-      )
-    : GUIDE_STEPS;
-
-  if (selected.length === 0) {
-    const valid = [...new Set(GUIDE_STEPS.map((s) => s.guide))].join(', ');
-    throw new Error(`No matching guide steps for --guides. Valid guides: ${valid}`);
+  const steps = GUIDE_STEPS.map((step) => ({ ...step, name: `${step.guide}/${step.step}` }));
+  const unknown = (opts.guides ?? []).filter((name) => !steps.some((step) => name === step.guide || name === step.name));
+  if (unknown.length > 0) {
+    const valid = [...new Set(steps.map((step) => step.guide))].join(', ');
+    throw new Error(`Unknown guide ${unknown.join(', ')}. Valid guides: ${valid}`);
   }
+  const selected = steps.filter((step) =>
+    !opts.guides || opts.guides.includes(step.guide) || opts.guides.includes(step.name));
+  const log = { unmocked: [], errors: [] };
 
-  const { distDir, tempDir } = resolveWebDist(opts);
-  const { server, baseUrl } = await startStaticServer(distDir);
-  const fixtures = buildFixtures();
-
-  let browser;
-  const unmockedLog = [];
-  const consoleErrors = [];
-  const results = [];
-
-  try {
-    browser = await chromium.launch({ headless: true });
-
-    for (const item of selected) {
-      const outPath = path.join(opts.out, item.guide, `${item.step}.png`);
-      const { bytes, optimizer, clip } = await item.run({
-        browser,
-        baseUrl,
-        fixtures,
-        unmockedLog,
-        consoleErrors,
-        outPath,
-        optimize: opts.optimize,
-      });
-      results.push({
-        id: `${item.guide}/${item.step}.png`,
-        path: outPath,
-        bytes,
-        optimizer,
-        dims: `${clip.width}x${clip.height}`,
-      });
-      console.log(`Captured ${item.guide}/${item.step}.png (${clip.width}x${clip.height}, ${(bytes / 1024).toFixed(1)} KiB, opt=${optimizer})`);
-    }
-  } finally {
-    if (browser) await browser.close();
-    await new Promise((resolve) => server.close(resolve));
-    if (tempDir && !opts.keepTemp) {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
-  }
-
-  console.log('\n--- Guide Capture Summary ---');
-  for (const r of results) {
-    console.log(`  ${r.id.padEnd(36)} ${r.dims.padStart(10)}  ${(r.bytes / 1024).toFixed(1).padStart(7)} KiB`);
-  }
-  if (unmockedLog.length > 0) {
-    console.warn('\nUnmocked API requests encountered:');
-    for (const entry of [...new Set(unmockedLog)]) {
-      console.warn(`  - ${entry}`);
-    }
-  }
-  if (consoleErrors.length > 0) {
-    console.warn('\nBrowser console errors:');
-    for (const err of [...new Set(consoleErrors)]) {
-      console.warn(`  - ${err}`);
-    }
-  }
+  const failures = await withDashboard(opts, (browser, baseUrl) => runAll(selected, opts.jobs, async (step) => {
+    const { bytes, optimizer, clip } = await step.run({
+      browser,
+      baseUrl,
+      fixtures: buildFixtures({ nowMs: CAPTURE_NOW_MS }),
+      unmockedLog: log.unmocked,
+      consoleErrors: log.errors,
+      outPath: path.join(opts.out, `${step.name}.png`),
+      optimize: opts.optimize,
+    });
+    console.log(`Captured ${step.name}.png (${clip.width}x${clip.height}, ${(bytes / 1024).toFixed(1)} KiB, opt=${optimizer})`);
+  }, 2));
+  report(log, failures);
 }
 
 main().catch((err) => {
-  console.error(err);
+  console.error(err.message);
   process.exit(1);
 });

@@ -1,33 +1,22 @@
 #!/usr/bin/env node
 /**
- * AetherFlow v4.0.1 — 1440p Dashboard Screenshot Capture Script (Dark & Light)
+ * Pictures of the dashboard for the docs, in dark and light.
  *
- * Launches a local static HTTP server serving the compiled Leptos/WASM
- * `web/dist` bundle (either local or downloaded from a GitHub release) and
- * captures deterministic 2560x1440 PNG screenshots across all 16 dashboard
- * tabs plus Security & 2FA, Login, Command palette, McBrowser Code Editor,
- * and Distributed Transcoding (21 views × dark & light = 42 PNGs) plus the
- * 1280x640 dark social-crop preview, using 100% synthetic fixture data
- * (RFC 5737/ULA IPs, example.com hostnames, fictional users).
- *
- * Usage:
- *   node scripts/docs/capture_screenshots.mjs
- *   node scripts/docs/capture_screenshots.mjs --theme dark
- *   node scripts/docs/capture_screenshots.mjs --theme light --tabs overview,inbox,quotas
- *   node scripts/docs/capture_screenshots.mjs --dist /path/to/web/dist
- *   node scripts/docs/capture_screenshots.mjs --guides
- *   node scripts/docs/capture_screenshots.mjs --release v4.0.1
+ * Opens a built web bundle in one browser, several views at a time. Every view
+ * has a page of its own with synthetic data (RFC 5737 and ULA addresses,
+ * example.com hosts, made-up users) and a fixed clock. No server or database
+ * is involved. See README.md or --help for the options.
  */
 
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import http from 'node:http';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
+import { startStaticServer } from '../../e2e/static-server.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -35,6 +24,8 @@ const REPO_ROOT = path.resolve(__dirname, '..', '..');
 
 const VIEWPORT = { width: 2560, height: 1440 };
 const SOCIAL_CROP = { width: 1280, height: 640 };
+const DEFAULT_JOBS = 4;
+const PAGE_TIMEOUT_MS = 180_000;
 
 // FR4-N1: compute ONE capture-time clock anchor at startup so every fixture
 // (default, single, four, six, music, dark, light, drawer, 1280) derives
@@ -43,24 +34,6 @@ const parsedCaptureNowMs = Number(process.env.AETHERFLOW_CAPTURE_NOW_MS);
 const CAPTURE_NOW_MS = Number.isFinite(parsedCaptureNowMs) && parsedCaptureNowMs > 0
   ? parsedCaptureNowMs
   : Date.now();
-
-const MIME_TYPES = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.mjs': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.wasm': 'application/wasm',
-  '.json': 'application/json; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.webp': 'image/webp',
-  '.ico': 'image/x-icon',
-  '.woff2': 'font/woff2',
-  '.woff': 'font/woff',
-  '.txt': 'text/plain; charset=utf-8',
-};
 
 function normalizeStreamingVariant(value) {
   const normalized = String(value || 'default').trim().toLowerCase();
@@ -72,62 +45,94 @@ function normalizeStreamingVariant(value) {
   throw new Error(`Invalid streaming variant "${value}". Expected default, single, four, six, or music.`);
 }
 
+const USAGE = `Usage: node scripts/docs/capture_screenshots.mjs [options]
+
+Takes the dashboard pictures for the docs: 21 views, each in dark and light.
+
+  --dist <dir>       Folder with a built web bundle (default: web/dist, else a release download)
+  --out <dir>        Where the pictures go (default: docs/assets/screenshots)
+  --theme <theme>    dark, light or both (default: both)
+  --tabs <list>      Only these views, separated by commas (default: all 21, without the extra
+                     streaming-* views). A wrong name prints the list.
+  --size <list>      Browser sizes, for example 390x844,1440x900. File names then end in the size.
+                     (default: 2560x1440)
+  --browser <name>   chromium, firefox or webkit (default: chromium)
+  --jobs <number>    Views open at the same time (default: 4)
+  --probe <file>     Take no pictures. Run the function that this module exports on every view and
+                     print its result as one line of JSON. README.md has an example.
+  --streaming-variant <mode>
+                     Sessions on the Streaming page: default (3), single, four, six or music
+  --guides [list]    Run capture_guides.mjs instead, with the same --dist, --out and --jobs
+  --release <tag>    Release to download when web/dist has no bundle (default: v4.0.1)
+  --no-optimize      Leave the PNG files as the browser wrote them
+  --keep-temp        Keep the downloaded release
+  --help             Show this message`;
+
+function parseSizes(value) {
+  return value.split(',').map((size) => {
+    const [, width, height] = /^(\d+)x(\d+)$/.exec(size.trim()) ?? [];
+    if (!width) throw new Error(`Invalid --size "${size}". Expected for example 390x844.`);
+    return { width: Number(width), height: Number(height) };
+  });
+}
+
+function parseJobs(value) {
+  if (!/^[1-9]\d*$/.test(value)) throw new Error(`Invalid --jobs "${value}". Expected a number from 1.`);
+  return Number(value);
+}
+
+function parseList(value) {
+  return value.split(',').map((entry) => entry.trim()).filter(Boolean);
+}
+
+function parseChoice(name, value, choices) {
+  if (!choices.includes(value)) throw new Error(`Invalid ${name} "${value}". Expected ${choices.join(', ')}.`);
+  return value;
+}
+
 function parseArgs(argv) {
   const opts = {
     dist: process.env.AETHERFLOW_WEB_DIST || '',
-    out: path.join(REPO_ROOT, 'docs', 'assets', 'screenshots'),
+    out: '',
     release: 'v4.0.1',
     theme: 'both',
     tabs: null,
+    sizes: null,
+    browser: 'chromium',
+    jobs: DEFAULT_JOBS,
+    probe: '',
     streamingVariant: normalizeStreamingVariant(process.env.AETHERFLOW_STREAMING_VARIANT || 'default'),
     guides: false,
     guidesFilter: null,
     optimize: true,
     keepTemp: false,
   };
-  for (let i = 2; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === '--dist' && argv[i + 1]) {
-      opts.dist = path.resolve(argv[++i]);
-    } else if (arg === '--out' && argv[i + 1]) {
-      opts.out = path.resolve(argv[++i]);
-    } else if (arg === '--release' && argv[i + 1]) {
-      opts.release = argv[++i];
-    } else if (arg === '--theme' && argv[i + 1]) {
-      const value = argv[++i].trim().toLowerCase();
-      if (!['dark', 'light', 'both'].includes(value)) {
-        throw new Error(`Invalid --theme "${value}". Expected dark, light, or both.`);
-      }
-      opts.theme = value;
-    } else if (arg === '--tabs' && argv[i + 1]) {
-      opts.tabs = argv[++i].split(',').map((s) => s.trim()).filter(Boolean);
-    } else if (arg === '--streaming-variant' && argv[i + 1]) {
-      opts.streamingVariant = normalizeStreamingVariant(argv[++i]);
-    } else if (arg === '--guides') {
+  const args = argv.slice(2);
+  while (args.length > 0) {
+    const arg = args.shift();
+    const value = () => {
+      if (args.length === 0) throw new Error(`${arg} needs a value.`);
+      return args.shift();
+    };
+    if (arg === '--dist') opts.dist = path.resolve(value());
+    else if (arg === '--out') opts.out = path.resolve(value());
+    else if (arg === '--release') opts.release = value();
+    else if (arg === '--theme') opts.theme = parseChoice(arg, value().trim().toLowerCase(), ['dark', 'light', 'both']);
+    else if (arg === '--tabs') opts.tabs = parseList(value());
+    else if (arg === '--size') opts.sizes = parseSizes(value());
+    else if (arg === '--browser') opts.browser = parseChoice(arg, value(), ['chromium', 'firefox', 'webkit']);
+    else if (arg === '--jobs') opts.jobs = parseJobs(value());
+    else if (arg === '--probe') opts.probe = path.resolve(value());
+    else if (arg === '--streaming-variant') opts.streamingVariant = normalizeStreamingVariant(value());
+    else if (arg === '--guides') {
       opts.guides = true;
-      if (argv[i + 1] && !argv[i + 1].startsWith('--')) {
-        opts.guidesFilter = argv[++i];
-      }
-    } else if (arg === '--no-optimize') {
-      opts.optimize = false;
-    } else if (arg === '--keep-temp') {
-      opts.keepTemp = true;
-    } else if (arg === '--help' || arg === '-h') {
-      console.log(`Usage: node scripts/docs/capture_screenshots.mjs [options]
-
-Options:
-  --dist <dir>                 Path to compiled web/dist directory (default: web/dist or download release)
-  --out <dir>                  Output directory (default: docs/assets/screenshots)
-  --release <tag>              GitHub release tag to download if web/dist is not present (default: v4.0.1)
-  --theme <mode>               Theme mode: dark, light, or both (default: both)
-  --tabs <list>                Comma-separated shot names to capture (default: all 21 views; also supports streaming-single, streaming-four, streaming-six, streaming-music, streaming-drawer, streaming-drawer-scrolled, streaming-mobile, streaming-focus-tabs, streaming-focus-details, streaming-1280)
-  --streaming-variant <mode>   Streaming session fixture variant: default (3), single (1), four (4), six (6), or music (2: Jellyfin music transcode + remux)
-  --guides [list]              Run annotated guide captures via scripts/docs/capture_guides.mjs
-  --no-optimize                Skip PNG optimization step
-  --help                       Show this message
-`);
+      if (args.length > 0 && !args[0].startsWith('--')) opts.guidesFilter = args.shift();
+    } else if (arg === '--no-optimize') opts.optimize = false;
+    else if (arg === '--keep-temp') opts.keepTemp = true;
+    else if (arg === '--help' || arg === '-h') {
+      console.log(USAGE);
       process.exit(0);
-    }
+    } else throw new Error(`Unknown option ${arg}. See --help.`);
   }
   return opts;
 }
@@ -212,120 +217,6 @@ function resolveWebDist(opts) {
     throw new Error(`Extracted release archive did not contain web/dist/index.html in ${tempDir}`);
   }
   return { distDir: extracted, tempDir };
-}
-
-function startStaticServer(distDir) {
-  const resolvedDistDir = path.resolve(distDir);
-  const resolvedDistPrefix = resolvedDistDir.endsWith(path.sep)
-    ? resolvedDistDir
-    : resolvedDistDir + path.sep;
-  const resolvedRealDistDir = fs.existsSync(resolvedDistDir)
-    ? fs.realpathSync(resolvedDistDir)
-    : resolvedDistDir;
-  const resolvedRealDistPrefix = resolvedRealDistDir.endsWith(path.sep)
-    ? resolvedRealDistDir
-    : resolvedRealDistDir + path.sep;
-  const indexPath = path.join(resolvedDistDir, 'index.html');
-  const server = http.createServer((req, res) => {
-    let reqUrl;
-    let decodedPathname;
-    try {
-      reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
-      decodedPathname = decodeURIComponent(reqUrl.pathname);
-    } catch {
-      res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' });
-      res.end('Bad Request');
-      return;
-    }
-    if (decodedPathname.includes('\0')) {
-      res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' });
-      res.end('Bad Request');
-      return;
-    }
-
-    const cleanPath = decodedPathname.replace(/^\/+/, '');
-    if (cleanPath === 'api' || cleanPath.startsWith('api/')) {
-      res.writeHead(404, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Unmocked API route', path: reqUrl.pathname }));
-      return;
-    }
-
-    let filePath = path.resolve(resolvedDistDir, cleanPath);
-    if (filePath !== resolvedDistDir && !filePath.startsWith(resolvedDistPrefix)) {
-      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
-      res.end('Forbidden');
-      return;
-    }
-    let stat = null;
-    try {
-      stat = fs.lstatSync(filePath);
-    } catch {
-      stat = null;
-    }
-    if (stat) {
-      let candidateRealPath;
-      try {
-        candidateRealPath = fs.realpathSync(filePath);
-      } catch {
-        res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
-        res.end('Forbidden');
-        return;
-      }
-      if (
-        candidateRealPath !== resolvedRealDistDir
-        && !candidateRealPath.startsWith(resolvedRealDistPrefix)
-      ) {
-        res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
-        res.end('Forbidden');
-        return;
-      }
-      if (fs.statSync(candidateRealPath).isDirectory()) {
-        filePath = indexPath;
-      } else {
-        filePath = candidateRealPath;
-      }
-    } else {
-      filePath = indexPath;
-    }
-    let realServePath;
-    try {
-      realServePath = fs.realpathSync(filePath);
-    } catch {
-      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
-      res.end('Not Found');
-      return;
-    }
-    if (
-      realServePath !== resolvedRealDistDir
-      && !realServePath.startsWith(resolvedRealDistPrefix)
-    ) {
-      res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
-      res.end('Forbidden');
-      return;
-    }
-    const ext = path.extname(realServePath).toLowerCase();
-    const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-    res.writeHead(200, {
-      'content-type': contentType,
-      'cache-control': 'no-cache',
-    });
-    const stream = fs.createReadStream(realServePath);
-    stream.on('error', () => {
-      if (!res.headersSent) {
-        res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
-      }
-      res.end();
-    });
-    stream.pipe(res);
-  });
-
-  return new Promise((resolve, reject) => {
-    server.on('error', reject);
-    server.listen(0, '127.0.0.1', () => {
-      const addr = server.address();
-      resolve({ server, baseUrl: `http://127.0.0.1:${addr.port}` });
-    });
-  });
 }
 
 function buildPosterSvg(title, subtitle, c1, c2, badge) {
@@ -3567,10 +3458,9 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
     });
 
   // Seed theme, expanded desktop sidebar, FlowAI sessions, and visual polish styles.
-  const skipInlineStyle = Boolean(options.skipInlineStyle);
   const sidebarPinned = options.sidebarPinned !== undefined ? Boolean(options.sidebarPinned) : true;
   const touchMode = options.touchMode !== undefined ? Boolean(options.touchMode) : null;
-  await page.addInitScript(({ threads, themeMode, skipStyle, pinned, touch, userId }) => {
+  await page.addInitScript(({ threads, themeMode, pinned, touch, userId }) => {
     if (window !== window.top) return;
     window.localStorage.setItem('aetherflow-theme', themeMode);
     window.localStorage.setItem('aetherflow-language', 'en');
@@ -3581,25 +3471,13 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
     if (Array.isArray(threads)) {
       window.sessionStorage.setItem(`aetherflow-ai-sessions:${userId}`, JSON.stringify(threads));
     }
-    if (!skipStyle) {
-      const installStyle = () => {
-        if (document.head && !document.head.querySelector('style[data-af-shot-polish]')) {
-          const style = document.createElement('style');
-          style.setAttribute('data-af-shot-polish', 'true');
-          style.textContent = `
-            * { caret-color: transparent !important; }
-            html { scroll-behavior: auto !important; }
-          `;
-          document.head.appendChild(style);
-        }
-      };
-      if (document.head) installStyle();
-      else window.addEventListener('DOMContentLoaded', installStyle, { once: true });
-    }
+    // The page's Content-Security-Policy refuses <style> elements, but not this.
+    const polish = new CSSStyleSheet();
+    polish.replaceSync('* { caret-color: transparent !important; } html { scroll-behavior: auto !important; }');
+    document.adoptedStyleSheets.push(polish);
   }, {
     threads: fixtures.flowAiThreads,
     themeMode: theme,
-    skipStyle: skipInlineStyle,
     pinned: sidebarPinned,
     touch: touchMode,
     userId: fixtures?.user?.id ?? 1,
@@ -4882,376 +4760,300 @@ const STREAMING_VARIANT_SHOTS = [
   },
 ];
 
-function commandExists(cmd) {
-  return spawnSync('which', [cmd], { stdio: 'ignore' }).status === 0;
+/** Runs a command to its end. Resolves to whether it succeeded. */
+function succeeds(command, args) {
+  return new Promise((resolve) => {
+    execFile(command, args, { maxBuffer: 16 * 1024 * 1024 }, (error) => resolve(!error));
+  });
+}
+
+const knownCommands = new Map();
+function commandExists(command) {
+  if (!knownCommands.has(command)) knownCommands.set(command, succeeds('which', [command]));
+  return knownCommands.get(command);
 }
 
 // `sharp` is optional. When it can be resolved (from the repo, from e2e/, or
 // from SHARP_MODULE_PATH) it stands in for ImageMagick, so hosts without the
 // native image tools can still crop and shrink the captures.
-let sharpModulePath;
-function resolveSharp() {
-  if (sharpModulePath !== undefined) return sharpModulePath;
-  sharpModulePath = null;
-  const candidates = [];
-  if (process.env.SHARP_MODULE_PATH) candidates.push(process.env.SHARP_MODULE_PATH);
+let sharpModule;
+function loadSharp() {
+  if (sharpModule !== undefined) return sharpModule;
+  sharpModule = null;
   for (const base of [import.meta.url, path.join(REPO_ROOT, 'e2e', 'package.json')]) {
     try {
-      candidates.push(createRequire(base).resolve('sharp'));
+      sharpModule = createRequire(base)(process.env.SHARP_MODULE_PATH || 'sharp');
+      break;
     } catch {
       // Not installed next to this base; try the next one.
     }
   }
-  sharpModulePath = candidates.find((candidate) => candidate && fs.existsSync(candidate)) ?? null;
-  return sharpModulePath;
+  return sharpModule;
 }
 
-// sharp is promise-based and the optimisers here are synchronous, so each
-// operation runs as a short child process.
-function runSharp(body, args) {
-  const modulePath = resolveSharp();
-  if (!modulePath) return false;
-  const script = `const sharp = require(process.argv[1]); const args = process.argv.slice(2);
-(async () => { ${body} })().catch((error) => { console.error(error); process.exit(1); });`;
-  return spawnSync(process.execPath, ['-e', script, modulePath, ...args], { stdio: ['ignore', 'ignore', 'inherit'] }).status === 0;
+/** Runs `write(temporaryPath)` and keeps its file when that is smaller than `filePath`. */
+async function replaceIfSmaller(filePath, write) {
+  const tmp = `${filePath}.opt.png`;
+  let written = false;
+  try {
+    written = await write(tmp);
+  } catch (error) {
+    console.warn(`${path.basename(filePath)} is not made smaller: ${error.message}`);
+  }
+  if (written && fs.existsSync(tmp) && fs.statSync(tmp).size < fs.statSync(filePath).size) {
+    fs.renameSync(tmp, filePath);
+    return true;
+  }
+  fs.rmSync(tmp, { force: true });
+  return false;
 }
 
-function optimizePng(filePath) {
-  if (commandExists('oxipng')) {
-    spawnSync('oxipng', ['-o', '4', '--strip', 'safe', '-q', filePath], { stdio: 'inherit' });
+// A palette with Floyd-Steinberg dithering keeps the dark 1440p gradients crisp
+// and shrinks a capture of 3 MiB and more to 500-850 KiB.
+function convertToPalette(filePath, colors) {
+  return replaceIfSmaller(filePath, (tmp) => succeeds('convert', [
+    filePath,
+    '-strip',
+    '-dither', 'FloydSteinberg',
+    '-colors', String(colors),
+    '-define', 'png:compression-level=9',
+    '-define', 'png:compression-filter=5',
+    `PNG8:${tmp}`,
+  ]));
+}
+
+async function optimizePng(filePath) {
+  if (await commandExists('oxipng')) {
+    await succeeds('oxipng', ['-o', '4', '--strip', 'safe', '-q', filePath]);
     if (fs.statSync(filePath).size <= 1_450_000) return 'oxipng';
   }
-  if (commandExists('pngquant')) {
-    const tmp = `${filePath}.opt.png`;
-    const res = spawnSync('pngquant', ['--quality=85-98', '--speed', '1', '--force', '--output', tmp, filePath]);
-    if (res.status === 0 && fs.existsSync(tmp) && fs.statSync(tmp).size < fs.statSync(filePath).size) {
-      fs.renameSync(tmp, filePath);
-      return 'pngquant';
-    }
-    fs.rmSync(tmp, { force: true });
+  if (await commandExists('pngquant')
+    && await replaceIfSmaller(filePath, (tmp) => succeeds('pngquant', ['--quality=85-98', '--speed', '1', '--force', '--output', tmp, filePath]))) {
+    return 'pngquant';
   }
-  if (commandExists('convert')) {
-    const tmp = `${filePath}.opt.png`;
-    // Smooth Floyd-Steinberg 256-color palette PNG8 keeps 1440p dark obsidian
-    // gradients visually crisp while shrinking 3+ MiB captures to ~500-850 KiB.
-    const res = spawnSync('convert', [
-      filePath,
-      '-strip',
-      '-dither', 'FloydSteinberg',
-      '-colors', '256',
-      '-define', 'png:compression-level=9',
-      '-define', 'png:compression-filter=5',
-      `PNG8:${tmp}`,
-    ]);
-    if (res.status === 0 && fs.existsSync(tmp) && fs.statSync(tmp).size < fs.statSync(filePath).size) {
-      fs.renameSync(tmp, filePath);
-      return 'imagemagick-png8';
-    }
-    fs.rmSync(tmp, { force: true });
-  }
-  if (resolveSharp()) {
-    const tmp = `${filePath}.opt.png`;
-    const ok = runSharp(
-      `await sharp(args[0]).png({ palette: true, colours: 256, quality: 100, effort: 10, dither: 1.0, compressionLevel: 9 }).toFile(args[1]);`,
-      [filePath, tmp],
-    );
-    if (ok && fs.existsSync(tmp) && fs.statSync(tmp).size < fs.statSync(filePath).size) {
-      fs.renameSync(tmp, filePath);
-      return 'sharp-png8';
-    }
-    fs.rmSync(tmp, { force: true });
+  if (await commandExists('convert') && await convertToPalette(filePath, 256)) return 'imagemagick-png8';
+  const sharp = loadSharp();
+  if (sharp && await replaceIfSmaller(filePath, (tmp) => sharp(filePath)
+    .png({ palette: true, colours: 256, quality: 100, effort: 10, dither: 1.0, compressionLevel: 9 })
+    .toFile(tmp))) {
+    return 'sharp-png8';
   }
   return 'none';
 }
 
-function createSocialCrop(overviewPath, socialPath, optimize) {
-  if (!fs.existsSync(overviewPath)) return false;
-  if (!commandExists('convert')) {
-    const ok = runSharp(
-      `await sharp(args[0]).extract({ left: 0, top: 0, width: 2560, height: 1280 }).resize(${SOCIAL_CROP.width}, ${SOCIAL_CROP.height}, { kernel: 'lanczos3', fit: 'fill' }).png({ compressionLevel: 9 }).toFile(args[1]);`,
-      [overviewPath, socialPath],
-    );
-    if (!ok) {
-      throw new Error(
-        'social-crop.png (1280x640) needs ImageMagick `convert` or the `sharp` module (install it, or set SHARP_MODULE_PATH).',
-      );
+/** The upper part of the overview picture at half size, for link previews. */
+async function createSocialCrop(browser, overviewPath, socialPath) {
+  const page = await browser.newPage({ viewport: SOCIAL_CROP });
+  const picture = fs.readFileSync(overviewPath).toString('base64');
+  await page.setContent(`<body style="margin:0;overflow:hidden"><img width="${SOCIAL_CROP.width}" src="data:image/png;base64,${picture}">`);
+  await page.screenshot({ path: socialPath });
+  await page.close();
+}
+
+/** Opens a page of its own with the synthetic data and no service worker, and closes it after `limitMs` at the latest. */
+async function openPage(browser, fixtures, { theme = 'dark', viewport = VIEWPORT, deviceScaleFactor = 1, limitMs = PAGE_TIMEOUT_MS, log }) {
+  const context = await browser.newContext({
+    viewport,
+    deviceScaleFactor,
+    colorScheme: theme,
+    reducedMotion: 'no-preference',
+    serviceWorkers: 'block',
+  });
+  // Everything that still waits for the page then fails, so a second try never runs next to the first.
+  setTimeout(() => context.close({ reason: `not finished after ${limitMs / 1000} s` }).catch(() => {}), limitMs).unref();
+  const page = await context.newPage();
+  page.on('console', (message) => {
+    if (message.type() === 'error') log.errors.push(message.text());
+  });
+  page.on('pageerror', (error) => log.errors.push(`PAGEERROR: ${error.message}`));
+  await installMocks(page, fixtures, log.unmocked, { theme });
+  return { context, page };
+}
+
+/** Opens a view, waits until it is ready and brings it to rest. `use` then gets the page. */
+async function withView(browser, baseUrl, { shot, theme, size, streamingVariant, log, setup, ready = shot.ready }, use) {
+  const fixtures = buildFixtures({ streamingVariant: shot.streamingVariant ?? streamingVariant, nowMs: CAPTURE_NOW_MS });
+  const { context, page } = await openPage(browser, fixtures, {
+    theme,
+    viewport: size ?? shot.viewport,
+    deviceScaleFactor: shot.deviceScaleFactor,
+    log,
+  });
+  try {
+    if (shot.unauthenticated) {
+      await page.route(/\/api(\/v1)?(\/auth\/me|(\/auth)?\/session)(?:\?.*)?$/, (route) =>
+        route.fulfill({ status: 401, json: { error: 'unauthorized' } }));
     }
-    if (optimize) optimizePng(socialPath);
-    return 'sharp';
+    await setup?.({ page, fixtures });
+    await page.goto(`${baseUrl}${shot.url}`, { waitUntil: 'domcontentloaded' });
+    await page.locator(`html[data-theme="${theme}"]`).waitFor({ timeout: 15_000 });
+    await ready(page);
+    await waitForSettle(page);
+    if (!shot.preserveScroll) {
+      // Scroll the main dashboard container to top for consistent framing (targets such as
+      // `flowai` set `preserveScroll: true` to keep their deliberate resting scroll position).
+      await page.evaluate(() => {
+        const main = document.querySelector('#main-content');
+        if (main) main.scrollTop = 0;
+        window.scrollTo(0, 0);
+      });
+    }
+    if (!shot.keepPointer) await parkPointer(page);
+    await page.waitForTimeout(150);
+    return await use(page);
+  } finally {
+    await context.close();
   }
-  execFileSync('convert', [
-    overviewPath,
-    '-crop', '2560x1280+0+0',
-    '+repage',
-    '-filter', 'Lanczos',
-    '-resize', `${SOCIAL_CROP.width}x${SOCIAL_CROP.height}!`,
-    '-strip',
-    '-define', 'png:compression-level=9',
-    '-define', 'png:compression-filter=5',
-    '-define', 'png:compression-strategy=1',
-    socialPath,
-  ]);
-  if (optimize) optimizePng(socialPath);
-  return 'imagemagick';
+}
+
+/**
+ * Runs `work` on every item, `jobs` at a time. An item that fails does not stop
+ * the others. `attempts` above 1 gives the failed ones another try, since a busy
+ * machine can make any view miss its time limit. Returns the failures as
+ * sentences.
+ */
+async function runAll(items, jobs, work, attempts = 1) {
+  const waiting = [...items];
+  const failed = new Map();
+  await Promise.all(Array.from({ length: Math.min(jobs, items.length) }, async () => {
+    while (waiting.length > 0) {
+      const item = waiting.shift();
+      try {
+        await work(item);
+      } catch (error) {
+        failed.set(item, error.message);
+        console.error(`FAILED ${item.name}${attempts > 1 ? ', will try again' : ''}: ${error.message}`);
+      }
+    }
+  }));
+  if (attempts > 1 && failed.size > 0) return runAll([...failed.keys()], jobs, work, attempts - 1);
+  return [...failed].map(([item, message]) => `${item.name}: ${message}`);
+}
+
+/** Starts the browser and the bundle's server for `use`, and stops both whatever happens. */
+async function withDashboard(opts, use) {
+  const playwright = loadPlaywright();
+  const { distDir, tempDir } = resolveWebDist(opts);
+  const server = await startStaticServer(distDir);
+  let browser;
+  try {
+    const name = opts.browser ?? 'chromium';
+    // Chromium otherwise repaints parts of a tile, and edges then depend on what was painted before.
+    browser = await playwright[name].launch(name === 'chromium' ? { args: ['--disable-partial-raster'] } : {});
+    return await use(browser, server.url);
+  } finally {
+    await browser?.close();
+    await server.close();
+    if (tempDir && !opts.keepTemp) fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+/** Prints what went wrong and makes the run fail when a picture is missing. */
+function report(log, failures) {
+  for (const [title, entries] of [
+    ['Unmocked API requests encountered', log.unmocked],
+    ['Browser console errors', log.errors],
+    ['Failed', failures],
+  ]) {
+    if (entries.length > 0) console.warn(`\n${title}:\n${[...new Set(entries)].map((entry) => `  - ${entry}`).join('\n')}`);
+  }
+  if (failures.length > 0) process.exitCode = 1;
+}
+
+function selectShots(tabs) {
+  if (!tabs) return SHOTS;
+  const all = [...SHOTS, ...STREAMING_VARIANT_SHOTS];
+  const unknown = tabs.filter((name) => !all.some((shot) => shot.name === name));
+  if (unknown.length > 0) {
+    throw new Error(`Unknown view ${unknown.join(', ')}. Valid names: ${all.map((shot) => shot.name).join(', ')}`);
+  }
+  return all.filter((shot) => tabs.includes(shot.name));
 }
 
 async function main() {
   const opts = parseArgs(process.argv);
   if (opts.guides) {
-    const guideScript = path.join(__dirname, 'capture_guides.mjs');
-    const guideArgs = [guideScript];
-    if (opts.dist) guideArgs.push('--dist', opts.dist);
-    if (opts.release) guideArgs.push('--release', opts.release);
-    if (!opts.optimize) guideArgs.push('--no-optimize');
-    if (opts.keepTemp) guideArgs.push('--keep-temp');
-    if (opts.guidesFilter) guideArgs.push('--guides', opts.guidesFilter);
-    const res = spawnSync(process.execPath, guideArgs, { stdio: 'inherit' });
-    if (res.status !== 0) {
-      process.exit(res.status ?? 1);
-    }
+    const args = [path.join(__dirname, 'capture_guides.mjs'), '--release', opts.release, '--jobs', String(opts.jobs)];
+    if (opts.dist) args.push('--dist', opts.dist);
+    if (opts.out) args.push('--out', opts.out);
+    if (!opts.optimize) args.push('--no-optimize');
+    if (opts.keepTemp) args.push('--keep-temp');
+    if (opts.guidesFilter) args.push('--guides', opts.guidesFilter);
+    const guides = spawnSync(process.execPath, args, { stdio: 'inherit' });
+    process.exitCode = guides.status ?? 1;
     return;
   }
 
-  const { chromium } = loadPlaywright();
-  fs.mkdirSync(opts.out, { recursive: true });
-
-  const { distDir, tempDir } = resolveWebDist(opts);
-  const { server, baseUrl } = await startStaticServer(distDir);
-  const fixtures = buildFixtures({ streamingVariant: opts.streamingVariant, nowMs: CAPTURE_NOW_MS });
-  const allShots = [...SHOTS, ...STREAMING_VARIANT_SHOTS];
-  const selectedShots = opts.tabs
-    ? allShots.filter((s) => opts.tabs.includes(s.name))
-    : SHOTS;
-
-  if (selectedShots.length === 0) {
-    throw new Error(`No matching shots for --tabs. Valid names: ${allShots.map((s) => s.name).join(', ')}`);
-  }
-
+  const out = opts.out || path.join(REPO_ROOT, 'docs', 'assets', 'screenshots');
   const themes = opts.theme === 'both' ? ['dark', 'light'] : [opts.theme];
-  let browser;
-  const unmockedLog = [];
-  const consoleErrors = [];
-  const results = [];
+  const views = themes.flatMap((theme) => selectShots(opts.tabs).flatMap((shot) =>
+    (opts.sizes ?? [null]).map((size) => ({
+      shot,
+      theme,
+      size,
+      name: `${theme}/${shot.name}${size ? `-${size.width}x${size.height}` : ''}`,
+    }))));
+  const probe = opts.probe ? await import(pathToFileURL(opts.probe)) : null;
+  if (probe && typeof probe.default !== 'function') throw new Error(`${opts.probe} has no default export to run.`);
+  const log = { unmocked: [], errors: [] };
 
-  try {
-    browser = await chromium.launch({ headless: true });
-
-    for (const theme of themes) {
-      const themeOut = path.join(opts.out, theme);
-      fs.mkdirSync(themeOut, { recursive: true });
-
-      const context = await browser.newContext({
-        viewport: VIEWPORT,
-        deviceScaleFactor: 1,
-        colorScheme: theme,
-        reducedMotion: 'no-preference',
-        serviceWorkers: 'block',
-      });
-
-      const page = await context.newPage();
-      page.on('console', (msg) => {
-        if (msg.type() === 'error') {
-          consoleErrors.push(`[${theme}] ${msg.text()}`);
+  await withDashboard(opts, async (browser, baseUrl) => {
+    const failures = await runAll(views, opts.jobs, (view) =>
+      withView(browser, baseUrl, { ...view, streamingVariant: opts.streamingVariant, setup: probe?.setup, ready: probe?.ready, log }, async (page) => {
+        if (probe) {
+          const picture = async (name, target = page) => {
+            if (!opts.out) throw new Error('A probe that takes pictures needs --out.');
+            await target.screenshot({ path: path.join(out, `${view.name}-${name}.png`) });
+          };
+          const result = await probe.default({ page, view: view.shot.name, theme: view.theme, size: page.viewportSize(), picture });
+          console.log(JSON.stringify({ view: view.name, result }));
+          return;
         }
-      });
-      page.on('pageerror', (err) => {
-        consoleErrors.push(`[${theme}] PAGEERROR: ${err.message}`);
-      });
-
-      await installMocks(page, fixtures, unmockedLog, { theme });
-
-      for (const shot of selectedShots) {
-        const targetUrl = `${baseUrl}${shot.url}`;
-        const outPath = path.join(themeOut, `${shot.name}.png`);
-
-        if (shot.unauthenticated) {
-          const unauthContext = await browser.newContext({
-            viewport: shot.viewport || VIEWPORT,
-            deviceScaleFactor: shot.deviceScaleFactor ?? 1,
-            colorScheme: theme,
-            reducedMotion: 'no-preference',
-            serviceWorkers: 'block',
-          });
-          try {
-            const unauthPage = await unauthContext.newPage();
-            unauthPage.on('console', (msg) => {
-              if (msg.type() === 'error') {
-                consoleErrors.push(`[${theme}] ${msg.text()}`);
-              }
-            });
-            unauthPage.on('pageerror', (err) => {
-              consoleErrors.push(`[${theme}] PAGEERROR: ${err.message}`);
-            });
-            await installMocks(unauthPage, fixtures, unmockedLog, { theme });
-            await unauthPage.route(/\/api(\/v1)?(\/auth)?\/session(?:\?.*)?$/, (route) =>
-              route.fulfill({
-                status: 401,
-                contentType: 'application/json',
-                body: JSON.stringify({ error: 'unauthorized' }),
-              }),
-            );
-            await unauthPage.route(/\/api(\/v1)?\/auth\/me(?:\?.*)?$/, (route) =>
-              route.fulfill({
-                status: 401,
-                contentType: 'application/json',
-                body: JSON.stringify({ error: 'unauthorized' }),
-              }),
-            );
-            await unauthPage.route(/\/api(\/v1)?(\/public)?\/auth\/setup(\/check|-status)(?:\?.*)?$/, (route) =>
-              route.fulfill({
-                status: 200,
-                contentType: 'application/json',
-                body: JSON.stringify({ setupRequired: false }),
-              }),
-            );
-
-            await unauthPage.goto(targetUrl, { waitUntil: 'domcontentloaded' });
-            await unauthPage.locator(`html[data-theme="${theme}"]`).waitFor({ timeout: 15_000 });
-            await shot.ready(unauthPage);
-            await waitForSettle(unauthPage);
-            if (!shot.keepPointer) {
-              await parkPointer(unauthPage);
-            }
-            await unauthPage.waitForTimeout(150);
-            await unauthPage.screenshot({ path: outPath, type: 'png', fullPage: Boolean(shot.fullPage) });
-          } finally {
-            await unauthContext.close();
-          }
-        } else {
-          const needsCustomContext = Boolean(shot.viewport || shot.deviceScaleFactor);
-          const shotContext = needsCustomContext
-            ? await browser.newContext({
-                viewport: shot.viewport || VIEWPORT,
-                deviceScaleFactor: shot.deviceScaleFactor ?? 1,
-                colorScheme: theme,
-                reducedMotion: 'no-preference',
-                serviceWorkers: 'block',
-              })
-            : null;
-          const activePage = shotContext ? await shotContext.newPage() : page;
-          if (shotContext) {
-            activePage.on('console', (msg) => {
-              if (msg.type() === 'error') {
-                consoleErrors.push(`[${theme}] ${msg.text()}`);
-              }
-            });
-            activePage.on('pageerror', (err) => {
-              consoleErrors.push(`[${theme}] PAGEERROR: ${err.message}`);
-            });
-            await installMocks(activePage, fixtures, unmockedLog, { theme });
-          }
-          const variantRoutePattern = /\/api\/v1\/auth\/streaming\/dashboard(?:\?.*)?$/;
-          let variantHandler = null;
-          if (shot.streamingVariant) {
-            const variantFixtures = buildFixtures({ streamingVariant: shot.streamingVariant, nowMs: CAPTURE_NOW_MS });
-            variantHandler = (route) =>
-              route.fulfill({
-                status: 200,
-                contentType: 'application/json',
-                body: JSON.stringify(variantFixtures.streamingDashboard),
-              });
-            await activePage.route(variantRoutePattern, variantHandler);
-          }
-          try {
-            await activePage.goto(targetUrl, { waitUntil: 'domcontentloaded' });
-            await activePage.locator(`html[data-theme="${theme}"]`).waitFor({ timeout: 15_000 });
-            await shot.ready(activePage);
-            await waitForSettle(activePage);
-            if (!shot.preserveScroll) {
-              // Scroll the main dashboard container to top for consistent framing (targets such as
-              // `flowai` set `preserveScroll: true` to keep their deliberate resting scroll position).
-              await activePage.evaluate(() => {
-                const main = document.querySelector('#main-content');
-                if (main) main.scrollTop = 0;
-                window.scrollTo(0, 0);
-              });
-            }
-            if (!shot.keepPointer) {
-              await parkPointer(activePage);
-            }
-            await activePage.waitForTimeout(150);
-            await activePage.screenshot({ path: outPath, type: 'png', fullPage: Boolean(shot.fullPage) });
-          } finally {
-            if (variantHandler && !shotContext) {
-              await activePage.unroute(variantRoutePattern, variantHandler);
-            }
-            if (shotContext) {
-              await shotContext.close();
-            }
-          }
+        const file = path.join(out, `${view.name}.png`);
+        await page.screenshot({ path: file, fullPage: Boolean(view.shot.fullPage) });
+        if (view.name === 'dark/overview') {
+          const social = path.join(out, 'social-crop.png');
+          await createSocialCrop(browser, file, social);
+          if (opts.optimize) await optimizePng(social);
         }
-
-        const optimizer = opts.optimize ? optimizePng(outPath) : 'skipped';
-        const bytes = fs.statSync(outPath).size;
-        results.push({ name: `${theme}/${shot.name}.png`, path: outPath, bytes, optimizer });
-        console.log(`Captured ${theme}/${shot.name}.png (${(bytes / 1024).toFixed(1)} KiB, opt=${optimizer})`);
-      }
-
-      await context.close();
-    }
-
-    const darkOverviewPath = path.join(opts.out, 'dark', 'overview.png');
-    if (
-      fs.existsSync(darkOverviewPath)
-      && themes.includes('dark')
-      && (!opts.tabs || opts.tabs.includes('overview') || opts.tabs.includes('social-crop'))
-    ) {
-      const socialPath = path.join(opts.out, 'social-crop.png');
-      const cropper = createSocialCrop(darkOverviewPath, socialPath, opts.optimize);
-      const bytes = fs.statSync(socialPath).size;
-      results.push({ name: 'social-crop.png', path: socialPath, bytes, optimizer: cropper });
-      console.log(`Generated social-crop.png (${(bytes / 1024).toFixed(1)} KiB, 1280x640)`);
-    }
-  } finally {
-    if (browser) await browser.close();
-    await new Promise((resolve) => server.close(resolve));
-    if (tempDir && !opts.keepTemp) {
-      fs.rmSync(tempDir, { recursive: true, force: true });
-    }
-  }
-
-  console.log('\n--- Capture Summary ---');
-  for (const r of results) {
-    console.log(`  ${r.name.padEnd(26)} ${(r.bytes / 1024).toFixed(1).padStart(8)} KiB  ${r.path}`);
-  }
-  if (unmockedLog.length > 0) {
-    console.warn('\nUnmocked API requests encountered:');
-    for (const entry of [...new Set(unmockedLog)]) {
-      console.warn(`  - ${entry}`);
-    }
-  }
-  if (consoleErrors.length > 0) {
-    console.warn('\nBrowser console errors:');
-    for (const err of [...new Set(consoleErrors)]) {
-      console.warn(`  - ${err}`);
-    }
-  }
+        const optimizer = opts.optimize ? await optimizePng(file) : 'skipped';
+        console.log(`Captured ${view.name}.png (${(fs.statSync(file).size / 1024).toFixed(1)} KiB, opt=${optimizer})`);
+      }), probe ? 1 : 2);
+    report(log, failures);
+  });
 }
 
 export {
   REPO_ROOT,
   VIEWPORT,
   CAPTURE_NOW_MS,
+  DEFAULT_JOBS,
   SHOTS,
   STREAMING_VARIANT_SHOTS,
   loadPlaywright,
-  resolveWebDist,
   startStaticServer,
   buildFixtures,
   buildNetworkClusterFixtureVariants,
   buildSyntheticPng,
   installMocks,
+  openPage,
   waitForSettle,
   waitForMarkdownRendered,
   parkPointer,
-  optimizePng,
   commandExists,
+  convertToPalette,
+  optimizePng,
+  parseJobs,
+  parseList,
+  runAll,
+  withDashboard,
+  report,
 };
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === __filename;
 if (isMain) {
   main().catch((err) => {
-    console.error(err);
+    console.error(err.message);
     process.exit(1);
   });
 }
