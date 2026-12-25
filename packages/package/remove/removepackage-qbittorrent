@@ -36,6 +36,7 @@ log_info "Starting removal for ${PACKAGE_NAME}..."
 report_progress 20 "Stopping and removing qbittorrent.service..."
 
 purge_systemd_unit "qbittorrent"
+end_app_account_processes qbittorrent /var/lib/qbittorrent
 
 report_progress 50 "Purging qbittorrent-nox package..."
 DEBIAN_FRONTEND=noninteractive af_logged apt-get "$APT_REMOVE_ACTION" -y -qq qbittorrent-nox

@@ -34,6 +34,7 @@ log_info "Starting removal for ${PACKAGE_NAME}..."
 report_progress 25 "Stopping and removing gitea.service..."
 
 purge_systemd_unit "gitea"
+end_app_account_processes gitea /var/lib/gitea
 
 report_progress 65 "Removing Gitea binary, repositories, config, and user account..."
 rm -f /usr/local/bin/gitea /var/lib/gitea/.af-version
