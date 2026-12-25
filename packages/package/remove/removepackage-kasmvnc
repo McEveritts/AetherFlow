@@ -29,6 +29,7 @@ fi
 trap 'print_error "KasmVNC removal failed; see ${LOGFILE}."' ERR
 report_progress 20 "Stopping KasmVNC..."
 purge_systemd_unit af-kasmvnc.service
+end_app_account_processes af-kasmvnc
 rm -f -- /usr/local/bin/af-kasmvnc-start
 systemctl daemon-reload
 report_progress 60 "Removing KasmVNC; keeping shared desktop dependencies..."

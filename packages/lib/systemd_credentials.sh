@@ -895,6 +895,21 @@ wait_for_service_ready() {
     return 1
 }
 
+# For an account that belongs to one app. Anyone in that app's desktop can ask systemd to keep programs
+# of the account running without the service (linger), so end everything that still runs as it.
+end_app_account_processes() {
+    local username="$1" uid
+    uid="$(id -u "$username" 2>/dev/null || true)"
+    [[ "$uid" =~ ^[1-9][0-9]*$ ]] || return 0
+    af_logged loginctl disable-linger "$username" || true
+    af_logged timeout 20 systemctl stop "user-${uid}.slice" || true
+    for _ in $(seq 1 50); do
+        # pkill fails once nothing is left.
+        pkill -KILL -U "$uid" || break
+        sleep 0.1
+    done
+}
+
 purge_system_user() {
     local username="$1" database program status
     if [[ "${DELETE_DATA:-false}" != true && "${2:-}" != --force ]]; then
