@@ -110,9 +110,6 @@ prepare_apt_package_transaction /etc/novnc/.af-version novnc python3-websockify 
 log_info "Starting ${APP_NAME} installation (target port: ${APP_PORT})..."
 report_progress 10 "Preparing ${APP_NAME} installation..."
 
-load_master_credentials
-ADMIN_PASS="${MASTER_PASS}"
-
 report_progress 30 "Installing noVNC, websockify, TigerVNC, and XFCE4 desktop environment..."
 DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
 DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq \
@@ -123,25 +120,34 @@ if ! id -u "${APP_USER}" >/dev/null 2>&1; then
     useradd --system --user-group --create-home --home-dir "${DATA_DIR}" --shell /usr/sbin/nologin "${APP_USER}" 2>/dev/null || \
     useradd --system --user-group --home-dir "${DATA_DIR}" --shell /bin/false "${APP_USER}"
 fi
-mkdir -p "${DATA_DIR}/.vnc" "${CONFIG_DIR}"
 
 report_progress 65 "Configuring VNC session credentials and XFCE4 startup..."
-validate_config_paths "${DATA_DIR}/.vnc/passwd" "${DATA_DIR}/.vnc/xstartup"
-if [[ ! -f "${DATA_DIR}/.vnc/passwd" ]]; then
-    printf '%s\n' "${ADMIN_PASS}" | vncpasswd -f > "${DATA_DIR}/.vnc/passwd"
-    chmod 600 "${DATA_DIR}/.vnc/passwd"
+# Root makes only the home; everything inside is written by the desktop's own account.
+as_desktop_account() { run_as_app_account "$APP_USER" "$DATA_DIR" "$@"; }
+mkdir -p "$DATA_DIR"
+chown -hRP "${APP_USER}:${APP_USER}" "$DATA_DIR"
+as_desktop_account install -d -m 700 "${DATA_DIR}/.vnc"
+# Older versions gave this folder to the desktop's account.
+install -d -m 755 -o root -g root "$CONFIG_DIR"
+
+PASSWORD_FILE="${CONFIG_DIR}/aetherflow-password"
+DONE_MESSAGE="${APP_NAME} installed and running on port ${APP_PORT}"
+if [[ ! -s "${DATA_DIR}/.vnc/passwd" ]]; then
+    # Anyone in the desktop can read this password, so noVNC gets one of its own. VNC uses 8 characters.
+    rm -f -- "$PASSWORD_FILE"
+    (umask 077; python3 -I -c 'import secrets; print(secrets.token_urlsafe(6))' > "$PASSWORD_FILE")
+    vncpasswd -f < "$PASSWORD_FILE" | as_desktop_account sh -c 'umask 077; cat > "$1"' _ "${DATA_DIR}/.vnc/passwd"
+    DONE_MESSAGE+="; its password is in ${PASSWORD_FILE} (root only)"
 fi
 
 if [[ ! -f "${DATA_DIR}/.vnc/xstartup" ]]; then
-    cat > "${DATA_DIR}/.vnc/xstartup" <<'EOF'
+    as_desktop_account sh -c 'cat > "$1" && chmod 755 "$1"' _ "${DATA_DIR}/.vnc/xstartup" <<'EOF'
 #!/bin/sh
 unset SESSION_MANAGER
 unset DBUS_SESSION_BUS_ADDRESS
 exec dbus-launch --exit-with-session startxfce4
 EOF
-    chmod 755 "${DATA_DIR}/.vnc/xstartup"
 fi
-chown -hRP "${APP_USER}:${APP_USER}" "${DATA_DIR}" "${CONFIG_DIR}"
 
 INSTALLED_VER="$(resolve_installed_apt_package_version novnc)"
 queue_app_version "${CONFIG_DIR}/.af-version" "${INSTALLED_VER}"
@@ -224,5 +230,5 @@ done
 
 commit_app_versions
 write_lock "${PACKAGE_NAME}"
-report_progress 100 "${APP_NAME} installed and running on port ${APP_PORT}"
+report_progress 100 "$DONE_MESSAGE"
 log_info "${PACKAGE_NAME} installed successfully"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""McVNC and KasmVNC: root stays out of the desktop's home, and removal ends what the desktop left running."""
+"""McVNC, KasmVNC and noVNC: root stays out of the desktop's home, and removal ends what the desktop left running."""
 
 from __future__ import annotations
 
@@ -38,6 +38,24 @@ for file; do :; done
 echo "admin:$(echo "$password" | sha256sum | cut -c1-32):ow" > "$file"
 """)
         self.path("usr/bin/kasmvncpasswd").chmod(0o755)
+
+
+class NovncHost(FakeHost):
+    app = "novnc"
+    unit = "novnc"
+
+    def __init__(self, test):
+        super().__init__(test)
+        self.write("bin/vncpasswd", """#!/bin/sh
+[ ! -e "$FAKE_ROOT/state/at-vncpasswd" ] || . "$FAKE_ROOT/state/at-vncpasswd"
+read -r password
+echo "for vnc: $password"
+""")
+        self.path("bin/vncpasswd").chmod(0o755)
+
+    @property
+    def password(self):
+        return self.path("etc/novnc/aetherflow-password").read_text().strip()
 
 
 class DesktopInstallerTests(unittest.TestCase):
@@ -131,17 +149,62 @@ fi
         self.assertNotIn(password, host.path("state/passwd-arguments").read_text())
         self.assertNotIn(password, host.path("var/log/aetherflow/install-kasmvnc.log").read_text())
 
+    def test_novnc_gets_its_own_password_and_an_update_keeps_the_one_in_use(self):
+        host = self.installed(NovncHost)
+        home, password = host.path("var/lib/novnc/.vnc"), host.password
+        self.assertEqual(len(password), 8)
+        self.assertEqual((home / "passwd").read_text(), f"for vnc: {password}\n")
+        self.assertEqual([stat.S_IMODE(path.stat().st_mode) for path in (
+            home / "passwd", home / "xstartup", host.path("etc/novnc/aetherflow-password"))], [0o600, 0o755, 0o600])
+
+        # An install from before: the shared password, and no file with a password for the admin.
+        host.path("etc/novnc/aetherflow-password").unlink()
+        (home / "passwd").write_text("for vnc: shared\n")
+        (home / "xstartup").write_text("#!/bin/sh\nexec i3\n")
+        result = self.run_host(host, "update")
+        self.ok(result)
+        self.assertEqual((home / "passwd").read_text(), "for vnc: shared\n")
+        self.assertEqual((home / "xstartup").read_text(), "#!/bin/sh\nexec i3\n")
+        self.assertFalse(host.path("etc/novnc/aetherflow-password").exists())
+        self.assertNotIn("password", result.stdout)
+
+    def test_novnc_update_as_root_never_follows_a_link_swapped_in_after_the_check(self):
+        host = self.installed(NovncHost)
+        # The installer writes both files again, and the folder changes while it makes the first one.
+        vnc = host.path("var/lib/novnc/.vnc")
+        for name in ("passwd", "xstartup"):
+            (vnc / name).unlink()
+        target = self.outside(host)
+        (target / "passwd").touch(mode=0o644)
+        host.write("state/at-vncpasswd", f"""mv "{vnc}" "{vnc}.old"
+ln -s "{target}" "{vnc}"
+""")
+        result = self.run_host(host, "update")
+        self.assertEqual([(path.name, stat.S_IMODE(path.stat().st_mode), path.read_text()) for path in target.iterdir()],
+                         [("passwd", 0o644, "")])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(list(vnc.iterdir()), [])
+        self.assertFalse(vnc.is_symlink())
+
     def test_removal_ends_what_the_desktop_left_running(self):
-        for host_class in (McvncHost, KasmvncHost):
+        for host_class in (McvncHost, KasmvncHost, NovncHost):
             for delete_data in ("false", "true"):
                 with self.subTest(app=host_class.app, delete_data=delete_data):
                     host = self.installed(host_class)
+                    account = host.unit or f"af-{host.app}"
                     host.flag("leftover")
                     self.ok(self.run_host(host, "remove", DELETE_DATA=delete_data))
                     self.assertFalse(host.path("state/leftover").exists())
-                    self.assertEqual(host.calls("loginctl"), [["loginctl", "disable-linger", f"af-{host.app}"]])
-                    self.assertEqual(host.path(f"state/accounts/af-{host.app}").exists(), delete_data == "false")
+                    self.assertEqual(host.calls("loginctl"), [["loginctl", "disable-linger", account]])
+                    self.assertEqual(host.path(f"state/accounts/{account}").exists(), delete_data == "false")
                     self.assertEqual(host.path(f"var/lib/{host.app}").exists(), delete_data == "false")
+
+    def test_removal_leaves_an_account_that_is_not_the_apps_alone(self):
+        host = self.installed(NovncHost)
+        host.write("state/accounts/novnc", "/home/novnc\n")
+        host.flag("leftover")
+        self.ok(self.run_host(host, "remove"))
+        self.assertTrue(host.path("state/leftover").exists())
 
 
 if __name__ == "__main__":

@@ -220,19 +220,8 @@ if [[ -L "$DATA_DIR" || -L "${DATA_DIR}/.vnc" ]]; then
     print_error "Refusing symlinked KasmVNC state directory"
     exit 1
 fi
-# Anyone in the desktop can change its home at any moment, also between a check and the next command.
-# So root makes only the home, and everything inside is written by the desktop's own account: a link
-# then leads nowhere that account couldn't already write. Its other programs can look into these
-# commands, so they get nothing from the installer except their own input and output.
-as_desktop_account() (
-    local fd
-    for fd in "/proc/${BASHPID}/fd"/*; do
-        fd="${fd##*/}"
-        if (( fd > 2 )); then exec {fd}>&-; fi
-    done
-    cd /
-    exec setsid -w env -i PATH="$PATH" HOME="$DATA_DIR" LANG=C.UTF-8 runuser -u af-kasmvnc -- "$@"
-)
+# Root makes only the home; everything inside is written by the desktop's own account.
+as_desktop_account() { run_as_app_account af-kasmvnc "$DATA_DIR" "$@"; }
 install -d -m 755 -o af-kasmvnc -g af-kasmvnc "$DATA_DIR"
 as_desktop_account install -d -m 700 "${DATA_DIR}/.vnc"
 install -d -m 755 "$CONFIG_DIR"

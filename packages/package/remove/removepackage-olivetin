@@ -102,15 +102,19 @@ report_progress 25 "Stopping and removing ${SERVICE_NAME}.service..."
 # purge_systemd_unit already executes `systemctl daemon-reload`.
 purge_systemd_unit "$SERVICE_NAME"
 
+ACCOUNT_MARKER_INFO="$(verify_olivetin_account_marker "$ACCOUNT_MARKER" "$APP_USER" 2>/dev/null || true)"
+ACCOUNT_PROVENANCE="$(printf '%s\n' "$ACCOUNT_MARKER_INFO" | sed -n '1p')"
+RECORDED_UID="$(printf '%s\n' "$ACCOUNT_MARKER_INFO" | sed -n '2p')"
+RECORDED_GID="$(printf '%s\n' "$ACCOUNT_MARKER_INFO" | sed -n '3p')"
+if [[ -n "$ACCOUNT_PROVENANCE" && ( -z "$RECORDED_UID" || "$(id -u "$APP_USER" 2>/dev/null || true)" == "$RECORDED_UID" ) ]]; then
+    end_app_account_processes "$APP_USER"
+fi
+
 report_progress 60 "Removing ${APP_LABEL} binaries and webui..."
 safe_rm_rf "$APP_INSTALL_DIR"
 
 if [[ "${DELETE_DATA:-false}" == true ]]; then
     report_progress 80 "Purging ${APP_LABEL} data, configuration, backups, and owned service account..."
-    ACCOUNT_MARKER_INFO="$(verify_olivetin_account_marker "$ACCOUNT_MARKER" "$APP_USER" 2>/dev/null || true)"
-    ACCOUNT_PROVENANCE="$(printf '%s\n' "$ACCOUNT_MARKER_INFO" | sed -n '1p')"
-    RECORDED_UID="$(printf '%s\n' "$ACCOUNT_MARKER_INFO" | sed -n '2p')"
-    RECORDED_GID="$(printf '%s\n' "$ACCOUNT_MARKER_INFO" | sed -n '3p')"
     purge_app_archive_backups "$SERVICE_NAME" "$APP_INSTALL_DIR"
     purge_app_archive_backups "$PACKAGE_NAME" "$APP_INSTALL_DIR"
     safe_rm_rf "$APP_DATA_DIR"
