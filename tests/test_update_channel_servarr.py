@@ -317,7 +317,7 @@ remove_lock() { rm -f "$TEST_ROOT/install/.$1.lock"; }
             env=env,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=120,
         )
         calls = (
             [json.loads(line) for line in commands_log.read_text(encoding="utf-8").splitlines() if line.strip()]

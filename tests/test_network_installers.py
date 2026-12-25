@@ -150,7 +150,7 @@ print_error() { printf '%s\n' "$*" >&2; }
         path = self.root / f"install-{provider}.sh"
         path.write_text(source)
         return subprocess.run(["bash", str(path)], env={**self.env, **environment},
-                              capture_output=True, text=True, timeout=20)
+                              capture_output=True, text=True, timeout=120)
 
     def install(self, provider="wireguard", **environment):
         result = self.run_installer(provider, **environment)

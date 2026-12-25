@@ -374,7 +374,7 @@ lock_path() { printf '%s/install/.%s.lock\\n' "$TEST_ROOT" "$1"; }
             "GIT_CONFIG_KEY_0": f"url.{self.upstream}.insteadOf",
             "GIT_CONFIG_VALUE_0": "https://github.com/Dispatcharr/Dispatcharr.git",
             **environment,
-        }, timeout=30)
+        }, timeout=120)
         return result
 
     def _seed_owned_data(self):

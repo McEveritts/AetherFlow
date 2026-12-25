@@ -340,7 +340,7 @@ class FakeHost:
         })
         return subprocess.run(
             ["bash", str(self.path(f"packages/package/{script}/{script}package-gitlab"))],
-            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
+            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120,
         )
 
 

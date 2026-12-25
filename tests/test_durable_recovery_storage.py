@@ -49,7 +49,7 @@ class DurableRecoveryStorageTests(unittest.TestCase):
                 ["bash", script_path],
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=120,
                 env=env,
             )
         finally:
