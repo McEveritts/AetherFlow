@@ -62,6 +62,15 @@ panic = "abort"
 # remove development sections from the published modules.
 strip = "none"
 
+# Local bundles only: `scripts/build_wasm_frontend.sh --fast`. Some optimization
+# pays off, because wasm-bindgen takes longer the more code it has to read.
+[profile.wasm-fast]
+inherits = "release"
+opt-level = 1
+lto = "off"
+codegen-units = 256
+incremental = true
+
 # Build-machine helpers such as `compress-assets` never ship, so favor compile
 # time over size: no LTO, parallel codegen.
 [profile.host-tool]

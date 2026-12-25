@@ -24,9 +24,18 @@ cargo clippy --manifest-path frontend-rs/Cargo.toml --workspace --target wasm32-
 bash scripts/build_wasm_frontend.sh --stage
 ```
 
+### Quick Builds While You Work
+
+```bash
+bash scripts/build_wasm_frontend.sh --fast           # bundle in frontend-rs/dist
+bash scripts/build_wasm_frontend.sh --fast --stage   # and a copy in web/dist
+```
+
+`--fast` compiles incrementally with little optimization, passes `--cfg erase_components` (Leptos then gives all views one type, which is far less work for the compiler), and skips `wasm-opt` and the `.gz` and `.br` files. The bundle is larger and starts more slowly: the sign-in form took about 1.3 times as long in Chromium and Firefox and 1.7 times in WebKit. Judge speed on the normal bundle. It contains `fast-bundle.txt`, which marks it as not for a release. The first run compiles all dependencies again, because Cargo keeps them apart from those of the normal build.
+
 `scripts/install_wasm_build_tools.sh` verifies pinned tool downloads (`trunk`, `wasm-bindgen`, `wasm-opt`, and `tailwindcss` on Linux `x86_64`/`arm64`) and installs the `wasm32-unknown-unknown` target. Trunk's `post_build` hook (`frontend-rs/Trunk.toml`) runs `scripts/finalize_wasm_assets.py` automatically on `trunk build` (`--locales-only` is a mode flag on `scripts/build_wasm_frontend.sh` and `scripts/finalize_wasm_assets.py`, not on `trunk build`) to externalize bootstrap JS, verify integrity references, strip development metadata, and publish lazy locale catalogs.
 
-Separately, `scripts/build_wasm_frontend.sh` invokes `cargo run --manifest-path frontend-rs/Cargo.toml --release --locked -p af-web-core --example compress-assets` after Trunk finishes to generate Brotli (`.br`) sidecars in `frontend-rs/dist/` for `.wasm`, `.js`, `.css`, `.json`, and `.svg` assets (raw `trunk build` skips `.br` sidecars); `--stage` then publishes the complete `frontend-rs/dist/` bundle (including `.br` sidecars) to `web/dist/`.
+Separately, `scripts/build_wasm_frontend.sh` runs the `compress-assets` example of `af-web-core` after Trunk finishes to generate Brotli (`.br`) sidecars in `frontend-rs/dist/` for `.wasm`, `.js`, `.css`, `.json`, and `.svg` assets (raw `trunk build` skips `.br` sidecars); `--stage` then publishes the complete `frontend-rs/dist/` bundle (including `.br` sidecars) to `web/dist/`.
 
 ## Release Artifact Layout
 
