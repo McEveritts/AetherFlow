@@ -55,8 +55,8 @@ def estimate_mb(command: Sequence[str]) -> int:
         return BIG_MB
     if "check" in command or "clippy" in command:
         return NORMAL_MB
-    if "af-web-app" in command and "--lib" not in command:
-        return BIG_MB  # compiles the application twice at the same time
+    if "af-web-app" in command and "test" not in command:
+        return BIG_MB  # a plain build of the application needs up to 4.3 GB
     return NORMAL_MB if {"-p", "--package", "--bin"} & set(command) else BIG_MB
 
 
