@@ -73,17 +73,23 @@ website:
     - npm --prefix apps/website run lint
     - npm --prefix apps/website run build
 
-frontend-rs-checks:
+# Two jobs side by side. The tests share little compiled code with Clippy, so one job gained nothing.
+frontend-rs-lint:
   stage: verify
   <<: [*rust_env, *skip_on_nightly_push]
   script:
     - cargo +1.99.1 fmt --manifest-path frontend-rs/Cargo.toml --all -- --check
     - cargo +1.99.1 clippy --manifest-path frontend-rs/Cargo.toml --workspace --all-targets --locked -- -D warnings
     - cargo +1.99.1 clippy --manifest-path frontend-rs/Cargo.toml --workspace --target wasm32-unknown-unknown --locked -- -D warnings
-    - cargo +1.99.1 test --manifest-path frontend-rs/Cargo.toml --workspace --locked
     - cargo deny --manifest-path frontend-rs/Cargo.toml --locked check advisories bans licenses sources
     - cargo audit --file frontend-rs/Cargo.lock
     - python3 scripts/finalize_wasm_assets.py --self-test
+
+frontend-rs-tests:
+  stage: verify
+  <<: [*rust_env, *skip_on_nightly_push]
+  script:
+    - cargo +1.99.1 test --manifest-path frontend-rs/Cargo.toml --workspace --locked
 
 # The builds start at once: they use nothing from the checks.
 frontend-rs-build:

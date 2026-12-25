@@ -212,7 +212,8 @@ GitLab CI (`.gitlab-ci.yml`) checks merge requests, pushes to `master`, `main` a
 | `node-installers` | `bash -n` on `packages/common.sh` and `packages/lib/`, shell hygiene, and every `tests/test_*.py` suite. |
 | `release-lifecycle-smoke` | `scripts/smoke_v4_release_lifecycle.sh`, build-tool and bootstrap suites, and shell hygiene. |
 | `website` | Lint and build of `apps/website/`. |
-| `frontend-rs-checks` | Format, Clippy (native and WASM), tests, `cargo deny`, and `cargo audit` for `frontend-rs/`. |
+| `frontend-rs-lint` | Format, Clippy (native and WASM), `cargo deny`, and `cargo audit` for `frontend-rs/`. |
+| `frontend-rs-tests` | `cargo test` for `frontend-rs/`. |
 | `backend-rs-checks` | `cargo deny`, `cargo audit`, format, Clippy, `cargo nextest`, and doc tests for `backend-rs/`, plus the Plugin SDK template. |
 | `frontend-rs-build`, `backend-rs-build` | The WASM bundle and API binaries that the browser jobs use, plus `test_zero_go_cutover.py`. |
 | `embedded-e2e` | E2E typecheck, the live API checks, and the live specs, in Chromium, Firefox, and WebKit. |
