@@ -2,13 +2,13 @@
 use super::common::*;
 use super::history::HistoryQuery;
 use super::types::*;
-use crate::state::{app, use_api_typed_when, worker_pool, ApiResource, PeerArea};
-use crate::tabs::l10n::{fmt_label, tt, tt_with};
 use af_models::api_streaming::patterns::{
     ConcurrencyBucketStatus, DrilldownReport, PatternsSummaryReport,
 };
 use af_web_core::charts::{ChartTimeFormat, ChartValueFormat, Point};
 use af_web_core::worker::{StreamingSample, WorkerRequest, WorkerResponse};
+use af_web_shared::l10n::{fmt_label, tt, tt_with};
+use af_web_shared::state::{app, use_api_typed_when, worker_pool, ApiResource, PeerArea};
 use af_web_ui::{AreaChart, Icon, IconName};
 use leptos::prelude::*;
 use std::collections::BTreeMap;
@@ -196,7 +196,10 @@ fn format_count(value: i64, locale: &str) -> String {
     format_library_count(u64::try_from(value).unwrap_or(0), locale)
 }
 
-pub(super) fn imported_provenance_label(context: crate::state::AppContext, raw: &str) -> String {
+pub(super) fn imported_provenance_label(
+    context: af_web_shared::state::AppContext,
+    raw: &str,
+) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return tt(context, "Unrecorded");
@@ -322,7 +325,7 @@ fn CohortGroup(
                             })}
                             <span class="af-st-cohort-meta tabular-nums">
                                 {move || {
-                                    let locale = crate::tabs::l10n::locale(context);
+                                    let locale = af_web_shared::l10n::locale(context);
                                     let count_fmt = format_count(plays, &locale);
                                     tt_with(
                                         context,
@@ -555,7 +558,7 @@ pub(super) fn HistoryAnalytics(
                 let totals = plays.with(|p| {
                     hours.with(|h| peaks.with(|pk| history_analytics_totals(p, h, pk)))
                 });
-                let locale = crate::tabs::l10n::locale(context);
+                let locale = af_web_shared::l10n::locale(context);
                 totals.map(|(total_plays, total_hours, max_peak)| {
                     let plays_fmt = format_library_count(total_plays.max(0) as u64, &locale);
                     let hours_fmt = format_locale_decimal(total_hours, 1, &locale);
@@ -651,7 +654,7 @@ pub(super) fn HistoryAnalytics(
                     <Show when=move || !drilldown.loading.get() && drilldown.error.with(Option::is_none) && drilldown.data.with(Option::is_some)>
                         <span class="af-v2-meta tabular-nums">
                             {move || {
-                                let locale = crate::tabs::l10n::locale(context);
+                                let locale = af_web_shared::l10n::locale(context);
                                 drilldown.data.with(|d| {
                                     let (plays, users, items) = d
                                         .as_ref()
@@ -911,7 +914,7 @@ fn BreakdownList(
                 view! {
                     <ul class="af-st-dist-list">
                         {
-                            let locale = crate::tabs::l10n::locale(context);
+                            let locale = af_web_shared::l10n::locale(context);
                             rows
                                 .into_iter()
                                 .take(6)
@@ -1020,12 +1023,12 @@ pub(super) fn format_top_title_tokens(
 }
 
 pub(super) fn playback_method_meta_tokens(
-    context: crate::state::AppContext,
+    context: af_web_shared::state::AppContext,
     unique_users: i32,
     unique_titles: i32,
     avg_completion_pct: f64,
 ) -> Vec<String> {
-    let locale = crate::tabs::l10n::locale(context);
+    let locale = af_web_shared::l10n::locale(context);
     let users_fmt = format_library_count(unique_users.max(0) as u64, &locale);
     let titles_fmt = format_library_count(unique_titles.max(0) as u64, &locale);
     let mut tokens = vec![
@@ -1132,7 +1135,7 @@ pub(super) fn DashboardDistributions(
             </div>
             <div class="af-st-trends-body">
                 {move || {
-                    let locale = crate::tabs::l10n::locale(context);
+                    let locale = af_web_shared::l10n::locale(context);
                     let (
                         total_plays,
                         total_watch_time_secs,
@@ -1157,7 +1160,7 @@ pub(super) fn DashboardDistributions(
                     let plays_text = format_library_count(total_plays.max(0) as u64, &locale);
                     let watch_text = duration(&locale, Some(total_watch_time_secs.max(0) as f64));
                     let data_text =
-                        crate::tabs::settings::bytes(total_data_used_bytes.max(0) as f64);
+                        af_web_shared::forms::bytes(total_data_used_bytes.max(0) as f64);
                     let bw_num = format_locale_decimal(peak_bandwidth_mbps, 1, &locale);
                     let stream_segments = stream_type_bar_segments(&stream_rows);
                     let method_meta = playback_method_meta_tokens(
@@ -1343,7 +1346,7 @@ pub(super) fn DashboardDistributions(
                 </Show>
 
                 {move || {
-                    let locale = crate::tabs::l10n::locale(context);
+                    let locale = af_web_shared::l10n::locale(context);
                     let (
                         media_rows,
                         res_rows,
@@ -1418,7 +1421,7 @@ pub(super) fn DashboardDistributions(
                 {move || {
                     let (top_users, top_titles) =
                         analytics.with(|a| (a.top_users.clone(), a.top_titles.clone()));
-                    let locale = crate::tabs::l10n::locale(context);
+                    let locale = af_web_shared::l10n::locale(context);
                     (!top_users.is_empty() || !top_titles.is_empty()).then(|| {
                         view! {
                             <div class="af-st-grid-2e">
@@ -1470,7 +1473,7 @@ pub(super) fn DashboardDistributions(
                                                             &[("count", &plays_count)],
                                                         );
                                                         let watch = duration(&locale, Some(u.total_watch_secs.max(0) as f64));
-                                                        let data = crate::tabs::settings::bytes(u.total_data_bytes.max(0) as f64);
+                                                        let data = af_web_shared::forms::bytes(u.total_data_bytes.max(0) as f64);
                                                         view! {
                                                             <li class="af-st-rank-row">
                                                                 <span class="af-st-rank-num tabular-nums">
@@ -1542,7 +1545,7 @@ pub(super) fn DashboardDistributions(
                                                             "{count} plays",
                                                             &[("count", &plays_count)],
                                                         );
-                                                        let data = crate::tabs::settings::bytes(t.total_data_bytes.max(0) as f64);
+                                                        let data = af_web_shared::forms::bytes(t.total_data_bytes.max(0) as f64);
                                                         view! {
                                                             <li class="af-st-rank-row">
                                                                 <span class="af-st-rank-num tabular-nums">
@@ -1667,7 +1670,7 @@ pub(super) fn ImportedEstimates(
                                             // text content still reads "a · b · c".
                                             <span class="af-v2-meta tabular-nums">
                                                 {move || {
-                                                    let locale = crate::tabs::l10n::locale(context);
+                                                    let locale = af_web_shared::l10n::locale(context);
                                                     let records = format_count(estimate.records, &locale);
                                                     let undated =
                                                         format_count(estimate.undated_records, &locale);

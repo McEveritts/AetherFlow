@@ -101,7 +101,7 @@ pub(super) fn LiveSession(
                             }}
                         </h3>
                         {move || {
-                            let locale = crate::tabs::l10n::locale(context);
+                            let locale = af_web_shared::l10n::locale(context);
                             session.with(|s| {
                                 let media_parts = session_media_context_parts(&locale, s);
                                 let media_type_raw = s.item_type.trim().to_string();
@@ -418,7 +418,7 @@ pub(super) fn LiveSession(
                             let burn_in = has_subtitle_burn_in(s);
 
                             let transfer_bytes = if s.session_data_bytes > 0 {
-                                crate::tabs::settings::bytes(s.session_data_bytes as f64)
+                                af_web_shared::forms::bytes(s.session_data_bytes as f64)
                             } else {
                                 String::new()
                             };
@@ -768,8 +768,8 @@ pub(super) fn LiveSession(
 }
 
 #[component]
-pub(in crate::tabs::streaming) fn ActiveSessions(
-    dashboard: crate::state::ApiResource<Option<Dashboard>>,
+pub(crate) fn ActiveSessions(
+    dashboard: af_web_shared::state::ApiResource<Option<Dashboard>>,
     decoded: Memo<Dashboard>,
     servers: Signal<Vec<ProviderStatus>>,
     on_inspect: Callback<PlaybackSession>,
@@ -833,7 +833,7 @@ pub(in crate::tabs::streaming) fn ActiveSessions(
                     }}
                     {move || {
                         summary_stats.get().map(|st| {
-                            let loc = crate::tabs::l10n::locale(context);
+                            let loc = af_web_shared::l10n::locale(context);
                             let active_str = format_library_count(st.active_count as u64, &loc);
                             let mut state_parts: Vec<String> = Vec::new();
                             if st.playing_count > 0 {
@@ -863,7 +863,7 @@ pub(in crate::tabs::streaming) fn ActiveSessions(
                             let bw_text = format_live_mbps(context, st.total_bandwidth_mbps);
                             let bytes_sub = (st.active_session_bytes > 0).then(|| {
                                 let bytes =
-                                    crate::tabs::settings::bytes(st.active_session_bytes as f64);
+                                    af_web_shared::forms::bytes(st.active_session_bytes as f64);
                                 tt_with(context, "{bytes} transferred", &[("bytes", &bytes)])
                             });
                             let lan_str = format_library_count(st.lan_streams.max(0) as u64, &loc);
@@ -1148,13 +1148,13 @@ pub(in crate::tabs::streaming) fn ActiveSessions(
                                         class="af-v2-btn af-v2-btn--sm af-st-issue-btn"
                                         disabled=move || {
                                             !context.can_write_area(
-                                                crate::state::PeerArea::Settings,
+                                                af_web_shared::state::PeerArea::Settings,
                                             )
                                         }
                                         title=move || {
                                             context
                                                 .area_block_reason(
-                                                    crate::state::PeerArea::Settings,
+                                                    af_web_shared::state::PeerArea::Settings,
                                                     true,
                                                 )
                                                 .unwrap_or_default()
@@ -1162,7 +1162,7 @@ pub(in crate::tabs::streaming) fn ActiveSessions(
                                         on:click=move |_| {
                                             if !context.is_admin_untracked()
                                                 || !context.can_write_area_untracked(
-                                                    crate::state::PeerArea::Settings,
+                                                    af_web_shared::state::PeerArea::Settings,
                                                 )
                                             {
                                                 return;
@@ -1207,7 +1207,7 @@ pub(in crate::tabs::streaming) fn ActiveSessions(
                         {move || {
                             let count = session_count.get();
                             (count > 0).then(|| {
-                                let loc = crate::tabs::l10n::locale(context);
+                                let loc = af_web_shared::l10n::locale(context);
                                 let count_str = format_library_count(count as u64, &loc);
                                 let label = if count == 1 {
                                     tt(context, "1 session")

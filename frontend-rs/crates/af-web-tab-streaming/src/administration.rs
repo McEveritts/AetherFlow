@@ -5,10 +5,6 @@ use super::{
     imports::HistoryEventImport, portability::HistoryPortability,
     reconciliation::HistoryReconciliation,
 };
-use crate::state::{app, use_api_typed_when, PeerArea};
-use crate::tabs::l10n::{fmt_label, tt, tt_with, Modal};
-use crate::tabs::typed_feedback::is_decode_error;
-use crate::tabs::GrantInvalidationBoundary;
 use af_models::api_streaming::imports::{
     DeleteStreamingUserLinkRequest, ImportStatusResponse, PolicyScopeTarget,
     StreamingUserLinkRecord, StreamingUserLinksResponse, TrackingPolicyResponse,
@@ -16,6 +12,10 @@ use af_models::api_streaming::imports::{
 };
 use af_web_core::api::{json_body, ApiClient};
 use af_web_core::draft::FormDraft;
+use af_web_shared::boundary::GrantInvalidationBoundary;
+use af_web_shared::l10n::{fmt_label, tt, tt_with, Modal};
+use af_web_shared::state::{app, use_api_typed_when, PeerArea};
+use af_web_shared::typed_feedback::is_decode_error;
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -1278,7 +1278,7 @@ fn StructuredPolicyEditor(
     let draft = RwSignal::new(FormDraft::new(policy_draft(0, 0, &[], &[])));
     let prepared = RwSignal::new(None::<UpdateTrackingPolicyRequest>);
     let confirm = RwSignal::new(false);
-    let confirm_captured = crate::tabs::l10n::guard_modal_server_switch(confirm);
+    let confirm_captured = af_web_shared::l10n::guard_modal_server_switch(confirm);
     let busy = RwSignal::new(false);
     let exec_ticket = RwSignal::new(0u64);
     let error_msg = RwSignal::new(None::<String>);
@@ -1317,7 +1317,7 @@ fn StructuredPolicyEditor(
     let review = move |_| {
         if busy.get_untracked()
             || policy_missing()
-            || !context.can_write_area(crate::state::PeerArea::Settings)
+            || !context.can_write_area(af_web_shared::state::PeerArea::Settings)
         {
             return;
         }
@@ -1342,7 +1342,7 @@ fn StructuredPolicyEditor(
         };
         if busy.get_untracked()
             || !context.is_admin()
-            || !context.can_write_area(crate::state::PeerArea::Settings)
+            || !context.can_write_area(af_web_shared::state::PeerArea::Settings)
         {
             return;
         }
@@ -1361,7 +1361,7 @@ fn StructuredPolicyEditor(
         let ticket = exec_ticket.get_untracked();
         busy.set(true);
         let mut busy_guard =
-            crate::tabs::busy::BusyGuard::for_generation(busy, exec_ticket, ticket);
+            af_web_shared::busy::BusyGuard::for_generation(busy, exec_ticket, ticket);
         spawn_local(async move {
             let response = ApiClient
                 .put_typed::<TrackingPolicyResponse>(
@@ -1490,11 +1490,11 @@ fn StructuredPolicyEditor(
                     disabled=move || {
                         busy.get()
                             || policy_missing()
-                            || !context.can_write_area(crate::state::PeerArea::Settings)
+                            || !context.can_write_area(af_web_shared::state::PeerArea::Settings)
                     }
                     title=move || {
                         context
-                            .area_block_reason(crate::state::PeerArea::Settings, true)
+                            .area_block_reason(af_web_shared::state::PeerArea::Settings, true)
                             .unwrap_or_default()
                     }
                     on:click=review
@@ -1509,7 +1509,7 @@ fn StructuredPolicyEditor(
                         .get()
                         .and_then(|c| c.server_name)
                         .or_else(|| context.active_server_name());
-                    crate::tabs::l10n::confirm_dialog_title(
+                    af_web_shared::l10n::confirm_dialog_title(
                         context,
                         "Review exact administrative request",
                         server.as_deref(),
@@ -1614,7 +1614,7 @@ fn StructuredUserBindingsEditor(
     let provider_user_id = RwSignal::new(String::new());
     let pending_request = RwSignal::new(None::<LinkChange>);
     let confirm = RwSignal::new(false);
-    let confirm_captured = crate::tabs::l10n::guard_modal_server_switch(confirm);
+    let confirm_captured = af_web_shared::l10n::guard_modal_server_switch(confirm);
     let busy = RwSignal::new(false);
     let exec_ticket = RwSignal::new(0u64);
     let error_msg = RwSignal::new(None::<String>);
@@ -1636,7 +1636,7 @@ fn StructuredUserBindingsEditor(
         }
     });
     let review_upsert = move |_| {
-        if busy.get_untracked() || !context.can_write_area(crate::state::PeerArea::Users) {
+        if busy.get_untracked() || !context.can_write_area(af_web_shared::state::PeerArea::Users) {
             return;
         }
         match validate_user_binding_input(
@@ -1659,7 +1659,7 @@ fn StructuredUserBindingsEditor(
         };
         if busy.get_untracked()
             || !context.is_admin()
-            || !context.can_write_area(crate::state::PeerArea::Users)
+            || !context.can_write_area(af_web_shared::state::PeerArea::Users)
         {
             return;
         }
@@ -1678,7 +1678,7 @@ fn StructuredUserBindingsEditor(
         let ticket = exec_ticket.get_untracked();
         busy.set(true);
         let mut busy_guard =
-            crate::tabs::busy::BusyGuard::for_generation(busy, exec_ticket, ticket);
+            af_web_shared::busy::BusyGuard::for_generation(busy, exec_ticket, ticket);
         spawn_local(async move {
             let response = ApiClient
                 .request_typed::<StreamingUserLinksResponse>(
@@ -1799,11 +1799,11 @@ fn StructuredUserBindingsEditor(
                     type="button"
                     class="af-v2-btn"
                     disabled=move || {
-                        busy.get() || !context.can_write_area(crate::state::PeerArea::Users)
+                        busy.get() || !context.can_write_area(af_web_shared::state::PeerArea::Users)
                     }
                     title=move || {
                         context
-                            .area_block_reason(crate::state::PeerArea::Users, true)
+                            .area_block_reason(af_web_shared::state::PeerArea::Users, true)
                             .unwrap_or_default()
                     }
                     on:click=review_upsert
@@ -1894,13 +1894,13 @@ fn StructuredUserBindingsEditor(
                                                         disabled=move || {
                                                             busy.get()
                                                                 || !context.can_write_area(
-                                                                    crate::state::PeerArea::Users,
+                                                                    af_web_shared::state::PeerArea::Users,
                                                                 )
                                                         }
                                                         title=move || {
                                                             context
                                                                 .area_block_reason(
-                                                                    crate::state::PeerArea::Users,
+                                                                    af_web_shared::state::PeerArea::Users,
                                                                     true,
                                                                 )
                                                                 .unwrap_or_default()
@@ -1930,7 +1930,7 @@ fn StructuredUserBindingsEditor(
                         .get()
                         .and_then(|c| c.server_name)
                         .or_else(|| context.active_server_name());
-                    crate::tabs::l10n::confirm_dialog_title(
+                    af_web_shared::l10n::confirm_dialog_title(
                         context,
                         "Review exact administrative request",
                         server.as_deref(),

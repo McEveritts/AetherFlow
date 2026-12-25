@@ -1,13 +1,13 @@
 //! Expiring server previews and reviewed reconciliation mutations.
 use super::common::*;
-use crate::state::app;
-use crate::tabs::l10n::{tt, tt_with, ConfirmDialog};
-use crate::tabs::typed_feedback::is_decode_error;
 use af_models::api_streaming::imports::{
     ReconciliationApplyRequest, ReconciliationApplyResponse, ReconciliationPreviewRequest,
     ReconciliationPreviewResponse,
 };
 use af_web_core::api::{json_body, ApiClient};
+use af_web_shared::l10n::{tt, tt_with, ConfirmDialog};
+use af_web_shared::state::app;
+use af_web_shared::typed_feedback::is_decode_error;
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde_json::json;
@@ -33,14 +33,14 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
     Effect::new(move |_| {
         context.session_epoch.track();
         context.server_epoch.track();
-        context.area_revocation_epoch(crate::state::PeerArea::Services);
+        context.area_revocation_epoch(af_web_shared::state::PeerArea::Services);
         op_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         busy.set(false);
         invalidate.run(());
         result.set(None);
     });
     Effect::new(move |_| {
-        if !context.can_write_area(crate::state::PeerArea::Services) {
+        if !context.can_write_area(af_web_shared::state::PeerArea::Services) {
             op_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
             busy.set(false);
             invalidate.run(());
@@ -49,7 +49,7 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
     let get_preview = Callback::new(move |(): ()| {
         if busy.get_untracked()
             || !context.is_admin_untracked()
-            || !context.can_write_area_untracked(crate::state::PeerArea::Services)
+            || !context.can_write_area_untracked(af_web_shared::state::PeerArea::Services)
         {
             return;
         }
@@ -85,16 +85,17 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
         let draft_ticket = generation.get_untracked();
         op_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         let ticket = op_ticket.get_untracked();
-        let fence = crate::tabs::busy::AreaFence::capture(
+        let fence = af_web_shared::busy::AreaFence::capture(
             context,
-            crate::state::PeerArea::Services,
+            af_web_shared::state::PeerArea::Services,
             true,
             true,
             op_ticket,
             ticket,
         );
         busy.set(true);
-        let mut busy_guard = crate::tabs::busy::BusyGuard::for_generation(busy, op_ticket, ticket);
+        let mut busy_guard =
+            af_web_shared::busy::BusyGuard::for_generation(busy, op_ticket, ticket);
         spawn_local(async move {
             let response = ApiClient
                 .post_typed::<ReconciliationPreviewResponse>(
@@ -125,7 +126,7 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
         if busy.get_untracked()
             || !approved.get_untracked()
             || !context.is_admin_untracked()
-            || !context.can_write_area_untracked(crate::state::PeerArea::Services)
+            || !context.can_write_area_untracked(af_web_shared::state::PeerArea::Services)
         {
             return;
         }
@@ -146,16 +147,17 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
         let draft_ticket = generation.get_untracked();
         op_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         let ticket = op_ticket.get_untracked();
-        let fence = crate::tabs::busy::AreaFence::capture(
+        let fence = af_web_shared::busy::AreaFence::capture(
             context,
-            crate::state::PeerArea::Services,
+            af_web_shared::state::PeerArea::Services,
             true,
             true,
             op_ticket,
             ticket,
         );
         busy.set(true);
-        let mut busy_guard = crate::tabs::busy::BusyGuard::for_generation(busy, op_ticket, ticket);
+        let mut busy_guard =
+            af_web_shared::busy::BusyGuard::for_generation(busy, op_ticket, ticket);
         spawn_local(async move {
             let response = ApiClient
                 .post_typed::<ReconciliationApplyResponse>(
@@ -245,11 +247,11 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
                     type="button"
                     class="af-v2-btn"
                     disabled=move || {
-                        busy.get() || !context.can_write_area(crate::state::PeerArea::Services)
+                        busy.get() || !context.can_write_area(af_web_shared::state::PeerArea::Services)
                     }
                     title=move || {
                         context
-                            .area_block_reason(crate::state::PeerArea::Services, true)
+                            .area_block_reason(af_web_shared::state::PeerArea::Services, true)
                             .unwrap_or_default()
                     }
                     on:click=move |_| get_preview.run(())
@@ -311,16 +313,16 @@ pub(super) fn HistoryReconciliation(on_changed: Callback<()>) -> impl IntoView {
                             disabled=move || {
                                 busy.get()
                                     || !approved.get()
-                                    || !context.can_write_area(crate::state::PeerArea::Services)
+                                    || !context.can_write_area(af_web_shared::state::PeerArea::Services)
                             }
                             title=move || {
                                 context
-                                    .area_block_reason(crate::state::PeerArea::Services, true)
+                                    .area_block_reason(af_web_shared::state::PeerArea::Services, true)
                                     .unwrap_or_default()
                             }
                             on:click=move |_| {
                                 if context
-                                    .can_write_area_untracked(crate::state::PeerArea::Services)
+                                    .can_write_area_untracked(af_web_shared::state::PeerArea::Services)
                                 {
                                     confirm.set(true);
                                 }

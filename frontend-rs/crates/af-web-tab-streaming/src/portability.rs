@@ -1,12 +1,12 @@
 //! Native archive export, typed summaries, and reviewed restore.
 use super::common::*;
-use crate::state::{app, AppContext};
-use crate::tabs::l10n::{tt, tt_with, ConfirmDialog};
-use crate::tabs::typed_feedback::is_decode_error;
 use af_models::api_streaming::portability::{
     OmittedSamples, PreviewRequest, PreviewResponse, RestoreMode, RestoreRequest, RestoreResponse,
 };
 use af_web_core::api::{current_auth_epoch, json_body, ApiClient};
+use af_web_shared::l10n::{tt, tt_with, ConfirmDialog};
+use af_web_shared::state::{app, AppContext};
+use af_web_shared::typed_feedback::is_decode_error;
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde::Deserialize;
@@ -222,13 +222,13 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
     let last_epochs = StoredValue::new((
         context.session_epoch.get_untracked(),
         context.server_epoch.get_untracked(),
-        context.area_revocation_epoch_untracked(crate::state::PeerArea::Settings),
+        context.area_revocation_epoch_untracked(af_web_shared::state::PeerArea::Settings),
     ));
     Effect::new(move |_| {
         let next = (
             context.session_epoch.get(),
             context.server_epoch.get(),
-            context.area_revocation_epoch(crate::state::PeerArea::Settings),
+            context.area_revocation_epoch(af_web_shared::state::PeerArea::Settings),
         );
         if last_epochs.get_value() == next {
             return;
@@ -242,7 +242,7 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
         export_omitted.set(None);
     });
     Effect::new(move |_| {
-        if !context.can_write_area(crate::state::PeerArea::Settings) {
+        if !context.can_write_area(af_web_shared::state::PeerArea::Settings) {
             reset_export_abort();
             op_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
             busy.set(false);
@@ -252,15 +252,15 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
     let export = Callback::new(move |(): ()| {
         if busy.get_untracked()
             || !context.is_admin_untracked()
-            || !context.can_write_area_untracked(crate::state::PeerArea::Settings)
+            || !context.can_write_area_untracked(af_web_shared::state::PeerArea::Settings)
         {
             return;
         }
         op_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         let ticket = op_ticket.get_untracked();
-        let fence = crate::tabs::busy::AreaFence::capture(
+        let fence = af_web_shared::busy::AreaFence::capture(
             context,
-            crate::state::PeerArea::Settings,
+            af_web_shared::state::PeerArea::Settings,
             true,
             true,
             op_ticket,
@@ -271,7 +271,8 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
             .with_value(|controller| controller.as_ref().map(web_sys::AbortController::signal));
         export_omitted.set(None);
         busy.set(true);
-        let mut busy_guard = crate::tabs::busy::BusyGuard::for_generation(busy, op_ticket, ticket);
+        let mut busy_guard =
+            af_web_shared::busy::BusyGuard::for_generation(busy, op_ticket, ticket);
         spawn_local(async move {
             let is_current = || {
                 busy.try_get_untracked().is_some()
@@ -364,7 +365,7 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
     let get_preview = Callback::new(move |(): ()| {
         if busy.get_untracked()
             || !context.is_admin_untracked()
-            || !context.can_write_area_untracked(crate::state::PeerArea::Settings)
+            || !context.can_write_area_untracked(af_web_shared::state::PeerArea::Settings)
         {
             return;
         }
@@ -380,16 +381,17 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
         let draft_ticket = generation.get_untracked();
         op_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         let ticket = op_ticket.get_untracked();
-        let fence = crate::tabs::busy::AreaFence::capture(
+        let fence = af_web_shared::busy::AreaFence::capture(
             context,
-            crate::state::PeerArea::Settings,
+            af_web_shared::state::PeerArea::Settings,
             true,
             true,
             op_ticket,
             ticket,
         );
         busy.set(true);
-        let mut busy_guard = crate::tabs::busy::BusyGuard::for_generation(busy, op_ticket, ticket);
+        let mut busy_guard =
+            af_web_shared::busy::BusyGuard::for_generation(busy, op_ticket, ticket);
         spawn_local(async move {
             let response = ApiClient
                 .post_typed::<PreviewResponse>(
@@ -428,7 +430,7 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
         if busy.get_untracked()
             || !approved.get_untracked()
             || !context.is_admin_untracked()
-            || !context.can_write_area_untracked(crate::state::PeerArea::Settings)
+            || !context.can_write_area_untracked(af_web_shared::state::PeerArea::Settings)
         {
             return;
         }
@@ -448,16 +450,17 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
         let draft_ticket = generation.get_untracked();
         op_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         let ticket = op_ticket.get_untracked();
-        let fence = crate::tabs::busy::AreaFence::capture(
+        let fence = af_web_shared::busy::AreaFence::capture(
             context,
-            crate::state::PeerArea::Settings,
+            af_web_shared::state::PeerArea::Settings,
             true,
             true,
             op_ticket,
             ticket,
         );
         busy.set(true);
-        let mut busy_guard = crate::tabs::busy::BusyGuard::for_generation(busy, op_ticket, ticket);
+        let mut busy_guard =
+            af_web_shared::busy::BusyGuard::for_generation(busy, op_ticket, ticket);
         spawn_local(async move {
             let response = ApiClient
                 .post_typed::<RestoreResponse>(
@@ -504,11 +507,11 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
                     type="button"
                     class="af-v2-btn"
                     disabled=move || {
-                        busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
+                        busy.get() || !context.can_write_area(af_web_shared::state::PeerArea::Settings)
                     }
                     title=move || {
                         context
-                            .area_block_reason(crate::state::PeerArea::Settings, true)
+                            .area_block_reason(af_web_shared::state::PeerArea::Settings, true)
                             .unwrap_or_default()
                     }
                     on:click=move |_| export.run(())
@@ -620,11 +623,11 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
                     type="button"
                     class="af-v2-btn"
                     disabled=move || {
-                        busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
+                        busy.get() || !context.can_write_area(af_web_shared::state::PeerArea::Settings)
                     }
                     title=move || {
                         context
-                            .area_block_reason(crate::state::PeerArea::Settings, true)
+                            .area_block_reason(af_web_shared::state::PeerArea::Settings, true)
                             .unwrap_or_default()
                     }
                     on:click=move |_| get_preview.run(())
@@ -675,16 +678,16 @@ pub(super) fn HistoryPortability(on_changed: Callback<()>) -> impl IntoView {
                             disabled=move || {
                                 busy.get()
                                     || !approved.get()
-                                    || !context.can_write_area(crate::state::PeerArea::Settings)
+                                    || !context.can_write_area(af_web_shared::state::PeerArea::Settings)
                             }
                             title=move || {
                                 context
-                                    .area_block_reason(crate::state::PeerArea::Settings, true)
+                                    .area_block_reason(af_web_shared::state::PeerArea::Settings, true)
                                     .unwrap_or_default()
                             }
                             on:click=move |_| {
                                 if context
-                                    .can_write_area_untracked(crate::state::PeerArea::Settings)
+                                    .can_write_area_untracked(af_web_shared::state::PeerArea::Settings)
                                 {
                                     confirm.set(true);
                                 }

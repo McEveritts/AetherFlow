@@ -99,8 +99,8 @@ pub(super) fn download_text(content: &str, mime: &str, filename: &str) -> Result
     download_blob(&blob, filename)
 }
 
-pub(super) fn display(context: crate::state::AppContext, value: &str) -> String {
-    crate::tabs::l10n::tt(
+pub(super) fn display(context: af_web_shared::state::AppContext, value: &str) -> String {
+    af_web_shared::l10n::tt(
         context,
         if value.trim().is_empty() {
             "Unrecorded"
@@ -387,7 +387,7 @@ pub(super) fn resolution_label(raw: &str) -> String {
 
 /// A play method in the catalog's wording, the same as the filters and the
 /// breakdown legend use; any other provider value is shown as words.
-pub(super) fn play_method_label(context: crate::state::AppContext, raw: &str) -> String {
+pub(super) fn play_method_label(context: af_web_shared::state::AppContext, raw: &str) -> String {
     let key = match raw.trim() {
         "DirectPlay" => "Direct Play",
         "DirectStream" => "Direct Stream",
@@ -395,16 +395,16 @@ pub(super) fn play_method_label(context: crate::state::AppContext, raw: &str) ->
         "" => return String::new(),
         other => return value_label(context, other),
     };
-    crate::tabs::l10n::tt(context, key)
+    af_web_shared::l10n::tt(context, key)
 }
 
 /// A provider value as text: the catalog's wording where it has one (`Movie`,
 /// `Unknown`), otherwise the identifier as words (`observed_session`).
-pub(super) fn value_label(context: crate::state::AppContext, raw: &str) -> String {
+pub(super) fn value_label(context: af_web_shared::state::AppContext, raw: &str) -> String {
     let raw = raw.trim();
-    let translated = crate::tabs::l10n::tt(context, raw);
+    let translated = af_web_shared::l10n::tt(context, raw);
     if translated == raw {
-        crate::tabs::l10n::fmt_label(raw)
+        af_web_shared::l10n::fmt_label(raw)
     } else {
         translated
     }

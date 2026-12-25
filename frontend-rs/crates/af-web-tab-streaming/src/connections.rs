@@ -1,16 +1,16 @@
 //! Provider connection credentials and server identity checks.
 use super::common::*;
 use super::types::*;
-use crate::state::{app, PeerArea};
-use crate::tabs::busy::BusyGuard;
-use crate::tabs::l10n::{fmt_label, tt, Modal};
-use crate::tabs::typed_feedback::is_decode_error;
 use af_models::api_streaming::{
     TestStreamingServerRequest, TestStreamingServerResponse, UpdateStreamingServerRequest,
     UpdateStreamingServerResponse,
 };
 use af_web_core::api::{json_body, ApiClient};
 use af_web_core::draft::FormDraft;
+use af_web_shared::busy::BusyGuard;
+use af_web_shared::l10n::{fmt_label, tt, Modal};
+use af_web_shared::state::{app, PeerArea};
+use af_web_shared::typed_feedback::is_decode_error;
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde_json::json;
@@ -275,11 +275,11 @@ pub(super) fn StreamingServerSettings(
                         type="button"
                         class="af-v2-btn"
                         disabled=move || {
-                            busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
+                            busy.get() || !context.can_write_area(af_web_shared::state::PeerArea::Settings)
                         }
                         title=move || {
                             context
-                                .area_block_reason(crate::state::PeerArea::Settings, true)
+                                .area_block_reason(af_web_shared::state::PeerArea::Settings, true)
                                 .unwrap_or_default()
                         }
                         on:click=move |_| save.run(true)
@@ -291,11 +291,11 @@ pub(super) fn StreamingServerSettings(
                         type="button"
                         class="af-v2-btn-primary"
                         disabled=move || {
-                            busy.get() || !context.can_write_area(crate::state::PeerArea::Settings)
+                            busy.get() || !context.can_write_area(af_web_shared::state::PeerArea::Settings)
                         }
                         title=move || {
                             context
-                                .area_block_reason(crate::state::PeerArea::Settings, true)
+                                .area_block_reason(af_web_shared::state::PeerArea::Settings, true)
                                 .unwrap_or_default()
                         }
                         on:click=move |_| save.run(false)
@@ -319,7 +319,7 @@ fn connection_result_presentation(failed: bool) -> (&'static str, IconName) {
 /// The label of a connection field. The catalog's English entries for these
 /// wire names are the names themselves, so the shared wording is used where it
 /// exists and the name is otherwise shown as words (`url` reads `URL`).
-fn connection_field_label(context: crate::state::AppContext, field: &str) -> String {
+fn connection_field_label(context: af_web_shared::state::AppContext, field: &str) -> String {
     match field {
         "name" => tt(context, "Name"),
         "apiKey" => tt(context, "API key"),

@@ -14,7 +14,7 @@ pub mod overview;
 pub mod quotas;
 pub mod services;
 pub mod settings;
-pub mod streaming;
+pub use af_web_tab_streaming as streaming;
 pub mod users;
 
 // Moved to `af-web-shared`. Tabs still in this crate keep their old paths.
@@ -125,7 +125,7 @@ pub fn TabRouter() -> impl IntoView {
                 TabId::Marketplace => view! { <marketplace::MarketplaceTab /> }.into_any(),
                 TabId::McBrowser => ().into_any(),
                 TabId::Fileshare => view! { <fileshare::FileshareTab /> }.into_any(),
-                TabId::Streaming => view! { <streaming::StreamingTab /> }.into_any(),
+                TabId::Streaming => streaming::streaming_tab(),
                 TabId::Mediaflow => view! { <mediaflow::MediaflowTab /> }.into_any(),
                 TabId::AiChat => view! { <ai_chat::AiChatTab /> }.into_any(),
                 TabId::Inbox => view! { <inbox::InboxTab /> }.into_any(),

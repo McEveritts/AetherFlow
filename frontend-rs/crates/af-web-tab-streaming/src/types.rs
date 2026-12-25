@@ -41,7 +41,7 @@ fn locale_number_separators(locale: &str) -> (&'static str, &'static str) {
     }
 }
 
-pub(in crate::tabs::streaming) fn format_library_count(value: u64, locale: &str) -> String {
+pub(crate) fn format_library_count(value: u64, locale: &str) -> String {
     let (sep, _) = locale_number_separators(locale);
     let digits = value.to_string();
     let len = digits.len();
@@ -58,11 +58,7 @@ pub(in crate::tabs::streaming) fn format_library_count(value: u64, locale: &str)
     out
 }
 
-pub(in crate::tabs::streaming) fn format_locale_decimal(
-    value: f64,
-    decimals: usize,
-    locale: &str,
-) -> String {
+pub(crate) fn format_locale_decimal(value: f64, decimals: usize, locale: &str) -> String {
     let safe = if value.is_finite() {
         value.max(0.0)
     } else {
@@ -126,7 +122,7 @@ fn provider_status_is(status: &str, tokens: &[&str]) -> bool {
 
 /// Catalog key for a provider status token. Unknown tokens pass through unchanged and an
 /// empty status reads "Unrecorded".
-pub(in crate::tabs::streaming) fn provider_status_key(status: &str) -> &str {
+pub(crate) fn provider_status_key(status: &str) -> &str {
     let trimmed = status.trim();
     if trimmed.is_empty() {
         return "Unrecorded";
@@ -139,7 +135,7 @@ pub(in crate::tabs::streaming) fn provider_status_key(status: &str) -> &str {
 
 /// Badge tone for the provider state: green while it works, amber when a
 /// person has to act, rose when it is broken, grey for a plain fact.
-pub(in crate::tabs::streaming) fn provider_status_tone(status: &str) -> &'static str {
+pub(crate) fn provider_status_tone(status: &str) -> &'static str {
     if provider_status_is(status, &["connected"]) {
         "success"
     } else if provider_status_is(status, &["degraded", "unconfigured"]) {
@@ -163,7 +159,7 @@ pub(in crate::tabs::streaming) fn provider_status_tone(status: &str) -> &'static
 
 /// The connection problem to surface for a provider, if any: the status's catalog key for a
 /// broken or degraded status, otherwise a non-blank reported error message.
-pub(in crate::tabs::streaming) fn provider_connection_issue<'a>(
+pub(crate) fn provider_connection_issue<'a>(
     status: &'a str,
     error_message: &'a str,
 ) -> Option<&'a str> {

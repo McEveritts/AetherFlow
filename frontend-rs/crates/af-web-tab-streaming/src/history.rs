@@ -2,10 +2,12 @@
 use super::analytics::HistoryAnalytics;
 use super::common::*;
 use super::types::*;
-use crate::state::{app, run_resource_read, worker_pool, ApiResource, PeerArea, ResourceReads};
-use crate::tabs::l10n::{tt, tt_with, DataGrid};
 use af_web_core::api::ApiClient;
 use af_web_core::worker::{WorkerRequest, WorkerResponse};
+use af_web_shared::l10n::{tt, tt_with, DataGrid};
+use af_web_shared::state::{
+    app, run_resource_read, worker_pool, ApiResource, PeerArea, ResourceReads,
+};
 use af_web_ui::{GridColumn, Icon, IconName};
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -584,7 +586,7 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
             .collect::<Vec<_>>()
     });
     let grid_rows = Signal::derive(move || {
-        let locale = crate::tabs::l10n::locale(context);
+        let locale = af_web_shared::l10n::locale(context);
         localize_history_grid_rows(rows.get(), &locale)
     });
     let inspect_row = Callback::new(move |row: Value| {
@@ -750,7 +752,7 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                         // Counts appear once the archive has answered.
                         {move || {
                             committed.with(|data| data.as_ref().map(|data| data.page.counts.clone())).map(|counts| {
-                                let locale = crate::tabs::l10n::locale(context);
+                                let locale = af_web_shared::l10n::locale(context);
                                 // r6 R4.14: one sentence that names each distinct figure once.
                                 let key = history_counts_key(&counts);
                                 view! {
@@ -1128,7 +1130,7 @@ pub(super) fn CanonicalHistory(on_inspect: Callback<Value>) -> impl IntoView {
                                 <span class="af-st-scope-meta break-words">
                                     {move || {
                                         let scope = page.get().scope;
-                                        let locale = crate::tabs::l10n::locale(context);
+                                        let locale = af_web_shared::l10n::locale(context);
                                         let permission_label = format_history_permission_scope(
                                             &locale,
                                             &scope.permission_scope,

@@ -1,15 +1,15 @@
 //! Typed provider cards, active playback, and session inspection and controls.
 use super::common::*;
 use super::types::*;
-use crate::state::app;
-use crate::tabs::l10n::{
-    fmt_label, fmt_time, fmt_time_smart, tt, tt_with, ConfirmDialog, Drawer, Modal,
-};
 use af_models::api_streaming::{
     ScheduledTaskCommandRequest, ScheduledTaskCommandResponse, SessionCommandRequest,
     SessionCommandResponse, StreamingDemoRequest, StreamingDemoResponse,
 };
 use af_web_core::api::{api_url, json_body, percent_encode_header_component, ApiClient};
+use af_web_shared::l10n::{
+    fmt_label, fmt_time, fmt_time_smart, tt, tt_with, ConfirmDialog, Drawer, Modal,
+};
+use af_web_shared::state::app;
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -239,7 +239,7 @@ fn first_grapheme(s: &str) -> Option<&str> {
 /// present), keeps the original base character if uppercasing expands to
 /// multiple characters (e.g. `"ß"` stays `"ß"`), and returns `"?"` for
 /// empty or whitespace-only names.
-pub(in crate::tabs::streaming) fn avatar_initial(name: &str) -> String {
+pub(crate) fn avatar_initial(name: &str) -> String {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return "?".to_string();
@@ -270,7 +270,7 @@ pub(in crate::tabs::streaming) fn avatar_initial(name: &str) -> String {
 
 /// Maps a normalized play-method token to its UI v2 semantic tone.
 /// Direct play = ok (green), Direct stream = accent (indigo), Transcode = warn (amber).
-pub(in crate::tabs::streaming) fn play_method_tone(method_token: &str) -> Option<&'static str> {
+pub(crate) fn play_method_tone(method_token: &str) -> Option<&'static str> {
     match method_token {
         "direct-play" => Some("ok"),
         "direct-stream" => Some("accent"),
@@ -317,7 +317,7 @@ pub(super) fn provider_issue_callout_tone_for_status(status: &str) -> &'static s
 /// Builds a concise screen-reader summary of active provider connection issues
 /// for the always-mounted `role="status"` live region (A2.2).
 pub(super) fn provider_issue_status_summary(
-    context: crate::state::AppContext,
+    context: af_web_shared::state::AppContext,
     issues: &[ProviderStatus],
 ) -> String {
     issues
@@ -337,8 +337,8 @@ pub(super) fn provider_issue_status_summary(
 
 /// Formats a megabits-per-second throughput value using the shared locale
 /// decimal formatter and localized `"Mbps"` catalog unit (A2.1).
-pub(super) fn format_live_mbps(context: crate::state::AppContext, mbps: f64) -> String {
-    let loc = crate::tabs::l10n::locale(context);
+pub(super) fn format_live_mbps(context: af_web_shared::state::AppContext, mbps: f64) -> String {
+    let loc = af_web_shared::l10n::locale(context);
     format!(
         "{} {}",
         format_locale_decimal(mbps, 1, &loc),
@@ -351,7 +351,7 @@ pub(super) fn format_live_mbps(context: crate::state::AppContext, mbps: f64) -> 
 /// below that (A2.1, r4 A2.1). A sub-megabit rate that would round to
 /// "1000 kbps" is shown as megabits instead.
 pub(super) fn format_live_bitrate(
-    context: crate::state::AppContext,
+    context: af_web_shared::state::AppContext,
     bits_per_second: f64,
 ) -> String {
     if !bits_per_second.is_finite() || bits_per_second < 0.0 {
@@ -361,7 +361,7 @@ pub(super) fn format_live_bitrate(
     if kbps >= 1_000.0 {
         format_live_mbps(context, bits_per_second / 1_000_000.0)
     } else {
-        let loc = crate::tabs::l10n::locale(context);
+        let loc = af_web_shared::l10n::locale(context);
         format!(
             "{} {}",
             format_locale_decimal(kbps, 0, &loc),
@@ -373,11 +373,11 @@ pub(super) fn format_live_bitrate(
 /// Formats a framerate value with locale decimals and the localized `"fps"`
 /// catalog unit (A2.1).
 pub(super) fn format_live_fps(
-    context: crate::state::AppContext,
+    context: af_web_shared::state::AppContext,
     fps: f64,
     decimals: usize,
 ) -> String {
-    let loc = crate::tabs::l10n::locale(context);
+    let loc = af_web_shared::l10n::locale(context);
     format!(
         "{} {}",
         format_locale_decimal(fps, decimals, &loc),
@@ -421,7 +421,7 @@ pub(super) fn split_parenthesised_server_id<'a>(
 /// transcodes, never for audio-only transcodes, non-transcode streams, or
 /// historical rows (`!is_live`) whose `hwAccel` is empty or `"unknown"`.
 pub(super) fn session_method_chip_label(
-    context: crate::state::AppContext,
+    context: af_web_shared::state::AppContext,
     play_method: &str,
     hw_accel: &str,
     is_video_direct: Option<bool>,
@@ -445,7 +445,7 @@ pub(super) fn session_method_chip_label(
 /// A piece of a stat headline: a number, a quieter unit or word, or a faint
 /// `"·"` separator between two counts (r5 R2.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::tabs::streaming) enum StatSegment {
+pub(crate) enum StatSegment {
     Value,
     Unit,
     Sep,
@@ -456,9 +456,7 @@ pub(in crate::tabs::streaming) enum StatSegment {
 /// stay prominent, units and words render in the quieter `.af-v2-stat-unit`
 /// style, and a `"·"` between counts renders as a faint `.af-v2-sep`, without
 /// altering `textContent` or catalog translations.
-pub(in crate::tabs::streaming) fn split_stat_value_segments(
-    text: &str,
-) -> Vec<(String, StatSegment)> {
+pub(crate) fn split_stat_value_segments(text: &str) -> Vec<(String, StatSegment)> {
     if !text.chars().any(|c| c.is_ascii_digit()) {
         return vec![(text.to_string(), StatSegment::Value)];
     }
@@ -507,7 +505,7 @@ pub(in crate::tabs::streaming) fn split_stat_value_segments(
 /// Renders a localized stat headline with prominent numbers, quieter unit
 /// labels and faint separators while keeping byte-identical `textContent`
 /// across all locales.
-pub(in crate::tabs::streaming) fn render_stat_segments(value: &str) -> AnyView {
+pub(crate) fn render_stat_segments(value: &str) -> AnyView {
     split_stat_value_segments(value)
         .into_iter()
         .map(|(seg, kind)| match kind {
@@ -792,7 +790,10 @@ pub(super) enum TranscodeRateDisplay {
 
 /// Formats a transcode encoder framerate identically across live cards and the
 /// details drawer (FS5 / A2.1): integer when >=10 fps, one decimal below 10 fps.
-pub(super) fn format_transcode_fps(context: crate::state::AppContext, fps: f64) -> Option<String> {
+pub(super) fn format_transcode_fps(
+    context: af_web_shared::state::AppContext,
+    fps: f64,
+) -> Option<String> {
     if !fps.is_finite() || fps <= 0.0 {
         return None;
     }
@@ -811,14 +812,14 @@ pub(super) fn format_transcode_fps(context: crate::state::AppContext, fps: f64) 
 /// rounds-to-zero values, preferring multiplier speed over FPS, and ignoring
 /// `transcodeFps` on Plex where older peers reported speed in that field (OR6/F12/FS5).
 pub(super) fn format_transcode_speed(
-    context: crate::state::AppContext,
+    context: af_web_shared::state::AppContext,
     session: &PlaybackSession,
 ) -> Option<(&'static str, TranscodeRateDisplay)> {
     session
         .transcode_speed
         .filter(|v| v.is_finite() && (*v * 10.0).round() > 0.0)
         .map(|spd| {
-            let loc = crate::tabs::l10n::locale(context);
+            let loc = af_web_shared::l10n::locale(context);
             (
                 "Transcode speed",
                 TranscodeRateDisplay::Multiplier(format!(
@@ -897,7 +898,7 @@ pub(super) fn format_tooltip_raw_value(stored: &Value) -> String {
 
 /// What the details drawer shows: a session that may still be playing, or a stored record.
 #[derive(Clone, Debug, PartialEq)]
-pub(in crate::tabs::streaming) enum DrawerSubject {
+pub(crate) enum DrawerSubject {
     Live(Box<PlaybackSession>),
     /// A history row as the grid holds it, with the dashboard's sampled fields merged in.
     Record(Value),
@@ -958,7 +959,7 @@ pub(super) fn resolve_drawer_state(
 
 /// Returns the stream rate for the card meta row in a consistent slot even when paused.
 pub(super) fn session_card_rate(
-    context: crate::state::AppContext,
+    context: af_web_shared::state::AppContext,
     session: &PlaybackSession,
 ) -> Option<String> {
     if session.bandwidth_mbps > 0.0 {
@@ -1000,7 +1001,10 @@ pub(super) fn active_sessions_grid_class() -> &'static str {
     "af-sessions-grid af-st-sessions empty:hidden"
 }
 
-fn session_state_label(context: crate::state::AppContext, state: &str) -> (&'static str, String) {
+fn session_state_label(
+    context: af_web_shared::state::AppContext,
+    state: &str,
+) -> (&'static str, String) {
     match state.trim().to_ascii_lowercase().as_str() {
         "playing" => ("playing", tt(context, "Playing")),
         "paused" => ("paused", tt(context, "Paused")),
@@ -1130,13 +1134,13 @@ pub(super) fn compute_live_summary_stats(dashboard: &Dashboard) -> LiveSummarySt
 /// `"None"` when no transcodes are active, otherwise `"{hw} HW · {sw} SW"`
 /// (including `"0 HW · 0 SW"` when all transcodes are audio-only, paired with `"N audio-only"`).
 pub(super) fn format_transcode_engine_headline(
-    context: crate::state::AppContext,
+    context: af_web_shared::state::AppContext,
     st: &LiveSummaryStats,
 ) -> String {
     if st.transcode == 0 {
         tt(context, "None")
     } else {
-        let loc = crate::tabs::l10n::locale(context);
+        let loc = af_web_shared::l10n::locale(context);
         let hw = format_library_count(st.hw_transcodes.max(0) as u64, &loc);
         let sw = format_library_count(st.sw_transcodes.max(0) as u64, &loc);
         tt_with(context, "{hw} HW · {sw} SW", &[("hw", &hw), ("sw", &sw)])
@@ -1146,7 +1150,7 @@ pub(super) fn format_transcode_engine_headline(
 /// Formats the reconciled sub-line tokens for the Transcode engine summary tile
 /// (FR4-N2 / FR4C-N5 / NC4-6 / NC5-4), e.g. `["NVENC + 1 other HW", "1 Software CPU", "1 audio-only"]`.
 pub(super) fn format_transcode_engine_sub_parts(
-    context: crate::state::AppContext,
+    context: af_web_shared::state::AppContext,
     st: &LiveSummaryStats,
 ) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
@@ -1154,7 +1158,7 @@ pub(super) fn format_transcode_engine_sub_parts(
         parts.push(tt(context, "No active transcodes"));
         return parts;
     }
-    let loc = crate::tabs::l10n::locale(context);
+    let loc = af_web_shared::l10n::locale(context);
     if st.hw_transcodes > 0 && !st.hw_engines.is_empty() {
         let named = st.hw_engines.join(", ");
         let other_hw = st
@@ -1192,7 +1196,7 @@ pub(super) fn format_transcode_engine_sub_parts(
 /// Memoizes the resolved artwork URL for a live session so position/progress polls
 /// do not invalidate artwork state (OR12 / NC3-1).
 pub(super) fn session_artwork_memo(
-    context: crate::state::AppContext,
+    context: af_web_shared::state::AppContext,
     session: Memo<PlaybackSession>,
     servers: Signal<Vec<ProviderStatus>>,
 ) -> Memo<Option<String>> {
@@ -1277,7 +1281,7 @@ pub(super) fn block_command_if_ended(is_ended: bool, stop_confirm: RwSignal<bool
 /// keeps text selection across polls when content is unchanged (FC3-N5), while
 /// redacting `ipAddress` and `deviceId` for non-admin viewers (NC5-5).
 pub(super) fn formatted_metadata_memo(
-    context: crate::state::AppContext,
+    context: af_web_shared::state::AppContext,
     active_row: Memo<Value>,
 ) -> Memo<String> {
     Memo::new(move |_| {
@@ -1396,7 +1400,7 @@ pub(super) struct SessionCardMediaTokens {
 /// pipeline in `transfer_container`, rendered after the transfer size (r4 B2.3), so it is never a
 /// Video token.
 pub(super) fn session_card_media_tokens(
-    context: crate::state::AppContext,
+    context: af_web_shared::state::AppContext,
     s: &PlaybackSession,
 ) -> SessionCardMediaTokens {
     let has_video = session_has_video(s);
@@ -1687,7 +1691,7 @@ mod tests {
     fn fc3_n5_formatted_metadata_memo_is_stable_when_json_unchanged() {
         let owner = Owner::new();
         owner.with(|| {
-            let context = crate::state::AppContext::new();
+            let context = af_web_shared::state::AppContext::new();
             context
                 .user
                 .set(Some(json!({"id": 1, "username": "admin", "role": "admin"})));

@@ -1,14 +1,14 @@
 //! Exporter normalization and explicit typed import validation previews.
 use super::common::*;
 use super::types::*;
-use crate::state::app;
-use crate::tabs::l10n::{tt, tt_with, ConfirmDialog};
-use crate::tabs::typed_feedback::is_decode_error;
 use af_models::api_streaming::imports::{
     ImportEventsBatchRequest, ImportEventsBatchResponse, ImportStatusResponse, ImportedEventInput,
 };
 use af_models::api_streaming::StreamingSyncResponse;
 use af_web_core::api::{json_body, ApiClient};
+use af_web_shared::l10n::{tt, tt_with, ConfirmDialog};
+use af_web_shared::state::app;
+use af_web_shared::typed_feedback::is_decode_error;
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -283,7 +283,7 @@ pub(super) fn HistoryEventImport(
             let mut seen = std::collections::BTreeSet::new();
             for (index, row) in input.iter().enumerate() {
                 let event =
-                    normalize_import_event(&crate::tabs::l10n::locale(context), row, &format)
+                    normalize_import_event(&af_web_shared::l10n::locale(context), row, &format)
                         .map_err(|e| {
                             tt_with(
                                 context,
@@ -347,14 +347,14 @@ pub(super) fn HistoryEventImport(
     Effect::new(move |_| {
         context.session_epoch.track();
         context.server_epoch.track();
-        context.area_revocation_epoch(crate::state::PeerArea::Services);
+        context.area_revocation_epoch(af_web_shared::state::PeerArea::Services);
         op_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         busy.set(false);
         invalidate.run(());
         result.set(None);
     });
     Effect::new(move |_| {
-        if !context.can_write_area(crate::state::PeerArea::Services) {
+        if !context.can_write_area(af_web_shared::state::PeerArea::Services) {
             op_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
             busy.set(false);
             invalidate.run(());
@@ -363,7 +363,7 @@ pub(super) fn HistoryEventImport(
     let import = Callback::new(move |(): ()| {
         if busy.get_untracked()
             || !context.is_admin_untracked()
-            || !context.can_write_area_untracked(crate::state::PeerArea::Services)
+            || !context.can_write_area_untracked(af_web_shared::state::PeerArea::Services)
             || prepared.with_untracked(Option::is_none)
         {
             return;
@@ -375,16 +375,17 @@ pub(super) fn HistoryEventImport(
         let draft_ticket = revision.get_untracked();
         op_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         let ticket = op_ticket.get_untracked();
-        let fence = crate::tabs::busy::AreaFence::capture(
+        let fence = af_web_shared::busy::AreaFence::capture(
             context,
-            crate::state::PeerArea::Services,
+            af_web_shared::state::PeerArea::Services,
             true,
             true,
             op_ticket,
             ticket,
         );
         busy.set(true);
-        let mut busy_guard = crate::tabs::busy::BusyGuard::for_generation(busy, op_ticket, ticket);
+        let mut busy_guard =
+            af_web_shared::busy::BusyGuard::for_generation(busy, op_ticket, ticket);
         spawn_local(async move {
             let response = ApiClient
                 .post_typed::<ImportEventsBatchResponse>(
@@ -422,22 +423,23 @@ pub(super) fn HistoryEventImport(
     let sync = Callback::new(move |(): ()| {
         if busy.get_untracked()
             || !context.is_admin_untracked()
-            || !context.can_write_area_untracked(crate::state::PeerArea::Services)
+            || !context.can_write_area_untracked(af_web_shared::state::PeerArea::Services)
         {
             return;
         }
         op_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         let ticket = op_ticket.get_untracked();
-        let fence = crate::tabs::busy::AreaFence::capture(
+        let fence = af_web_shared::busy::AreaFence::capture(
             context,
-            crate::state::PeerArea::Services,
+            af_web_shared::state::PeerArea::Services,
             true,
             true,
             op_ticket,
             ticket,
         );
         busy.set(true);
-        let mut busy_guard = crate::tabs::busy::BusyGuard::for_generation(busy, op_ticket, ticket);
+        let mut busy_guard =
+            af_web_shared::busy::BusyGuard::for_generation(busy, op_ticket, ticket);
         spawn_local(async move {
             let response = ApiClient
                 .post_typed::<StreamingSyncResponse>(
@@ -452,7 +454,7 @@ pub(super) fn HistoryEventImport(
             match response {
                 Ok(data) => {
                     result.set(Some(format_summary_sync_feedback(
-                        &crate::tabs::l10n::locale(context),
+                        &af_web_shared::l10n::locale(context),
                         &data,
                     )));
                     on_changed.run(());
@@ -654,11 +656,11 @@ pub(super) fn HistoryEventImport(
                             class="af-v2-btn-primary"
                             disabled=move || {
                                 busy.get()
-                                    || !context.can_write_area(crate::state::PeerArea::Services)
+                                    || !context.can_write_area(af_web_shared::state::PeerArea::Services)
                             }
                             title=move || {
                                 context
-                                    .area_block_reason(crate::state::PeerArea::Services, true)
+                                    .area_block_reason(af_web_shared::state::PeerArea::Services, true)
                                     .unwrap_or_default()
                             }
                             on:click=move |_| confirm.set(true)
@@ -691,11 +693,11 @@ pub(super) fn HistoryEventImport(
                     type="button"
                     class="af-v2-btn"
                     disabled=move || {
-                        busy.get() || !context.can_write_area(crate::state::PeerArea::Services)
+                        busy.get() || !context.can_write_area(af_web_shared::state::PeerArea::Services)
                     }
                     title=move || {
                         context
-                            .area_block_reason(crate::state::PeerArea::Services, true)
+                            .area_block_reason(af_web_shared::state::PeerArea::Services, true)
                             .unwrap_or_default()
                     }
                     on:click=move |_| sync.run(())

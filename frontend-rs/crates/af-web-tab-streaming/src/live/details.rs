@@ -97,7 +97,7 @@ pub(super) const HISTORY_RECORD_GROUP: (&str, &[&str]) = (
 );
 
 /// A row from a live poll carries a `sessionId`; a canonical History row does not.
-pub(in crate::tabs::streaming) fn is_live_session_row(row: &Value) -> bool {
+pub(crate) fn is_live_session_row(row: &Value) -> bool {
     !text(row, "sessionId").trim().is_empty()
 }
 
@@ -126,7 +126,7 @@ pub(super) fn drawer_metadata_keys(is_live: bool) -> Vec<&'static str> {
 /// tabular figures (r4 B2.4): Inter's `tnum` also widens hyphens, so applying
 /// it to every `<dd>` spaced out identifiers ("jf - atlas - 01") and words
 /// ("Burn - in").
-pub(in crate::tabs::streaming) fn is_numeric_detail_key(key: &str) -> bool {
+pub(crate) fn is_numeric_detail_key(key: &str) -> bool {
     matches!(
         key,
         "seasonNumber"
@@ -151,7 +151,7 @@ pub(in crate::tabs::streaming) fn is_numeric_detail_key(key: &str) -> bool {
 /// Returns the ordered keys rendered for a drawer group (FR5-N1 / OC5-1 / FC5-F2 / OC6-6).
 /// Audio-only sessions omit the Video group and prepend `containerPipeline` to `DETAIL_GROUPS`'s
 /// Audio key list without hard-coding a second copy.
-pub(in crate::tabs::streaming) fn drawer_group_keys(
+pub(crate) fn drawer_group_keys(
     group_title: &str,
     default_keys: &'static [&'static str],
     has_video: bool,
@@ -211,7 +211,7 @@ pub(super) fn json_flag(stored: &Value) -> Option<bool> {
 /// The label for a playback field. Fields that the page already names
 /// elsewhere reuse that wording, and a value shown with its own unit gets a
 /// label without one; every other field uses the catalog entry for its name.
-pub(super) fn detail_label(context: crate::state::AppContext, key: &str) -> String {
+pub(super) fn detail_label(context: af_web_shared::state::AppContext, key: &str) -> String {
     let key = match key {
         "videoCodecPipeline" => "videoCodec",
         "audioCodecPipeline" => "audioCodec",
@@ -272,7 +272,7 @@ pub(super) fn detail_label(context: crate::state::AppContext, key: &str) -> Stri
 }
 
 pub(super) fn detail_label_for_row(
-    context: crate::state::AppContext,
+    context: af_web_shared::state::AppContext,
     row: &Value,
     key: &str,
 ) -> String {
@@ -314,7 +314,7 @@ fn drawer_short_label_key(group_title: &str, key: &str) -> Option<&'static str> 
 }
 
 fn drawer_fact_labels(
-    context: crate::state::AppContext,
+    context: af_web_shared::state::AppContext,
     row: &Value,
     key: &str,
     group_title: Option<&str>,
@@ -339,7 +339,7 @@ fn drawer_fact_labels(
 }
 
 /// Drawer pseudo-keys that join several row fields into one fact (r5 D14).
-pub(in crate::tabs::streaming) fn is_composite_detail_key(key: &str) -> bool {
+pub(crate) fn is_composite_detail_key(key: &str) -> bool {
     matches!(
         key,
         "clientSummary"
@@ -352,7 +352,7 @@ pub(in crate::tabs::streaming) fn is_composite_detail_key(key: &str) -> bool {
 
 /// The row fields a composite drawer fact joins, in display order. Empty for
 /// every other key.
-pub(in crate::tabs::streaming) fn composite_part_keys(key: &str) -> &'static [&'static str] {
+pub(crate) fn composite_part_keys(key: &str) -> &'static [&'static str] {
     match key {
         "clientSummary" => &["clientName", "appVersion"],
         "deviceSummary" => &["deviceName", "deviceId"],
@@ -369,7 +369,7 @@ pub(in crate::tabs::streaming) fn composite_part_keys(key: &str) -> &'static [&'
 /// shown exactly as stored, as a single fact gets no tooltip then. Redacted parts
 /// (device ID, IP address for non-admins) show nothing, so they add nothing here.
 pub(super) fn composite_tooltip_raw(
-    context: crate::state::AppContext,
+    context: af_web_shared::state::AppContext,
     row: &Value,
     key: &str,
 ) -> Option<String> {
@@ -399,7 +399,7 @@ pub(super) fn composite_tooltip_raw(
 /// because each part goes through `detail_value`. Empty when nothing was
 /// recorded.
 pub(super) fn detail_value_parts(
-    context: crate::state::AppContext,
+    context: af_web_shared::state::AppContext,
     row: &Value,
     key: &str,
 ) -> Vec<String> {
@@ -440,7 +440,11 @@ pub(super) fn detail_value_parts(
 
 /// A playback field's value for people: rates, durations, times and provider
 /// enums are formatted. Empty when nothing was recorded.
-pub(super) fn detail_value(context: crate::state::AppContext, row: &Value, key: &str) -> String {
+pub(super) fn detail_value(
+    context: af_web_shared::state::AppContext,
+    row: &Value,
+    key: &str,
+) -> String {
     if is_composite_detail_key(key) {
         return detail_value_parts(context, row, key).join(" · ");
     }
@@ -585,15 +589,15 @@ pub(super) fn detail_value(context: crate::state::AppContext, row: &Value, key: 
         ("bitrateBps", _) => String::new(),
         ("bandwidthMbps", Some(megabits)) => format_live_mbps(context, megabits),
         ("bandwidthMbps", _) => String::new(),
-        ("sessionDataBytes", Some(bytes)) if bytes > 0.0 => crate::tabs::settings::bytes(bytes),
+        ("sessionDataBytes", Some(bytes)) if bytes > 0.0 => af_web_shared::forms::bytes(bytes),
         ("sessionDataBytes", _) => String::new(),
         ("transcodeProgressPct", Some(pct)) if pct > 0.0 => {
-            let loc = crate::tabs::l10n::locale(context);
+            let loc = af_web_shared::l10n::locale(context);
             format!("{}%", format_locale_decimal(pct, 1, &loc))
         }
         ("transcodeProgressPct", _) => String::new(),
         ("transcodeSpeed", Some(spd)) if (spd * 10.0).round() > 0.0 => {
-            let loc = crate::tabs::l10n::locale(context);
+            let loc = af_web_shared::l10n::locale(context);
             format!("{}×", format_locale_decimal(spd, 1, &loc))
         }
         ("transcodeSpeed", _) => String::new(),
@@ -606,7 +610,7 @@ pub(super) fn detail_value(context: crate::state::AppContext, row: &Value, key: 
         ("durationSecs", Some(seconds)) if seconds > 0.0 => format_playback_clock(seconds),
         ("durationSecs", _) => String::new(),
         ("watchedSecs", Some(seconds)) => {
-            duration(&crate::tabs::l10n::locale(context), Some(seconds))
+            duration(&af_web_shared::l10n::locale(context), Some(seconds))
         }
         ("watchedSecs", _) => String::new(),
         ("startedAt" | "lastSeenAt", _) => fmt_time(context, value),
@@ -672,7 +676,7 @@ pub(super) struct DrawerFact {
 /// Builds the drawer facts for `keys`, skipping fields with nothing recorded.
 /// An ended session's `state` reads "Ended" whatever the last poll said.
 pub(super) fn drawer_facts_for_group(
-    context: crate::state::AppContext,
+    context: af_web_shared::state::AppContext,
     row: &Value,
     keys: &[&str],
     ended: bool,
@@ -709,7 +713,7 @@ pub(super) fn drawer_facts_for_group(
 }
 
 pub(super) fn drawer_facts(
-    context: crate::state::AppContext,
+    context: af_web_shared::state::AppContext,
     row: &Value,
     keys: &[&str],
     ended: bool,
@@ -773,7 +777,7 @@ pub(super) fn render_drawer_facts(facts: Vec<DrawerFact>) -> AnyView {
 }
 
 #[component]
-pub(in crate::tabs::streaming) fn StreamingDetails(
+pub(crate) fn StreamingDetails(
     open: RwSignal<bool>,
     subject: RwSignal<DrawerSubject>,
     dashboard: RwSignal<Option<Dashboard>>,
@@ -789,7 +793,7 @@ pub(in crate::tabs::streaming) fn StreamingDetails(
     Effect::new(move |_| {
         context.session_epoch.track();
         context.server_epoch.track();
-        context.area_revocation_epoch(crate::state::PeerArea::Services);
+        context.area_revocation_epoch(af_web_shared::state::PeerArea::Services);
         command_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         open.set(false);
         stop_confirm.set(false);
@@ -798,7 +802,7 @@ pub(in crate::tabs::streaming) fn StreamingDetails(
         last_seen.set(None);
     });
     Effect::new(move |_| {
-        if !context.can_write_area(crate::state::PeerArea::Services) {
+        if !context.can_write_area(af_web_shared::state::PeerArea::Services) {
             command_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
             busy.set(false);
             stop_confirm.set(false);
@@ -871,7 +875,7 @@ pub(in crate::tabs::streaming) fn StreamingDetails(
     });
     let controllable = move || {
         context.is_admin()
-            && context.can_write_area(crate::state::PeerArea::Services)
+            && context.can_write_area(af_web_shared::state::PeerArea::Services)
             && live_session.with(session_is_controllable)
     };
     let command = Callback::new(move |command: String| {
@@ -886,7 +890,7 @@ pub(in crate::tabs::streaming) fn StreamingDetails(
         let current = state.session;
         if busy.get_untracked()
             || !context.is_admin_untracked()
-            || !context.can_write_area_untracked(crate::state::PeerArea::Services)
+            || !context.can_write_area_untracked(af_web_shared::state::PeerArea::Services)
             || !session_is_controllable(&current)
         {
             return;
@@ -905,9 +909,9 @@ pub(in crate::tabs::streaming) fn StreamingDetails(
         });
         command_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         let ticket = command_ticket.get_untracked();
-        let fence = crate::tabs::busy::AreaFence::capture(
+        let fence = af_web_shared::busy::AreaFence::capture(
             context,
-            crate::state::PeerArea::Services,
+            af_web_shared::state::PeerArea::Services,
             true,
             true,
             command_ticket,
@@ -915,7 +919,7 @@ pub(in crate::tabs::streaming) fn StreamingDetails(
         );
         busy.set(true);
         let mut busy_guard =
-            crate::tabs::busy::BusyGuard::for_generation(busy, command_ticket, ticket);
+            af_web_shared::busy::BusyGuard::for_generation(busy, command_ticket, ticket);
         spawn_local(async move {
             let result = ApiClient
                 .post_typed::<SessionCommandResponse>(
@@ -963,7 +967,7 @@ pub(in crate::tabs::streaming) fn StreamingDetails(
                     src=url
                     alt=move || {
                         active_row.with(|row| {
-                            recorded(&crate::tabs::l10n::locale(context), row, "itemName")
+                            recorded(&af_web_shared::l10n::locale(context), row, "itemName")
                         })
                     }
                     class="w-full h-full object-cover"
@@ -978,7 +982,7 @@ pub(in crate::tabs::streaming) fn StreamingDetails(
                     role="img"
                     aria-label=move || {
                         let item_name = active_row.with(|row| {
-                            recorded(&crate::tabs::l10n::locale(context), row, "itemName")
+                            recorded(&af_web_shared::l10n::locale(context), row, "itemName")
                         });
                         tt_with(
                             context,
@@ -1019,7 +1023,7 @@ pub(in crate::tabs::streaming) fn StreamingDetails(
                         <div class="af-st-drawer-hero-copy min-w-0">
                             <h3 class="af-item-title af-st-drawer-title break-words min-w-0">
                                 {move || {
-                                    let loc = crate::tabs::l10n::locale(context);
+                                    let loc = af_web_shared::l10n::locale(context);
                                     active_row.with(|row| recorded(&loc, row, "itemName"))
                                 }}
                             </h3>

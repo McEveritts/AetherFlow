@@ -2,9 +2,7 @@
 use super::*;
 use af_web_ui::{Icon, IconName};
 
-pub(in crate::tabs::streaming) fn library_servers(
-    servers: &[ProviderStatus],
-) -> Vec<ProviderStatus> {
+pub(crate) fn library_servers(servers: &[ProviderStatus]) -> Vec<ProviderStatus> {
     servers
         .iter()
         .filter(|server| is_library_status(&server.status))
@@ -172,9 +170,7 @@ pub(super) fn single_task_server_name(tasks: &[ScheduledTask]) -> Option<String>
 }
 
 #[component]
-pub(in crate::tabs::streaming) fn LibraryOverview(
-    servers: Signal<Vec<ProviderStatus>>,
-) -> impl IntoView {
+pub(crate) fn LibraryOverview(servers: Signal<Vec<ProviderStatus>>) -> impl IntoView {
     let context = app();
     let connected_libraries = Memo::new(move |_| servers.with(|list| library_servers(list)));
     let server_keys = Memo::new(move |_| {
@@ -316,7 +312,7 @@ pub(in crate::tabs::streaming) fn LibraryOverview(
                                         data-provider=move || provider_attr.get()
                                     >
                                         {move || {
-                                            let locale = crate::tabs::l10n::locale(context);
+                                            let locale = af_web_shared::l10n::locale(context);
                                             let entries = counts.with(|c| {
                                                 c.as_ref()
                                                     .map(library_metric_entries)
@@ -391,7 +387,7 @@ pub(super) fn ScheduledTaskRow(
     let progress =
         Memo::new(move |_| task.with(|t| t.as_ref().and_then(ScheduledTask::progress_clamped)));
     let progress_text = Memo::new(move |_| {
-        let locale = crate::tabs::l10n::locale(context);
+        let locale = af_web_shared::l10n::locale(context);
         task.with(|t| t.as_ref().and_then(|t| t.format_progress(&locale)))
     });
     let description = Memo::new(move |_| {
@@ -563,11 +559,11 @@ pub(super) fn ScheduledTaskRow(
                             });
                             is_cancelling.get()
                                 || busy_matches
-                                || !context.can_write_area(crate::state::PeerArea::Services)
+                                || !context.can_write_area(af_web_shared::state::PeerArea::Services)
                         }
                         title=move || {
                             context
-                                .area_block_reason(crate::state::PeerArea::Services, true)
+                                .area_block_reason(af_web_shared::state::PeerArea::Services, true)
                                 .unwrap_or_default()
                         }
                         on:click=move |_| {
@@ -611,7 +607,7 @@ pub(super) fn ScheduledTaskRow(
 }
 
 #[component]
-pub(in crate::tabs::streaming) fn ScheduledTasksSection(
+pub(crate) fn ScheduledTasksSection(
     decoded: Memo<Dashboard>,
     on_changed: Callback<()>,
 ) -> impl IntoView {
@@ -622,14 +618,14 @@ pub(in crate::tabs::streaming) fn ScheduledTasksSection(
     Effect::new(move |_| {
         context.session_epoch.track();
         context.server_epoch.track();
-        context.area_revocation_epoch(crate::state::PeerArea::Services);
+        context.area_revocation_epoch(af_web_shared::state::PeerArea::Services);
         generation.update(|n| *n = n.wrapping_add(1));
         busy_task.set(None);
     });
     let trigger = Callback::new(
         move |(provider, task_id, action): (String, String, &'static str)| {
             if !context.is_admin_untracked()
-                || !context.can_write_area_untracked(crate::state::PeerArea::Services)
+                || !context.can_write_area_untracked(af_web_shared::state::PeerArea::Services)
                 || busy_task.with_untracked(Option::is_some)
             {
                 return;
@@ -637,7 +633,7 @@ pub(in crate::tabs::streaming) fn ScheduledTasksSection(
             let session_epoch = context.session_epoch.get_untracked();
             let server_epoch = context.server_epoch.get_untracked();
             let grant_epoch =
-                context.area_revocation_epoch_untracked(crate::state::PeerArea::Services);
+                context.area_revocation_epoch_untracked(af_web_shared::state::PeerArea::Services);
             generation.update(|n| *n = n.wrapping_add(1));
             let ticket = generation.get_untracked();
             let key = format!("{provider}:{task_id}");
@@ -655,7 +651,8 @@ pub(in crate::tabs::streaming) fn ScheduledTasksSection(
                 let is_current = generation.try_get_untracked() == Some(ticket)
                     && context.session_epoch.try_get_untracked() == Some(session_epoch)
                     && context.server_epoch.try_get_untracked() == Some(server_epoch)
-                    && context.area_revocation_epoch_untracked(crate::state::PeerArea::Services)
+                    && context
+                        .area_revocation_epoch_untracked(af_web_shared::state::PeerArea::Services)
                         == grant_epoch;
                 if !is_current {
                     return;
@@ -817,7 +814,7 @@ pub(in crate::tabs::streaming) fn ScheduledTasksSection(
 
 /// "Provider connections" disclosure (closed by default) wrapping [`ProviderCards`].
 #[component]
-pub(in crate::tabs::streaming) fn ProviderConnections(
+pub(crate) fn ProviderConnections(
     servers: Signal<Vec<ProviderStatus>>,
     config: RwSignal<ProviderStatus>,
     config_open: RwSignal<bool>,
@@ -849,7 +846,7 @@ pub(in crate::tabs::streaming) fn ProviderConnections(
 }
 
 #[component]
-pub(in crate::tabs::streaming) fn ProviderCards(
+pub(crate) fn ProviderCards(
     servers: Signal<Vec<ProviderStatus>>,
     config: RwSignal<ProviderStatus>,
     config_open: RwSignal<bool>,
@@ -966,7 +963,7 @@ pub(in crate::tabs::streaming) fn ProviderCards(
                                     </span>
                                 </div>
                                 {move || {
-                                    let locale = crate::tabs::l10n::locale(context);
+                                    let locale = af_web_shared::l10n::locale(context);
                                     let meta_items = server.with(|server| {
                                         let Some(server) = server.as_ref() else {
                                             return Vec::new();
@@ -1050,13 +1047,13 @@ pub(in crate::tabs::streaming) fn ProviderCards(
                                         class="af-v2-btn af-v2-btn--sm"
                                         disabled=move || {
                                             !context.can_write_area(
-                                                crate::state::PeerArea::Settings,
+                                                af_web_shared::state::PeerArea::Settings,
                                             )
                                         }
                                         title=move || {
                                             context
                                                 .area_block_reason(
-                                                    crate::state::PeerArea::Settings,
+                                                    af_web_shared::state::PeerArea::Settings,
                                                     true,
                                                 )
                                                 .unwrap_or_default()
@@ -1064,7 +1061,7 @@ pub(in crate::tabs::streaming) fn ProviderCards(
                                         on:click=move |_| {
                                             if !context.is_admin_untracked()
                                                 || !context.can_write_area_untracked(
-                                                    crate::state::PeerArea::Settings,
+                                                    af_web_shared::state::PeerArea::Settings,
                                                 )
                                             {
                                                 return;
@@ -1089,8 +1086,8 @@ pub(in crate::tabs::streaming) fn ProviderCards(
 }
 
 #[component]
-pub(in crate::tabs::streaming) fn DemoTelemetryBanner(
-    dashboard: crate::state::ApiResource<Option<Dashboard>>,
+pub(crate) fn DemoTelemetryBanner(
+    dashboard: af_web_shared::state::ApiResource<Option<Dashboard>>,
     decoded: Memo<Dashboard>,
     servers: Signal<Vec<ProviderStatus>>,
     on_changed: Callback<()>,
@@ -1122,12 +1119,12 @@ pub(in crate::tabs::streaming) fn DemoTelemetryBanner(
         })
     });
 
-    let confirm_captured = crate::tabs::l10n::guard_modal_server_switch(confirm_open);
+    let confirm_captured = af_web_shared::l10n::guard_modal_server_switch(confirm_open);
 
     Effect::new(move |_| {
         context.session_epoch.track();
         context.server_epoch.track();
-        context.area_revocation_epoch(crate::state::PeerArea::Services);
+        context.area_revocation_epoch(af_web_shared::state::PeerArea::Services);
         demo_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         busy.set(false);
         confirm_open.set(false);
@@ -1136,7 +1133,7 @@ pub(in crate::tabs::streaming) fn DemoTelemetryBanner(
         stale_error.set(None);
     });
     Effect::new(move |_| {
-        if !context.can_write_area(crate::state::PeerArea::Services) {
+        if !context.can_write_area(af_web_shared::state::PeerArea::Services) {
             demo_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
             busy.set(false);
             confirm_open.set(false);
@@ -1153,7 +1150,7 @@ pub(in crate::tabs::streaming) fn DemoTelemetryBanner(
 
     let open_confirm = move |action: &'static str| {
         if !context.is_admin_untracked()
-            || !context.can_write_area_untracked(crate::state::PeerArea::Services)
+            || !context.can_write_area_untracked(af_web_shared::state::PeerArea::Services)
             || busy.get_untracked()
             || dashboard.data.with_untracked(Option::is_none)
             || dashboard.error.with_untracked(Option::is_some)
@@ -1183,7 +1180,7 @@ pub(in crate::tabs::streaming) fn DemoTelemetryBanner(
     let submit_demo = Callback::new(move |()| {
         if busy.get_untracked()
             || !context.is_admin_untracked()
-            || !context.can_write_area_untracked(crate::state::PeerArea::Services)
+            || !context.can_write_area_untracked(af_web_shared::state::PeerArea::Services)
         {
             return;
         }
@@ -1222,9 +1219,9 @@ pub(in crate::tabs::streaming) fn DemoTelemetryBanner(
         stale_error.set(None);
         demo_ticket.update(|ticket| *ticket = ticket.wrapping_add(1));
         let ticket = demo_ticket.get_untracked();
-        let fence = crate::tabs::busy::AreaFence::capture(
+        let fence = af_web_shared::busy::AreaFence::capture(
             context,
-            crate::state::PeerArea::Services,
+            af_web_shared::state::PeerArea::Services,
             true,
             true,
             demo_ticket,
@@ -1232,7 +1229,7 @@ pub(in crate::tabs::streaming) fn DemoTelemetryBanner(
         );
         busy.set(true);
         let mut busy_guard =
-            crate::tabs::busy::BusyGuard::for_generation(busy, demo_ticket, ticket);
+            af_web_shared::busy::BusyGuard::for_generation(busy, demo_ticket, ticket);
         spawn_local(async move {
             let body = json_body(&StreamingDemoRequest {
                 action: action.clone(),
@@ -1305,13 +1302,13 @@ pub(in crate::tabs::streaming) fn DemoTelemetryBanner(
                                         busy.get()
                                             || dashboard.error.with(Option::is_some)
                                             || !context.can_write_area(
-                                                crate::state::PeerArea::Services,
+                                                af_web_shared::state::PeerArea::Services,
                                             )
                                     }
                                     title=move || {
                                         context
                                             .area_block_reason(
-                                                crate::state::PeerArea::Services,
+                                                af_web_shared::state::PeerArea::Services,
                                                 true,
                                             )
                                             .unwrap_or_default()
@@ -1329,11 +1326,11 @@ pub(in crate::tabs::streaming) fn DemoTelemetryBanner(
                             disabled=move || {
                                 busy.get()
                                     || dashboard.error.with(Option::is_some)
-                                    || !context.can_write_area(crate::state::PeerArea::Services)
+                                    || !context.can_write_area(af_web_shared::state::PeerArea::Services)
                             }
                             title=move || {
                                 context
-                                    .area_block_reason(crate::state::PeerArea::Services, true)
+                                    .area_block_reason(af_web_shared::state::PeerArea::Services, true)
                                     .unwrap_or_default()
                             }
                             on:click=move |_| open_confirm("clear")
@@ -1356,7 +1353,7 @@ pub(in crate::tabs::streaming) fn DemoTelemetryBanner(
                     .get()
                     .and_then(|c| c.server_name)
                     .or_else(|| context.active_server_name());
-                crate::tabs::l10n::confirm_dialog_title(context, base, server.as_deref())
+                af_web_shared::l10n::confirm_dialog_title(context, base, server.as_deref())
             })
         >
             <div class="af-st-demo-modal">
@@ -1439,7 +1436,7 @@ pub(in crate::tabs::streaming) fn DemoTelemetryBanner(
                         disabled=move || {
                             busy.get()
                                 || !context.is_admin()
-                                || !context.can_write_area(crate::state::PeerArea::Services)
+                                || !context.can_write_area(af_web_shared::state::PeerArea::Services)
                                 || block_reason.get().is_some()
                                 || !demo_action_confirmed(
                                     &pending_action.get(),
@@ -1448,7 +1445,7 @@ pub(in crate::tabs::streaming) fn DemoTelemetryBanner(
                         }
                         title=move || {
                             context
-                                .area_block_reason(crate::state::PeerArea::Services, true)
+                                .area_block_reason(af_web_shared::state::PeerArea::Services, true)
                                 .unwrap_or_default()
                         }
                         on:click=move |_| submit_demo.run(())
