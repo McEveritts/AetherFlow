@@ -43,6 +43,7 @@ if mountpoint -q /mnt/remote 2>/dev/null; then
         exit 1
     fi
 fi
+rclone_fuse_setting remove
 
 report_progress 75 "Removing the AetherFlow Rclone runtime..."
 validate_config_paths "$RCLONE_OWNER" /var/lib/rclone/.af-version
@@ -55,6 +56,19 @@ if [[ "${DELETE_DATA:-false}" == true ]]; then
     validate_config_paths /etc/aetherflow/rclone.env /etc/rclone/rclone.env /etc/rclone/rclone.conf
     rm -f -- /etc/aetherflow/rclone.env /etc/rclone/rclone.env /etc/rclone/rclone.conf
     safe_rm_rf /var/lib/rclone
+    # Files that were saved to the mount but never uploaded exist nowhere else, so those stay.
+    for cache in /var/cache/rclone-vfs /var/cache/rclone-vfs.undone.*; do
+        [[ -d "$cache" && ! -L "$cache" ]] || continue
+        waiting="$(rclone_waiting_uploads "$cache" "" run_as_app_account rclone / || true)"
+        if [[ "$waiting" == 0 ]]; then
+            rm -rf -- "$cache"
+        else
+            chown -hRP root:root "$cache"
+            print_warn "${waiting:-Some} files were never uploaded. They're in ${cache}/vfs/remote; delete that folder if you don't need them."
+        fi
+    done
+    [[ ! -d /root/.cache/rclone ]] || find /root/.cache/rclone -type f -user rclone -delete
+    if [[ -d /mnt/remote ]] && ! mountpoint -q /mnt/remote; then chown root /mnt/remote; fi
     purge_system_user "rclone" --keep-home
 fi
 af_logged systemctl daemon-reload

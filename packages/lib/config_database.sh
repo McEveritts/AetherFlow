@@ -139,6 +139,50 @@ PYHELPER
     } | python3 -I -
 )
 
+# Rclone's mount keeps files that still wait for their upload in its cache folder. Prints how many there are
+# in CACHE; with FORGET, copies that are already uploaded are deleted. COMMAND... runs it as the app's account.
+rclone_waiting_uploads() {
+    local cache="$1" forget="${2:-}"
+    shift; [[ $# -eq 0 ]] || shift
+    "$@" python3 -I - "$cache" "$forget" <<'PYEOF'
+import contextlib, json, os, stat, sys
+cache, forget = sys.argv[1:]
+waiting = 0
+for folder, _, names in os.walk(f'{cache}/vfsMeta/remote'):
+    for name in names:
+        about = os.path.join(folder, name)
+        if not stat.S_ISREG(os.lstat(about).st_mode):
+            continue
+        try:
+            with open(about) as source:
+                uploaded = json.load(source)['Dirty'] is False
+        except (KeyError, TypeError, ValueError):
+            uploaded = False
+        waiting += not uploaded
+        if uploaded and forget:
+            copy = f'{cache}/vfs/' + os.path.relpath(about, f'{cache}/vfsMeta')
+            for path in (copy, about):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(path)
+print(waiting)
+PYEOF
+}
+
+# A mount that doesn't run as root may only be used by other accounts when /etc/fuse.conf allows it.
+# "remove" takes back what "add" wrote; a setting that was there before stays.
+rclone_fuse_setting() {
+    local file=/etc/fuse.conf note="# AetherFlow: Rclone's mount runs as its own account and is used by other apps."
+    if [[ "$1" == remove ]]; then
+        [[ ! -f "$file" ]] || sed -i --follow-symlinks "/^${note}\$/{N;/\nuser_allow_other\$/d}" "$file"
+        return
+    fi
+    if ! grep -qsE '^[[:space:]]*user_allow_other[[:space:]]*$' "$file"; then
+        [[ ! -s "$file" || -z "$(tail -c 1 "$file")" ]] || echo >> "$file"
+        printf '%s\n' "$note" user_allow_other >> "$file"
+    fi
+    chmod a+r "$file"
+}
+
 read_navidrome_database_path() {
     validate_config_paths "$1" || return 1
     safe_config_python "$1" <<'PYEOF'
