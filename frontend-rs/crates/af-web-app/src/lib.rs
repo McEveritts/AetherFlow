@@ -5,9 +5,11 @@ pub mod crash;
 pub mod route;
 pub mod routes;
 pub mod shell;
-pub mod state;
 pub mod tabs;
 pub mod unreachable;
+
+// Moved to `af-web-shared`. Code in this crate keeps the old path.
+pub use af_web_shared::state;
 
 use leptos::prelude::*;
 use route::Route;
