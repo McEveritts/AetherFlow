@@ -55,7 +55,9 @@ if ! id -u "${APP_USER}" >/dev/null 2>&1; then
     useradd --system --user-group --create-home --home-dir "${DATA_DIR}" --shell /usr/sbin/nologin "${APP_USER}" 2>/dev/null || \
     useradd --system --user-group --home-dir "${DATA_DIR}" --shell /bin/false "${APP_USER}"
 fi
-mkdir -p "${INSTALL_DIR}" "${DATA_DIR}" "${DATA_DIR}/config"
+mkdir -p "${INSTALL_DIR}" "${DATA_DIR}"
+chown -hRP "${APP_USER}:${APP_USER}" "${DATA_DIR}"
+run_as_app_account "${APP_USER}" "${DATA_DIR}" mkdir -p "${DATA_DIR}/config"
 
 ARCH="$(dpkg --print-architecture)"
 case "${ARCH}" in
@@ -138,13 +140,12 @@ chmod 0755 "$RELEASE_DIR/Requestrr.WebApi"
 stage_app_archive "$RELEASE_DIR" "$INSTALL_DIR" Requestrr.WebApi "$DATA_DIR" "$PACKAGE_NAME" "."
 [[ "$RELEASE_DIR" == "$TMP_EXTRACT" ]] || rm -rf -- "$TMP_EXTRACT"
 
-if [[ -d "$AF_ARCHIVE_BACKUP/app/config" && ! -L "$AF_ARCHIVE_BACKUP/app/config" ]]; then
-    cp -an -- "$AF_ARCHIVE_BACKUP/app/config/." "${DATA_DIR}/config/"
-fi
-if [[ -d "${INSTALL_DIR}/config" && ! -L "${INSTALL_DIR}/config" ]]; then
-    cp -rn "${INSTALL_DIR}/config/." "${DATA_DIR}/config/" 2>/dev/null || true
-    rm -rf "${INSTALL_DIR}/config"
-fi
+for config_source in "$AF_ARCHIVE_BACKUP/app/config" "${INSTALL_DIR}/config"; do
+    if [[ -d "$config_source" && ! -L "$config_source" ]]; then
+        copy_folder_as_app_account "${APP_USER}" "${DATA_DIR}" "$config_source" "${DATA_DIR}/config" --skip-old-files
+    fi
+done
+[[ -L "${INSTALL_DIR}/config" ]] || rm -rf -- "${INSTALL_DIR}/config"
 ln -sfn "${DATA_DIR}/config" "${INSTALL_DIR}/config"
 
 if [[ -f "${DATA_DIR}/config/settings.json" ]]; then

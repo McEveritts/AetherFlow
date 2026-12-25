@@ -664,7 +664,8 @@ cp -a -- "$DATA_DIR" "$BACKUP_DIR/app-state"
 
 [[ ! -L "$DATA_DIR" && ! -L "$DATA_DIR/vault" ]] || { print_error "Unsafe symlink in ${DATA_DIR}."; exit 1; }
 if [[ ! -e "$DATA_DIR/vault" ]]; then
-    cp -aT -- "$BUILD_DIR/vault" "$DATA_DIR/vault"
+    run_as_app_account af-palate "$DATA_DIR" mkdir "$DATA_DIR/vault"
+    copy_folder_as_app_account af-palate "$DATA_DIR" "$BUILD_DIR/vault" "$DATA_DIR/vault"
 elif [[ ! -d "$DATA_DIR/vault" ]]; then
     print_error "Unexpected non-directory at ${DATA_DIR}/vault."
     exit 1

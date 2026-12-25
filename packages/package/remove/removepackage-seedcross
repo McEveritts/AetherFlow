@@ -45,9 +45,9 @@ af_logged systemctl daemon-reload
 report_progress 60 "Removing ${APP_NAME} runtime files..."
 if [[ "${DELETE_DATA:-false}" != true ]]; then
     retain_app_data_directory "$INSTALL_DIR/db" "$DATA_DIR/db"
-    if [[ -f "$INSTALL_DIR/csui/settings.py" ]]; then
-        cp -a "$INSTALL_DIR/csui/settings.py" "$DATA_DIR/legacy-settings.py"
-        chmod 640 "$DATA_DIR/legacy-settings.py"
+    if [[ -f "$INSTALL_DIR/csui/settings.py" && ! -L "$INSTALL_DIR/csui/settings.py" ]]; then
+        write_config_file "$DATA_DIR/legacy-settings.py" 0640 < "$INSTALL_DIR/csui/settings.py"
+        chown -h "${APP_USER}:${APP_USER}" "$DATA_DIR/legacy-settings.py"
     fi
 fi
 safe_rm_rf "${INSTALL_DIR}"

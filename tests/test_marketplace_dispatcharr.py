@@ -331,7 +331,7 @@ lock_path() { printf '%s/install/.%s.lock\\n' "$TEST_ROOT" "$1"; }
 run_as_app_account() { (cd /; echo "$1" >> "$TEST_ROOT/ran-as"; shift 2; "$@"); }
 ''')
         with common.open("a") as output:
-            helpers = common_functions("node_build", "queue_app_version", "commit_app_versions", "safe_restore_path_from_backup", "write_app_version", "git_stage_exact_revision", "safe_config_python", "validate_config_paths", "write_config_file", "backup_postgresql_database", "restore_postgresql_database", "safe_rm_rf", "stop_systemd_unit", "systemd_unit_inactive")
+            helpers = common_functions("node_build", "copy_folder_as_app_account", "queue_app_version", "commit_app_versions", "safe_restore_path_from_backup", "write_app_version", "git_stage_exact_revision", "safe_config_python", "validate_config_paths", "write_config_file", "backup_postgresql_database", "restore_postgresql_database", "safe_rm_rf", "stop_systemd_unit", "systemd_unit_inactive")
             output.write(helpers.replace("/var/lib/postgresql", str(self.root / "var/lib/postgresql")))
         self.install = self.root / "opt/dispatcharr"
         self.config = self.root / "etc/dispatcharr"

@@ -68,6 +68,31 @@ class MarketplaceHelperContractsTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertTrue(copy.is_symlink())
 
+    def test_folder_copy_for_an_app_account_keeps_its_files_and_never_follows_a_linked_source(self):
+        helper = common_functions("copy_folder_as_app_account") + """
+set -euo pipefail
+run_as_app_account() { echo "$1 $2" >&2; shift 2; "$@"; }
+copy_folder_as_app_account app /home/app "$1" "$2" --skip-old-files
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            old, private, data = root / "old", root / "private", root / "data"
+            for folder in (old / "config/sub", private, data):
+                folder.mkdir(parents=True)
+            (old / "config/settings.json").write_text("old")
+            (old / "config/sub/more.json").write_text("more")
+            (private / "key").write_text("not for the app")
+            (data / "settings.json").write_text("mine")
+            result = subprocess.run(["bash", "-c", helper, "copy", old / "config", data],
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual((result.returncode, result.stderr), (0, "app /home/app\n"))
+            self.assertEqual((data / "settings.json").read_text(), "mine")
+            self.assertEqual((data / "sub/more.json").read_text(), "more")
+
+            (old / "linked").symlink_to(private)
+            subprocess.run(["bash", "-c", helper, "copy", old / "linked", data], capture_output=True, timeout=10)
+            self.assertEqual(sorted(path.name for path in data.iterdir()), ["settings.json", "sub"])
+
     def test_postgresql_restore_reads_private_backup_through_inherited_stdin(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -133,24 +133,28 @@ if [[ -d /var/www/organizr ]]; then
         ! -name package.json ! -name package-lock.json -exec cp -a -t "$BUILD_DIR" -- {} +
 fi
 if [[ -d /var/www/organizr/api/config ]]; then
+    # Copies without following links: the web server's account can change this folder.
+    safe_restore_path_from_backup /var/www/organizr/api/config "$RUNTIME_BACKUP/api-config"
     mkdir -p "$BUILD_DIR/api/config"
-    cp -a -- /var/www/organizr/api/config/. "$BUILD_DIR/api/config/"
+    cp -a -- "$RUNTIME_BACKUP/api-config/." "$BUILD_DIR/api/config/"
 fi
 replace_app_tree "$BUILD_DIR" /var/www/organizr api/db
 BUILD_DIR=""
 queue_app_version /var/www/organizr/.af-version "${ORGANIZR_VERSION}"
 chown -hRP www-data:www-data /var/www/organizr
-find -P /var/www/organizr -type d -exec chmod 0750 -- {} +
-find -P /var/www/organizr -type f -exec chmod 0640 -- {} +
+# Everything in here belongs to www-data now, so that account sets the modes.
+as_www_data() { run_as_app_account www-data /var/www "$@"; }
+as_www_data find -P /var/www/organizr -type d -exec chmod 0750 -- {} +
+as_www_data find -P /var/www/organizr -type f -exec chmod 0640 -- {} +
 if [[ -d /var/www/organizr/api/config && ! -L /var/www/organizr/api/config ]]; then
-    chmod 0700 -- /var/www/organizr/api/config
+    as_www_data chmod 0700 -- /var/www/organizr/api/config
     if [[ -f /var/www/organizr/api/config/config.php && ! -L /var/www/organizr/api/config/config.php ]]; then
-        chmod 0600 -- /var/www/organizr/api/config/config.php
+        as_www_data chmod 0600 -- /var/www/organizr/api/config/config.php
     fi
 fi
 if [[ -d /var/www/organizr/api/db && ! -L /var/www/organizr/api/db ]]; then
-    chmod 0700 -- /var/www/organizr/api/db
-    find -P /var/www/organizr/api/db -type f -exec chmod 0600 -- {} +
+    as_www_data chmod 0700 -- /var/www/organizr/api/db
+    as_www_data find -P /var/www/organizr/api/db -type f -exec chmod 0600 -- {} +
 fi
 
 report_progress 80 "Configuring Apache VirtualHost on port ${APP_PORT}..."
