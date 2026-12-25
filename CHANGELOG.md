@@ -7,6 +7,7 @@
 - **The same for eleven more apps:** Bazarr, FileBot, NZBGet, Organizr, Palate, Paperless-ngx, Prometheus, pyLoad, qBittorrent, Requestrr and Seedcross had the same problem while they were being updated, reinstalled or, for Seedcross, removed. Upgrading AetherFlow fixes it, and your data and settings stay as they are.
 - **Safer settings files for 22 more apps:** when AetherFlow installed, updated or repaired one of these apps, it wrote settings or changed file permissions in the app's own folder in a way the app's account could misuse. Upgrading AetherFlow fixes this for Autobrr, Autoscan, copyparty, Emby, File Browser, Gitea, Gokapi, Kavita, Listenarr, Mylar3, Navidrome, Nextcloud, Ombi, Quassel, qui, Recyclarr, rTorrent, ruTorrent, Stash, Unmanic, UpSnap and ZNC, and in the optional built-in installers for Quassel, Threadfin and ZNC. Nothing changes in the settings themselves.
 - **Removing an app now ends everything it started:** some apps can start other programs, such as a script after a download. Those could keep running after you removed the app. Removing Sonarr, Radarr, qBittorrent, Deluge, SABnzbd, Syncthing, Home Assistant or one of 23 other apps now ends them as well.
+- **Quassel can be installed on Debian 13:** the first install stopped with an error about a missing group. It now works.
 
 ---
 

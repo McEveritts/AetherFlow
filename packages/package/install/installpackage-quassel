@@ -52,6 +52,7 @@ DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
 DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq quassel-core openssl
 
 mkdir -p "${DATA_DIR}" "${LOG_DIR}"
+# Debian's package gives this account the group "quassel", so the lines below use whichever group it has.
 if id -u quasselcore >/dev/null 2>&1; then
     QUASSEL_USER="quasselcore"
 elif ! id -u quassel >/dev/null 2>&1; then
@@ -64,7 +65,7 @@ fi
 
 report_progress 75 "Generating TLS certificate and default configuration for Quassel Core..."
 if [[ ! -f "${DATA_DIR}/quasselCert.pem" ]]; then
-    chown -h "${QUASSEL_USER}:${QUASSEL_USER}" "${DATA_DIR}"
+    chown -h "${QUASSEL_USER}:" "${DATA_DIR}"
     af_logged run_as_app_account "$QUASSEL_USER" "$DATA_DIR" openssl req -x509 -nodes -days 3650 -newkey rsa:4096 \
         -keyout "${DATA_DIR}/quasselCert.pem" \
         -out "${DATA_DIR}/quasselCert.pem" \
@@ -83,7 +84,7 @@ EOF
 fi
 set_config_value /etc/default/quasselcore ini PORT "\"${LISTEN_PORT}\""
 
-chown -hRP "${QUASSEL_USER}:${QUASSEL_USER}" "${DATA_DIR}" "${LOG_DIR}"
+chown -hRP "${QUASSEL_USER}:" "${DATA_DIR}" "${LOG_DIR}"
 
 INSTALLED_VER="$(resolve_installed_apt_package_version quassel-core)"
 queue_app_version "${DATA_DIR}/.af-version" "${INSTALLED_VER}"
