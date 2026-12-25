@@ -44,7 +44,7 @@ if ! id -u scrutiny >/dev/null 2>&1; then
     useradd --system --user-group --create-home --home-dir /var/lib/scrutiny --shell /usr/sbin/nologin scrutiny
 fi
 
-mkdir -p /opt/scrutiny/bin /var/lib/scrutiny/influxdb /etc/scrutiny
+mkdir -p /opt/scrutiny/bin /var/lib/scrutiny /etc/scrutiny
 
 ARCH=$(dpkg --print-architecture)
 case "$ARCH" in
@@ -195,12 +195,13 @@ with ManagedConfig(path) as config:
     config.write_text(''.join(lines))
 PYEOF
 
-mkdir -p /var/lib/scrutiny/influxdb
-chown -hRP scrutiny:scrutiny /opt/scrutiny /var/lib/scrutiny /etc/scrutiny
+# The hourly collector runs as root from /opt/scrutiny, so only root may change that folder.
+chown -hRP root:root /opt/scrutiny
+chown -hRP scrutiny:scrutiny /var/lib/scrutiny /etc/scrutiny
 chmod 755 /opt/scrutiny /opt/scrutiny/bin /var/lib/scrutiny
-chmod 700 /var/lib/scrutiny/influxdb
+run_as_app_account scrutiny /var/lib/scrutiny install -d -m 700 /var/lib/scrutiny/influxdb
 chmod 750 /etc/scrutiny
-chmod 640 /etc/scrutiny/scrutiny.yaml
+set_config_file_mode 0640 /etc/scrutiny/scrutiny.yaml
 if [[ -d /opt/scrutiny/web ]]; then
     chmod -R a+rX /opt/scrutiny/web
 fi
@@ -237,7 +238,7 @@ Wants=network-online.target scrutiny-influxdb.service
 User=scrutiny
 Group=scrutiny
 Type=simple
-WorkingDirectory=/opt/scrutiny
+WorkingDirectory=/var/lib/scrutiny
 ExecStart=/opt/scrutiny/bin/scrutiny-web start --config /etc/scrutiny/scrutiny.yaml
 Restart=on-failure
 RestartSec=5

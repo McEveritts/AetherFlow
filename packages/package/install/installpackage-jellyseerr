@@ -268,7 +268,7 @@ fi
 af_logged systemctl enable jellyseerr
 systemctl is-active --quiet jellyseerr
 commit_app_versions
-chown jellyseerr:jellyseerr /opt/jellyseerr/.af-version
+chown -h jellyseerr:jellyseerr /opt/jellyseerr/.af-version
 write_lock "${PACKAGE_NAME}"
 SUCCESS=1
 if declare -F af_emit_readiness_record >/dev/null 2>&1; then

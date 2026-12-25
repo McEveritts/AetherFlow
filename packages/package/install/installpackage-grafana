@@ -242,7 +242,7 @@ if [[ "$GRAFANA_ROTATE_CREDS" -eq 1 ]] && command_exists grafana-cli; then
 fi
 
 commit_app_versions
-chown grafana:grafana /var/lib/grafana/.af-version 2>/dev/null || true
+chown -h grafana:grafana /var/lib/grafana/.af-version 2>/dev/null || true
 write_lock "${PACKAGE_NAME}"
 report_progress 100 "Grafana installed on port ${APP_PORT}."
 log_info "${PACKAGE_NAME} installed successfully"

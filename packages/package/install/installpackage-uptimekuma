@@ -176,11 +176,7 @@ PYEOF
     )"
     if (( UK_NODE_MAJOR >= 26 )); then
         report_progress 55 "Installing private Node.js ${UK_NODE_MAJOR} runtime for Uptime Kuma ${UK_VERSION}..."
-        if [[ -d /opt/uptime-kuma/.runtime && ! -L /opt/uptime-kuma/.runtime && -f /opt/uptime-kuma/.runtime/.af-node-major ]]; then
-            if [[ "$(cat /opt/uptime-kuma/.runtime/.af-node-major 2>/dev/null || true)" == "$UK_NODE_MAJOR" ]]; then
-                cp -a /opt/uptime-kuma/.runtime "$BUILD_DIR/.runtime"
-            fi
-        fi
+        # Never reuse the installed one: root runs it below, and the app's account can change it.
         install_private_node_runtime "$UK_NODE_MAJOR" "$BUILD_DIR/.runtime"
         export PATH="$BUILD_DIR/.runtime/bin:$PATH"
         hash -r
@@ -233,10 +229,11 @@ fi
 queue_app_version "/opt/uptime-kuma/.af-version" "${UK_VERSION}"
 
 UK_DATA_REL="data"
-mkdir -p "$BUILD_DIR/$UK_DATA_REL"
 if [[ -d "/opt/uptime-kuma/$UK_DATA_REL" ]]; then
-    cp -a "/opt/uptime-kuma/$UK_DATA_REL/." "$BUILD_DIR/$UK_DATA_REL/"
+    # Copies without following links: the app's account can change this folder.
+    safe_restore_path_from_backup "/opt/uptime-kuma/$UK_DATA_REL" "$BUILD_DIR/$UK_DATA_REL"
 fi
+mkdir -p "$BUILD_DIR/$UK_DATA_REL"
 if [[ -f /opt/uptime-kuma/.env ]]; then
     cp -a /opt/uptime-kuma/.env "$BUILD_DIR/.env"
 fi

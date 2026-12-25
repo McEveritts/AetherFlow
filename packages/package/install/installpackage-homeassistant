@@ -107,9 +107,13 @@ if ! id -u homeassistant >/dev/null 2>&1; then
     af_logged useradd -rm homeassistant -G dialout,gpio,i2c || af_logged useradd -rm homeassistant
 fi
 
-mkdir -p /srv /var/backups /home/homeassistant/.homeassistant
+mkdir -p /srv /var/backups /home/homeassistant
+chown -hRP homeassistant:homeassistant /home/homeassistant
+# Integrations and automations run as this account and can change its folders, so it writes there itself.
+as_homeassistant() { run_as_app_account homeassistant /home/homeassistant "$@"; }
+as_homeassistant mkdir -p /home/homeassistant/.homeassistant
 if [[ ! -f /home/homeassistant/.homeassistant/configuration.yaml ]]; then
-    cat <<'EOF' > /home/homeassistant/.homeassistant/configuration.yaml
+    as_homeassistant sh -c 'cat > "$1"' _ /home/homeassistant/.homeassistant/configuration.yaml <<'EOF'
 default_config:
 
 http:
@@ -122,8 +126,6 @@ http:
 EOF
 fi
 set_config_value "/home/homeassistant/.homeassistant/configuration.yaml" yaml "server_port" "$APP_PORT" "http"
-
-chown -hRP homeassistant:homeassistant /home/homeassistant
 
 HA_NIGHTLY_VER=""
 HA_WHEEL_FILE=""
@@ -230,16 +232,14 @@ if [[ -d /srv/homeassistant ]]; then
     APP_MOVED=1
 fi
 mkdir -p /srv/homeassistant
-if [[ "$APP_MOVED" -eq 1 && -f "$BACKUP_DIR/app/.af-version" ]]; then
-    install -m 0644 -- "$BACKUP_DIR/app/.af-version" /srv/homeassistant/.af-version
-fi
-chown -hRP homeassistant:homeassistant /srv/homeassistant
 APP_ACTIVATED=1
 if [[ "$APP_MOVED" -eq 1 ]]; then
     find "$BACKUP_DIR/app" -mindepth 1 -maxdepth 1 \
         ! -name bin ! -name lib ! -name lib64 ! -name include ! -name share \
-        ! -name pyvenv.cfg ! -name .af-version -exec cp -a -t /srv/homeassistant -- {} +
+        ! -name pyvenv.cfg -exec cp -a -t /srv/homeassistant -- {} +
 fi
+# Only now: until here nobody but root could change the new folder.
+chown homeassistant:homeassistant /srv/homeassistant
 
 # Home Assistant Core in a Python virtualenv has no Supervisor or in-app updater.
 if [[ "$HA_CHANNEL" == "nightly" ]]; then
@@ -269,7 +269,7 @@ python3 -m venv /srv/homeassistant
 EOF
 fi
 
-HASS_VER="$(/srv/homeassistant/bin/hass --version 2>/dev/null || true)"
+HASS_VER="$(as_homeassistant /srv/homeassistant/bin/hass --version 2>/dev/null || true)"
 HASS_VER="${HASS_VER#"${HASS_VER%%[![:space:]]*}"}"
 HASS_VER="${HASS_VER%"${HASS_VER##*[![:space:]]}"}"
 if [[ -z "$HASS_VER" ]]; then
@@ -321,7 +321,7 @@ if [[ "$HEALTHY" -ne 1 ]]; then
 fi
 
 commit_app_versions
-chown homeassistant:homeassistant /srv/homeassistant/.af-version
+chown -h homeassistant:homeassistant /srv/homeassistant/.af-version
 write_lock "${PACKAGE_NAME}"
 SUCCESS=1
 rm -rf -- "$BACKUP_DIR"

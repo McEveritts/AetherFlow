@@ -1,3 +1,12 @@
+## Nightly Patch Notes — December 25, 2026 — v4.1.0
+
+**If you use Scrutiny, choose Repair for it in the Marketplace once after you upgrade.** Upgrading AetherFlow alone doesn't bring the Scrutiny fix below to an existing install. Your disk history and settings stay as they are.
+
+- **Scrutiny's hourly disk check is protected now:** Scrutiny checks your disks every hour with full rights on the server, but the app's own account, which has few rights, could change the program that does it. Those program files now belong to the system. An existing Scrutiny gets this with its next update or **Repair** from the Marketplace.
+- **Safer updates for Home Assistant, Uptime Kuma, FlareSolverr and four more apps:** while one of these apps was being updated or reinstalled, a program running under the app's account could use the installer's full rights on the server. Upgrading AetherFlow fixes this for Home Assistant, Uptime Kuma, FlareSolverr on ARM servers, Dispatcharr, Syncthing, Grafana and Jellyseerr. Your data and settings stay as they are. A step that all apps share when they are updated is safer too.
+
+---
+
 ## Nightly Patch Notes — December 24, 2026 — v4.1.0
 
 **Before you upgrade:** if TVs, phones or other apps connect straight to Jellyfin at `http://<server>:8096`, act before you next update or repair Jellyfin from the Marketplace. From then on, Jellyfin only accepts direct connections from the server itself, so those devices lose access unless you have already set a bind address in Jellyfin. Upgrading AetherFlow doesn't trigger this. You have two options: point the devices at Jellyfin's Apache address, `https://jellyfin.<your domain>` (turn on **External access** for Jellyfin in the Marketplace first, because it is off by default), or set **Bind to local network address** under Jellyfin's **Networking** settings to `127.0.0.1` plus the server's LAN address. See [the Jellyfin notes](./docs/marketplace.md#jellyfin-and-emby).

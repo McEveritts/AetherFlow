@@ -169,6 +169,10 @@ else
     FS_VERSION="${FS_VERSION#Release-}"
     FS_VERSION="${FS_VERSION#[vV]}"
     mkdir -p /opt/flaresolverr
+    # The app's account owns this folder, so it builds the Python environment itself, not root.
+    chown -h flaresolverr:flaresolverr /opt/flaresolverr
+    chown -hRP flaresolverr:flaresolverr /var/lib/flaresolverr
+    as_flaresolverr() { run_as_app_account flaresolverr /var/lib/flaresolverr "$@"; }
     if [[ -e /opt/flaresolverr/.venv || -L /opt/flaresolverr/.venv ]]; then
         if [[ "$WAS_RUNNABLE" -eq 1 && "$SERVICE_STOPPED" -eq 0 ]]; then
             stop_systemd_unit flaresolverr
@@ -177,10 +181,12 @@ else
         mv /opt/flaresolverr/.venv "$BACKUP_DIR/venv"
         VENV_MOVED=1
     fi
-    af_logged python3 -m venv /opt/flaresolverr/.venv
     VENV_ACTIVATED=1
-    af_logged /opt/flaresolverr/.venv/bin/pip install --upgrade pip wheel
-    af_logged /opt/flaresolverr/.venv/bin/pip install -r "$BUILD_DIR/requirements.txt"
+    af_logged as_flaresolverr python3 -m venv /opt/flaresolverr/.venv
+    af_logged as_flaresolverr /opt/flaresolverr/.venv/bin/pip install --no-cache-dir --upgrade pip wheel
+    # shellcheck disable=SC2016
+    af_logged as_flaresolverr sh -c 'cat > "$1/requirements.txt" && exec "$1/bin/pip" install --no-cache-dir -r "$1/requirements.txt"' \
+        _ /opt/flaresolverr/.venv < "$BUILD_DIR/requirements.txt"
     cat <<'WRAP' > "$BUILD_DIR/flaresolverr"
 #!/bin/bash
 exec /opt/flaresolverr/.venv/bin/python3 /opt/flaresolverr/src/flaresolverr.py "$@"

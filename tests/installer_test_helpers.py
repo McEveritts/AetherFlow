@@ -113,6 +113,8 @@ def common_functions(*names):
                                      '_af_apt_lock_timeout_value', '_af_apt_args_have_lock_timeout',
                                      'apt-get', 'rollback_apt_packages', 'clear_apt_reinstall_markers', 'write_config_file',
                                      'derive_app_password', 'check_disk_space')))
+    if any(n in names for n in ('queue_app_version', 'stage_app_archive', 'begin_state_transaction')):
+        names = tuple(dict.fromkeys((*names, 'copy_app_version_file')))
     if 'replace_app_tree' in names or 'finish_app_archive_update' in names:
         names = tuple(dict.fromkeys((*names, 'prune_app_archive_backups')))
     if 'stop_systemd_unit' in names:
