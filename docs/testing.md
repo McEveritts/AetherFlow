@@ -241,6 +241,8 @@ The patterns are the `*_PATHS` variables at the top of `.gitlab-ci.yml`. They li
 
 The test follows scripts, `include_str!`, and paths that start with `../`. It cannot follow a path that a test puts together while it runs. Write such a path as one string, so that the test sees it.
 
+When the frontend is unchanged, `frontend-rs-build` takes the bundle from an earlier job that built exactly the same files (`scripts/ci_wasm_bundle.py`) instead of building it again.
+
 ---
 
 ## 7. Specialized Validation & Guest Drill Runbooks

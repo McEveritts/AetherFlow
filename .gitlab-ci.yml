@@ -149,11 +149,17 @@ frontend-rs-build:
   script:
     - |
       set -euo pipefail
-      export WASM_TOOL_DIR="${HOME}/.cache/gitlab-runner/aetherflow-wasm-tools"
-      mkdir -p "$(dirname "${WASM_TOOL_DIR}")"
-      flock -w 300 "${WASM_TOOL_DIR}.lock" env WASM_TOOL_DIR="${WASM_TOOL_DIR}" RUSTUP_TOOLCHAIN=1.99.1 bash scripts/install_wasm_build_tools.sh --ensure
-      export PATH="${WASM_TOOL_DIR}/bin:${PATH}"
-      bash scripts/build_wasm_frontend.sh --stage
+      # A change that leaves the frontend alone still needs the bundle for the browser jobs. Take the
+      # one an earlier job built from the same files, if there is one.
+      export WASM_BUNDLE_DIR="${HOME}/.cache/gitlab-runner/aetherflow-wasm-bundles"
+      if ! python3 scripts/ci_wasm_bundle.py restore web/dist; then
+        export WASM_TOOL_DIR="${HOME}/.cache/gitlab-runner/aetherflow-wasm-tools"
+        mkdir -p "$(dirname "${WASM_TOOL_DIR}")"
+        flock -w 300 "${WASM_TOOL_DIR}.lock" env WASM_TOOL_DIR="${WASM_TOOL_DIR}" RUSTUP_TOOLCHAIN=1.99.1 bash scripts/install_wasm_build_tools.sh --ensure
+        export PATH="${WASM_TOOL_DIR}/bin:${PATH}"
+        bash scripts/build_wasm_frontend.sh --stage
+        python3 scripts/ci_wasm_bundle.py save web/dist
+      fi
       python3 scripts/check_wasm_size.py --report-only web/dist
   artifacts:
     name: "frontend-wasm-dist-${CI_COMMIT_SHORT_SHA}"
