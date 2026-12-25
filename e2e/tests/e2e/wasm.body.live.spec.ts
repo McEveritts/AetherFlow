@@ -1,3 +1,4 @@
+import './support/live';
 import { createServer, request as httpRequest, type ServerResponse } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import type { Socket } from 'node:net';

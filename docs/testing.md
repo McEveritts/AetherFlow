@@ -188,34 +188,47 @@ bash scripts/build_gold.sh
 
 ## 5. Browser Verification Against Runtime Assets (`e2e/`)
 
-Install workspace npm dependencies at the repository root and install the Chromium, Firefox, and WebKit browser engines inside `e2e/`, and then launch the isolated Rust API and Playwright runner:
+Install the npm packages at the repository root and the three browsers once:
 
 ```bash
 npm ci
 (cd e2e && npx playwright install --with-deps chromium firefox webkit)
+```
 
-# Build and stage web/dist plus the debug API binary if not already built or packaged
+### Fixture-Backed Specs: A Web Bundle Is Enough
+
+Every spec that is not a `*.live.spec.ts` runs the real compiled dashboard against mocked API answers. No Rust API and no database is needed:
+
+```bash
 bash scripts/install_wasm_build_tools.sh --ensure
-bash scripts/build_wasm_frontend.sh --stage
+bash scripts/build_wasm_frontend.sh --stage   # fills web/dist; or set AETHERFLOW_WEB_DIST to another built bundle
+
+cd e2e
+npx playwright test tests/e2e/wasm.settings.spec.ts --project=chromium   # one spec
+npm run test:e2e -- --project=chromium                                   # all fixture-backed specs
+```
+
+Without `PLAYWRIGHT_BASE_URL`, `e2e/playwright.config.ts` starts `e2e/static-server.mjs` on a free port and stops it when the run ends. That server sends the same status codes, security headers, cache rules, and compressed files as the API. It answers an API request that no fixture handled with `401`, as the API does for a signed-out browser. `tests/test_e2e_static_server.py` compares it with the Rust source.
+
+Playwright starts one worker for every two CPU cores. Pass `--workers=4` on a shared machine. A run prints its results as a list, writes the HTML report to `e2e/playwright-report/`, and ends. `npx playwright show-report` opens the report.
+
+### Live Specs: The Real API
+
+`scripts/run_embedded_e2e.sh` runs against disposable temporary state and unconditionally keeps the privileged runner disabled (`--with-runner` exits `2`). It runs the live API checks in `tests/run_e2e.py` first, and then Playwright when you pass `--playwright`:
+
+```bash
+# Build the debug API binary, unless you use the one from a release archive
 cargo build --manifest-path backend-rs/Cargo.toml --locked --bin aetherflow-api
 
-# Run the default live Playwright specs (*.live.spec.ts) against a built binary and staged web/dist
-# (e.g., dist/gold/<version>/linux-amd64/aetherflow-api + .../web/dist, or backend-rs/target/debug/aetherflow-api + web/dist)
-bash scripts/run_embedded_e2e.sh \
-  --binary backend-rs/target/debug/aetherflow-api \
-  --static-dir web/dist \
-  --port 18080 --playwright
-
-# Pass a non-empty E2E_PLAYWRIGHT_SPECS override (paths relative to e2e/; note "" falls back to [.]live[.]spec[.]ts$)
-# to run fixture-backed specs (or E2E_PLAYWRIGHT_SPECS="tests/e2e" for every spec)
-E2E_PLAYWRIGHT_SPECS="tests/e2e/wasm.cluster.spec.ts tests/e2e/wasm.peer-switching.spec.ts" \
 bash scripts/run_embedded_e2e.sh \
   --binary backend-rs/target/debug/aetherflow-api \
   --static-dir web/dist \
   --port 18080 --playwright
 ```
 
-`scripts/run_embedded_e2e.sh` runs against disposable temporary state and unconditionally keeps the privileged runner disabled (`--with-runner` exits `2`). It runs the live API checks in `tests/run_e2e.py` first, and then Playwright when you pass `--playwright`.
+**Choosing specs (`E2E_PLAYWRIGHT_SPECS`)**: `scripts/run_embedded_e2e.sh --playwright` runs only the live specs when `E2E_PLAYWRIGHT_SPECS` is unset or empty (it defaults to `[.]live[.]spec[.]ts$`). Set it to a list of spec paths relative to `e2e/`, or to `tests/e2e` for every spec. You can put Playwright options in the same variable, for example `--project=chromium tests/e2e/login.spec.ts`. The script sets `PLAYWRIGHT_BASE_URL`, so fixture-backed specs then get the bundle from the API.
+
+A live spec started without `PLAYWRIGHT_BASE_URL` stops with a message that names this script.
 
 ### Playwright Specs
 
@@ -224,17 +237,17 @@ The specs live in `e2e/tests/e2e/`, and [Playwright E2E Suite](../e2e/tests/e2e/
 ```bash
 git ls-files 'e2e/tests/e2e/*.spec.ts'        # every spec
 git ls-files 'e2e/tests/e2e/*.live.spec.ts'   # only the live specs
-(cd e2e && npx playwright test --list)        # every test in each browser; needs npm ci, but no running API
+(cd e2e && npx playwright test --list)        # every test in each browser; needs npm ci, but no API and no bundle
 ```
 
 - **Live specs (`*.live.spec.ts`)**: Run against the real Rust API. They cover sign-in, SQLite persistence, McBrowser operations, uploads and WASM worker hashing, service-worker cache boundaries, and the real Marketplace catalog. `wasm.body.live.spec.ts` and `wasm.share-body.live.spec.ts` pair mocked JSON metadata (`mockAetherFlow.ts`) with real streamed HTTP responses from an ephemeral same-origin loopback proxy.
 - **Fixture-backed specs (every other `*.spec.ts`)**: Run the real compiled WASM dashboard against mocked API responses with service workers blocked.
 
-**Choosing specs (`E2E_PLAYWRIGHT_SPECS`)**: `scripts/run_embedded_e2e.sh --playwright` runs only the live specs when `E2E_PLAYWRIGHT_SPECS` is unset or empty (it defaults to `[.]live[.]spec[.]ts$`). Set it to a list of spec paths relative to `e2e/`, or to `tests/e2e` for every spec. You can put Playwright options in the same variable, for example `--project=chromium tests/e2e/login.spec.ts`.
+`npm run typecheck` in `e2e/` checks the TypeScript.
 
-**npm scripts (`e2e/package.json`)**: `npm run test:e2e` runs every spec, including the live ones, which need the settings that `run_embedded_e2e.sh` supplies. `npm run typecheck` checks the TypeScript. `npm run test:e2e:visual` and `npm run test:e2e:update` select tests tagged `@visual`, and no test has that tag, so neither script runs anything.
+### Pictures and Measurements of Many Views
 
-`e2e/playwright.config.ts` requires `PLAYWRIGHT_BASE_URL` pointing to a running Rust API serving `web/dist` (supplied automatically by `run_embedded_e2e.sh`), except with `--list`.
+`scripts/docs/capture_screenshots.mjs` opens the dashboard views with synthetic data, several at a time. It takes pictures in any browser size, theme, and browser, or runs a small function of yours on every view to measure something. Use it instead of a new script. See [its README](../scripts/docs/README.md).
 
 **Not covered**: There are no screenshot comparisons, no automated accessibility scans, and no browser checks of the design rules. Those suites were deleted in December 2026. See [Design System: Enforcement](./design-system.md#enforcement) for what to check by hand.
 
