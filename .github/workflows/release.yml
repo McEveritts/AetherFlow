@@ -73,7 +73,7 @@ jobs:
             # The nightly-tag job in .gitlab-ci.yml names every nightly. The mirror brings its tag here
             # shortly after the branch, or later when the GitLab runner is busy.
             RELEASE_TAG=""
-            deadline=$((SECONDS + ${NIGHTLY_TAG_WAIT_SECONDS:-3600}))
+            deadline=$((SECONDS + ${NIGHTLY_TAG_WAIT_SECONDS:-10800}))
             while true; do
               refs="$(git ls-remote --tags origin "${REPO_VERSION}-nightly.*" || true)"
               RELEASE_TAG="$(awk -v sha="${GITHUB_SHA}" '$1 == sha { sub("refs/tags/", "", $2); sub(/\^\{\}$/, "", $2); print $2 }' <<<"${refs}" | sort -V | tail -n 1)"
