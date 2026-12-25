@@ -514,6 +514,8 @@ if [[ -f /etc/systemd/system/listenarr.service ]] || systemctl is-active --quiet
     WAS_RUNNABLE=true
     stop_systemd_unit listenarr.service
 fi
+# Nothing may change the app's folders while an old configuration moves out of the program folder below.
+end_app_account_processes "$APP_USER" "$DATA_DIR"
 if [[ -d "$DATA_DIR" ]]; then
     cp -a "$DATA_DIR" "$BACKUP_DIR/data"
 fi
