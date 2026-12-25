@@ -179,7 +179,7 @@ rclone_fuse_setting() {
     local file=/etc/fuse.conf note="# AetherFlow: Rclone's mount runs as its own account and is used by other apps."
     if [[ "$1" == remove ]]; then
         [[ ! -f "$file" ]] || sed -i --follow-symlinks "/^${note}\$/{N;/\nuser_allow_other\$/d}" "$file"
-        return
+        return 0  # Without a number, it would be the installer's error while an update is undone.
     fi
     if ! grep -qsE '^[[:space:]]*user_allow_other[[:space:]]*$' "$file"; then
         [[ ! -s "$file" || -z "$(tail -c 1 "$file")" ]] || echo >> "$file"

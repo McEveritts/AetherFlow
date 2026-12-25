@@ -68,6 +68,48 @@ class MarketplaceHelperContractsTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertTrue(copy.is_symlink())
 
+    def test_rclone_uploads_that_still_wait_are_never_forgotten(self):
+        helper = common_functions("rclone_waiting_uploads") + '\nrclone_waiting_uploads "$@"'
+        with tempfile.TemporaryDirectory() as temporary:
+            cache = Path(temporary)
+            about = {"sent.txt": '{"Dirty": false}', "waits.txt": '{"Dirty": true}', "damaged.txt": '{"Dir'}
+            for name, text in about.items():
+                for part, content in (("vfs", name), ("vfsMeta", text)):
+                    path = cache / part / "remote" / "folder" / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(content)
+
+            def waiting(*arguments):
+                return subprocess.run(
+                    ["bash", "-c", helper, "waiting", cache, *arguments],
+                    capture_output=True, text=True, check=True, timeout=10,
+                ).stdout
+
+            def names(part):
+                return sorted(path.name for path in (cache / part / "remote" / "folder").iterdir())
+
+            self.assertEqual(waiting(), "2\n")
+            self.assertEqual(names("vfs"), sorted(about))
+            self.assertEqual(waiting("forget"), "2\n")
+            for part in ("vfs", "vfsMeta"):
+                self.assertEqual(names(part), ["damaged.txt", "waits.txt"])
+
+    def test_rclone_takes_back_only_its_own_fuse_setting(self):
+        for before in ("", "#user_allow_other\n", "mount_max = 10", "user_allow_other\n", " user_allow_other"):
+            with self.subTest(before), tempfile.TemporaryDirectory() as temporary:
+                config = Path(temporary) / "fuse.conf"
+                config.write_text(before)
+                helper = common_functions("rclone_fuse_setting").replace("/etc/fuse.conf", str(config))
+
+                def setting(action):
+                    subprocess.run(["bash", "-c", f"{helper}\nrclone_fuse_setting {action}"], check=True, timeout=10)
+                    return config.read_text()
+
+                added = setting("add")
+                self.assertIn("user_allow_other", [line.strip() for line in added.splitlines()])
+                self.assertEqual(setting("add"), added)
+                self.assertEqual(setting("remove").rstrip("\n"), before.rstrip("\n"))
+
     def test_postgresql_restore_reads_private_backup_through_inherited_stdin(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

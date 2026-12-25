@@ -67,7 +67,10 @@ pub fn select_package_engine_with_flags(
     rust_enabled: bool,
     force_bash: bool,
 ) -> PackageEngineMode {
-    if rust_enabled && !force_bash && get_declarative_recipe(pkg_id).is_some() {
+    // Rclone's mount used to run as root. Only the Bash installer moves an existing mount to Rclone's own
+    // account without losing files that still wait for their upload, so it does everything for Rclone.
+    let bash_only = pkg_id.trim().eq_ignore_ascii_case("rclone");
+    if rust_enabled && !force_bash && !bash_only && get_declarative_recipe(pkg_id).is_some() {
         PackageEngineMode::DeclarativeRust
     } else {
         PackageEngineMode::LegacyBashFallback
