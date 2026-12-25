@@ -219,7 +219,27 @@ GitLab CI (`.gitlab-ci.yml`) checks merge requests, pushes to `master`, `main` a
 | `embedded-e2e` | E2E typecheck, the live API checks, and the live specs, in Chromium, Firefox, and WebKit. |
 | `embedded-contracts` | The fixture-backed specs, in Chromium only. |
 
-A push to `nightly`, which includes a merge, runs only `release-routing`, `release-lifecycle-smoke`, and `website`. The other jobs already ran on the merge request. The workflows in `.github/workflows/` run the same browser jobs, and add the security and release pipelines.
+A push to `nightly`, which includes a merge, runs only `release-routing`, `release-lifecycle-smoke`, and `website`. The other jobs already ran on the merge request if its changes could affect them, and `release.yml` runs their checks again on the merged result. The workflows in `.github/workflows/` run the same browser jobs, and add the security and release pipelines.
+
+### Which Jobs a Merge Request Runs
+
+A merge request runs only the jobs its changed files can affect. Pushes to `master` and `main` and pipelines started by hand run every job.
+
+| Jobs | Changes that do not start them |
+| :--- | :--- |
+| `release-routing`, `node-installers`, `release-lifecycle-smoke` | None: they always run. |
+| `frontend-rs-lint`, `frontend-rs-tests` | `apps/`, backend crates other than `af-models`, `config/`, `deploy/`, `docs/`, `e2e/`, `packages/`, `plugins/`, `setup/`, `tests/` |
+| `backend-rs-checks` | `apps/`, `docs/`, `e2e/`, `frontend-rs/`, `packages/`, `setup/`, most of `tests/` |
+| `website` | `backend-rs/`, `config/` except `packages.json`, `deploy/`, `docs/` except `assets/`, `e2e/`, `frontend-rs/`, `packages/`, `plugins/`, `setup/`, `tests/` |
+| Both builds and the browser jobs | `apps/website/`, `docs/`, `packages/` except `packages/system/`, `setup/`, most of `tests/` |
+
+A `README.md`, `CHANGELOG.md`, or `SECURITY.md` starts only the jobs that always run, wherever it is.
+
+The patterns are the `*_PATHS` variables at the top of `.gitlab-ci.yml`. They list the paths a job is known not to read, so a new top-level file or folder runs every job. So does a change to CI, `scripts/`, the toolchain, or a lockfile.
+
+`tests/test_ci_job_paths.py` works out what each job reads and fails when a pattern leaves such a file out. This happens, for example, when a crate starts to embed a file from `docs/`. Take the path out of the ignored ones in the pattern that the test names.
+
+The test follows scripts, `include_str!`, and paths that start with `../`. It cannot follow a path that a test puts together while it runs. Write such a path as one string, so that the test sees it.
 
 ---
 
