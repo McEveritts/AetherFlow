@@ -28,6 +28,7 @@
 - **One damaged entry no longer affects the rest:** if a file, share link or audit entry in McBrowser or File Share can't be read, the rest of the list still appears, with a note saying how many are missing. A damaged Marketplace entry no longer affects the other apps, and the page names the entry it could not read. Shared folders that contain a file with an unknown modification date open again.
 - **Saving settings no longer touches settings you didn't change:** saving your McBrowser preferences on a server that runs a newer release no longer resets that release's own settings either. The Users page now shows when accounts were created.
 - **Progress for running transcodes, and Streaming fixes:** MediaFlow now shows the progress of a running transcode. The details of a live stream no longer say that its server is unrecorded. The reconnect window in the tracking policy stops at 300 seconds, the most the server accepts, and a policy that failed to load can no longer be saved over with zeros.
+- **Repairing Nextcloud works again:** **Repair**, or an update to the version you already have, stopped with an error and put the previous files back. It now finishes. Nextcloud's own upgrade step still runs whenever Nextcloud or one of its apps needs it.
 
 ---
 

@@ -412,7 +412,10 @@ fi
 
 report_progress 75 "Running unattended Nextcloud initialization..."
 if [[ "$EXISTING_INSTALL" == 1 ]]; then
-    af_logged sudo -u www-data "${NC_PHP_BIN}" /var/www/nextcloud/occ upgrade
+    # With nothing to upgrade, as after a Repair, `occ upgrade` fails.
+    if [[ "$(sudo -u www-data "${NC_PHP_BIN}" /var/www/nextcloud/occ status --output=json 2>/dev/null)" != *'"needsDbUpgrade":false'* ]]; then
+        af_logged sudo -u www-data "${NC_PHP_BIN}" /var/www/nextcloud/occ upgrade
+    fi
     af_logged sudo -u www-data "${NC_PHP_BIN}" /var/www/nextcloud/occ maintenance:mode --off
 else
 (
