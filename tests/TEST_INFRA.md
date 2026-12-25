@@ -75,7 +75,7 @@ AETHERFLOW_SKIP_ENV_FILES=1 python3 tests/run_parallel_tests.py
 # against an isolated API (leave out --playwright to run only this suite; to choose other specs, set
 # E2E_PLAYWRIGHT_SPECS="tests/e2e" for every spec, or list spec paths relative to e2e/)
 cargo build --release --manifest-path backend-rs/Cargo.toml --locked --bin aetherflow-api
-bash scripts/build_wasm_frontend.sh --stage
+bash scripts/build_wasm_frontend.sh --fast --stage   # without --fast if WebKit specs run into time limits
 bash scripts/run_embedded_e2e.sh \
   --binary backend-rs/target/release/aetherflow-api \
   --static-dir web/dist --playwright

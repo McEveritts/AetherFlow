@@ -10,7 +10,8 @@ For everyone who changes AetherFlow, people and coding agents. The full test gui
 | Types that the server and the dashboard share | `backend-rs/crates/af-models/` |
 | Database and migrations | `backend-rs/crates/af-db/src/` and `migrations/` in it |
 | Work that needs root, package installs | `backend-rs/crates/af-runner/` |
-| Dashboard pages | `frontend-rs/crates/af-web-app/src/tabs/` |
+| Dashboard pages | `frontend-rs/crates/af-web-app/src/tabs/`; for Streaming and Cluster `frontend-rs/crates/af-web-tab-streaming/` and `af-web-tab-cluster/` |
+| Dashboard state, forms and API calls that several pages use | `frontend-rs/crates/af-web-shared/` |
 | Shared dashboard components, styles | `frontend-rs/crates/af-web-ui/`, `frontend-rs/styles/input.css` |
 | Dashboard text, one file per language | `frontend-rs/crates/af-web-core/catalogs/` |
 | Marketplace apps | `config/packages.json`, `packages/package/install/`, `packages/package/remove/` |
@@ -27,9 +28,9 @@ Check the crates you changed, with Clippy and their tests, and push. The pipelin
 | You changed | Run | Time |
 | :--- | :--- | :--- |
 | Any Rust | `cargo fmt --manifest-path frontend-rs/Cargo.toml --all`, or `backend-rs/Cargo.toml` | 10 s |
-| A dashboard page | `cargo clippy --manifest-path frontend-rs/Cargo.toml -p af-web-app --target wasm32-unknown-unknown --locked -- -D warnings` | 5 min |
-| Dashboard logic with tests | `cargo test --manifest-path frontend-rs/Cargo.toml -p af-web-app --locked NAME` | 6 min |
-| Dashboard text | `cargo test --manifest-path frontend-rs/Cargo.toml -p af-web-core --locked` | 1 min |
+| A dashboard page | `RUSTFLAGS="--cfg erase_components" cargo clippy --manifest-path frontend-rs/Cargo.toml -p af-web-app --target wasm32-unknown-unknown --locked -- -D warnings` | 1 min |
+| Dashboard logic with tests | `RUSTFLAGS="--cfg erase_components" cargo test --manifest-path frontend-rs/Cargo.toml -p af-web-app --locked NAME` | 1 min |
+| Dashboard text | `RUSTFLAGS="--cfg erase_components" cargo test --manifest-path frontend-rs/Cargo.toml -p af-web-core --locked` | 1 min |
 | The API | in `backend-rs/`: `cargo clippy -p af-api --all-targets --locked -- -D warnings` | 2 min |
 | | in `backend-rs/`: `cargo nextest run -p af-api --locked NAME`, with the four settings from section 1 of the test guide | 2 min |
 | Another server crate | the same two commands with its name | 1 min |
@@ -39,11 +40,11 @@ Check the crates you changed, with Clippy and their tests, and push. The pipelin
 | A browser test | in `e2e/`: `npm run typecheck` | 15 s |
 | A page with a browser test | in `e2e/`: `npx playwright test tests/e2e/NAME.spec.ts --project=chromium --workers=4` | 25 s |
 
-`af-web-app` is one large crate, so each check of a page compiles all of it. Collect your edits, then check once.
+`af-web-app` holds every page except Streaming and Cluster, so each check of a page compiles all of them. Collect your edits, then check once. For Streaming and Cluster, put `af-web-tab-streaming` or `af-web-tab-cluster` into the commands instead, which then take seconds. With the `RUSTFLAGS` in these commands, Clippy does about a third of the work. They are only for `frontend-rs/`. Some errors in views show up only without them, and the pipeline finds those: see [Faster Checks While You Work](docs/testing.md#faster-checks-while-you-work).
 
-Start cargo commands (except `cargo fmt`), the build of the dashboard, and scripts that contain them through `scripts/build_slot.py`, from the folder where you would run the command itself: `../scripts/build_slot.py cargo clippy -p af-api --all-targets --locked -- -D warnings`. It waits until the machine has room and limits the memory of the build. Do not put it into `flock` or a wait loop. If it says that the build needed more memory, repeat it with the `--mem` it suggests. More in [Sharing One Machine](docs/testing.md#sharing-one-machine).
+Start cargo commands (except `cargo fmt`), the build of the dashboard, and scripts that contain them through `scripts/build_slot.py`, from the folder where you would run the command itself: `../scripts/build_slot.py cargo clippy -p af-api --all-targets --locked -- -D warnings`. It waits until the machine has room and limits the memory of the build. Settings such as `RUSTFLAGS=…` go in front of it. Do not put it into `flock` or a wait loop. If it says that the build needed more memory, repeat it with the `--mem` it suggests. More in [Sharing One Machine](docs/testing.md#sharing-one-machine).
 
-`bash scripts/build_wasm_frontend.sh --stage` builds the dashboard into `web/dist/` (20 min). `AF_BROTLI_QUALITY=6` in front of it shortens the compression. The script finds the WASM tools by itself, and `bash scripts/install_wasm_build_tools.sh --ensure` installs them. Do not call `trunk` directly.
+`bash scripts/build_wasm_frontend.sh --fast --stage` builds the dashboard into `web/dist/` for browser tests and pictures (1 min, the first time 5 to 10 min). Without `--fast` you get the release form (20 min), which you need only to measure size or speed. The script finds the WASM tools by itself, and `bash scripts/install_wasm_build_tools.sh --ensure` installs them. Do not call `trunk` directly.
 
 A new checkout has no npm packages. Run `npm ci` in the repository root (1 min) before anything in `e2e/` or `apps/website/`.
 
