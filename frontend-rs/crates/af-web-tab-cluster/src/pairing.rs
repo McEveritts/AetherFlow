@@ -9,11 +9,11 @@ use super::{
     pairing_window_close_path, peer_api_request, CompletionScope, DialogGate, MutationToken,
     PeerApiError, PeerErrorAlert, PAIRING_WINDOW_PATH, PAIR_START_PATH,
 };
-use crate::state::app;
-use crate::tabs::busy::BusyGuard;
-use crate::tabs::l10n::{tt, tt_with, Modal};
 use af_web_core::api::json_body;
 use af_web_core::i18n::{translate, translate_with};
+use af_web_shared::busy::BusyGuard;
+use af_web_shared::l10n::{tt, tt_with, Modal};
+use af_web_shared::state::app;
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use std::collections::BTreeMap;
@@ -590,7 +590,7 @@ pub fn OpenPairingWindowModal(
                                         }
                                     >
                                         {move || {
-                                            let locale = crate::tabs::l10n::locale(context);
+                                            let locale = af_web_shared::l10n::locale(context);
                                             detected_endpoints
                                                 .get()
                                                 .into_iter()
@@ -762,7 +762,7 @@ pub fn OpenPairingWindowModal(
                                                         ></span>
                                                         <span>
                                                             {move || {
-                                                                let locale = crate::tabs::l10n::locale(context);
+                                                                let locale = af_web_shared::l10n::locale(context);
                                                                 format_countdown(&locale, expires_at, now_secs.get()).0
                                                             }}
                                                         </span>
@@ -965,7 +965,7 @@ pub fn ActivePairingWindowsCard(
                                                             }
                                                         >
                                                             {move || {
-                                                                let locale = crate::tabs::l10n::locale(context);
+                                                                let locale = af_web_shared::l10n::locale(context);
                                                                 format_countdown(&locale, expires_at, now_secs.get()).0
                                                             }}
                                                         </div>
@@ -1212,7 +1212,7 @@ pub fn StartPairingModal(
                         }
                     >
                         {move || {
-                            let locale = crate::tabs::l10n::locale(context);
+                            let locale = af_web_shared::l10n::locale(context);
                             detected_endpoints
                                 .get()
                                 .into_iter()
@@ -1384,7 +1384,7 @@ pub fn InitiatedPairingCard(
                                                 }
                                             >
                                                 {move || {
-                                                    let locale = crate::tabs::l10n::locale(context);
+                                                    let locale = af_web_shared::l10n::locale(context);
                                                     format_countdown(&locale, expires_at, now_secs.get()).0
                                                 }}
                                             </div>
@@ -1624,7 +1624,7 @@ pub fn PendingAttemptsPanel(
 
                                             <div class="af-v2-callout-facts">
                                                 {move || {
-                                                    let locale = crate::tabs::l10n::locale(context);
+                                                    let locale = af_web_shared::l10n::locale(context);
                                                     pending_attempt_facts(&locale, &attempt_for_facts)
                                                         .into_iter()
                                                         .map(|fact| {
@@ -1682,7 +1682,7 @@ pub fn PendingAttemptsPanel(
                                                         }
                                                     >
                                                         {move || {
-                                                            let locale = crate::tabs::l10n::locale(context);
+                                                            let locale = af_web_shared::l10n::locale(context);
                                                             format_countdown(&locale, expires_at, now_secs.get()).0
                                                         }}
                                                     </div>

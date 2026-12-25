@@ -6,10 +6,10 @@ use super::{
     copy_text_to_clipboard, format_countdown, peer_api_request, peer_endpoint_path,
     peer_revoke_path, CompletionScope, DialogGate, PeerApiError, PeerErrorAlert,
 };
-use crate::state::app;
-use crate::tabs::l10n::{render_text_with_mono_tokens, tt, tt_with, ActionMenu, Drawer, Modal};
 use af_web_core::api::json_body;
 use af_web_core::i18n::{translate, translate_with};
+use af_web_shared::l10n::{render_text_with_mono_tokens, tt, tt_with, ActionMenu, Drawer, Modal};
+use af_web_shared::state::app;
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -712,7 +712,7 @@ pub fn PeerListSection(
 }
 
 fn render_access_detail_row(
-    context: crate::state::AppContext,
+    context: af_web_shared::state::AppContext,
     dir_key: &'static str,
     detail: StructuredAccessDetail,
 ) -> impl IntoView {
@@ -908,7 +908,7 @@ fn PeerRowCard(
                                     class="af-v2-mono af-cluster-peer-pending"
                                 >
                                     {move || {
-                                        let loc = crate::tabs::l10n::locale(context);
+                                        let loc = af_web_shared::l10n::locale(context);
                                         format_countdown(&loc, exp, now_secs.get()).0
                                     }}
                                 </p>
@@ -926,7 +926,7 @@ fn PeerRowCard(
                             <span
                                 class="af-cluster-peer-fv-text"
                                 title=move || {
-                                    let locale = crate::tabs::l10n::locale(context);
+                                    let locale = af_web_shared::l10n::locale(context);
                                     peer.with(|p| {
                                         p.as_ref()
                                             .map(|p| compact_direction_summary(&locale, p))
@@ -935,7 +935,7 @@ fn PeerRowCard(
                                 }
                             >
                                 {move || {
-                                    let locale = crate::tabs::l10n::locale(context);
+                                    let locale = af_web_shared::l10n::locale(context);
                                     peer.with(|p| {
                                         p.as_ref()
                                             .map(|p| compact_direction_summary(&locale, p))
@@ -963,7 +963,7 @@ fn PeerRowCard(
                                 </Show>
                                 <span>
                                     {move || {
-                                        let locale = crate::tabs::l10n::locale(context);
+                                        let locale = af_web_shared::l10n::locale(context);
                                         peer.with(|p| {
                                             p.as_ref()
                                                 .map(|p| format_rtt(&locale, p.rtt_ms))
@@ -1024,7 +1024,7 @@ fn PeerRowCard(
                         <dd
                             class="af-cluster-peer-fv af-cluster-peer-access"
                             title=move || {
-                                let locale = crate::tabs::l10n::locale(context);
+                                let locale = af_web_shared::l10n::locale(context);
                                 peer.with(|p| {
                                     p.as_ref()
                                         .map(|p| access_summary(&locale, p))
@@ -1034,7 +1034,7 @@ fn PeerRowCard(
                         >
                             <span class="af-cluster-peer-fv-text">
                                 {move || {
-                                    let locale = crate::tabs::l10n::locale(context);
+                                    let locale = af_web_shared::l10n::locale(context);
                                     peer.with(|p| {
                                         p.as_ref()
                                             .map(|p| compact_access_summary(&locale, p))
@@ -1064,14 +1064,14 @@ fn PeerRowCard(
                                 });
                                 let eligible = peer.with(|p| {
                                     p.as_ref().is_some_and(|p| {
-                                        crate::state::peer_switch_eligibility(p).is_ok()
+                                        af_web_shared::state::peer_switch_eligibility(p).is_ok()
                                     })
                                 });
                                 is_active || !eligible
                             }
                             title=move || {
                                 peer.with(|p| {
-                                    match p.as_ref().map(crate::state::peer_switch_eligibility) {
+                                    match p.as_ref().map(af_web_shared::state::peer_switch_eligibility) {
                                         Some(Err(key)) => tt(context, key),
                                         _ => String::new(),
                                     }
@@ -1266,7 +1266,7 @@ fn PeerRowCard(
                             </dt>
                             <dd class="af-v2-fact-value af-cluster-access-detail">
                                 {move || {
-                                    let locale = crate::tabs::l10n::locale(context);
+                                    let locale = af_web_shared::l10n::locale(context);
                                     let (outbound, inbound) = peer.with(|p| {
                                         let Some(p) = p.as_ref() else {
                                             return (None, None);
@@ -1318,7 +1318,7 @@ fn PeerRowCard(
                             </dt>
                             <dd class="af-v2-fact-value af-cluster-fact-wrap">
                                 {move || {
-                                    let locale = crate::tabs::l10n::locale(context);
+                                    let locale = af_web_shared::l10n::locale(context);
                                     peer.with(|p| {
                                         p.as_ref()
                                             .map(|p| {
@@ -1340,7 +1340,7 @@ fn PeerRowCard(
                             <dd class="af-v2-fact-value af-cluster-fact-col">
                                 <span>{move || tt(context, compat_badge.get().0)}</span>
                                 {move || {
-                                    let locale = crate::tabs::l10n::locale(context);
+                                    let locale = af_web_shared::l10n::locale(context);
                                     peer.with(|p| {
                                         p.as_ref().and_then(|p| compatibility_guidance(&locale, p))
                                     })
@@ -1810,7 +1810,7 @@ pub fn PeerDetailsDrawer(
         <Drawer open=open title=drawer_title>
             {move || {
                 target.get().map(|peer| {
-                    let locale = crate::tabs::l10n::locale(context);
+                    let locale = af_web_shared::l10n::locale(context);
                     let pubkey_copy = peer.wg_pubkey.clone();
                     let storage_peer = peer.clone();
                     let endpoint = endpoint_display(&peer.endpoint, peer.wg_port);
@@ -1870,7 +1870,7 @@ pub fn PeerDetailsDrawer(
                                             {move || tt(context, "Cluster.detailCreatedAt")}
                                         </dt>
                                         <dd class="af-v2-fact-value tabular-nums" title=peer.created_at.clone()>
-                                            {crate::tabs::l10n::fmt_time(context, &peer.created_at)}
+                                            {af_web_shared::l10n::fmt_time(context, &peer.created_at)}
                                         </dd>
                                     </div>
                                     <div class="af-v2-fact">
@@ -1878,7 +1878,7 @@ pub fn PeerDetailsDrawer(
                                             {move || tt(context, "Cluster.detailUpdatedAt")}
                                         </dt>
                                         <dd class="af-v2-fact-value tabular-nums" title=peer.updated_at.clone()>
-                                            {crate::tabs::l10n::fmt_time(context, &peer.updated_at)}
+                                            {af_web_shared::l10n::fmt_time(context, &peer.updated_at)}
                                         </dd>
                                     </div>
                                 </dl>
@@ -1894,7 +1894,7 @@ pub fn PeerDetailsDrawer(
                                                     class="af-v2-fact-value af-v2-mono af-cluster-warn-text"
                                                 >
                                                     {move || {
-                                                        let loc = crate::tabs::l10n::locale(context);
+                                                        let loc = af_web_shared::l10n::locale(context);
                                                         format_countdown(&loc, exp, now_secs.get()).0
                                                     }}
                                                 </dd>

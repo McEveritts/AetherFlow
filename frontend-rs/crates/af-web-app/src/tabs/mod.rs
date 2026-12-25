@@ -2,7 +2,7 @@
 //! internals without editing the dispatcher, shell or application entry point.
 pub mod ai_chat;
 pub mod audit;
-pub mod cluster;
+pub use af_web_tab_cluster as cluster;
 pub mod fileshare;
 pub mod inbox;
 pub mod marketplace;
@@ -130,7 +130,7 @@ pub fn TabRouter() -> impl IntoView {
                 TabId::AiChat => view! { <ai_chat::AiChatTab /> }.into_any(),
                 TabId::Inbox => view! { <inbox::InboxTab /> }.into_any(),
                 TabId::Network => view! { <network::NetworkTab /> }.into_any(),
-                TabId::Cluster => view! { <cluster::ClusterTab /> }.into_any(),
+                TabId::Cluster => cluster::cluster_tab(),
                 TabId::Users => view! { <users::UsersTab /> }.into_any(),
                 TabId::Audit => view! { <audit::AuditTab /> }.into_any(),
                 TabId::Settings => view! { <settings::SettingsTab /> }.into_any(),

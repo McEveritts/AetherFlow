@@ -12,13 +12,13 @@ use super::{
     local_same_origin_post, peer_api_request, peer_package_update_path, PeerApiError,
     PeerErrorAlert, PEER_TRANSCODE_PATH,
 };
-use crate::state::{app, owned_resource_reads, run_resource_read, ResourceReads};
-use crate::tabs::busy::{SetBusyGuard, ValueBusyGuard};
-use crate::tabs::l10n::{tt, tt_with, ActionMenu, EmptyState};
 use af_models::transcode_apps::TranscodeAppId;
 use af_web_core::api::json_body;
 use af_web_core::charts::{format_duration_span, parse_utc_timestamp_str_ms};
 use af_web_core::i18n::{translate, translate_with};
+use af_web_shared::busy::{SetBusyGuard, ValueBusyGuard};
+use af_web_shared::l10n::{tt, tt_with, ActionMenu, EmptyState};
+use af_web_shared::state::{app, owned_resource_reads, run_resource_read, ResourceReads};
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde_json::Value;
@@ -1864,7 +1864,7 @@ pub fn TranscodeSection(
     });
 
     let mismatch_banners = Memo::new(move |_| {
-        let locale = crate::tabs::l10n::locale(context);
+        let locale = af_web_shared::l10n::locale(context);
         state.with(|s| {
             s.config
                 .as_ref()
@@ -2093,7 +2093,7 @@ pub fn TranscodeSection(
                                             let cfg = config_memo.get()?;
                                             let selected = dispatch_draft.get().dispatch_policy;
                                             matches!(selected.as_str(), "local_first" | "balanced").then(|| {
-                                                let locale = crate::tabs::l10n::locale(context);
+                                                let locale = af_web_shared::l10n::locale(context);
                                                 let badge_text = local_active_jobs_tag(&locale, &cfg);
                                                 view! {
                                                     <span
@@ -2251,7 +2251,7 @@ pub fn TranscodeSection(
 
                             {move || {
                                 let cfg = config_memo.get()?;
-                                let locale = crate::tabs::l10n::locale(context);
+                                let locale = af_web_shared::l10n::locale(context);
                                 let dispatcher_badge = if cfg.dispatcher_active {
                                     ("Cluster.transcodeStatusDispatcherActive", "ok")
                                 } else {
@@ -2554,7 +2554,7 @@ pub fn TranscodeSection(
                                         <td>
                                             <span class="af-v2-name">
                                                 {move || {
-                                                    let locale = crate::tabs::l10n::locale(context);
+                                                    let locale = af_web_shared::l10n::locale(context);
                                                     local_align_data.with(|d| {
                                                         let name = d
                                                             .as_ref()
@@ -2575,7 +2575,7 @@ pub fn TranscodeSection(
                                         <td class="af-v2-mono af-cluster-align-version">
                                             <div>
                                                 {move || {
-                                                    let locale = crate::tabs::l10n::locale(context);
+                                                    let locale = af_web_shared::l10n::locale(context);
                                                     parenthetical_cell(&local_align_data.with(|d| match d.as_ref() {
                                                         Some(row) => format_ffmpeg_version(
                                                             &locale,
@@ -2598,7 +2598,7 @@ pub fn TranscodeSection(
                                         </td>
                                         <td class="af-v2-mono">
                                             {move || {
-                                                let locale = crate::tabs::l10n::locale(context);
+                                                let locale = af_web_shared::l10n::locale(context);
                                                 parenthetical_cell(&local_align_data.with(|d| match d.as_ref() {
                                                     Some(row) => {
                                                         let info = LocalTranscodeInfoView {
@@ -2614,7 +2614,7 @@ pub fn TranscodeSection(
                                         </td>
                                         <td class="af-v2-mono af-cluster-align-encoders">
                                             {move || {
-                                                let locale = crate::tabs::l10n::locale(context);
+                                                let locale = af_web_shared::l10n::locale(context);
                                                 local_align_data.with(|d| match d.as_ref() {
                                                     Some(row) if !row.encoders.is_empty() => {
                                                         row.encoders.join(", ")
@@ -2855,7 +2855,7 @@ fn TranscodeVersionAlignRow(
             </td>
             <td class="af-v2-mono af-cluster-align-version">
                 {move || {
-                    let locale = crate::tabs::l10n::locale(context);
+                    let locale = af_web_shared::l10n::locale(context);
                     parenthetical_cell(&row_data.with(|d| match d.as_ref() {
                         Some(r) => format_ffmpeg_version(
                             &locale,
@@ -2868,7 +2868,7 @@ fn TranscodeVersionAlignRow(
             </td>
             <td class="af-v2-mono">
                 {move || {
-                    let locale = crate::tabs::l10n::locale(context);
+                    let locale = af_web_shared::l10n::locale(context);
                     row_data.with(|d| {
                         d.as_ref()
                             .and_then(|r| r.render_node.as_deref())
@@ -2881,7 +2881,7 @@ fn TranscodeVersionAlignRow(
             </td>
             <td class="af-v2-mono af-cluster-align-encoders">
                 {move || {
-                    let locale = crate::tabs::l10n::locale(context);
+                    let locale = af_web_shared::l10n::locale(context);
                     row_data.with(|d| match d.as_ref() {
                         Some(r) if !r.encoders.is_empty() => r.encoders.join(", "),
                         _ => translate(&locale, "Not reported"),
@@ -3148,7 +3148,7 @@ fn TranscodeAppCard(
         })
     });
     let problems = Memo::new(move |_| {
-        let locale = crate::tabs::l10n::locale(context);
+        let locale = af_web_shared::l10n::locale(context);
         let shim = shim_path.get();
         app_entry.with(|entry| {
             let Some(app) = entry.as_ref() else {
@@ -3457,7 +3457,7 @@ fn TranscodeRecentJobRow(job_id: String, state: RwSignal<TranscodeSectionState>)
             </td>
             <td>
                 {move || {
-                    let locale = crate::tabs::l10n::locale(context);
+                    let locale = af_web_shared::l10n::locale(context);
                     job_memo.with(|j| {
                         j.as_ref()
                             .map(|job| format_job_target(&locale, job))
@@ -3467,7 +3467,7 @@ fn TranscodeRecentJobRow(job_id: String, state: RwSignal<TranscodeSectionState>)
             </td>
             <td class="af-cluster-tabular af-cluster-nowrap">
                 {move || {
-                    let locale = crate::tabs::l10n::locale(context);
+                    let locale = af_web_shared::l10n::locale(context);
                     job_memo.with(|j| {
                         j.as_ref()
                             .map(|job| af_web_core::format::humanize_value(&job.started_at, &locale))
@@ -3477,7 +3477,7 @@ fn TranscodeRecentJobRow(job_id: String, state: RwSignal<TranscodeSectionState>)
             </td>
             <td class="af-cluster-tabular af-cluster-nowrap">
                 {move || {
-                    let locale = crate::tabs::l10n::locale(context);
+                    let locale = af_web_shared::l10n::locale(context);
                     job_memo.with(|j| {
                         j.as_ref()
                             .and_then(|job| {
@@ -3499,7 +3499,7 @@ fn TranscodeRecentJobRow(job_id: String, state: RwSignal<TranscodeSectionState>)
                 }
             }>
                 {move || {
-                    let locale = crate::tabs::l10n::locale(context);
+                    let locale = af_web_shared::l10n::locale(context);
                     job_memo.with(|j| {
                         j.as_ref()
                             .map(|job| {
@@ -3515,7 +3515,7 @@ fn TranscodeRecentJobRow(job_id: String, state: RwSignal<TranscodeSectionState>)
             </td>
             <td class="af-cluster-nowrap">
                 {move || {
-                    let locale = crate::tabs::l10n::locale(context);
+                    let locale = af_web_shared::l10n::locale(context);
                     let (exit_label, exit_tone) = job_memo.with(|j| {
                         j.as_ref()
                             .map(|job| {
@@ -3622,7 +3622,7 @@ fn TranscodeWorkerCard(
         })
     });
     let cap_reason = Memo::new(move |_| {
-        let locale = crate::tabs::l10n::locale(context);
+        let locale = af_web_shared::l10n::locale(context);
         worker.with(|w| {
             w.as_ref().and_then(|cur| {
                 live_peer.with(|lp| worker_capability_reason(&locale, cur, lp.as_ref()))
@@ -3630,7 +3630,7 @@ fn TranscodeWorkerCard(
         })
     });
     let disabled_reason = Memo::new(move |_| {
-        let locale = crate::tabs::l10n::locale(context);
+        let locale = af_web_shared::l10n::locale(context);
         worker.with(|w| {
             w.as_ref().and_then(|cur| {
                 live_peer.with(|lp| worker_control_disabled_reason(&locale, cur, lp.as_ref()))
@@ -3648,7 +3648,7 @@ fn TranscodeWorkerCard(
         })
     });
     let version_text = Memo::new(move |_| {
-        let locale = crate::tabs::l10n::locale(context);
+        let locale = af_web_shared::l10n::locale(context);
         worker.with(|w| {
             w.as_ref()
                 .map(|cur| {
@@ -3662,7 +3662,7 @@ fn TranscodeWorkerCard(
         })
     });
     let render_node_text = Memo::new(move |_| {
-        let locale = crate::tabs::l10n::locale(context);
+        let locale = af_web_shared::l10n::locale(context);
         worker.with(|w| {
             w.as_ref()
                 .and_then(|cur| cur.render_node.as_deref())
@@ -3719,7 +3719,7 @@ fn TranscodeWorkerCard(
                     <span class="af-cluster-worker-meta">
                         <span>
                             {move || {
-                                let locale = crate::tabs::l10n::locale(context);
+                                let locale = af_web_shared::l10n::locale(context);
                                 worker
                                     .with(|w| {
                                         let current = w.as_ref()?;
@@ -3838,7 +3838,7 @@ fn TranscodeWorkerCard(
                         </span>
                         <span class="af-cluster-worker-jobs-count af-cluster-tabular">
                             {move || {
-                                let locale = crate::tabs::l10n::locale(context);
+                                let locale = af_web_shared::l10n::locale(context);
                                 worker
                                     .with(|w| {
                                         let cur = w.as_ref()?;
@@ -3855,7 +3855,7 @@ fn TranscodeWorkerCard(
                             }}
                         </span>
                         {move || {
-                            let locale = crate::tabs::l10n::locale(context);
+                            let locale = af_web_shared::l10n::locale(context);
                             worker
                                 .with(|w| {
                                     let cur = w.as_ref()?;
@@ -3994,7 +3994,7 @@ fn TranscodeWorkerCard(
 
                 {move || {
                     latest_parity.get().map(|res| {
-                        let loc = crate::tabs::l10n::locale(context);
+                        let loc = af_web_shared::l10n::locale(context);
                         let name = peer_name.get();
                         let text = format_parity_result_banner(&loc, &name, &res);
                         if res.ok {
@@ -4379,11 +4379,11 @@ mod tests {
         let marketplace_write_peer = PeerLinkView {
             id: "link-1".into(),
             name: "media-2".into(),
-            grants: crate::tabs::cluster::peers::LinkGrantsView {
+            grants: crate::peers::LinkGrantsView {
                 inbound: None,
-                outbound: Some(crate::tabs::cluster::peers::GrantSummaryView {
-                    access: crate::tabs::cluster::peers::AccessMapView {
-                        marketplace: crate::tabs::cluster::peers::AccessLevel::Write,
+                outbound: Some(crate::peers::GrantSummaryView {
+                    access: crate::peers::AccessMapView {
+                        marketplace: crate::peers::AccessLevel::Write,
                         ..Default::default()
                     },
                     ..Default::default()
@@ -4402,11 +4402,11 @@ mod tests {
 
         // Read-only marketplace grant is not sufficient for Jellyfin package updates.
         let marketplace_read_peer = PeerLinkView {
-            grants: crate::tabs::cluster::peers::LinkGrantsView {
+            grants: crate::peers::LinkGrantsView {
                 inbound: None,
-                outbound: Some(crate::tabs::cluster::peers::GrantSummaryView {
-                    access: crate::tabs::cluster::peers::AccessMapView {
-                        marketplace: crate::tabs::cluster::peers::AccessLevel::Read,
+                outbound: Some(crate::peers::GrantSummaryView {
+                    access: crate::peers::AccessMapView {
+                        marketplace: crate::peers::AccessLevel::Read,
                         ..Default::default()
                     },
                     ..Default::default()

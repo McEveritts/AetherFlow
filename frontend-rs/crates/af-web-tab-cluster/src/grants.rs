@@ -12,10 +12,10 @@ use super::{
     peer_api_request, peer_grant_offer_path, peer_grant_path, CompletionScope, DialogGate,
     MutationToken, PeerApiError, PeerErrorAlert,
 };
-use crate::state::app;
-use crate::tabs::l10n::{tt, tt_with, Modal};
 use af_web_core::api::json_body;
 use af_web_core::i18n::translate_with;
+use af_web_shared::l10n::{tt, tt_with, Modal};
+use af_web_shared::state::app;
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
@@ -761,7 +761,7 @@ pub fn GrantEditorModal(
                     if delivery_supported.get() {
                         return None;
                     }
-                    let locale = crate::tabs::l10n::locale(context);
+                    let locale = af_web_shared::l10n::locale(context);
                     let hint = target.with(|peer| {
                         peer.as_ref().and_then(|peer| compatibility_guidance(&locale, peer))
                     });
@@ -816,7 +816,7 @@ pub fn GrantEditorModal(
                             </span>
                             <p class="af-cluster-summary-val">
                                 {move || {
-                                    let locale = crate::tabs::l10n::locale(context);
+                                    let locale = af_web_shared::l10n::locale(context);
                                     let peer = peer_name_memo.get();
                                     draft.with(|d| {
                                         direction_summary_for_grants(&locale, &peer, &d.loaded)
@@ -1301,7 +1301,7 @@ pub fn GrantEditorModal(
                             </div>
 
                             {move || {
-                                let locale = crate::tabs::l10n::locale(context);
+                                let locale = af_web_shared::l10n::locale(context);
                                 let peer = peer_name_memo.get();
                                 match draft.with(|d| d.loaded.outbound.clone()) {
                                     Some(grant) => {

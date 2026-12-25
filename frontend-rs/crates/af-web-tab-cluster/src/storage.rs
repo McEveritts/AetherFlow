@@ -11,10 +11,10 @@ use super::{
     peer_api_request_with_request_id, peer_exports_path, peer_mounts_path, CompletionScope,
     DialogGate, MutationToken, PeerApiError, PeerErrorAlert,
 };
-use crate::state::app;
-use crate::tabs::l10n::{tt, tt_with, Modal};
 use af_web_core::api::json_body;
 use af_web_core::i18n::{translate, translate_with};
+use af_web_shared::l10n::{tt, tt_with, Modal};
+use af_web_shared::state::app;
 use af_web_ui::{Icon, IconName};
 use leptos::prelude::*;
 use serde_json::Value;
@@ -28,7 +28,7 @@ pub use af_models::api_cluster::{
 
 pub const LOCAL_FS_QUICK_ROOTS: [&str; 5] = ["/srv", "/mnt", "/media", "/data", "/home"];
 
-pub(super) use crate::tabs::l10n::render_template_with_mono;
+pub(super) use af_web_shared::l10n::render_template_with_mono;
 
 /// The element that has focus now. Read it before awaiting a save.
 pub(super) fn focused_element() -> Option<web_sys::Element> {
@@ -824,7 +824,7 @@ pub fn PeerRowStorageSummary(
         return view! {
             {move || {
                 let current = peer.get()?;
-                let locale = crate::tabs::l10n::locale(context);
+                let locale = af_web_shared::l10n::locale(context);
                 let threshold = rtt_warn_ms.get();
                 let mut text = format_compact_storage_summary(
                     &locale,
@@ -881,7 +881,7 @@ pub fn PeerRowStorageSummary(
     });
 
     let latency_banner = Memo::new(move |_| {
-        let locale = crate::tabs::l10n::locale(context);
+        let locale = af_web_shared::l10n::locale(context);
         let threshold = rtt_warn_ms.get();
         peer.with(|p| {
             p.as_ref()
@@ -923,7 +923,7 @@ pub fn PeerRowStorageSummary(
                     </h4>
                     <span class="af-cluster-submeta af-cluster-tabular">
                         {move || {
-                            let locale = crate::tabs::l10n::locale(context);
+                            let locale = af_web_shared::l10n::locale(context);
                             storage_proj.with(|p| {
                                 let (exports_len, mounts_len) = p
                                     .as_ref()
@@ -1896,7 +1896,7 @@ pub fn StorageManagerModal(
                     if storage_supported.get() {
                         return None;
                     }
-                    let locale = crate::tabs::l10n::locale(context);
+                    let locale = af_web_shared::l10n::locale(context);
                     let hint = target.with(|peer| {
                         peer.as_ref().and_then(|peer| compatibility_guidance(&locale, peer))
                     });
@@ -1931,7 +1931,7 @@ pub fn StorageManagerModal(
                 </Show>
 
                 {move || {
-                    let locale = crate::tabs::l10n::locale(context);
+                    let locale = af_web_shared::l10n::locale(context);
                     let threshold = rtt_warn_ms.get();
                     target
                         .with(|peer| {
@@ -2987,7 +2987,7 @@ pub fn StorageManagerModal(
                                             }
                                         >
                                             {move || {
-                                                let locale = crate::tabs::l10n::locale(context);
+                                                let locale = af_web_shared::l10n::locale(context);
                                                 let available = available_exports_list.get();
                                                 let mounts = mounts_list.get();
                                                 available
