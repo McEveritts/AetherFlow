@@ -166,6 +166,20 @@ class CiJobPathTests(unittest.TestCase):
         # Its tests read the whole repository, and a pipeline without jobs would block its merge request.
         self.assertNotIn("node-installers", self.pipeline.skippable)
 
+    def test_hosted_machines_change_only_where_a_job_runs(self):
+        config = self.pipeline.config
+        self.assertEqual(config["include"], [{
+            "local": ".gitlab/hosted-machines.yml",
+            "rules": [{"if": '$CI_PIPELINE_SOURCE == "merge_request_event" && $HOSTED_MACHINES == "on"'}],
+        }])
+        self.assertNotIn("HOSTED_MACHINES", config["variables"])
+        for name, job in yaml.safe_load(read(".gitlab/hosted-machines.yml")).items():
+            if name[0] != ".":
+                self.assertIn(name, self.pipeline.jobs)
+                # A key in .gitlab-ci.yml wins over the same key in an included file.
+                self.assertFalse({"tags", "image", "timeout", "cache"} & set(self.pipeline.jobs[name]), name)
+            self.assertLessEqual(set(job), {"extends", "image", "tags", "timeout", "variables", "cache"}, name)
+
 
 if __name__ == "__main__":
     unittest.main()
