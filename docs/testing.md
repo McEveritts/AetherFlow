@@ -210,7 +210,7 @@ npm run test:e2e -- --project=chromium                                   # all f
 
 Without `PLAYWRIGHT_BASE_URL`, `e2e/playwright.config.ts` starts `e2e/static-server.mjs` on a free port and stops it when the run ends. That server sends the same status codes, security headers, cache rules, and compressed files as the API. It answers an API request that no fixture handled with `401`, as the API does for a signed-out browser. `tests/test_e2e_static_server.py` compares it with the Rust source.
 
-Playwright starts one worker for every two CPU cores. Pass `--workers=4` on a shared machine. A run prints its results as a list, writes the HTML report to `e2e/playwright-report/`, and ends. `npx playwright show-report` opens the report.
+Playwright starts one worker for every two CPU cores. Pass `--workers=4` on a shared machine. Outside CI, Playwright waits up to 15 seconds for an expected change instead of 5, because a busy machine starts the dashboard slowly. A run prints its results as a list, writes the HTML report to `e2e/playwright-report/`, and ends. `npx playwright show-report` opens the report.
 
 ### Live Specs: The Real API
 

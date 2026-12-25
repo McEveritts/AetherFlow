@@ -4,13 +4,15 @@ import { defineConfig, devices } from '@playwright/test';
 const apiURL = process.env.PLAYWRIGHT_BASE_URL;
 
 const isLiveSuite = process.env.AETHERFLOW_LIVE_E2E === '1';
+// On a shared, busy machine the app alone can take more than five seconds to start.
+const isPatient = isLiveSuite || !process.env.CI;
 
 export default defineConfig({
   testDir: './tests/e2e',
   globalSetup: apiURL ? undefined : './static-server.mjs',
-  timeout: isLiveSuite ? 90 * 1000 : 30 * 1000,
+  timeout: isPatient ? 90 * 1000 : 30 * 1000,
   expect: {
-    timeout: isLiveSuite ? 15_000 : 5000
+    timeout: isPatient ? 15_000 : 5000
   },
   fullyParallel: true,
   retries: process.env.CI ? 2 : 0,
