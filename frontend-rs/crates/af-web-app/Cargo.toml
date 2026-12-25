@@ -7,6 +7,9 @@ license.workspace = true
 [dependencies]
 af-web-core = { workspace = true, features = ["ui"] }
 af-web-ui.workspace = true
+af-web-shared.workspace = true
+af-web-tab-streaming.workspace = true
+af-web-tab-cluster.workspace = true
 af-models.workspace = true
 leptos.workspace = true
 serde.workspace = true
