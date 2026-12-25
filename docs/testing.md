@@ -14,6 +14,47 @@ Ensure your development environment provides:
 
 ---
 
+## Sharing One Machine
+
+Several people or agents that build on the same computer can run it out of memory. Start heavy commands through `scripts/build_slot.py`, from the folder where you would run the command itself:
+
+```bash
+cd backend-rs
+../scripts/build_slot.py cargo clippy -p af-api --all-targets --locked -- -D warnings
+cd ..
+scripts/build_slot.py bash scripts/build_wasm_frontend.sh --stage
+```
+
+Use it for `cargo check`, `clippy`, `test`, `nextest`, `build` and `run`, for the WASM build, and for scripts that contain them. `cargo fmt` and the Python suites do not need it.
+
+The command starts when its memory and four CPU threads fit next to the builds that already run. Otherwise it waits in order of arrival and prints what it waits for, at once and then every minute. The reserved memory is also a hard limit: a build that grows too large is stopped before it harms another program, and the script says which `--mem` to try next. Output and exit code are those of the command.
+
+| Reserved | For |
+| :--- | :--- |
+| 4.5 GB | `cargo check` and `cargo clippy`, and other `cargo` commands with `-p` or `--bin` |
+| 8 GB | whole-workspace tests, `af-web-app` tests without `--lib`, release and WASM builds, and scripts |
+
+- Reserve another amount with `--mem`, such as `--mem 2G` for a script you know is small. Set `CARGO_BUILD_JOBS` for more or fewer CPU threads.
+- Debug information is off to save memory and disk. Set `CARGO_PROFILE_DEV_DEBUG=1` or `CARGO_PROFILE_TEST_DEBUG=1` when you need it, and reserve more memory.
+- Incremental compilation keeps Cargo's default, which is on for these builds. After a small edit, `cargo check -p af-web-app` takes 4 seconds instead of 66. It costs disk space: about 4 GB per checkout for `af-api` alone. Set `CARGO_INCREMENTAL=0` where disk space is short.
+- `TMPDIR` is a private folder that is removed at the end, so write results elsewhere.
+- Do not put it inside another lock such as `flock`. Two builds in one checkout still wait for each other, because Cargo locks its build folder.
+- It needs Linux with a systemd user session. Anywhere else it says so and runs the command without limits.
+
+### The Shared Folder
+
+Build scripts of other projects can use the same budget. The folder is `$BUILD_SLOTS_DIR`, or `build-slots` in `$XDG_RUNTIME_DIR`.
+
+- Hold `flock` on `admit.lock` to look at or change anything, for milliseconds only.
+- Each build, waiting or running, has a file `job-<10-digit number>-<pid>`. The number is one more than the highest in use and sets the order. Its owner holds `flock` on the file until the build has ended, so a file that nobody holds belongs to a dead build and can be deleted. The build must not inherit that file descriptor.
+- The file has `key=value` lines: `state` (`waiting` or `running`), `mem_mb`, `cpus`, `pid`, `since` (epoch seconds), `label`, and optionally `cgroup`. Ignore unknown keys.
+- A build may start when no build with a lower number is waiting, its CPU threads fit, and `MemAvailable`, minus a margin, minus what running builds reserved but do not use yet, covers its reservation.
+- The command runs with `BUILD_SLOTS_HELD=1`. A script that sees it takes no place of its own.
+
+`~/.config/build-slots.conf` is optional and belongs to the machine: `margin_mb=` (memory that builds leave free, default 2048), `cpus=` (default all), and `extra_lock=<MB> <threads> <lock file>...`, which counts that much as taken while another tool holds one of the lock files.
+
+---
+
 ## 1. Rust Control Plane & Plugin SDK Tests (`backend-rs`, `plugins/`)
 
 The 12-crate workspace (`af-models`, `af-files`, `af-db`, `af-hardware`, `af-runner`, `af-release`, `af-host`, `af-cli`, `af-services`, `af-api`, `af-librespeed`, `af-transcode`) contains unit, security, and HTTP/IPC contract tests. CI (`.gitlab-ci.yml` and the workflows in `.github/workflows/`) runs parallel `cargo nextest` across workspace crates (with process-per-test isolation); local `cargo test` runs use `--test-threads=1` to avoid process-global SQLite/env collisions.
