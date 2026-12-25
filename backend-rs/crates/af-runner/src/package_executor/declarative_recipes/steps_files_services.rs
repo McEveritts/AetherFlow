@@ -17,7 +17,7 @@ impl<R: CommandRunner> DeclarativePackageExecutor<R> {
                 let mut settings = serde_json::Map::new();
                 if resolved.exists() {
                     let mut contents = Vec::new();
-                    File::open(&resolved)?
+                    open_app_file(&resolved)?
                         .take(1024 * 1024 + 1)
                         .read_to_end(&mut contents)?;
                     if contents.len() > 1024 * 1024 {
@@ -427,7 +427,9 @@ impl<R: CommandRunner> DeclarativePackageExecutor<R> {
                         vars.get("APP_PORT")
                     };
                     if let Some(app_port) = port_var {
-                        if let Ok(existing) = fs::read_to_string(&resolved) {
+                        if let Ok(existing) =
+                            open_app_file(&resolved).and_then(std::io::read_to_string)
+                        {
                             if let Some(updated) =
                                 update_preserved_template_port(path, &existing, &rendered, app_port)
                             {
@@ -462,37 +464,14 @@ impl<R: CommandRunner> DeclarativePackageExecutor<R> {
                     self.env_cfg.fs_root.as_deref(),
                 )?;
 
-                if let Some(ref o) = owner {
-                    let grp = group.as_deref().unwrap_or(o.as_str());
-                    if self.env_cfg.fs_root.is_none() {
-                        let out = self
-                            .runner
-                            .run_command(
-                                "chown",
-                                &[
-                                    "-h".to_string(),
-                                    format!("{}:{}", o, grp),
-                                    resolved.to_string_lossy().to_string(),
-                                ],
-                                &[],
-                                cancel,
-                            )
-                            .await?;
-                        if !out.success() {
-                            return Err(PackageExecutorError::StepFailed {
-                                step: "write_template_file".to_string(),
-                                reason: format!(
-                                    "chown -h {}:{} {} exited with {}: {}",
-                                    o,
-                                    grp,
-                                    resolved.display(),
-                                    out.exit_code,
-                                    out.combined_output()
-                                ),
-                            });
-                        }
-                    }
-                }
+                self.apply_file_metadata(
+                    &resolved,
+                    *mode,
+                    owner.as_deref(),
+                    group.as_deref(),
+                    cancel,
+                )
+                .await?;
                 Ok(format!("wrote configuration file {}", path))
             }
 

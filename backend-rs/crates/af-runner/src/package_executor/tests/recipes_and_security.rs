@@ -111,6 +111,34 @@ fn test_atomic_writes_and_journal_backups_are_exclusive() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[tokio::test]
+async fn test_a_folder_exchanged_during_a_change_is_not_followed() {
+    let root = create_isolated_test_dir("exchanged-folder");
+    let (folder, moved, other) = (root.join("configs"), root.join("moved"), root.join("other"));
+    for dir in [&folder, &other] {
+        fs::create_dir(dir).unwrap();
+        fs::write(dir.join("app.conf"), b"before").unwrap();
+    }
+    let pinned = PinnedPath::new(&folder.join("app.conf")).unwrap();
+    let mut journal = RollbackJournal::new(Some(root.clone()));
+    journal
+        .stage_file_mutation(&folder.join("app.conf"))
+        .unwrap();
+    fs::rename(&folder, &moved).unwrap();
+    std::os::unix::fs::symlink(&other, &folder).unwrap();
+
+    fs::write(&pinned.path, b"after").unwrap();
+    assert_eq!(fs::read(moved.join("app.conf")).unwrap(), b"after");
+    assert_eq!(fs::read(other.join("app.conf")).unwrap(), b"before");
+
+    // Neither writing by name nor undoing the change goes through the link.
+    assert!(open_app_file(&folder.join("app.conf")).is_err());
+    let notes = journal.rollback(&MockCommandRunner::default()).await;
+    assert!(notes.iter().any(|note| note.contains("skipped unsafe")));
+    assert_eq!(fs::read(other.join("app.conf")).unwrap(), b"before");
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn test_isolated_root_checks_ancestors_above_root() {

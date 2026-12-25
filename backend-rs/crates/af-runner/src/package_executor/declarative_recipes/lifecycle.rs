@@ -41,10 +41,11 @@ impl<R: CommandRunner> DeclarativePackageExecutor<R> {
         cancel: &CancellationToken,
     ) -> Result<(), PackageExecutorError> {
         validate_filesystem_path(path, self.env_cfg.fs_root.as_deref())?;
+        let pinned = PinnedPath::new(path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+            open_read_nofollow(&pinned.path)?.set_permissions(fs::Permissions::from_mode(mode))?;
         }
         if let (None, Some(owner_name)) = (self.env_cfg.fs_root.as_ref(), owner) {
             let group_name = group.unwrap_or(owner_name);
@@ -55,7 +56,7 @@ impl<R: CommandRunner> DeclarativePackageExecutor<R> {
                     &[
                         "-h".to_string(),
                         format!("{}:{}", owner_name, group_name),
-                        path.to_string_lossy().to_string(),
+                        pinned.path.to_string_lossy().to_string(),
                     ],
                     &[],
                     cancel,
