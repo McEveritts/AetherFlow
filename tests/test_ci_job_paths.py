@@ -145,6 +145,17 @@ class CiJobPathTests(unittest.TestCase):
         pipeline.jobs["frontend-rs-lint"]["script"].append("bash packages/system/af-tune --check")
         self.assertEqual(pipeline.missing("frontend-rs-lint", Repo()), {"packages/system/af-tune"})
 
+    def test_the_key_of_a_reused_web_bundle_covers_what_the_build_reads(self):
+        # scripts/ci_wasm_bundle.py takes its key from the pattern of the frontend checks. The build itself
+        # starts by the wider pattern of the browser jobs, so the tests above do not cover this.
+        pipeline = Pipeline()
+        pipeline.jobs["frontend-rs-build"]["rules"] = pipeline.jobs["frontend-rs-lint"]["rules"]
+        self.assertEqual(pipeline.missing("frontend-rs-build", Repo()), set())
+        copy = read("scripts/build_wasm_frontend.sh") + 'cp "${ROOT_DIR}/packages/system/af-tune" .\n'
+        repo = Repo({"scripts/build_wasm_frontend.sh": copy})
+        self.assertEqual(pipeline.missing("frontend-rs-build", repo), {"packages/system/af-tune"})
+        self.assertEqual(self.pipeline.missing("frontend-rs-build", repo), set())
+
     def test_unknown_ci_toolchain_and_lockfile_changes_run_every_job(self):
         for path in (
             "new-folder/file.txt", "new-root-file", ".gitlab-ci.yml", ".github/workflows/ci.yml", "rust-toolchain.toml",
