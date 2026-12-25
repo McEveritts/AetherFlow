@@ -51,6 +51,13 @@ def restore(stored: Path, target: Path) -> int:
     return 0
 
 
+def modified(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except FileNotFoundError:  # another job removed it just now
+        return 0
+
+
 def save(stored: Path, target: Path) -> int:
     if not (target / "index.html").is_file():
         raise SystemExit(f"error: {target} holds no built frontend")
@@ -61,9 +68,9 @@ def save(stored: Path, target: Path) -> int:
         partial.rename(stored)
     except OSError:
         shutil.rmtree(partial)  # another job saved the same bundle first
-    entries = sorted(stored.parent.iterdir(), key=lambda path: path.stat().st_mtime, reverse=True)
+    entries = sorted(stored.parent.iterdir(), key=modified, reverse=True)
     bundles = [path for path in entries if not path.name.startswith(".")]
-    cancelled = [path for path in entries if path.name.startswith(".") and path.stat().st_mtime < time.time() - 3600]
+    cancelled = [path for path in entries if path.name.startswith(".") and modified(path) < time.time() - 3600]
     for old in bundles[KEEP:] + cancelled:
         shutil.rmtree(old, ignore_errors=True)
     return 0

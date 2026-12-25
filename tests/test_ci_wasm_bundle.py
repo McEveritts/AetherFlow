@@ -100,6 +100,14 @@ class WasmBundleReuseTests(unittest.TestCase):
         self.assertEqual(len(names), bundle.KEEP + 1)
         self.assertLessEqual({bundle.bundle_key(), ".partial-now"}, names)
 
+    def test_a_bundle_that_another_job_removes_meanwhile_does_not_fail_the_build(self):
+        self.store.mkdir()
+        for name in ("old", ".partial-old"):
+            (self.store / name).symlink_to("removed")  # listed, but gone when asked for its age
+        self.write("web/dist/index.html", "app")
+        self.assertEqual(self.run_script("save"), 0)
+        self.assertTrue((self.store / bundle.bundle_key() / "index.html").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
