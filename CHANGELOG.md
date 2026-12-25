@@ -4,6 +4,7 @@
 
 - **Scrutiny's hourly disk check is protected now:** Scrutiny checks your disks every hour with full rights on the server, but the app's own account, which has few rights, could change the program that does it. Those program files now belong to the system. An existing Scrutiny gets this with its next update or **Repair** from the Marketplace.
 - **Safer updates for Home Assistant, Uptime Kuma, FlareSolverr and four more apps:** while one of these apps was being updated or reinstalled, a program running under the app's account could use the installer's full rights on the server. Upgrading AetherFlow fixes this for Home Assistant, Uptime Kuma, FlareSolverr on ARM servers, Dispatcharr, Syncthing, Grafana and Jellyseerr. Your data and settings stay as they are. A step that all apps share when they are updated is safer too.
+- **The same for eleven more apps:** Bazarr, FileBot, NZBGet, Organizr, Palate, Paperless-ngx, Prometheus, pyLoad, qBittorrent, Requestrr and Seedcross had the same problem while they were being updated, reinstalled or, for Seedcross, removed. Upgrading AetherFlow fixes it, and your data and settings stay as they are.
 
 ---
 
