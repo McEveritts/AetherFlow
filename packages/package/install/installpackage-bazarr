@@ -263,7 +263,7 @@ BUILD_DIR=""
 mkdir -p /var/lib/bazarr/config
 if [[ ! -f /var/lib/bazarr/config/config.yaml && ! -f /var/lib/bazarr/config/config.ini ]]; then
     BAZARR_PASS_MD5="$(printf '%s' "$MASTER_PASS" | md5sum | awk '{print $1}')"
-    cat <<EOF > /var/lib/bazarr/config/config.yaml
+    write_config_file /var/lib/bazarr/config/config.yaml 0600 <<EOF
 auth:
   type: form
   username: ${MASTER_USER}

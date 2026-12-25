@@ -77,7 +77,7 @@ queue_app_version /var/lib/autobrr/.af-version "${AB_VERSION#v}"
 
 if [[ ! -f /var/lib/autobrr/config.toml ]]; then
     SESSION_SECRET="$(openssl rand -hex 16)"
-    cat <<EOF > /var/lib/autobrr/config.toml
+    write_config_file /var/lib/autobrr/config.toml 0600 <<EOF
 host = "127.0.0.1"
 port = ${APP_PORT}
 logLevel = "INFO"
@@ -86,19 +86,21 @@ EOF
 fi
 
 stop_systemd_unit autobrr
+chown -h autobrr:autobrr /var/lib/autobrr /var/lib/autobrr/config.toml
+as_autobrr() { run_as_app_account autobrr /var/lib/autobrr "$@"; }
 if [[ ! -s /var/lib/autobrr/autobrr.db ]]; then
-    printf '%s\n' "${AF_CONFIG_PASS:-$MASTER_PASS}" | af_logged /usr/local/bin/autobrrctl --config=/var/lib/autobrr create-user "${MASTER_USER}"
+    printf '%s\n' "${AF_CONFIG_PASS:-$MASTER_PASS}" | af_logged as_autobrr /usr/local/bin/autobrrctl --config=/var/lib/autobrr create-user "${MASTER_USER}"
 elif [[ -n "${AF_CONFIG_PASS:-}" && "${AF_KEEP_EXISTING_SECRETS:-1}" != "1" ]]; then
-    printf '%s\n' "${AF_CONFIG_PASS:-$MASTER_PASS}" | af_logged /usr/local/bin/autobrrctl --config=/var/lib/autobrr create-user "${MASTER_USER}" \
-        || printf '%s\n' "${AF_CONFIG_PASS:-$MASTER_PASS}" | af_logged /usr/local/bin/autobrrctl --config=/var/lib/autobrr change-password "${MASTER_USER}"
+    printf '%s\n' "${AF_CONFIG_PASS:-$MASTER_PASS}" | af_logged as_autobrr /usr/local/bin/autobrrctl --config=/var/lib/autobrr create-user "${MASTER_USER}" \
+        || printf '%s\n' "${AF_CONFIG_PASS:-$MASTER_PASS}" | af_logged as_autobrr /usr/local/bin/autobrrctl --config=/var/lib/autobrr change-password "${MASTER_USER}"
 fi
 
 set_config_value "/var/lib/autobrr/config.toml" ini "port" "$APP_PORT" ""
 
 chown -hRP autobrr:autobrr /var/lib/autobrr
 chmod 755 /var/lib/autobrr
-chmod 600 /var/lib/autobrr/config.toml
-[[ -f /var/lib/autobrr/autobrr.db ]] && chmod 600 /var/lib/autobrr/autobrr.db
+set_config_file_mode 0600 /var/lib/autobrr/config.toml
+[[ ! -f /var/lib/autobrr/autobrr.db ]] || set_config_file_mode 0600 /var/lib/autobrr/autobrr.db
 
 report_progress 85 "Configuring and starting autobrr.service on port ${APP_PORT}..."
 cat <<'EOF' > /etc/systemd/system/autobrr.service

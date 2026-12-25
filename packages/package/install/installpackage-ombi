@@ -60,7 +60,7 @@ sync_ombi_updater_settings() {
         return 1
     fi
     [[ -f "$db_path" && -s "$db_path" ]] || return 0
-    python3 -I - "$db_path" "$branch_value" <<'PYEOF'
+    run_as_app_account ombi /var/lib/ombi python3 -I - "$db_path" "$branch_value" <<'PYEOF'
 import json, sqlite3, sys
 
 db_path, branch_val = sys.argv[1], int(sys.argv[2])

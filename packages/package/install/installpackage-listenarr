@@ -621,11 +621,10 @@ if os.path.lexists(new_config):
 # Create a real mount-point directory inside INSTALL_DIR and bind-mount CONFIG_DIR via systemd BindPaths=.
 os.mkdir(new_config, 0o750)
 os.chmod(new_config, 0o750)
-os.chmod(target_config, 0o750)
 PYEOF
 
 chown -hRP "${APP_USER}:${APP_USER}" "${INSTALL_DIR}" "${DATA_DIR}"
-chmod 0750 "${INSTALL_DIR}/config" "${CONFIG_DIR}"
+run_as_app_account "$APP_USER" "$DATA_DIR" chmod 0750 "${INSTALL_DIR}/config" "${CONFIG_DIR}"
 
 report_progress 90 "Configuring ${APP_NAME} systemd service..."
 {

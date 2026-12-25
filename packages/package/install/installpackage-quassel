@@ -64,11 +64,12 @@ fi
 
 report_progress 75 "Generating TLS certificate and default configuration for Quassel Core..."
 if [[ ! -f "${DATA_DIR}/quasselCert.pem" ]]; then
-    af_logged openssl req -x509 -nodes -days 3650 -newkey rsa:4096 \
+    chown -h "${QUASSEL_USER}:${QUASSEL_USER}" "${DATA_DIR}"
+    af_logged run_as_app_account "$QUASSEL_USER" "$DATA_DIR" openssl req -x509 -nodes -days 3650 -newkey rsa:4096 \
         -keyout "${DATA_DIR}/quasselCert.pem" \
         -out "${DATA_DIR}/quasselCert.pem" \
         -subj "/CN=quassel.aether.local"
-    chmod 600 "${DATA_DIR}/quasselCert.pem"
+    set_config_file_mode 0600 "${DATA_DIR}/quasselCert.pem"
 fi
 
 if [[ ! -s /etc/default/quasselcore ]]; then

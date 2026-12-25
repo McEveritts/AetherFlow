@@ -2284,7 +2284,8 @@ if not external_db and sqlite_db_path and auth_method == 0:
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
         finally:
             conn.close()
-        os.chmod(sqlite_db_path, 0o600)
+        with ManagedConfig(sqlite_db_path, create_parents=False) as database:
+            os.fchmod(database.descriptor, 0o600)
 
 if seeded_new_admin and doc.get("Authentication", {}).get("Username") != effective_admin_user:
     with ManagedConfig(cfg_path, create_parents=False) as cfg:
@@ -2324,7 +2325,7 @@ fi
 gokapi_ensure_dirs_nofollow 0750 gokapi gokapi "$GOKAPI_STATE_DIR" "$GOKAPI_CONFIG_DIR" "$GOKAPI_DATA_DIR"
 gokapi_ensure_dirs_nofollow 0750 root gokapi /etc/gokapi
 chown -h gokapi:gokapi "$GOKAPI_CONFIG_FILE"
-chmod 0600 "$GOKAPI_CONFIG_FILE"
+set_config_file_mode 0600 "$GOKAPI_CONFIG_FILE"
 if [[ -f "$GOKAPI_SERVER_URL_MARKER" && ! -L "$GOKAPI_SERVER_URL_MARKER" ]]; then
     chown -h root:root "$GOKAPI_SERVER_URL_MARKER"
     chmod 0600 "$GOKAPI_SERVER_URL_MARKER"
@@ -2340,7 +2341,7 @@ if [[ "$GOKAPI_EXTERNAL_DB" != true && -n "$GOKAPI_SQLITE_DB" ]]; then
     for _db_file in "$GOKAPI_SQLITE_DB" "${GOKAPI_SQLITE_DB}-wal" "${GOKAPI_SQLITE_DB}-shm" "${GOKAPI_SQLITE_DB}-journal"; do
         if [[ -f "$_db_file" && ! -L "$_db_file" ]]; then
             chown -h gokapi:gokapi "$_db_file"
-            chmod 0600 "$_db_file"
+            set_config_file_mode 0600 "$_db_file"
         fi
     done
 fi

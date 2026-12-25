@@ -127,7 +127,7 @@ with ManagedConfig(sys.argv[1], create_parents=False) as cfg:
     cfg.write_text(text)
 PYEOF
 else
-    sed "s/@AF_APP_PORT@/${APP_PORT}/g" <<'EOF' > /var/lib/emby/config/system.xml
+    sed "s/@AF_APP_PORT@/${APP_PORT}/g" <<'EOF' | write_config_file /var/lib/emby/config/system.xml 0600
 <?xml version="1.0"?>
 <ServerConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
   <HttpServerPortNumber>@AF_APP_PORT@</HttpServerPortNumber>

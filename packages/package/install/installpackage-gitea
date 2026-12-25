@@ -276,7 +276,7 @@ set_config_value /etc/gitea/app.ini ini HTTP_PORT "$APP_PORT" server
 
 chown -hRP gitea:gitea /var/lib/gitea
 chmod 755 /var/lib/gitea
-chmod 700 /var/lib/gitea/data
+run_as_app_account gitea /var/lib/gitea chmod 700 /var/lib/gitea/data
 [[ ! -L /etc/gitea/app.ini ]]
 chown root:gitea /etc/gitea/app.ini
 chmod 640 /etc/gitea/app.ini
@@ -290,16 +290,19 @@ if [[ "$GITEA_RETAINED_CONFIG" != true ]] && af_logged_stderr sudo -u gitea HOME
     --admin \
     --must-change-password=false > /dev/null; then
     validate_config_paths /var/lib/gitea/data/gitea.db
-    AF_SEED_USER="$MASTER_USER" AF_SEED_PASS="$MASTER_PASS" python3 - <<'PYEOF'
-import hashlib, os, secrets, sqlite3
+    AF_SEED_USER="$MASTER_USER" AF_SEED_PASS="$MASTER_PASS" python3 -I -c '
+import hashlib, json, os, secrets
 salt = secrets.token_bytes(16)
-hashed = hashlib.pbkdf2_hmac('sha256', os.environ['AF_SEED_PASS'].encode(), salt, 50000, 50).hex()
-with sqlite3.connect('file:/var/lib/gitea/data/gitea.db?mode=rw', uri=True) as database:
-    changed = database.execute('UPDATE user SET passwd=?, salt=?, passwd_hash_algo=? WHERE lower_name=?',
-        (hashed, salt.hex(), 'pbkdf2$50000$50', os.environ['AF_SEED_USER'].lower())).rowcount
+hashed = hashlib.pbkdf2_hmac("sha256", os.environ["AF_SEED_PASS"].encode(), salt, 50000, 50).hex()
+print(json.dumps([hashed, salt.hex(), "pbkdf2$50000$50", os.environ["AF_SEED_USER"].lower()]))
+' | run_as_app_account gitea /var/lib/gitea python3 -I -c '
+import json, sqlite3, sys
+with sqlite3.connect("file:/var/lib/gitea/data/gitea.db?mode=rw", uri=True) as database:
+    changed = database.execute("UPDATE user SET passwd=?, salt=?, passwd_hash_algo=? WHERE lower_name=?",
+        json.load(sys.stdin)).rowcount
     if changed != 1:
-        raise RuntimeError('Gitea did not create the requested administrator')
-PYEOF
+        raise RuntimeError("Gitea did not create the requested administrator")
+'
 fi
 
 report_progress 85 "Configuring and starting gitea.service on port ${APP_PORT}..."
