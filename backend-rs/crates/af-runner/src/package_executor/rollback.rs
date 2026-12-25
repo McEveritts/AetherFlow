@@ -25,6 +25,25 @@ pub(super) enum RollbackEntry {
 pub(super) struct DirectorySnapshot {
     target_dir: PathBuf,
     backup_dir: PathBuf,
+    /// What `target_dir` had. The backup itself is only for root, so the app can't change what is in it.
+    access: Access,
+}
+
+/// Owner, group and mode of a file or folder.
+type Access = (u32, u32, u32);
+
+fn access_of(meta: &fs::Metadata) -> Access {
+    use std::os::unix::fs::MetadataExt;
+    (meta.uid(), meta.gid(), meta.mode() & 0o7777)
+}
+
+fn set_access(file: &File, (uid, gid, mode): Access) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    // Only root can give a file to another account, and nothing else runs recipes for real.
+    if unsafe { libc::geteuid() } == 0 {
+        std::os::unix::fs::fchown(file, Some(uid), Some(gid))?;
+    }
+    file.set_permissions(fs::Permissions::from_mode(mode))
 }
 
 pub(super) fn is_version_receipt_path(path: &Path) -> bool {
@@ -159,13 +178,16 @@ pub(super) fn scan_dir_snapshot_bytes(
     Ok(dir_bytes)
 }
 
-pub(super) fn copy_dir_snapshot_recursive(
+/// Copies a folder with everything in it, owners included. The copy of the folder itself gets `access`.
+/// Returns what the original has.
+fn copy_dir_snapshot(
     src_dir: &Path,
     dst_dir: &Path,
+    access: Access,
     root_bound: Option<&Path>,
     budget: Option<&mut SnapshotBudget>,
     cancel: Option<(&CancellationToken, &str)>,
-) -> Result<(), PackageExecutorError> {
+) -> Result<Access, PackageExecutorError> {
     validate_filesystem_path(src_dir, root_bound)?;
     if fs::symlink_metadata(src_dir)?.file_type().is_symlink() {
         return Err(PackageExecutorError::SecurityViolation(format!(
@@ -174,7 +196,8 @@ pub(super) fn copy_dir_snapshot_recursive(
         )));
     }
     let src = open_app_file(src_dir)?;
-    copy_open_dir_snapshot(&src, src_dir, dst_dir, root_bound, budget, cancel)
+    copy_open_dir_snapshot(&src, src_dir, dst_dir, access, root_bound, budget, cancel)?;
+    Ok(access_of(&src.metadata()?))
 }
 
 /// Copies an open folder. `src_dir` is only its name for messages: the app's account may exchange the
@@ -183,6 +206,7 @@ fn copy_open_dir_snapshot(
     src: &File,
     src_dir: &Path,
     dst_dir: &Path,
+    access: Access,
     root_bound: Option<&Path>,
     mut budget: Option<&mut SnapshotBudget>,
     cancel: Option<(&CancellationToken, &str)>,
@@ -191,7 +215,6 @@ fn copy_open_dir_snapshot(
         token.check(pkg_id)?;
     }
     validate_filesystem_path(dst_dir, root_bound)?;
-    let src_meta = src.metadata()?;
     create_dir_all_0755(dst_dir)?;
 
     for entry_res in fs::read_dir(open_folder_path(src))? {
@@ -219,6 +242,7 @@ fn copy_open_dir_snapshot(
                 &open_read_nofollow(&child_path)?,
                 &child_src,
                 &child_dst,
+                access_of(&meta),
                 root_bound,
                 budget.as_deref_mut(),
                 cancel,
@@ -239,17 +263,18 @@ fn copy_open_dir_snapshot(
                         .map_err(PackageExecutorError::ExecutionError)?;
                 }
             }
-            dst_file.set_permissions(meta.permissions())?;
+            set_access(&dst_file, access_of(&meta))?;
             dst_file.sync_all()?;
         }
     }
-    let _ = fs::set_permissions(dst_dir, src_meta.permissions());
+    set_access(&open_read_nofollow(dst_dir)?, access)?;
     Ok(())
 }
 
 pub(super) fn restore_directory_snapshot_atomic(
     target_dir: &Path,
     backup_dir: &Path,
+    access: Access,
     root_bound: Option<&Path>,
 ) -> Result<(), PackageExecutorError> {
     validate_filesystem_path(target_dir, root_bound)?;
@@ -271,8 +296,7 @@ pub(super) fn restore_directory_snapshot_atomic(
     validate_filesystem_path(&staging_dir, root_bound)?;
     validate_filesystem_path(&old_dir, root_bound)?;
 
-    if let Err(err) = copy_dir_snapshot_recursive(backup_dir, &staging_dir, root_bound, None, None)
-    {
+    if let Err(err) = copy_dir_snapshot(backup_dir, &staging_dir, access, root_bound, None, None) {
         let _ = fs::remove_dir_all(&staging_dir);
         return Err(err);
     }
@@ -294,7 +318,7 @@ pub(super) fn restore_directory_snapshot_atomic(
                                 open_new_private_file(&dst_path, 0o600),
                             ) {
                                 let _ = std::io::copy(&mut s, &mut d);
-                                let _ = d.set_permissions(meta.permissions());
+                                let _ = set_access(&d, access_of(&meta));
                                 let _ = d.sync_all();
                             }
                         }
@@ -469,7 +493,7 @@ impl RollbackJournal {
         let initial_staged_bytes = self.staged_snapshot_bytes;
 
         for plan in plans {
-            let copy_res = (|| -> Result<u64, PackageExecutorError> {
+            let copy_res = (|| -> Result<(u64, Access), PackageExecutorError> {
                 if let Some((token, pkg_id)) = cancel {
                     token.check(pkg_id)?;
                 }
@@ -483,23 +507,25 @@ impl RollbackJournal {
                 let budget_cap =
                     remaining_global.min(available_now.saturating_sub(SNAPSHOT_RESERVE_BYTES));
                 let mut budget = SnapshotBudget::new(budget_cap);
-                copy_dir_snapshot_recursive(
+                let access = copy_dir_snapshot(
                     &plan.target_dir,
                     &plan.backup_dir,
+                    (0, 0, 0o700),
                     self.fs_root.as_deref(),
                     Some(&mut budget),
                     cancel,
                 )?;
-                Ok(budget_cap.saturating_sub(budget.remaining()))
+                Ok((budget_cap.saturating_sub(budget.remaining()), access))
             })();
 
             match copy_res {
-                Ok(copied_bytes) => {
+                Ok((copied_bytes, access)) => {
                     self.staged_snapshot_bytes =
                         self.staged_snapshot_bytes.saturating_add(copied_bytes);
                     self.dir_snapshots.push(DirectorySnapshot {
                         target_dir: plan.target_dir,
                         backup_dir: plan.backup_dir,
+                        access,
                     });
                 }
                 Err(err) => {
@@ -832,6 +858,7 @@ impl RollbackJournal {
             match restore_directory_snapshot_atomic(
                 &snapshot.target_dir,
                 &snapshot.backup_dir,
+                snapshot.access,
                 self.fs_root.as_deref(),
             ) {
                 Ok(()) => {
