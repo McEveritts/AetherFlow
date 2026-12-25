@@ -1,0 +1,16 @@
+{
+  "agent-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "i=$(cat); case $i in *grep*) printf '%s' \"$i\" | python3 -I -S ../scripts/agent_guard.py 2>/dev/null ;; esac; exit 0",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
