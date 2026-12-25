@@ -3,11 +3,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+MARKER = "fast-bundle.txt"
 
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires shell tools")
@@ -59,6 +61,33 @@ mkdir -p dist
         self.assertEqual(result.returncode, 2)
         self.assertIn("usage:", result.stderr)
         self.assertFalse(log.exists())
+
+    def fast_dist(self):
+        dist = self.root / "dist"
+        dist.mkdir()
+        for name in ("index.html", "af-web-app_bg-0123.wasm", "af-web-app_bg-0123.wasm.br", MARKER):
+            (dist / name).write_text("content")
+        return dist
+
+    def test_the_size_check_refuses_a_fast_bundle(self):
+        dist = self.fast_dist()
+        for options in ((), ("--report-only",)):
+            with self.subTest(options=options):
+                result = subprocess.run([sys.executable, str(ROOT / "scripts/check_wasm_size.py"), *options, str(dist)],
+                                        capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("without --fast", result.stderr)
+
+    def test_release_packaging_refuses_a_fast_bundle(self):
+        dist = self.fast_dist()
+        output = self.root / "gold"
+        result = subprocess.run(["bash", str(ROOT / "scripts/build_gold.sh")],
+                                env={**os.environ, "BUILD_FRONTEND": "0", "SKIP_CARGO_BUILD": "1", "RUN_TESTS": "0",
+                                     "PACKAGE_RELEASE": "1", "FRONTEND_DIST_DIR": str(dist), "OUTPUT_DIR": str(output)},
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("quick local bundle", result.stderr)
+        self.assertFalse(list(output.glob("*.tar.gz")))
 
 
 if __name__ == "__main__":

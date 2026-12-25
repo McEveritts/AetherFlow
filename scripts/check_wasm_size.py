@@ -43,6 +43,8 @@ def main(arguments: list[str]) -> int:
     parser.add_argument("--report-only", action="store_true", help="print the size and never fail on it")
     options = parser.parse_args(arguments)
 
+    if (options.dist / "fast-bundle.txt").exists():
+        raise SystemExit(f"error: {options.dist} is a quick local bundle; build it again without --fast")
     raw, brotli = app_sizes(options.dist)
     print(f"af-web-app WASM: {raw:,} bytes raw, {brotli:,} bytes Brotli")
     if options.report_only:
