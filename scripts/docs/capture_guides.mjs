@@ -1582,15 +1582,15 @@ const GUIDE_STEPS = [
         await waitForSettle(page);
 
         const card = section.locator(SECTION_ANCESTOR).first();
-        const globalToggle = section.getByText(/Use paired servers for Jellyfin transcoding/i).first().locator(ROW_ANCESTOR).first();
+        const appSwitches = section.locator('[data-testid="transcode-apps-list"]');
         const alignmentTable = section.locator('table').first().locator('..');
 
         return await annotateAndCrop(page, outPath, {
           annotations: [
-            { num: 1, locator: globalToggle, placement: 'left' },
+            { num: 1, locator: appSwitches, placement: 'left' },
             { num: 2, locator: alignmentTable, placement: 'left' },
           ],
-          contextLocators: [globalToggle, alignmentTable, section.getByText('Peer transcode workers').first()],
+          contextLocators: [appSwitches, alignmentTable, section.getByText('Peer transcode workers').first()],
           minWidth: 1680,
           minHeight: 740,
           padX: 60,
@@ -1912,7 +1912,7 @@ const GUIDE_STEPS = [
         await page.goto(`${baseUrl}/?tab=inbox`, { waitUntil: 'domcontentloaded' });
         const pruneCard = page.locator('#main-content .af-tab-content').getByRole('heading', { name: 'Prune transcode cache', exact: true }).locator(ROW_ANCESTOR);
         await pruneCard.waitFor({ state: 'visible', timeout: 20_000 });
-        await pruneCard.getByRole('button', { name: 'Inspect action', exact: true }).click();
+        await pruneCard.getByRole('button', { name: /^Inspect action/ }).click();
 
         const dialog = page.getByRole('dialog').first();
         await dialog.waitFor({ state: 'visible', timeout: 15_000 });

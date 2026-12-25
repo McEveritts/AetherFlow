@@ -1248,8 +1248,6 @@ function buildFixtures(options = {}) {
         hasArtwork: true,
         artworkItemId: 'art-horizon',
         seriesName: '',
-        seasonNumber: '',
-        episodeNumber: '',
         playMethod: 'DirectPlay',
         state: 'playing',
         progressPct: 62.4,
@@ -1273,8 +1271,8 @@ function buildFixtures(options = {}) {
         subtitleLanguage: 'ENG',
         hwAccel: '',
         transcodeReasons: [],
-        bandwidthMbps: '48.2',
-        bitrateBps: '48200000',
+        bandwidthMbps: 48.2,
+        bitrateBps: 48200000,
         sessionDataBytes: 18_420_000_000,
         startedAt: isoAgo(5240_000),
         startedAtObserved: true,
@@ -1300,8 +1298,8 @@ function buildFixtures(options = {}) {
         hasArtwork: true,
         artworkItemId: 'art-meridian',
         seriesName: 'Orbital Drift',
-        seasonNumber: '2',
-        episodeNumber: '7',
+        seasonNumber: 2,
+        episodeNumber: 7,
         playMethod: 'Transcode',
         state: 'playing',
         progressPct: 38.5,
@@ -1329,8 +1327,8 @@ function buildFixtures(options = {}) {
         transcodeSpeed: 4.2,
         transcodeThrottled: true,
         bufferedSecs: 540,
-        bandwidthMbps: '14.8',
-        bitrateBps: '14800000',
+        bandwidthMbps: 14.8,
+        bitrateBps: 14800000,
         sessionDataBytes: 2_480_000_000,
         startedAt: isoAgo(1340_000),
         startedAtObserved: true,
@@ -1356,8 +1354,8 @@ function buildFixtures(options = {}) {
         hasArtwork: true,
         artworkItemId: 'art-relay',
         seriesName: 'Deep Relay',
-        seasonNumber: '1',
-        episodeNumber: '4',
+        seasonNumber: 1,
+        episodeNumber: 4,
         playMethod: 'Transcode',
         state: 'paused',
         progressPct: 48.0,
@@ -1384,8 +1382,8 @@ function buildFixtures(options = {}) {
         transcodeProgressPct: 52.5,
         transcodeFps: 31.4,
         bufferedSecs: 134,
-        bandwidthMbps: '0.0',
-        bitrateBps: '6400000',
+        bandwidthMbps: 0,
+        bitrateBps: 6400000,
         sessionDataBytes: 1_152_000_000,
         startedAt: isoAgo(1920_000),
         startedAtObserved: true,
@@ -1412,8 +1410,6 @@ function buildFixtures(options = {}) {
     hasArtwork: true,
     artworkItemId: 'art-solaris',
     seriesName: '',
-    seasonNumber: '',
-    episodeNumber: '',
     playMethod: 'DirectStream',
     state: 'playing',
     progressPct: 71.0,
@@ -1438,8 +1434,8 @@ function buildFixtures(options = {}) {
     hwAccel: '',
     transcodeReasons: ['AudioCodecNotSupported'],
     bufferedSecs: 92,
-    bandwidthMbps: '22.4',
-    bitrateBps: '22400000',
+    bandwidthMbps: 22.4,
+    bitrateBps: 22400000,
     sessionDataBytes: 11_800_000_000,
     startedAt: isoAgo(4260_000),
     startedAtObserved: true,
@@ -1465,8 +1461,6 @@ function buildFixtures(options = {}) {
     hasArtwork: true,
     artworkItemId: 'art-atlas',
     seriesName: '',
-    seasonNumber: '',
-    episodeNumber: '',
     playMethod: 'Transcode',
     state: 'playing',
     progressPct: 31.2,
@@ -1494,8 +1488,8 @@ function buildFixtures(options = {}) {
     transcodeSpeed: 1.4,
     transcodeThrottled: false,
     bufferedSecs: 185,
-    bandwidthMbps: '11.6',
-    bitrateBps: '11600000',
+    bandwidthMbps: 11.6,
+    bitrateBps: 11600000,
     sessionDataBytes: 3_120_000_000,
     startedAt: isoAgo(2184_000),
     startedAtObserved: true,
@@ -1521,8 +1515,8 @@ function buildFixtures(options = {}) {
     hasArtwork: true,
     artworkItemId: 'art-singularity',
     seriesName: 'Chronicles of the Outer Rim Research Collective',
-    seasonNumber: '3',
-    episodeNumber: '12',
+    seasonNumber: 3,
+    episodeNumber: 12,
     playMethod: 'Transcode',
     state: 'playing',
     progressPct: 82.0,
@@ -1547,8 +1541,8 @@ function buildFixtures(options = {}) {
     hwAccel: 'audio-only',
     transcodeReasons: ['AudioCodecNotSupported'],
     bufferedSecs: 210,
-    bandwidthMbps: '19.4',
-    bitrateBps: '19400000',
+    bandwidthMbps: 19.4,
+    bitrateBps: 19400000,
     sessionDataBytes: 6_940_000_000,
     startedAt: isoAgo(3420_000),
     startedAtObserved: true,
@@ -1577,8 +1571,6 @@ function buildFixtures(options = {}) {
     hasArtwork: true,
     artworkItemId: 'art-nocturne',
     seriesName: '',
-    seasonNumber: '',
-    episodeNumber: '',
     playMethod: 'Transcode',
     state: 'playing',
     progressPct: 42.0,
@@ -1603,8 +1595,8 @@ function buildFixtures(options = {}) {
     hwAccel: 'audio-only',
     transcodeReasons: ['AudioCodecNotSupported'],
     bufferedSecs: 45,
-    bandwidthMbps: '0.3',
-    bitrateBps: '320000',
+    bandwidthMbps: 0.3,
+    bitrateBps: 320000,
     sessionDataBytes: 6_720_000,
     startedAt: isoAgo(168_000),
     startedAtObserved: true,
@@ -1630,8 +1622,6 @@ function buildFixtures(options = {}) {
     hasArtwork: true,
     artworkItemId: 'art-solaris',
     seriesName: '',
-    seasonNumber: '',
-    episodeNumber: '',
     playMethod: 'DirectStream',
     state: 'playing',
     progressPct: 64.0,
@@ -1656,8 +1646,8 @@ function buildFixtures(options = {}) {
     hwAccel: '',
     transcodeReasons: ['ContainerNotSupported'],
     bufferedSecs: 110,
-    bandwidthMbps: '18.6',
-    bitrateBps: '18600000',
+    bandwidthMbps: 18.6,
+    bitrateBps: 18600000,
     sessionDataBytes: 8_920_000_000,
     startedAt: isoAgo(3840_000),
     startedAtObserved: true,
@@ -2527,7 +2517,7 @@ function buildFixtures(options = {}) {
           public_key: fakePubKey(101),
           allowed_ips: '10.66.66.2/32, fd42:42:42::2/128',
           endpoint: '198.51.100.14:53142',
-          latest_handshake: Math.floor((nowMs - 14_000) / 1000),
+          latest_handshake: String(Math.floor((nowMs - 14_000) / 1000)),
           transfer_rx: String(48_318_382_080),
           transfer_tx: String(192_414_534_860),
           persistent_keepalive: 25,
@@ -2539,7 +2529,7 @@ function buildFixtures(options = {}) {
           public_key: fakePubKey(102),
           allowed_ips: '10.66.66.3/32, fd42:42:42::3/128',
           endpoint: '203.0.113.88:41904',
-          latest_handshake: Math.floor((nowMs - 42_000) / 1000),
+          latest_handshake: String(Math.floor((nowMs - 42_000) / 1000)),
           transfer_rx: String(12_884_901_888),
           transfer_tx: String(64_424_509_440),
           persistent_keepalive: 25,
@@ -2551,7 +2541,7 @@ function buildFixtures(options = {}) {
           public_key: fakePubKey(105),
           allowed_ips: '10.66.66.6/32',
           endpoint: '198.51.100.77:51820',
-          latest_handshake: Math.floor((nowMs - 65_000) / 1000),
+          latest_handshake: String(Math.floor((nowMs - 65_000) / 1000)),
           transfer_rx: String(314_572_800),
           transfer_tx: String(125_829_120),
           persistent_keepalive: 25,
@@ -2563,7 +2553,7 @@ function buildFixtures(options = {}) {
           public_key: fakePubKey(103),
           allowed_ips: '10.66.66.4/32, 192.0.2.0/24',
           endpoint: '192.0.2.19:51820',
-          latest_handshake: Math.floor((nowMs - 2 * 3600_000) / 1000),
+          latest_handshake: String(Math.floor((nowMs - 2 * 3600_000) / 1000)),
           transfer_rx: String(214_748_364_800),
           transfer_tx: String(310_421_123_456),
           persistent_keepalive: 25,
@@ -2575,7 +2565,7 @@ function buildFixtures(options = {}) {
           public_key: fakePubKey(104),
           allowed_ips: '10.66.66.5/32',
           endpoint: '',
-          latest_handshake: 0,
+          latest_handshake: '0',
           transfer_rx: '0',
           transfer_tx: '0',
           persistent_keepalive: 25,
@@ -3657,6 +3647,7 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
   await page.route(/\/api(\/v1)?\/auth\/me(?:\?.*)?$/, (route) =>
     json(route, fixtures.user),
   );
+  await page.route('**/api/v1/auth/sessions/activity', (route) => route.fulfill({ status: 204 }));
   await page.route(/\/api\/v1\/auth\/ws\/ticket(?:\?.*)?$/, (route) =>
     json(route, { ticket: 'mock-ws-ticket-atlas' }),
   );
@@ -3664,10 +3655,14 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
     route.fulfill({ status: 200, contentType: 'image/svg+xml', body: buildAvatarSvg() }),
   );
 
-  // FlowAI provider catalog and CLI status. A catalog without providers makes
-  // the UI build its pickers from the settings fixture.
+  // FlowAI provider catalog and CLI status. For a cloud provider without
+  // models the page offers its own list.
   await page.route(/\/api\/v1\/auth\/ai\/catalog(?:\?.*)?$/, (route) =>
-    json(route, {}),
+    json(route, {
+      defaultProvider: 'gemini',
+      defaultModel: fixtures.settings.aiModel,
+      providers: ['gemini', 'openai', 'anthropic'].map((id) => ({ id, kind: 'cloud', configured: true, source: 'key', selectable: true })),
+    }),
   );
   await page.route(/\/api\/v1\/admin\/ai\/providers\/status(?:\?.*)?$/, (route) =>
     json(route, {
@@ -3704,6 +3699,10 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
   await page.route(/\/api(\/v1)?(\/auth)?\/system\/metrics(?:\?.*)?$/, (route) =>
     json(route, fixtures.metrics),
   );
+  await page.route(/\/api\/v1\/auth\/system\/network\/apps(?:\?.*)?$/, (route) => {
+    const days = Number(new URL(route.request().url()).searchParams.get('days') ?? 30);
+    return json(route, { days, status: 'starting', measured_since: null, apps: [] });
+  });
   await page.route(/\/api(\/v1)?(\/auth)?\/system\/hardware(?:\?.*)?$/, (route) =>
     json(route, fixtures.hardware),
   );
@@ -3733,7 +3732,7 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
 
   // Notifications & Pending Approvals
   await page.route(/\/api(\/v1)?(\/auth)?\/notifications(?:\?.*)?$/, (route) =>
-    json(route, fixtures.notifications),
+    json(route, { notifications: fixtures.notifications, unread_count: fixtures.notifications.filter((n) => !n.read).length }),
   );
   await page.route(/\/api(\/v1)?\/admin\/notifications\/channels(?:\?.*)?$/, (route) =>
     json(route, { channels: fixtures.notificationChannels }),
@@ -3780,7 +3779,7 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
     const id = Number(m?.[1]);
     const found = [...fixtures.pendingActions, ...fixtures.resolvedActions].find((a) => a.id === id)
       || fixtures.pendingActions[0];
-    return json(route, { action: found });
+    return json(route, found);
   });
 
   // FileShare, MediaFlow, Users, Quotas, Backups
@@ -3857,7 +3856,7 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
     json(route, fixtures.users),
   );
   await page.route(/\/api(\/v1)?\/admin\/quotas(?:\?.*)?$/, (route) =>
-    json(route, fixtures.quotas),
+    json(route, { quotas: fixtures.quotas }),
   );
   await page.route(/\/api(\/v1)?\/admin\/backup\/list(?:\?.*)?$/, (route) =>
     json(route, fixtures.backups),
@@ -4313,8 +4312,7 @@ async function installMocks(page, fixtures, unmockedLog, options = {}) {
   await page.route(/\/api\/v1\/admin\/audit-log(?:\?.*)?$/, (route) =>
     json(route, {
       total: 1284,
-      logs: fixtures.auditLogs,
-      items: fixtures.auditLogs,
+      entries: fixtures.auditLogs,
     }),
   );
 }
