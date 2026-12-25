@@ -146,7 +146,7 @@ function contentSecurityPolicy(status, target, host) {
  */
 export async function startStaticServer(directory) {
   if (!fs.existsSync(path.join(directory, 'index.html'))) {
-    const error = new Error(`No web bundle in ${path.resolve(directory)}. Run "bash scripts/build_wasm_frontend.sh --stage" in the repository root, or set AETHERFLOW_WEB_DIST to a folder with a built bundle.`);
+    const error = new Error(`No web bundle in ${path.resolve(directory)}. Run "bash scripts/build_wasm_frontend.sh --fast --stage" in the repository root, or set AETHERFLOW_WEB_DIST to a folder with a built bundle.`);
     error.stack = error.message;
     throw error;
   }
