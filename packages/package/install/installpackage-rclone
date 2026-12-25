@@ -126,11 +126,11 @@ if [[ "$VFS_WAS_ACTIVE" == 1 && "$(systemctl show --value -p User rclone-vfs)" =
     mapfile -t obstacles < <("$RCLONE_BINARY" config dump --config=/etc/rclone/rclone.conf --ask-password=false 2>/dev/null |
         rclone_local_obstacles rclone 60 2>/dev/null || echo unknown)
     if [[ "${#obstacles[@]}" == 3 ]]; then
-        obstacle="Nothing was changed. The new version mounts your remote as the account 'rclone', which can't use ${obstacles[0]}. Run this as root, then update again: \`${obstacles[1]}\` ${obstacles[2]}"
+        obstacle="Nothing was changed. The new version mounts your remote as 'rclone', which can't use ${obstacles[0]}. Run as root, then update again: \`${obstacles[1]}\` ${obstacles[2]}"
         # The receipt is cut after 300 bytes, and half a command is no use to anyone.
         receipt="$obstacle"
         if (( $(wc -c <<<"$obstacle") > 300 )); then
-            receipt="Nothing was changed. The new version mounts your remote as the account 'rclone', which first needs access to files on this server. The command for that is in ${LOGFILE}."
+            receipt="Nothing was changed. The new version mounts your remote as 'rclone', which first needs access to files on this server. The command for that is in ${LOGFILE}."
         fi
         af_write_failure_receipt 1 preflight permission_denied "$receipt"
         print_error "$obstacle"

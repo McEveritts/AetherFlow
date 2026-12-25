@@ -238,7 +238,7 @@ for writes, access in (True, 'rwX'), (False, 'rX'):
     if folders[writes]:
         commands.append(f'setfacl -R -m u:{name}:{access},d:u:{name}:{access} {quoted(folders[writes])}')
 if commands:
-    effects.append(f"It only adds access for '{name}'. Owners stay as they are.")
+    effects.append("It only adds access, but SSH keys or databases in there may stop working.")
 for key in dict.fromkeys(keys):
     copy = '/etc/rclone/copy-of-' + key[1:].replace('/', '_')  # removal looks for this name
     commands.append(f'install -o {name} -m 600 {quoted([key])} {quoted([copy])}')
