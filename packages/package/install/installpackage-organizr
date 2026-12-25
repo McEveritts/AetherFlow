@@ -35,6 +35,15 @@ fi
 
 require_root
 validate_config_paths /var/www/organizr/.af-directory-check
+refuse() {
+    af_write_failure_receipt 1 preflight unsupported_version "$1"
+    print_error "$1"
+    exit 1
+}
+# Versions 1 and 2 keep users and settings in different ways, so neither can take over from the other.
+if [[ ! -e /var/www/organizr/api && ( -e /var/www/organizr/user.php || -e /var/www/organizr/config ) ]]; then
+    refuse "Nothing was changed. Organizr 1 is in /var/www/organizr. AetherFlow installs Organizr 2, which can't use its data. To switch, save a copy of that folder, remove Organizr with its data, and install it again."
+fi
 log_info "Starting installation for ${PACKAGE_NAME}..."
 report_progress 15 "Installing Apache and PHP dependencies for Organizr..."
 
@@ -47,10 +56,10 @@ report_progress 45 "Cloning Organizr repository..."
 REPO_URL="https://github.com/causefx/Organizr.git"
 BUILD_DIR="$(mktemp -d /var/www/.organizr-build.XXXXXX)"
 trap '[[ -z "$BUILD_DIR" ]] || rm -rf "$BUILD_DIR"' EXIT
-git_stage_exact_revision "$REPO_URL" "$BUILD_DIR" "${AF_TARGET_VERSION:-}"
-ORGANIZR_VERSION="${AF_STAGED_GIT_VERSION#release-}"
-ORGANIZR_VERSION="${ORGANIZR_VERSION#Release-}"
-ORGANIZR_VERSION="${ORGANIZR_VERSION#[vV]}"
+# Version 2 has no tags. It is the default branch, v2-master.
+git_stage_exact_revision "$REPO_URL" "$BUILD_DIR" "${AF_TARGET_VERSION:-}" head
+grep -qE "version = '2\." "$BUILD_DIR/api/classes/organizr.class.php" 2>/dev/null ||
+    refuse "Nothing was changed. The download is not Organizr 2${AF_TARGET_VERSION:+ (requested: $AF_TARGET_VERSION)}."
 RUNTIME_BACKUP="$(af_create_recovery_backup_dir "af-web-runtime-")"
 APACHE_CONFIG_BACKED_UP=false
 RUNTIME_SNAPSHOT_READY=false
@@ -132,18 +141,27 @@ if [[ -d /var/www/organizr ]]; then
         ! -name .af-version ! -name composer.json ! -name composer.lock \
         ! -name package.json ! -name package-lock.json -exec cp -a -t "$BUILD_DIR" -- {} +
 fi
-if [[ -d /var/www/organizr/api/config ]]; then
+# Everything that Organizr and its users add. Newer versions keep it in data/ and move it there from the older places.
+as_www_data() { run_as_app_account www-data /var/www "$@"; }
+database="$(as_www_data cat /var/www/organizr/data/config/config.php /var/www/organizr/api/config/config.php 2>/dev/null |
+    sed -nE "s/^\s*'db(Location|Name)' => '(.*)',?$/\1 \2/p" | sort -u -k1,1 | cut -d' ' -f2- | tr -d '\n')" || true
+[[ "$database" != /var/www/organizr/data/* ]] || database=""
+for kept in data api/config api/db api/functions/cert/custom.pem api/pages/custom api/plugins/plexLibraries \
+    api/v2/routes/custom plugins/images/faviconCustom plugins/images/userTabs "${database#/var/www/organizr/}"; do
+    [[ -n "$kept" && "/$kept" != //* && "/$kept" != */../* && -e "/var/www/organizr/$kept" ]] || continue
     # Copies without following links: the web server's account can change this folder.
-    safe_restore_path_from_backup /var/www/organizr/api/config "$RUNTIME_BACKUP/api-config"
-    mkdir -p "$BUILD_DIR/api/config"
-    cp -a -- "$RUNTIME_BACKUP/api-config/." "$BUILD_DIR/api/config/"
-fi
-replace_app_tree "$BUILD_DIR" /var/www/organizr api/db
+    mkdir -p "$(dirname "$BUILD_DIR/$kept")"
+    safe_restore_path_from_backup "/var/www/organizr/$kept" "$BUILD_DIR/$kept"
+done
+# The new version's own files win, such as api/config/default.php.
+af_logged git -C "$BUILD_DIR" checkout -- .
+# Both sides are version 2. An older record can be a number or a branch name, which can't be compared with a commit.
+rm -f -- /var/www/organizr/.af-version
+replace_app_tree "$BUILD_DIR" /var/www/organizr
 BUILD_DIR=""
-queue_app_version /var/www/organizr/.af-version "${ORGANIZR_VERSION}"
+queue_app_version /var/www/organizr/.af-version "$AF_STAGED_GIT_VERSION"
 chown -hRP www-data:www-data /var/www/organizr
 # Everything in here belongs to www-data now, so that account sets the modes.
-as_www_data() { run_as_app_account www-data /var/www "$@"; }
 as_www_data find -P /var/www/organizr -type d -exec chmod 0750 -- {} +
 as_www_data find -P /var/www/organizr -type f -exec chmod 0640 -- {} +
 if [[ -d /var/www/organizr/api/config && ! -L /var/www/organizr/api/config ]]; then
@@ -151,6 +169,9 @@ if [[ -d /var/www/organizr/api/config && ! -L /var/www/organizr/api/config ]]; t
     if [[ -f /var/www/organizr/api/config/config.php && ! -L /var/www/organizr/api/config/config.php ]]; then
         as_www_data chmod 0600 -- /var/www/organizr/api/config/config.php
     fi
+fi
+if [[ -d /var/www/organizr/data && ! -L /var/www/organizr/data ]]; then
+    as_www_data chmod 0700 -- /var/www/organizr/data
 fi
 if [[ -d /var/www/organizr/api/db && ! -L /var/www/organizr/api/db ]]; then
     as_www_data chmod 0700 -- /var/www/organizr/api/db

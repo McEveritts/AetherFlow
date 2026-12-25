@@ -431,7 +431,7 @@ The remaining 84 Marketplace packages do not display an **Update channel** selec
 | `listenarr` | upstream ships pre-releases only; AetherFlow already tracks them |
 | `unpackerr` | unstable feed trails stable and has MD5 checksums only |
 | `syncthing` | AetherFlow stable still tracks the frozen v1 line; v2 nightly can't switch back (one-way DB migration) |
-| `organizr` | v2-develop unchanged since May 2026 and identical to v2-master |
+| `organizr` | stable already tracks every v2-master commit (version 2 has no release tags) |
 | `readarr` | retired upstream |
 | `librespeed` | built into AetherFlow |
 | `piped` | stable already builds every upstream commit (no releases exist) |
