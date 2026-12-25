@@ -130,14 +130,16 @@ if [[ ! ( -L "$UNIT_PATH" && "$(readlink "$UNIT_PATH" 2>/dev/null || true)" == "
 fi
 
 purge_systemd_unit "$SERVICE_NAME"
+ACCOUNT_PROVENANCE="$(verify_dagu_account_marker "$ACCOUNT_MARKER" "$APP_USER" 2>/dev/null || true)"
+if [[ -n "$ACCOUNT_PROVENANCE" ]]; then
+    end_app_account_processes "$APP_USER"
+fi
 
 report_progress 60 "Removing ${APP_LABEL} binaries..."
 safe_rm_rf "$APP_INSTALL_DIR"
 
 if [[ "${DELETE_DATA:-false}" == true ]]; then
     report_progress 80 "Purging ${APP_LABEL} data, configuration, backups, and owned service account..."
-    ACCOUNT_PROVENANCE=""
-    ACCOUNT_PROVENANCE="$(verify_dagu_account_marker "$ACCOUNT_MARKER" "$APP_USER" 2>/dev/null || true)"
     # Delete the owned service account BEFORE removing /etc/dagu (and its
     # provenance marker) so a mid-purge account deletion failure preserves
     # ownership provenance for retries.

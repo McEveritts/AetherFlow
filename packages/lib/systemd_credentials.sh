@@ -895,12 +895,33 @@ wait_for_service_ready() {
     return 1
 }
 
-# For an account that belongs to one app. Anyone in that app's desktop can ask systemd to keep programs
-# of the account running without the service (linger), so end everything that still runs as it.
+# Runs a command as the account an app runs as: ACCOUNT HOME COMMAND... For everything inside folders
+# that account can change. Its programs can swap a folder there for a link at any moment, also between a
+# check and the next command; a link then leads nowhere the account couldn't already write. They can also
+# look into this command, so it gets nothing from the installer except its own input and output.
+run_as_app_account() (
+    local account="$1" home="$2" fd
+    shift 2
+    for fd in "/proc/${BASHPID}/fd"/*; do
+        fd="${fd##*/}"
+        if (( fd > 2 )); then exec {fd}>&-; fi
+    done
+    cd /
+    exec setsid -w env -i PATH="$PATH" HOME="$home" LANG=C.UTF-8 runuser -u "$account" -- "$@"
+)
+
+# For an account that belongs to one app. Its users can keep programs running without the service (a
+# desktop, a terminal or a script can ask systemd or cron for that), so end everything that still runs
+# as it. A short name like "novnc" may also be someone else's account: with HOME given, an account that
+# lives somewhere else is left alone.
 end_app_account_processes() {
-    local username="$1" uid
+    local username="$1" home="${2:-}" uid
     uid="$(id -u "$username" 2>/dev/null || true)"
     [[ "$uid" =~ ^[1-9][0-9]*$ ]] || return 0
+    if [[ -n "$home" && "$(getent passwd "$username" | cut -d: -f6)" != "$home" ]]; then
+        print_warn "Not ending programs of account '${username}': its home is not ${home}, so it may not belong to this app."
+        return 0
+    fi
     af_logged loginctl disable-linger "$username" || true
     af_logged timeout 20 systemctl stop "user-${uid}.slice" || true
     for _ in $(seq 1 50); do

@@ -202,6 +202,8 @@ else
     fi
 fi
 
+end_app_account_processes "$APP_USER" /var/lib/nodered
+
 report_progress 60 "Removing Node-RED application tree and private Node.js runtime..."
 safe_rm_rf /opt/nodered /opt/nodered-runtime
 
