@@ -52,7 +52,7 @@ class MarketplaceHelperContractsTest(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(installed.stat().st_mode) & 0o4111, 0o111)
 
 
-    def test_version_file_copy_never_follows_a_link(self):
+    def test_version_file_copy_never_follows_a_link_or_waits_for_a_pipe(self):
         helper = common_functions("copy_app_version_file") + '\ncopy_app_version_file "$@"'
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -67,6 +67,11 @@ class MarketplaceHelperContractsTest(unittest.TestCase):
             result = subprocess.run(["bash", "-c", helper, "copy", version, copy], timeout=10)
             self.assertNotEqual(result.returncode, 0)
             self.assertTrue(copy.is_symlink())
+
+            version.unlink()
+            os.mkfifo(version)
+            result = subprocess.run(["timeout", "5", "bash", "-c", helper, "copy", version, copy])
+            self.assertEqual(result.returncode, 1)
 
     def test_folder_copy_for_an_app_account_keeps_its_files_and_never_follows_a_linked_source(self):
         helper = common_functions("copy_folder_as_app_account") + """
