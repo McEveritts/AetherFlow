@@ -36,7 +36,7 @@ name=${0##*/}
 : "${FAKE_ROOT:=${0%/bin/*}}"
 CALL_LOG=$FAKE_ROOT/calls.jsonl
 S=$FAKE_ROOT/state
-unit=$FAKE_ROOT/etc/systemd/system/af-$FAKE_APP.service
+unit=$FAKE_ROOT/etc/systemd/system/$FAKE_UNIT.service
 log_call "$name" "$@"
 
 case $name in
@@ -291,6 +291,7 @@ def free_port():
 
 class FakeHost:
     app = "tailremote"
+    unit = None
     repo = REPO
     package_name = "tailremote"
     asset_name = "tailremote_{version}_{arch}.deb"
@@ -390,7 +391,7 @@ class FakeHost:
         env.update({
             "PATH": f"{self.root}/bin:/usr/bin:/bin",
             "FAKE_ROOT": str(self.root),
-            "FAKE_APP": self.app,
+            "FAKE_UNIT": self.unit or f"af-{self.app}",
             "FAKE_REPO": self.repo,
             "FAKE_DNS": DNS,
             "LOCK_DIR": str(self.root / "install"),

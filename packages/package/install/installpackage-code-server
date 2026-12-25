@@ -424,7 +424,8 @@ report_progress 70 "Configuring /etc/code-server/config.yaml and runtime directo
 
 # Service is now stopped by stage_app_archive. Re-validate all managed paths and create/fchmod
 # runtime directories fd-based with O_NOFOLLOW|O_DIRECTORY (never following symlinks or recursing
-# into user-writable trees).
+# into user-writable trees). Their owner is set the same way: a program started from the editor can
+# still be running, and could swap .local for a link before a chown by path.
 validate_config_paths \
     /opt/code-server/.af-version \
     /etc/code-server/config.yaml \
@@ -446,9 +447,9 @@ if [[ "$CODE_SERVER_ETC_DIR_EXISTED" != true ]]; then
 fi
 
 python3 -I - /var/lib/code-server /etc/code-server <<'PYEOF'
-import os, pathlib, stat, sys
+import os, pathlib, pwd, stat, sys
 
-def ensure_dir_fd_based(abs_path, mode, subdirs=()):
+def ensure_dir_fd_based(abs_path, mode, uid, gid, subdirs=()):
     path = pathlib.PurePath(abs_path)
     if not path.is_absolute() or ".." in path.parts or len(path.parts) < 2:
         raise ValueError(f"Invalid managed directory path: {abs_path}")
@@ -474,6 +475,7 @@ def ensure_dir_fd_based(abs_path, mode, subdirs=()):
         st = os.fstat(cur_fd)
         if not stat.S_ISDIR(st.st_mode):
             raise ValueError(f"Expected directory: {abs_path}")
+        os.fchown(cur_fd, uid, gid)
         os.fchmod(cur_fd, mode)
 
         for rel in subdirs:
@@ -493,30 +495,23 @@ def ensure_dir_fd_based(abs_path, mode, subdirs=()):
                     sub_st = os.fstat(sub_fd)
                     if not stat.S_ISDIR(sub_st.st_mode):
                         raise ValueError(f"Expected directory: {abs_path}/{rel}")
+                    os.fchown(sub_fd, uid, gid)
                     os.fchmod(sub_fd, mode)
             finally:
                 os.close(sub_fd)
     finally:
         os.close(cur_fd)
 
+account = pwd.getpwnam("code-server")
 ensure_dir_fd_based(
     sys.argv[1],
     0o750,
+    account.pw_uid,
+    account.pw_gid,
     subdirs=("data", "extensions", "workspace", ".config", ".local", ".local/share", ".cache"),
 )
-ensure_dir_fd_based(sys.argv[2], 0o750)
+ensure_dir_fd_based(sys.argv[2], 0o750, 0, account.pw_gid)
 PYEOF
-
-chown -h root:code-server /etc/code-server
-chown -h code-server:code-server \
-    /var/lib/code-server \
-    /var/lib/code-server/data \
-    /var/lib/code-server/extensions \
-    /var/lib/code-server/workspace \
-    /var/lib/code-server/.config \
-    /var/lib/code-server/.local \
-    /var/lib/code-server/.local/share \
-    /var/lib/code-server/.cache
 
 # Snapshot /var/lib/code-server/extensions/extensions.json (file only, not the
 # extension tree) inside AF_ARCHIVE_BACKUP so a VS Code version bump that

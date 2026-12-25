@@ -37,6 +37,7 @@ log_info "Starting removal for ${PACKAGE_NAME}..."
 report_progress 20 "Stopping and removing ${SERVICE_NAME}.service..."
 
 purge_systemd_unit "${SERVICE_NAME}"
+end_app_account_processes code-server /var/lib/code-server
 
 report_progress 55 "Removing code-server runtime binaries..."
 if [[ -L /usr/local/bin/code-server && "$(readlink /usr/local/bin/code-server 2>/dev/null || true)" == "/opt/code-server/bin/code-server" ]]; then
