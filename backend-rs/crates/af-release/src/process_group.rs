@@ -520,9 +520,10 @@ fn report_early_error<T, R>(
 /// Kills the group while the leader still pins its PGID, re-signals against
 /// fork races while draining non-leader members before reaping the leader,
 /// then awaits leader reaping and any fallback group exit under a single
-/// `GROUP_REAP_GRACE` early-report deadline. If cleanup exceeds `GROUP_REAP_GRACE`,
-/// the caller ALWAYS receives an error (never `Ok`) immediately while this detached
+/// `GROUP_REAP_GRACE` early-report deadline. If cleanup is still running at that deadline,
+/// the caller receives an error (never `Ok`) immediately while this detached
 /// supervisor retains caller guards (`guard`, `command`, `ticket`) until full cleanup finishes.
+/// Cleanup that finished late, for example because the machine is busy, is not an error.
 async fn finish_and_reap_group<T, R, F>(
     group: Option<u32>,
     child: &mut Child,
@@ -612,7 +613,10 @@ where
         }
     }
 
-    let status = {
+    // On Linux the leader is a zombie by now, so this reaps it at once, also after the deadline.
+    let status = if let Ok(Some(status)) = child.try_wait() {
+        Ok(status)
+    } else {
         let wait_fut = child.wait();
         tokio::pin!(wait_fut);
         tokio::select! {
@@ -1215,6 +1219,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out.stdout.len(), 64);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_finished_command_is_not_reported_as_timed_out_when_cleanup_was_slow() {
+        // Without the fix each round fails about every second time.
+        for _ in 0..20 {
+            let mut child = shell("exit 7").process_group(0).spawn().unwrap();
+            let group = child.id();
+            wait_leader_exit_without_reap(group, None).await.unwrap();
+            let (send, _receive) = oneshot::channel::<io::Result<ExitStatus>>();
+            let (_, result) = finish_and_reap_group_with_grace(
+                group,
+                &mut child,
+                Ok(()),
+                send,
+                Duration::ZERO, // the deadline has passed before cleanup ends
+                |status, _| status,
+            )
+            .await
+            .expect("reported an error although cleanup was complete");
+            assert_eq!(result.unwrap().code(), Some(7));
+        }
     }
 
     #[tokio::test]
