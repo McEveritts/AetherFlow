@@ -85,8 +85,10 @@ frontend-rs-checks:
     - cargo audit --file frontend-rs/Cargo.lock
     - python3 scripts/finalize_wasm_assets.py --self-test
 
+# The builds start at once: they use nothing from the checks.
 frontend-rs-build:
   stage: build
+  needs: []
   <<: [*rust_env, *skip_on_nightly_push]
   variables:
     CARGO_PROFILE_RELEASE_LTO: "off"
@@ -150,6 +152,7 @@ backend-rs-checks:
 
 backend-rs-build:
   stage: build
+  needs: []
   <<: [*rust_env, *skip_on_nightly_push]
   variables:
     CARGO_PROFILE_RELEASE_LTO: "off"
