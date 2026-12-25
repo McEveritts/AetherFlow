@@ -134,9 +134,9 @@ for grp in video render; do
         usermod -a -G "$grp" af-mcvnc
     fi
 done
+# Root makes only the home. Anyone in the desktop can put a link inside it, and install -d would then
+# hand the link's target to that account. The service creates the rest as the account itself.
 install -d -m 700 -o af-mcvnc -g af-mcvnc "$DATA_DIR"
-install -d -m 700 -o af-mcvnc -g af-mcvnc "${DATA_DIR}/.local/share/mcvnc"
-install -d -m 700 -o af-mcvnc -g af-mcvnc "${DATA_DIR}/runtime"
 install -d -m 755 "$CONFIG_DIR"
 queue_app_version "${DATA_DIR}/.af-version" "$VERSION"
 
@@ -180,6 +180,7 @@ Environment=XDG_DATA_HOME=${DATA_DIR}/.local/share
 Environment=XDG_RUNTIME_DIR=${DATA_DIR}/runtime
 Environment=WAYLAND_DISPLAY=wayland-mcvnc-0
 EnvironmentFile=-${CONFIG_DIR}/mcvnc.env
+ExecStartPre=/usr/bin/install -d -m 700 ${DATA_DIR}/.local/share/mcvnc ${DATA_DIR}/runtime
 ExecStart=/usr/local/bin/mcvnc play --bind \${MCVNC_BIND} --device \${MCVNC_DEVICE} --preset \${MCVNC_PRESET} --fps \${MCVNC_FPS} --qp \${MCVNC_QP}
 Restart=on-failure
 RestartSec=5
@@ -214,7 +215,6 @@ if [[ "$READY" != "true" ]]; then
 fi
 systemctl is-active --quiet af-mcvnc.service
 commit_app_versions
-chown af-mcvnc:af-mcvnc "${DATA_DIR}/.af-version"
 write_lock mcvnc
 if declare -F af_emit_readiness_record >/dev/null 2>&1; then
     af_emit_readiness_record "af-mcvnc.service" "$MCVNC_READY_URL" true false

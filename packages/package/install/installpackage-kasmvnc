@@ -220,12 +220,34 @@ if [[ -L "$DATA_DIR" || -L "${DATA_DIR}/.vnc" ]]; then
     print_error "Refusing symlinked KasmVNC state directory"
     exit 1
 fi
+# Anyone in the desktop can change its home at any moment, also between a check and the next command.
+# So root makes only the home, and everything inside is written by the desktop's own account: a link
+# then leads nowhere that account couldn't already write. Its other programs can look into these
+# commands, so they get nothing from the installer except their own input and output.
+as_desktop_account() (
+    local fd
+    for fd in "/proc/${BASHPID}/fd"/*; do
+        fd="${fd##*/}"
+        if (( fd > 2 )); then exec {fd}>&-; fi
+    done
+    cd /
+    exec setsid -w env -i PATH="$PATH" HOME="$DATA_DIR" LANG=C.UTF-8 runuser -u af-kasmvnc -- "$@"
+)
 install -d -m 755 -o af-kasmvnc -g af-kasmvnc "$DATA_DIR"
-install -d -m 700 -o af-kasmvnc -g af-kasmvnc "${DATA_DIR}/.vnc"
+as_desktop_account install -d -m 700 "${DATA_DIR}/.vnc"
 install -d -m 755 "$CONFIG_DIR"
+# An admin who changes one of these with sudo can leave a file the desktop can't read. Give it the owner
+# of its folder, through an open file that was reached without following a link.
+safe_config_python "${DATA_DIR}/.kasmpasswd" "${DATA_DIR}/.vnc/kasmvnc.yaml" "${DATA_DIR}/.vnc/xstartup" <<'PYEOF'
+for filename in sys.argv[1:]:
+    with ManagedConfig(filename, create_parents=False) as config:
+        folder = os.fstat(config.directory)
+        if config.metadata and config.metadata.st_uid != folder.st_uid:
+            os.fchown(config.descriptor, folder.st_uid, folder.st_gid)
+PYEOF
 
 report_progress 70 "Configuring an authenticated, loopback-only desktop..."
-validate_config_paths "${DATA_DIR}/.kasmpasswd" "${CONFIG_DIR}/aetherflow-password" "${DATA_DIR}/.vnc/xstartup"
+validate_config_paths "${CONFIG_DIR}/aetherflow-password"
 if [[ ! -s "${DATA_DIR}/.kasmpasswd" ]]; then
     if [[ ! -s "${CONFIG_DIR}/aetherflow-password" ]]; then
         (umask 077; openssl rand -hex 24 > "${CONFIG_DIR}/aetherflow-password")
@@ -233,34 +255,35 @@ if [[ ! -s "${DATA_DIR}/.kasmpasswd" ]]; then
     chmod 600 "${CONFIG_DIR}/aetherflow-password"
     chown root:root "${CONFIG_DIR}/aetherflow-password"
     PASSWORD="$(cat "${CONFIG_DIR}/aetherflow-password")"
-    printf '%s\n%s\n' "$PASSWORD" "$PASSWORD" | af_logged /usr/bin/kasmvncpasswd -u admin -r -w "${DATA_DIR}/.kasmpasswd"
+    # Only the hash leaves this root-only folder.
+    PASSWORD_DIR="$(mktemp -d "${TMP_DIR}/password.XXXXXX")"
+    printf '%s\n%s\n' "$PASSWORD" "$PASSWORD" | af_logged /usr/bin/kasmvncpasswd -u admin -r -w "${PASSWORD_DIR}/hash"
     unset PASSWORD
+    as_desktop_account sh -c 'umask 077; cat > "$1"' _ "${DATA_DIR}/.kasmpasswd" < "${PASSWORD_DIR}/hash"
 fi
-chmod 600 "${DATA_DIR}/.kasmpasswd"
-chown af-kasmvnc:af-kasmvnc "${DATA_DIR}/.kasmpasswd"
+as_desktop_account chmod 600 "${DATA_DIR}/.kasmpasswd"
 TLS_CERT="/etc/kasmvnc/kasmvnc.crt"
 TLS_KEY="/etc/kasmvnc/kasmvnc.key"
 VNC_TLS_CERT="${DATA_DIR}/.vnc/aetherflow-cert.pem"
 VNC_TLS_KEY="${DATA_DIR}/.vnc/aetherflow-key.pem"
-if [[ -L "$VNC_TLS_CERT" ]]; then rm -f -- "$VNC_TLS_CERT"; fi
-if [[ -L "$VNC_TLS_KEY" ]]; then rm -f -- "$VNC_TLS_KEY"; fi
-validate_config_paths "$TLS_CERT" "$TLS_KEY" "$VNC_TLS_CERT" "$VNC_TLS_KEY"
+validate_config_paths "$TLS_CERT" "$TLS_KEY"
 if [[ ! -s "$TLS_CERT" || ! -s "$TLS_KEY" ]]; then
     af_logged bash -euc 'umask 077; openssl req -x509 -nodes -newkey rsa:2048 -days 3650 -subj /CN=localhost -keyout "$1" -out "$2"' _ "$TLS_KEY" "$TLS_CERT"
 fi
 chmod 0600 "$TLS_KEY" "$TLS_CERT"
 chown af-kasmvnc:af-kasmvnc "$TLS_KEY" "$TLS_CERT"
-install -m 0600 "$TLS_CERT" "$VNC_TLS_CERT"
-install -m 0600 "$TLS_KEY" "$VNC_TLS_KEY"
-chown af-kasmvnc:af-kasmvnc "$VNC_TLS_CERT" "$VNC_TLS_KEY"
+as_desktop_account install -T -m 0600 "$TLS_CERT" "$VNC_TLS_CERT"
+as_desktop_account install -T -m 0600 "$TLS_KEY" "$VNC_TLS_KEY"
 
 if ! python3 -c 'import yaml' >/dev/null 2>&1; then
     af_logged apt-get install --no-remove -y -qq python3-yaml || true
 fi
 
-for cfg_yaml in "/etc/kasmvnc/kasmvnc.yaml" "${DATA_DIR}/.vnc/kasmvnc.yaml"; do
-    validate_config_paths "$cfg_yaml"
-    python3 - "$cfg_yaml" "$VNC_TLS_CERT" "$VNC_TLS_KEY" "$APP_PORT" <<'PYEOF'
+# Arguments after the file are the command that runs this as another account, if any.
+merge_kasmvnc_yaml() {
+    local cfg_yaml="$1"
+    shift
+    "$@" python3 -I - "$cfg_yaml" "$VNC_TLS_CERT" "$VNC_TLS_KEY" "$APP_PORT" <<'PYEOF'
 import os, sys, tempfile
 try:
     import yaml
@@ -357,18 +380,20 @@ except Exception:
         os.unlink(tmp_file.name)
     raise
 PYEOF
-    chmod 0644 "$cfg_yaml"
-    chown af-kasmvnc:af-kasmvnc "$cfg_yaml"
-done
+    "$@" chmod 0644 "$cfg_yaml"
+}
+validate_config_paths "${CONFIG_DIR}/kasmvnc.yaml"
+merge_kasmvnc_yaml "${CONFIG_DIR}/kasmvnc.yaml"
+chown af-kasmvnc:af-kasmvnc "${CONFIG_DIR}/kasmvnc.yaml"
+merge_kasmvnc_yaml "${DATA_DIR}/.vnc/kasmvnc.yaml" as_desktop_account
 if [[ ! -s "${DATA_DIR}/.vnc/xstartup" ]]; then
-write_config_file "${DATA_DIR}/.vnc/xstartup" 0755 <<'EOF'
+as_desktop_account sh -c 'cat > "$1" && chmod 755 "$1"' _ "${DATA_DIR}/.vnc/xstartup" <<'EOF'
 #!/bin/sh
 unset SESSION_MANAGER
 unset DBUS_SESSION_BUS_ADDRESS
 exec dbus-run-session -- startxfce4
 EOF
 fi
-chown -hRP af-kasmvnc:af-kasmvnc "${DATA_DIR}/.vnc"
 
 # Run display selection in the service namespace, where vncserver will bind.
 write_config_file /usr/local/bin/af-kasmvnc-start 0755 <<'EOF'

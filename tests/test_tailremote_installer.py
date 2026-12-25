@@ -33,9 +33,10 @@ DNS = "desk.example.ts.net"
 # so the commands an install runs dozens of times are answered in sh; the rest goes to FAKE_TOOLS.
 FAKE_HOST = shell_mock(r"""
 name=${0##*/}
+: "${FAKE_ROOT:=${0%/bin/*}}"
 CALL_LOG=$FAKE_ROOT/calls.jsonl
 S=$FAKE_ROOT/state
-unit=$FAKE_ROOT/etc/systemd/system/af-tailremote.service
+unit=$FAKE_ROOT/etc/systemd/system/af-$FAKE_APP.service
 log_call "$name" "$@"
 
 case $name in
@@ -105,7 +106,7 @@ case $name in
         : > "$S/groups/$account"
         exit 0 ;;
     usermod) exit 0 ;;
-    userdel) /usr/bin/rm -f "$S/accounts/$1"; exit 0 ;;
+    userdel) [ ! -e "$S/leftover" ] || exit 8; /usr/bin/rm -f "$S/accounts/$1"; exit 0 ;;
     groupdel) /usr/bin/rm -f "$S/groups/$1"; exit 0 ;;
     install)
         # Not root: drop the ownership options and let the real install make the paths.
@@ -117,7 +118,18 @@ case $name in
             esac
         done
         shift
-        exec /usr/bin/install "$@" ;;
+        /usr/bin/install "$@" || exit
+        [ ! -e "$S/after-install" ] || . "$S/after-install"
+        exit 0 ;;
+    runuser)
+        # Not root: stand in for the account by refusing paths in its home that lead out of it.
+        read -r home < "$S/accounts/$2"
+        shift 3
+        for word; do
+            case $word in "$home"/*) ;; *) continue ;; esac
+            case $(/usr/bin/realpath -m "$word") in "$home"/*) ;; *) echo "$word: Permission denied" >&2; exit 1 ;; esac
+        done
+        PATH=/usr/bin:/bin exec "$@" ;;
     chown | loginctl) exit 0 ;;
     pkill) [ -e "$S/leftover" ] && /usr/bin/rm "$S/leftover"; exit ;;
     sleep) exit 0 ;;
@@ -193,7 +205,7 @@ if name == "curl":
         if word.startswith(("http://", "https://")):
             url = word
         previous = word
-    if url.startswith("http://127.0.0.1:"):
+    if url.startswith(("http://127.0.0.1:", "https://127.0.0.1:")):
         running = (S / "running").exists()
         code = (S / "http_code").read_text().strip() if running else "000"
         sys.stdout.write(write_out.replace("%{http_code}", code))
@@ -253,7 +265,7 @@ raise SystemExit("unexpected host command: %s %s" % (name, args))
 FAKE_COMMANDS = (
     "apt-get", "apt-cache", "dpkg", "dpkg-query", "dpkg-deb", "systemctl", "curl", "tailscale",
     "id", "getent", "useradd", "usermod", "userdel", "groupdel", "install", "chown", "sleep", "timeout",
-    "loginctl", "pkill",
+    "loginctl", "pkill", "runuser",
 )
 
 # common.sh resets PATH, so the fakes are put first again before anything runs.
@@ -278,9 +290,15 @@ def free_port():
 
 
 class FakeHost:
+    app = "tailremote"
+    repo = REPO
+    package_name = "tailremote"
+    asset_name = "tailremote_{version}_{arch}.deb"
+    stubs = STUBS
+
     def __init__(self, test):
         self.test = test
-        self.root = Path(tempfile.mkdtemp(prefix="af-tailremote-")).resolve()
+        self.root = Path(tempfile.mkdtemp(prefix=f"af-{self.app}-")).resolve()
         test.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.port = free_port()
         for directory in ("state/pkg", "state/available", "state/accounts", "state/groups", "state/releases",
@@ -304,13 +322,14 @@ class FakeHost:
             (self.root / "bin" / command).symlink_to(fake)
         stage_common_sh_into(self.root / "packages", rebase_root=self.root)
         for action in ("install", "remove"):
-            source = (ROOT / f"packages/package/{action}/{action}package-tailremote").read_text()
+            source = (ROOT / f"packages/package/{action}/{action}package-{self.app}").read_text()
             source = rebase_host_paths(source, self.root)
             test.assertEqual(find_unrebased_host_paths(source, self.root), [])
-            test.assertEqual(source.count("\nrequire_root\n"), 1)
-            target = self.root / f"packages/package/{action}/{action}package-tailremote"
+            before, loaded, after = source.partition("/packages/common.sh\nfi\n")
+            test.assertTrue(loaded)
+            target = self.root / f"packages/package/{action}/{action}package-{self.app}"
             target.parent.mkdir(parents=True)
-            target.write_text(source.replace("\nrequire_root\n", f"\n{STUBS}\nrequire_root\n"))
+            target.write_text(before + loaded + self.stubs + after)
 
     def path(self, relative):
         return self.root / relative
@@ -331,12 +350,12 @@ class FakeHost:
         }))
 
     def release(self, version, latest=True, digest=True, arch="amd64"):
-        name = f"tailremote_{version}_{arch}.deb"
-        body = f"Package: tailremote\nVersion: {version}\nArchitecture: {arch}\n"
+        name = self.asset_name.format(version=version, arch=arch)
+        body = f"Package: {self.package_name}\nVersion: {version}\nArchitecture: {arch}\n"
         self.write(f"state/assets/{name}", body)
         asset = {
             "name": name,
-            "browser_download_url": f"https://github.com/{REPO}/releases/download/v{version}/{name}",
+            "browser_download_url": f"https://github.com/{self.repo}/releases/download/v{version}/{name}",
         }
         if digest:
             asset["digest"] = "sha256:" + hashlib.sha256(body.encode()).hexdigest()
@@ -371,7 +390,8 @@ class FakeHost:
         env.update({
             "PATH": f"{self.root}/bin:/usr/bin:/bin",
             "FAKE_ROOT": str(self.root),
-            "FAKE_REPO": REPO,
+            "FAKE_APP": self.app,
+            "FAKE_REPO": self.repo,
             "FAKE_DNS": DNS,
             "LOCK_DIR": str(self.root / "install"),
             "AF_TRANSACTION_ROOT": str(self.root / "var/backups/tx"),
@@ -387,7 +407,7 @@ class FakeHost:
         if action != "remove":
             env.setdefault("AF_TAILREMOTE_PORT", str(self.port))
         return subprocess.run(
-            ["bash", str(self.path(f"packages/package/{script}/{script}package-tailremote"))],
+            ["bash", str(self.path(f"packages/package/{script}/{script}package-{self.app}"))],
             env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120,
         )
 

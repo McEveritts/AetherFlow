@@ -75,18 +75,7 @@ fi
 
 report_progress 35 "Stopping the TailRemote desktop..."
 purge_systemd_unit "af-tailremote"
-# Anyone in the desktop can ask systemd to keep programs of this account running without the service
-# (linger). The account belongs only to this app, so end everything that still runs as it.
-APP_UID="$(id -u "$APP_USER" 2>/dev/null || true)"
-if [[ "$APP_UID" =~ ^[1-9][0-9]*$ ]]; then
-    af_logged loginctl disable-linger "$APP_USER" || true
-    af_logged timeout 20 systemctl stop "user-${APP_UID}.slice" || true
-    for _ in $(seq 1 50); do
-        # pkill fails once nothing is left.
-        pkill -KILL -U "$APP_UID" || break
-        sleep 0.1
-    done
-fi
+end_app_account_processes "$APP_USER"
 rm -f -- "$SESSION_BIN"
 af_logged systemctl daemon-reload
 
