@@ -2,12 +2,9 @@
 //! internals without editing the dispatcher, shell or application entry point.
 pub mod ai_chat;
 pub mod audit;
-mod busy;
 pub mod cluster;
-pub mod contracts;
 pub mod fileshare;
 pub mod inbox;
-pub mod l10n;
 pub mod marketplace;
 pub mod mcbrowser;
 pub mod mediaflow;
@@ -18,8 +15,11 @@ pub mod quotas;
 pub mod services;
 pub mod settings;
 pub mod streaming;
-pub(crate) mod typed_feedback;
 pub mod users;
+
+// Moved to `af-web-shared`. Tabs still in this crate keep their old paths.
+pub(crate) use af_web_shared::{boundary::GrantInvalidationBoundary, busy, typed_feedback};
+pub use af_web_shared::{contracts, l10n};
 
 use crate::state::{app, PeerArea, TabId};
 use leptos::prelude::*;
@@ -42,30 +42,6 @@ pub(crate) fn tab_grant_areas(tab: TabId) -> &'static [PeerArea] {
         | TabId::Settings
         | TabId::Notifications
         | TabId::Cluster => &[],
-    }
-}
-
-/// Reusable central invalidation boundary that unmounts and remounts server-scoped
-/// subviews cleanly whenever the active server changes or any listed `PeerArea`
-/// loses read access on the active peer.
-#[component]
-pub(crate) fn GrantInvalidationBoundary(
-    areas: &'static [PeerArea],
-    children: ChildrenFn,
-) -> impl IntoView {
-    let context = app();
-    let owner_key = Memo::new(move |_| {
-        (
-            context.server_epoch.get(),
-            context.areas_revocation_epoch(areas),
-        )
-    });
-    view! {
-        <For
-            each=move || [owner_key.get()]
-            key=|entry| *entry
-            children=move |_| children()
-        />
     }
 }
 

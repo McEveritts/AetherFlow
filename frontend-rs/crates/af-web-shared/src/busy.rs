@@ -3,31 +3,27 @@ use crate::state::{AppContext, PeerArea};
 use leptos::prelude::*;
 use std::collections::BTreeSet;
 
-pub(super) struct BusyGuard {
+pub struct BusyGuard {
     busy: Option<RwSignal<bool>>,
     generation: Option<(RwSignal<u64>, u64)>,
 }
 
 impl BusyGuard {
-    pub(super) fn new(busy: RwSignal<bool>) -> Self {
+    pub fn new(busy: RwSignal<bool>) -> Self {
         Self {
             busy: Some(busy),
             generation: None,
         }
     }
 
-    pub(super) fn for_generation(
-        busy: RwSignal<bool>,
-        generation: RwSignal<u64>,
-        ticket: u64,
-    ) -> Self {
+    pub fn for_generation(busy: RwSignal<bool>, generation: RwSignal<u64>, ticket: u64) -> Self {
         Self {
             busy: Some(busy),
             generation: Some((generation, ticket)),
         }
     }
 
-    pub(super) fn release(&mut self) {
+    pub fn release(&mut self) {
         if let Some(busy) = self.busy.take() {
             if self
                 .generation
@@ -47,24 +43,20 @@ impl Drop for BusyGuard {
 
 /// Release a non-boolean busy signal (such as `String` or `Option<String>`) back
 /// to `T::default()` only when `generation` still matches `ticket`.
-pub(super) struct ValueBusyGuard<T: Default + Send + Sync + 'static> {
+pub struct ValueBusyGuard<T: Default + Send + Sync + 'static> {
     busy: Option<RwSignal<T>>,
     generation: (RwSignal<u64>, u64),
 }
 
 impl<T: Default + Send + Sync + 'static> ValueBusyGuard<T> {
-    pub(super) fn for_generation(
-        busy: RwSignal<T>,
-        generation: RwSignal<u64>,
-        ticket: u64,
-    ) -> Self {
+    pub fn for_generation(busy: RwSignal<T>, generation: RwSignal<u64>, ticket: u64) -> Self {
         Self {
             busy: Some(busy),
             generation: (generation, ticket),
         }
     }
 
-    pub(super) fn release(&mut self) {
+    pub fn release(&mut self) {
         if let Some(busy) = self.busy.take() {
             if self.generation.0.try_get_untracked() == Some(self.generation.1) {
                 let _ = busy.try_update(|slot| *slot = T::default());
@@ -81,14 +73,14 @@ impl<T: Default + Send + Sync + 'static> Drop for ValueBusyGuard<T> {
 
 /// Remove a single busy key from a set signal only when `generation` still
 /// matches `ticket`, preventing stale completions from clearing a newer run.
-pub(super) struct SetBusyGuard {
+pub struct SetBusyGuard {
     busy: Option<RwSignal<BTreeSet<String>>>,
     key: String,
     generation: (RwSignal<u64>, u64),
 }
 
 impl SetBusyGuard {
-    pub(super) fn for_generation(
+    pub fn for_generation(
         busy: RwSignal<BTreeSet<String>>,
         key: String,
         generation: RwSignal<u64>,
@@ -101,7 +93,7 @@ impl SetBusyGuard {
         }
     }
 
-    pub(super) fn release(&mut self) {
+    pub fn release(&mut self) {
         if let Some(busy) = self.busy.take() {
             if self.generation.0.try_get_untracked() == Some(self.generation.1) {
                 let _ = busy.try_update(|set| {
@@ -122,7 +114,7 @@ impl Drop for SetBusyGuard {
 /// fence multi-step dispatches and async mutation completions across in-place
 /// permission downgrades (`Write -> Read -> Write`) and revocations (`-> None`).
 #[derive(Clone, Copy)]
-pub(super) struct AreaFence {
+pub struct AreaFence {
     context: AppContext,
     area: PeerArea,
     require_write: bool,
@@ -135,7 +127,7 @@ pub(super) struct AreaFence {
 }
 
 impl AreaFence {
-    pub(super) fn capture(
+    pub fn capture(
         context: AppContext,
         area: PeerArea,
         require_write: bool,
@@ -156,7 +148,7 @@ impl AreaFence {
         }
     }
 
-    pub(super) fn is_valid(self) -> bool {
+    pub fn is_valid(self) -> bool {
         self.generation.try_get_untracked() == Some(self.ticket)
             && self.context.session_epoch.try_get_untracked() == Some(self.session_epoch)
             && self.context.server_epoch.try_get_untracked() == Some(self.server_epoch)
@@ -176,7 +168,7 @@ mod tests {
 
     #[test]
     fn area_fence_tracks_write_downgrade_revocation_read_only_and_local_modes() {
-        use crate::tabs::cluster::peers::PeersSnapshot;
+        use af_models::api_cluster::PeersSnapshot;
         use serde_json::json;
 
         Owner::new().with(|| {

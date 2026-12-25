@@ -1,6 +1,8 @@
 //! Reactive peer server selection, capability/grant evaluation, and per-server state cache.
-use crate::tabs::cluster::peers::{AccessLevel, AccessMapView, PeerLinkView, PeersSnapshot};
-use crate::tabs::overview::Sample;
+use crate::sample::Sample;
+use af_models::api_cluster::{
+    AccessLevel, AccessMap as AccessMapView, PeerLinkView, PeersSnapshot,
+};
 use af_models::api_notifications::Notification;
 use af_web_core::models::{api_services::ServiceInventory, SystemMetrics};
 use serde_json::Value;

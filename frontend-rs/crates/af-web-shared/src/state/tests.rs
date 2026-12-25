@@ -272,7 +272,7 @@ fn server_switching_partitions_cache_fences_services_and_resets_on_logout() {
         evaluate_active_peer_health, normalize_server_selection, peer_has_capability,
         peer_switch_eligibility, server_accent, ActivePeerHealth, PeerArea,
     };
-    use crate::tabs::cluster::peers::{AccessLevel, PeersSnapshot};
+    use af_models::api_cluster::{AccessLevel, PeersSnapshot};
 
     assert_eq!(normalize_server_selection(None), None);
     assert_eq!(normalize_server_selection(Some("  ".into())), None);
@@ -469,7 +469,7 @@ fn server_switching_partitions_cache_fences_services_and_resets_on_logout() {
 #[test]
 fn remote_settings_and_services_clear_on_revisit_and_live_grant_revocation_and_fence_ordering() {
     use super::server::PeerArea;
-    use crate::tabs::cluster::peers::PeersSnapshot;
+    use af_models::api_cluster::PeersSnapshot;
     use serde_json::Value;
 
     let make_snapshot = |settings_level: &str, services_level: &str| -> PeersSnapshot {
@@ -629,7 +629,7 @@ fn remote_settings_and_services_clear_on_revisit_and_live_grant_revocation_and_f
 
 #[test]
 fn same_user_role_demotion_and_promotion_reset_role_scoped_state_without_logout() {
-    use crate::tabs::cluster::peers::PeersSnapshot;
+    use af_models::api_cluster::PeersSnapshot;
     use serde_json::Value;
 
     let snapshot: PeersSnapshot = serde_json::from_value(json!({

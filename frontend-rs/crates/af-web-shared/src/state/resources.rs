@@ -17,9 +17,9 @@ struct ResourceRead {
 }
 
 #[derive(Default)]
-pub(crate) struct ResourceReads(Option<ResourceRead>);
+pub struct ResourceReads(Option<ResourceRead>);
 
-pub(crate) fn owned_resource_reads() -> StoredValue<ResourceReads, LocalStorage> {
+pub fn owned_resource_reads() -> StoredValue<ResourceReads, LocalStorage> {
     let reads = StoredValue::new_local(ResourceReads::default());
     on_cleanup(move || {
         let _ = reads.try_with_value(ResourceReads::cancel);
@@ -27,20 +27,22 @@ pub(crate) fn owned_resource_reads() -> StoredValue<ResourceReads, LocalStorage>
     reads
 }
 
-pub(crate) struct ResourceReadJob {
+pub struct ResourceReadJob {
     previous: Option<oneshot::Receiver<()>>,
     registration: AbortRegistration,
     finished: oneshot::Sender<()>,
 }
 
 impl ResourceReads {
-    pub(crate) fn cancel(&self) {
+    pub fn cancel(&self) {
         if let Some(read) = &self.0 {
             read.abort.abort();
         }
     }
 
-    pub(crate) fn next(&mut self) -> ResourceReadJob {
+    // Not an iterator: every call stops the read before it.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> ResourceReadJob {
         let previous = self.0.take().map(|read| {
             read.abort.abort();
             read.finished
@@ -59,7 +61,7 @@ impl ResourceReads {
     }
 }
 
-pub(crate) async fn run_resource_read<F: std::future::Future>(
+pub async fn run_resource_read<F: std::future::Future>(
     job: ResourceReadJob,
     work: F,
 ) -> Option<F::Output> {

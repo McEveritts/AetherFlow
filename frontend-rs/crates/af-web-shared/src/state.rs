@@ -7,7 +7,6 @@ mod session;
 mod session_check;
 mod tabs;
 
-use crate::tabs::cluster::peers::{AccessLevel, PeerLinkView, PeersSnapshot};
 pub use server::{
     evaluate_active_peer_health, is_valid_public_remote_host, normalize_server_selection,
     peer_compatibility_supports_management, peer_has_capability, peer_switch_eligibility,
@@ -19,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub use polling::{poll_while_visible, poll_while_visible_or};
 pub(crate) use preferences::fallback_locale;
 pub(crate) use preferences::hydrate_preferences_with;
-pub(crate) use preferences::media_query;
+pub use preferences::media_query;
 #[allow(unused_imports)]
 pub(crate) use preferences::HydratedPreferences;
 pub use preferences::{
@@ -37,7 +36,7 @@ pub use resources::{
     json_rows, json_rows_ref, try_json_rows_ref, use_api, use_api_typed, use_api_typed_when,
     use_api_when, use_typed_api, ApiResource, TypedApiResource,
 };
-pub(crate) use resources::{owned_resource_reads, run_resource_read, ResourceReads};
+pub use resources::{owned_resource_reads, run_resource_read, ResourceReads};
 #[cfg(target_arch = "wasm32")]
 use session::is_spa_fallback_path;
 pub use session::{app, current_path, install_session, navigate, query_param, worker_pool};
@@ -47,7 +46,11 @@ use session::{
 };
 pub use tabs::{clamp_tab_for_role, stroke_icon, TabId};
 
-use af_models::api_notifications::Notification;
+use crate::sample::Sample;
+use af_models::{
+    api_cluster::{AccessLevel, PeerLinkView, PeersSnapshot},
+    api_notifications::Notification,
+};
 use af_web_core::{
     api::{json_body, storage_set, ApiClient, ApiError, INVALID_RESPONSE},
     models::{api_services::ServiceInventory, PackageProgressEvent, SystemMetrics, User},
@@ -77,7 +80,7 @@ pub struct LiveError {
     pub services: bool,
 }
 #[derive(Clone, Copy)]
-pub(crate) struct ServicesRequest {
+pub struct ServicesRequest {
     epoch: u64,
     server_epoch: u64,
     grant_epoch: u64,
@@ -85,7 +88,7 @@ pub(crate) struct ServicesRequest {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct SettingsRequest {
+pub struct SettingsRequest {
     epoch: u64,
     server_epoch: u64,
     grant_epoch: u64,
@@ -154,7 +157,7 @@ pub struct AppContext {
     pub services: RwSignal<Option<ServiceInventory>>,
     pub live_error: RwSignal<Option<LiveError>>,
     services_order: RwSignal<RequestOrder>,
-    pub(crate) live_samples: RwSignal<Vec<crate::tabs::overview::Sample>>,
+    pub live_samples: RwSignal<Vec<Sample>>,
     pub connection: RwSignal<ConnectionState>,
     pub pending: RwSignal<usize>,
     pub notifications: RwSignal<Vec<Notification>>,
@@ -765,7 +768,7 @@ impl AppContext {
         true
     }
     /// The newest live report of this job, or `None` when it has not reported yet.
-    pub(crate) fn live_package_job(
+    pub fn live_package_job(
         self,
         package_id: &str,
         job_id: &str,
@@ -784,7 +787,7 @@ impl AppContext {
     }
     /// Records what a package job reports. An installer prints hundreds of lines, so only
     /// the start and the end of a job reload the Marketplace. Returns whether this one did.
-    pub(crate) fn publish_package_progress(self, event: PackageProgressEvent) -> bool {
+    pub fn publish_package_progress(self, event: PackageProgressEvent) -> bool {
         let reload =
             match self.live_package_job(&event.package_id, &event.job_id, &event.started_at) {
                 None => true,
@@ -901,7 +904,7 @@ impl AppContext {
     /// All HTTP Settings readers and writers share a monotonic generation fenced
     /// across session, server, and Settings grant transitions. Fresh authorized GETs
     /// replace stale snapshots without overwriting a newer explicit Settings save.
-    pub(crate) fn begin_settings_request(self) -> SettingsRequest {
+    pub fn begin_settings_request(self) -> SettingsRequest {
         self.settings_order.update(|order| order.issued += 1);
         SettingsRequest {
             epoch: self.session_epoch.get_untracked(),
@@ -910,7 +913,7 @@ impl AppContext {
             generation: self.settings_order.get_untracked().issued,
         }
     }
-    pub(crate) fn finish_settings_request(self, request: SettingsRequest, value: Value) -> bool {
+    pub fn finish_settings_request(self, request: SettingsRequest, value: Value) -> bool {
         if self.session_epoch.try_get_untracked() != Some(request.epoch)
             || self.server_epoch.try_get_untracked() != Some(request.server_epoch)
             || self.area_revocation_epoch_untracked(PeerArea::Settings) != request.grant_epoch
@@ -929,7 +932,7 @@ impl AppContext {
         self.settings.set(value);
         true
     }
-    pub(crate) fn publish_settings_save(self, value: Value) -> bool {
+    pub fn publish_settings_save(self, value: Value) -> bool {
         if self.user.try_get_untracked().flatten().is_none()
             || !self.can_read_area_untracked(PeerArea::Settings)
         {
@@ -945,7 +948,7 @@ impl AppContext {
     }
     /// All HTTP service writers share an ordering with live telemetry. A newer
     /// accepted snapshot, grant revocation, or account reset invalidates an older snapshot.
-    pub(crate) fn begin_services_request(self) -> ServicesRequest {
+    pub fn begin_services_request(self) -> ServicesRequest {
         self.services_order.update(|order| order.issued += 1);
         ServicesRequest {
             epoch: self.session_epoch.get_untracked(),
@@ -954,7 +957,7 @@ impl AppContext {
             generation: self.services_order.get_untracked().issued,
         }
     }
-    pub(crate) fn finish_services_request(
+    pub fn finish_services_request(
         self,
         request: ServicesRequest,
         services: ServiceInventory,
@@ -977,9 +980,9 @@ impl AppContext {
         self.services.set(Some(services));
         true
     }
-    pub(crate) fn publish_metrics(self, metrics: SystemMetrics) {
+    pub fn publish_metrics(self, metrics: SystemMetrics) {
         self.live_samples
-            .update(|samples| crate::tabs::overview::Sample::record_live(samples, &metrics));
+            .update(|samples| Sample::record_live(samples, &metrics));
         self.clear_live_error(false);
         self.metrics.set(Some(metrics));
     }
@@ -997,7 +1000,7 @@ impl AppContext {
     ///
     /// The reason quotes the current reading, so it differs with almost every update.
     /// The first one stays, or a screen reader would announce the notice every second.
-    pub(crate) fn publish_unreadable(self, reason: String, services: bool) {
+    pub fn publish_unreadable(self, reason: String, services: bool) {
         match self.live_error.get_untracked() {
             None => self.live_error.set(Some(LiveError { reason, services })),
             Some(first) if services && !first.services => {
@@ -1007,7 +1010,7 @@ impl AppContext {
         }
     }
 
-    pub(crate) fn publish_live_services(self, services: ServiceInventory) {
+    pub fn publish_live_services(self, services: ServiceInventory) {
         if !self.can_read_area_untracked(PeerArea::Services)
             || self.user.try_get_untracked().flatten().is_none()
         {

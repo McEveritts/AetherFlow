@@ -1,26 +1,24 @@
 //! Shows the state of typed API resources through the pages' existing feedback.
-use super::settings::ResourceFeedback;
+use crate::forms::ResourceFeedback;
 use crate::state::ApiResource;
 use af_web_core::api::{ApiError, INVALID_RESPONSE};
 use leptos::prelude::*;
 use serde_json::{json, Value};
 
 /// The server answered with success, but this build cannot read the body.
-pub(crate) fn is_decode_error(error: &ApiError) -> bool {
+pub fn is_decode_error(error: &ApiError) -> bool {
     error.code.as_deref() == Some(INVALID_RESPONSE)
 }
 
 /// A typed resource in the form the settings feedback and polling helpers take.
 /// They only look at loading, error and whether anything has loaded, so `data`
 /// is a marker and never the response.
-pub(crate) fn feedback_of<T: Send + Sync + 'static>(
-    resource: ApiResource<Option<T>>,
-) -> ApiResource {
+pub fn feedback_of<T: Send + Sync + 'static>(resource: ApiResource<Option<T>>) -> ApiResource {
     feedback_when(resource, Option::is_some)
 }
 
 /// [`feedback_of`] for a document that says in another way whether it has loaded.
-pub(crate) fn feedback_when<T: Send + Sync + 'static>(
+pub fn feedback_when<T: Send + Sync + 'static>(
     resource: ApiResource<T>,
     loaded: fn(&T) -> bool,
 ) -> ApiResource {
@@ -44,9 +42,7 @@ pub(crate) fn feedback_when<T: Send + Sync + 'static>(
 /// endpoints older servers do not have, where any other failure falls back to
 /// the settings.
 #[component]
-pub(crate) fn DecodeFeedback<T: Send + Sync + 'static>(
-    resource: ApiResource<Option<T>>,
-) -> impl IntoView {
+pub fn DecodeFeedback<T: Send + Sync + 'static>(resource: ApiResource<Option<T>>) -> impl IntoView {
     let feedback = feedback_of(resource);
     view! {
         <Show when=move || {
