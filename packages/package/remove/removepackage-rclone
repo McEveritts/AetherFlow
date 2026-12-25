@@ -62,7 +62,7 @@ if [[ "${DELETE_DATA:-false}" == true ]]; then
         [[ -d "$cache" && ! -L "$cache" ]] || continue
         waiting="$(rclone_waiting_uploads "$cache" "" run_as_app_account rclone / || true)"
         if [[ "$waiting" == 0 ]]; then
-            rm -rf -- "$cache"
+            safe_rm_rf "$cache"
         else
             chown -hRP root:root "$cache"
             print_warn "${waiting:-Some} files were never uploaded. They're in ${cache}/vfs/remote; delete that folder if you don't need them."
