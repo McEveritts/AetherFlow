@@ -470,9 +470,9 @@ install_npm_app() (
 )
 
 # Copies an app's version file into a folder only root can change. The app's account may be able to put
-# a link in its place at any moment, so this never follows one.
+# a link or a named pipe in its place at any moment, so this never follows one and never waits for one.
 copy_app_version_file() {
-    cp -PT --remove-destination -- "$1" "$2" || return 1
+    cp -RPT --remove-destination -- "$1" "$2" || return 1
     [[ -f "$2" && ! -L "$2" ]] || return 1
     chmod 0600 -- "$2"
 }
