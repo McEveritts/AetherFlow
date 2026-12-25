@@ -67,6 +67,7 @@ if ! id -u rclone >/dev/null 2>&1; then
     useradd --system --user-group --no-create-home --home-dir /var/lib/rclone --shell /usr/sbin/nologin rclone
 fi
 
+if rclone_mounted && ! mountpoint -q /mnt/remote; then af_logged fusermount -uz /mnt/remote || true; fi
 mkdir -p /etc/rclone /var/lib/rclone/cache /mnt/remote
 # The service and API version probes need to traverse the binary path under the runner's private umask.
 install -d -m 0755 "${RCLONE_RUNTIME_DIR%/*}" "$RCLONE_RUNTIME_DIR"
@@ -108,8 +109,15 @@ if systemctl is-active --quiet rclone-vfs; then VFS_WAS_ACTIVE=1; fi
 rclone_mount_answers() {
     mountpoint -q /mnt/remote && timeout -k 5 30 ls -A /mnt/remote >/dev/null 2>&1
 }
+rclone_mount_is_empty() {
+    [[ -z "$(timeout -k 5 30 ls -A /mnt/remote 2>/dev/null | head -c 1)" ]]
+}
 VFS_ANSWERED=0
-if [[ "$VFS_WAS_ACTIVE" == 1 ]] && rclone_mount_answers; then VFS_ANSWERED=1; fi
+VFS_WAS_EMPTY=1
+if [[ "$VFS_WAS_ACTIVE" == 1 ]] && rclone_mount_answers; then
+    VFS_ANSWERED=1
+    rclone_mount_is_empty || VFS_WAS_EMPTY=0
+fi
 RCLONE_WAS_ACTIVE=0
 if systemctl is-active --quiet rclone; then RCLONE_WAS_ACTIVE=1; fi
 chmod 755 "$RCLONE_BINARY"
@@ -528,6 +536,7 @@ ExecStartPre=+-/bin/mkdir -p /mnt/remote
 ExecStartPre=+-/bin/chown rclone /mnt/remote
 ExecStart=${RCLONE_BIN} mount remote: /mnt/remote --config=/etc/rclone/rclone.conf --vfs-cache-mode=full --allow-other --uid=0 --gid=0 --umask=022 --dir-cache-time=72h
 ExecStop=/bin/fusermount -uz /mnt/remote
+ExecStopPost=-/bin/fusermount -quz /mnt/remote
 Restart=on-failure
 RestartSec=10
 
@@ -553,18 +562,21 @@ if [[ -f /etc/rclone/rclone.conf ]] && grep -qiE '^[[:space:]]*\[remote\][[:spac
         RCLONE_MOUNT_TRIED=1
         mount_started="@$(date +%s)"
         mount_deadline=$((SECONDS + 60))
+        mount_problem() {
+            print_error "Rclone's mount doesn't work as the account 'rclone', which it runs as from this version on. If the remote uses a key file or a local folder, give that account access to it, then update again. Details: journalctl -u rclone-vfs"
+            exit 1
+        }
         mount_refused() {
             journalctl -u rclone-vfs --since "$mount_started" -o cat 2>/dev/null | grep -i 'permission denied'
         }
         af_logged systemctl start rclone-vfs
         while [[ "$VFS_ANSWERED" == 1 ]] && sleep 1 && ! rclone_mount_answers; do
-            if af_logged mount_refused || { (( SECONDS > mount_deadline )) && ! mountpoint -q /mnt/remote; }; then
-                print_error "Rclone's mount doesn't work as the account 'rclone', which it runs as from this version on. If the remote uses a key file or a local folder, give that account access to it, then update again. Details: journalctl -u rclone-vfs"
-                exit 1
-            fi
+            if af_logged mount_refused || { (( SECONDS > mount_deadline )) && ! mountpoint -q /mnt/remote; }; then mount_problem; fi
             # Cloud storage that is offline right now is no reason to fail: the mount keeps trying.
             (( SECONDS <= mount_deadline )) || break
         done
+        # Rclone shows a local folder it may not read as an empty one.
+        if [[ "$VFS_WAS_EMPTY" == 0 ]] && rclone_mount_answers && rclone_mount_is_empty; then mount_problem; fi
     fi
 else
     af_logged systemctl disable rclone-vfs || true

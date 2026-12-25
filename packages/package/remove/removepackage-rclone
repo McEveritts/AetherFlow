@@ -36,9 +36,10 @@ log_info "Starting removal for ${PACKAGE_NAME}..."
 report_progress 20 "Stopping and unmounting rclone-vfs.service..."
 
 purge_systemd_unit "rclone-vfs" "rclone"
-if mountpoint -q /mnt/remote 2>/dev/null; then
+end_app_account_processes rclone /var/lib/rclone
+if rclone_mounted; then
     af_logged fusermount -uz /mnt/remote || true
-    if [[ "${DELETE_DATA:-false}" == true ]] && mountpoint -q /mnt/remote; then
+    if [[ "${DELETE_DATA:-false}" == true ]] && rclone_mounted; then
         print_error "Rclone mount at /mnt/remote is still active"
         exit 1
     fi
@@ -68,7 +69,7 @@ if [[ "${DELETE_DATA:-false}" == true ]]; then
         fi
     done
     [[ ! -d /root/.cache/rclone ]] || find /root/.cache/rclone -type f -user rclone -delete
-    if [[ -d /mnt/remote ]] && ! mountpoint -q /mnt/remote; then chown root /mnt/remote; fi
+    if [[ -d /mnt/remote ]] && ! rclone_mounted; then chown root /mnt/remote; fi
     purge_system_user "rclone" --keep-home
 fi
 af_logged systemctl daemon-reload

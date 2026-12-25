@@ -168,6 +168,11 @@ print(waiting)
 PYEOF
 }
 
+# True as well for a mount that crashed. Nothing can be mounted or read there until it is unmounted.
+rclone_mounted() {
+    grep -q ' /mnt/remote fuse' /proc/self/mounts
+}
+
 # A mount that doesn't run as root may only be used by other accounts when /etc/fuse.conf allows it.
 # "remove" takes back what "add" wrote; a setting that was there before stays.
 rclone_fuse_setting() {
