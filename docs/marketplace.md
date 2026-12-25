@@ -105,6 +105,17 @@ Piped and Invidious are experimental and have [additional installation requireme
 - Dispatcharr stores application state in dedicated, ownership-marked storage at `/var/lib/dispatcharr` (identified by `/var/lib/dispatcharr/.aetherflow-data-owner`, `root:root` mode `0600`, containing `aetherflow-dispatcharr-data-v1:/var/lib/dispatcharr`) and wires `/data` exclusively to that store. If the host already has a real or shared `/data` directory or unmarked legacy storage, AetherFlow refuses automatic adoption during install or update — back up and move the existing directory aside, let the installer initialize `/var/lib/dispatcharr` and its ownership marker, and then copy your data into `/var/lib/dispatcharr`.
 - Ordinary uninstall retains `/var/lib/dispatcharr` and its `/data` compatibility path; explicit purge refuses ambiguous unmarked ownership and retains the data and credentials.
 
+### Rclone
+
+- `rclone-vfs.service` mounts the remote named `remote` at `/mnt/remote` and runs as the account `rclone`. Files in the mount still show as `root:root` with modes `755` and `644`, so other apps use it as before.
+- Installs made before this change mounted it as `root`. The first update or **Repair** switches the account and carries over files that still wait for their upload.
+- If the remote uses a folder or key file on this server that `rclone` can't use, that update stops before it changes anything. The message names each path and gives the command to run as root:
+  - For a folder, `setfacl` adds access for `rclone` only. Owners stay as they are. The command covers the named folders and everything in them. If one of them also holds files that must stay private for another program, such as SSH keys or a PostgreSQL database, point the remote at a narrower folder instead, because those programs may refuse files with an extra entry.
+  - For a key file, `rclone` gets its own copy in `/etc/rclone`. Your key stays as it is. Removing Rclone and its data deletes the copy.
+- New files in a local folder belong to `rclone` on the disk. Before, they belonged to `root`.
+- The mount needs `user_allow_other` in `/etc/fuse.conf`. The installer adds it if it's missing and takes back only its own line on removal. The setting applies to the whole server: any account may then share its own FUSE mounts with other accounts.
+- Removing Rclone with its data keeps files that were never uploaded in `/var/cache/rclone-vfs`.
+
 ### Autoscan
 
 - Autoscan's **Open app** link opens its health endpoint. Configure media targets and webhook senders (such as Sonarr or Radarr Connect) after installation.

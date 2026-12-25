@@ -56,6 +56,7 @@ if [[ "${DELETE_DATA:-false}" == true ]]; then
     purge_app_archive_backups "$PACKAGE_NAME" /usr/bin/rclone require-owner
     validate_config_paths /etc/aetherflow/rclone.env /etc/rclone/rclone.env /etc/rclone/rclone.conf
     rm -f -- /etc/aetherflow/rclone.env /etc/rclone/rclone.env /etc/rclone/rclone.conf
+    rm -f -- /etc/rclone/copy-of-*  # keys, copied with the command the installer gave
     safe_rm_rf /var/lib/rclone
     # Files that were saved to the mount but never uploaded exist nowhere else, so those stay.
     for cache in /var/cache/rclone-vfs /var/cache/rclone-vfs.undone.*; do

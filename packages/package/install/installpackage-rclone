@@ -61,7 +61,7 @@ log_info "Starting installation for ${PACKAGE_NAME}..."
 report_progress 10 "Installing system dependencies and FUSE runtime for Rclone..."
 
 DEBIAN_FRONTEND=noninteractive af_logged apt-get update -y -qq
-DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl unzip ca-certificates fuse3
+DEBIAN_FRONTEND=noninteractive af_logged apt-get install -y -qq curl unzip ca-certificates fuse3 acl
 
 if ! id -u rclone >/dev/null 2>&1; then
     useradd --system --user-group --no-create-home --home-dir /var/lib/rclone --shell /usr/sbin/nologin rclone
@@ -121,6 +121,24 @@ fi
 RCLONE_WAS_ACTIVE=0
 if systemctl is-active --quiet rclone; then RCLONE_WAS_ACTIVE=1; fi
 chmod 755 "$RCLONE_BINARY"
+# Before anything stops: the mount's new account must be able to use what root used on this server.
+if [[ "$VFS_WAS_ACTIVE" == 1 && "$(systemctl show --value -p User rclone-vfs)" =~ ^(root)?$ ]]; then
+    mapfile -t obstacles < <("$RCLONE_BINARY" config dump --config=/etc/rclone/rclone.conf --ask-password=false 2>/dev/null |
+        rclone_local_obstacles rclone 60 2>/dev/null || echo unknown)
+    if [[ "${#obstacles[@]}" == 3 ]]; then
+        obstacle="Nothing was changed. The new version mounts your remote as the account 'rclone', which can't use ${obstacles[0]}. Run this as root, then update again: \`${obstacles[1]}\` ${obstacles[2]}"
+        # The receipt is cut after 300 bytes, and half a command is no use to anyone.
+        receipt="$obstacle"
+        if (( $(wc -c <<<"$obstacle") > 300 )); then
+            receipt="Nothing was changed. The new version mounts your remote as the account 'rclone', which first needs access to files on this server. The command for that is in ${LOGFILE}."
+        fi
+        af_write_failure_receipt 1 preflight permission_denied "$receipt"
+        print_error "$obstacle"
+        exit 1
+    elif [[ "${#obstacles[@]}" != 0 ]]; then
+        print_warn "Couldn't check everything that Rclone's mount uses on this server. From now on it runs as the account 'rclone'. If files are missing in /mnt/remote or can't be saved, give that account access to the folder your remote points at."
+    fi
+fi
 stage_app_archive "$TMP_DIR" "$RCLONE_BIN" "${RCLONE_BINARY#"$TMP_DIR"/}" /etc/rclone "$PACKAGE_NAME" "." /var/lib/rclone "" binary
 ROLLBACK_NEEDED=1
 AF_ARCHIVE_PREVIOUS=false
@@ -533,7 +551,7 @@ CacheDirectory=rclone-vfs
 CacheDirectoryMode=0700
 Environment=RCLONE_CACHE_DIR=${RCLONE_MOUNT_CACHE}
 ExecStartPre=+-/bin/mkdir -p /mnt/remote
-ExecStartPre=+-/bin/chown rclone /mnt/remote
+ExecStartPre=+-/bin/chown --reference=${RCLONE_MOUNT_CACHE} /mnt/remote
 ExecStart=${RCLONE_BIN} mount remote: /mnt/remote --config=/etc/rclone/rclone.conf --vfs-cache-mode=full --allow-other --uid=0 --gid=0 --umask=022 --dir-cache-time=72h
 ExecStop=/bin/fusermount -uz /mnt/remote
 ExecStopPost=-/bin/fusermount -quz /mnt/remote

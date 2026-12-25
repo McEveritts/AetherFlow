@@ -168,6 +168,90 @@ print(waiting)
 PYEOF
 }
 
+# Rclone's mount used to run as root. Finds what the mount uses on this server and root can use, but ACCOUNT
+# can't, and prints three lines: the paths, the command that gives access and what that command does. Reads
+# `rclone config dump`. Fails when SECONDS weren't enough to look through everything and nothing was found yet.
+rclone_local_obstacles() {
+    timeout -k 5 "$(($2 + 10))" python3 -I - "$1" "$2" 3<&0 <<'PYEOF'
+import collections, contextlib, json, os, pathlib, pwd, re, shlex, sys, time
+account, deadline = pwd.getpwnam(sys.argv[1]), time.monotonic() + int(sys.argv[2])
+sections = json.load(os.fdopen(3))
+os.setgroups(os.getgrouplist(account.pw_name, account.pw_gid))
+passages, folders, keys, late = [], {True: [], False: []}, [], False
+
+def blocked(path, *modes):
+    modes = [mode for mode in modes if os.access(path, mode, effective_ids=True)]
+    os.setegid(account.pw_gid)
+    os.seteuid(account.pw_uid)
+    allowed = all(os.access(path, mode, effective_ids=True) for mode in modes)
+    os.seteuid(0)
+    os.setegid(0)
+    return not allowed
+
+def local_folders(remote, seen=()):
+    on_the_fly = re.fullmatch(r':local[^:]*:(.*)', remote, re.S)
+    name, _, path = remote.partition(':')
+    name = name.split(',')[0]
+    if on_the_fly or remote.startswith('/'):
+        yield on_the_fly[1] if on_the_fly else remote, True
+    elif name in sections and name not in seen:
+        about, seen = sections[name], (*seen, name)
+        keys.extend(value for value in about.values()
+                    if value.startswith('/') and os.path.isfile(value) and blocked(value, os.R_OK))
+        if about['type'] == 'local':
+            yield '/' + path, True
+        elif about['type'] == 'alias' and path:
+            yield from local_folders(about['remote'].rstrip('/') + '/' * (about['remote'][-1:] != ':') + path, seen)
+        else:
+            for upstream in shlex.split(about.get('upstreams', '')) or [about.get('remote', '')]:
+                upstream, option = re.fullmatch(r'(?:[^=:/]*=)?(.*?)(:ro|:nc|:writeback)?', upstream, re.S).groups()
+                for folder, writes in local_folders(upstream, seen):
+                    yield folder, writes and option != ':ro'
+
+for top, writes in local_folders('remote:'):
+    passages += [str(parent) for parent in reversed(pathlib.Path(top).parents) if blocked(parent, os.X_OK)]
+    found, waiting = [], collections.deque([top])
+    while waiting and len(found) <= 10 and not late:
+        folder = waiting.popleft()
+        if blocked(folder, os.R_OK, os.X_OK, *[os.W_OK] * writes):
+            found.append(folder)
+            continue
+        with contextlib.suppress(OSError), os.scandir(folder) as entries:
+            for entry in entries:
+                if late := time.monotonic() > deadline:
+                    break
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name != 'lost+found':  # root's own on every disk
+                        waiting.append(entry.path)
+                elif entry.is_file(follow_symlinks=False) and blocked(entry.path, os.R_OK):
+                    found.append(entry.path)
+    folders[writes] += found if len(found) <= 10 else [top]
+
+def quoted(paths):
+    return ' '.join(shlex.quote(path) if path.isprintable() else '$' + repr(os.fsencode(path))[1:]
+                    for path in dict.fromkeys(paths))
+
+commands, effects, name = [], [], account.pw_name
+if passages:
+    commands.append(f'setfacl -m u:{name}:x {quoted(passages)}')
+for writes, access in (True, 'rwX'), (False, 'rX'):
+    if folders[writes]:
+        commands.append(f'setfacl -R -m u:{name}:{access},d:u:{name}:{access} {quoted(folders[writes])}')
+if commands:
+    effects.append(f"It only adds access for '{name}'. Owners stay as they are.")
+for key in dict.fromkeys(keys):
+    copy = '/etc/rclone/copy-of-' + key[1:].replace('/', '_')  # removal looks for this name
+    commands.append(f'install -o {name} -m 600 {quoted([key])} {quoted([copy])}')
+    commands.append(f'sed -i {quoted([f"s|{key}|{copy}|"])} /etc/rclone/rclone.conf')
+if keys:
+    effects.append(f"'{name}' gets its own copy of a key file. Yours stays as it is.")
+if commands:
+    print(quoted(passages + folders[True] + folders[False] + keys), ' && '.join(commands), ' '.join(effects), sep='\n')
+elif late:
+    sys.exit(1)
+PYEOF
+}
+
 # True as well for a mount that crashed. Nothing can be mounted or read there until it is unmounted.
 rclone_mounted() {
     grep -q ' /mnt/remote fuse' /proc/self/mounts

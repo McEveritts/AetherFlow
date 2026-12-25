@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import stat
@@ -93,6 +94,39 @@ class MarketplaceHelperContractsTest(unittest.TestCase):
             self.assertEqual(waiting("forget"), "2\n")
             for part in ("vfs", "vfsMeta"):
                 self.assertEqual(names(part), ["damaged.txt", "waits.txt"])
+
+    @unittest.skipUnless(os.geteuid() == 0, "compares root with another account")
+    def test_rclone_finds_what_its_account_cannot_use(self):
+        helper = common_functions("rclone_local_obstacles") + '\nrclone_local_obstacles nobody "$1"'
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            root.chmod(0o711)
+            media, private, key = root / "media", root / "media/a/private", root / "key"
+            for folder in (media, media / "a", media / "lost+found", private):
+                folder.mkdir()
+            (media / "a/film").write_text("film")
+            key.write_text("key")
+            os.chown(media, 65534, -1), os.chown(media / "a", 65534, -1)
+            for path, mode in ((media, 0o755), (media / "a", 0o755), (media / "a/film", 0o644),
+                               (media / "lost+found", 0o700), (private, 0o700), (key, 0o600)):
+                path.chmod(mode)
+            sections = {
+                "remote": {"type": "union", "upstreams": f"files:media {root}/media/a:ro cloud:x"},
+                "files": {"type": "alias", "remote": str(root)},
+                "cloud": {"type": "sftp", "key_file": str(key)},
+            }
+
+            def obstacles(seconds):
+                return subprocess.run(["bash", "-c", helper, "find", seconds], input=json.dumps(sections),
+                                      capture_output=True, text=True, timeout=30)
+
+            paths, command, _ = obstacles("20").stdout.splitlines()
+            self.assertEqual(paths.split(), [str(private), str(key)])
+            self.assertIn(f"setfacl -R -m u:nobody:rwX,d:u:nobody:rwX {private} && ", command)
+
+            private.chmod(0o755), os.chown(private, 65534, -1), key.chmod(0o644)
+            self.assertEqual((obstacles("20").returncode, obstacles("20").stdout), (0, ""))
+            self.assertEqual(obstacles("0").returncode, 1)
 
     def test_rclone_takes_back_only_its_own_fuse_setting(self):
         for before in ("", "#user_allow_other\n", "mount_max = 10", "user_allow_other\n", " user_allow_other"):
