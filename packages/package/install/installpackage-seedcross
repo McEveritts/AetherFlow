@@ -114,7 +114,7 @@ af_logged run_as_seedcross_builder "$BUILD_DIR/.venv/bin/python" -m pip install 
 if [[ -f "$BUILD_DIR/requirements.txt" ]]; then
     af_logged run_as_seedcross_builder "$BUILD_DIR/.venv/bin/python" -m pip install --no-cache-dir -r "$BUILD_DIR/requirements.txt"
 fi
-python3 - "$BUILD_DIR/.venv" "$INSTALL_DIR/.venv" <<'VENV_PYEOF'
+run_as_seedcross_builder python3 -I - "$BUILD_DIR/.venv" "$INSTALL_DIR/.venv" <<'VENV_PYEOF'
 import os, pathlib, stat, sys
 old_venv, new_venv = sys.argv[1], sys.argv[2]
 old_bytes, new_bytes = old_venv.encode(), new_venv.encode()
@@ -138,7 +138,7 @@ VENV_PYEOF
 chown -hRP root:root "$BUILD_DIR"
 chmod -R go-w,a+rX "$BUILD_DIR"
 
-cat > "$BUILD_DIR/start-seedcross.sh" <<EOF
+write_config_file "$BUILD_DIR/start-seedcross.sh" 0755 <<EOF
 #!/bin/bash
 set -euo pipefail
 cd "${INSTALL_DIR}"
@@ -146,7 +146,6 @@ export DJANGO_SETTINGS_MODULE=af_settings
 "${INSTALL_DIR}/.venv/bin/python" manage.py process_tasks &
 exec "${INSTALL_DIR}/.venv/bin/python" -m gunicorn csui.wsgi:application --bind 127.0.0.1:${APP_PORT} --workers 2
 EOF
-chmod 755 "$BUILD_DIR/start-seedcross.sh"
 stage_app_archive "$BUILD_DIR" "$INSTALL_DIR" "start-seedcross.sh" "$DATA_DIR" "$PACKAGE_NAME" "."
 retain_app_data_directory "$AF_ARCHIVE_BACKUP/app/db" "$DATA_DIR/db"
 rm -rf -- "$INSTALL_DIR/db"
@@ -213,7 +212,7 @@ else:
     safe_write_text(path, json.dumps(runtime), 0o640)
 RUNTIME_PYEOF
 chown -h "${APP_USER}:${APP_USER}" "$DATA_DIR/runtime.json"
-cat > "$INSTALL_DIR/af_settings.py" <<EOF
+write_config_file "$INSTALL_DIR/af_settings.py" 0644 <<EOF
 from csui.settings import *
 import json
 with open("${DATA_DIR}/runtime.json") as runtime_file:
@@ -229,7 +228,6 @@ MIDDLEWARE = list(MIDDLEWARE)
 if "whitenoise.middleware.WhiteNoiseMiddleware" not in MIDDLEWARE:
     MIDDLEWARE.insert(1, "whitenoise.middleware.WhiteNoiseMiddleware")
 EOF
-chmod 644 "$INSTALL_DIR/af_settings.py"
 export DJANGO_SETTINGS_MODULE=af_settings
 
 report_progress 80 "Initializing ${APP_NAME} database and master account..."

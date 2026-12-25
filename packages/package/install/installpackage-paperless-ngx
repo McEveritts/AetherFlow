@@ -252,7 +252,7 @@ fi
 af_logged run_as_paperless_builder "$BUILD_DIR/.venv/bin/pip" install --no-cache-dir gunicorn
 af_logged run_as_paperless_builder "$BUILD_DIR/.venv/bin/pip" install --no-cache-dir psycopg2-binary || true
 test -x "$BUILD_DIR/.venv/bin/python" || { log_error "Failed to verify Paperless-ngx virtual environment"; exit 1; }
-python3 - "$BUILD_DIR/.venv" "/opt/paperless/.venv" <<'VENV_PYEOF'
+run_as_paperless_builder python3 -I - "$BUILD_DIR/.venv" "/opt/paperless/.venv" <<'VENV_PYEOF'
 import os, pathlib, stat, sys
 old_venv, new_venv = sys.argv[1], sys.argv[2]
 old_bytes, new_bytes = old_venv.encode(), new_venv.encode()
@@ -353,8 +353,15 @@ if [[ -f /opt/paperless/src/manage.py ]]; then
     export DJANGO_SUPERUSER_USERNAME="${MASTER_USER}"
     export DJANGO_SUPERUSER_PASSWORD="${MASTER_PASS}"
     export DJANGO_SUPERUSER_EMAIL="${MASTER_USER}@aether.local"
-    af_logged /opt/paperless/.venv/bin/python /opt/paperless/src/manage.py migrate
-    af_logged /opt/paperless/.venv/bin/python /opt/paperless/src/manage.py shell <<'PYEOF'
+    # As the app's own account, like its services. The bundled static files are its own until they're updated.
+    as_paperless() { run_as_paperless_builder env HOME=/var/lib/paperless "$@"; }
+    if [[ -d /opt/paperless/static ]]; then
+        chown -hRP paperless:paperless /opt/paperless/static
+    else
+        install -d -o paperless -g paperless /opt/paperless/static
+    fi
+    af_logged as_paperless /opt/paperless/.venv/bin/python /opt/paperless/src/manage.py migrate
+    af_logged as_paperless /opt/paperless/.venv/bin/python /opt/paperless/src/manage.py shell <<'PYEOF'
 import os
 from django.contrib.auth import get_user_model
 UserModel = get_user_model()
@@ -365,7 +372,7 @@ if not UserModel.objects.filter(is_superuser=True).exists():
         password=os.environ['DJANGO_SUPERUSER_PASSWORD'],
     )
 PYEOF
-    af_logged /opt/paperless/.venv/bin/python /opt/paperless/src/manage.py collectstatic --no-input
+    af_logged as_paperless /opt/paperless/.venv/bin/python /opt/paperless/src/manage.py collectstatic --no-input
 fi
 
 chown -hRP root:root /opt/paperless

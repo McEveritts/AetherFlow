@@ -183,7 +183,7 @@ else
         exit 1
     fi
 fi
-python3 - "${STAGE_BUILD}/.venv" "${INSTALL_DIR}/.venv" <<'VENV_PYEOF'
+run_as_pyload_builder python3 -I - "${STAGE_BUILD}/.venv" "${INSTALL_DIR}/.venv" <<'VENV_PYEOF'
 import os, pathlib, stat, sys
 old_venv, new_venv = sys.argv[1], sys.argv[2]
 old_bytes, new_bytes = old_venv.encode(), new_venv.encode()
