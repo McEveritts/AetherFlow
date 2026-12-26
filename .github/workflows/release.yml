@@ -627,6 +627,7 @@ jobs:
               ':!scripts/verify_wasm_reproducibility.py' ':!scripts/check_wasm_size.py' ':!scripts/validate-streaming.sh' \
               ':!scripts/build_wsl.ps1' ':!scripts/setup_wsl_dev.sh' ':!scripts/create-plugin-sdk.sh' \
               ':!package.json' ':!package-lock.json' ':!.nvmrc' ':!.gitleaks.toml' \
+              ':!.agents' ':!.claude' ':!.npmrc' ':!AGENTS.md' ':!CLAUDE.md' ':!scripts/agent_guard.py' \
               ':!plugins/sdk-template-rust' \
               ':(exclude,glob)EGM.md' ':(exclude,glob)**/EGM.md' \
               ':(exclude,glob)*_DRIFT_REPORT.md' ':(exclude,glob)**/*_DRIFT_REPORT.md' \

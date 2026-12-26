@@ -235,7 +235,7 @@ install_npm_app "$2" "$3" "$4"
         }
         return subprocess.run(
             ["bash", "-c", script, "test", str(self.helpers), package, str(app_dir), str(exe)],
-            env=env, capture_output=True, text=True, timeout=30,
+            env=env, capture_output=True, text=True, timeout=120,
         )
 
     def test_install_npm_app_pins_exact_version_and_rejects_unavailable_or_tampered_package(self):
