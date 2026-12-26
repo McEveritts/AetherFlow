@@ -10,6 +10,7 @@ Where os.fork is missing, each unit runs in a new interpreter instead: slower, s
 
 import argparse
 import concurrent.futures
+import faulthandler
 import os
 import subprocess
 import sys
@@ -22,6 +23,8 @@ from typing import IO, Dict, Iterator, List, NoReturn, Optional, Sequence, Tuple
 ROOT = Path(__file__).resolve().parents[1]
 TESTS_DIR = ROOT / "tests"
 CHUNK_SIZE = 1
+# Many times what the slowest unit needs, so that only one that hangs is ever stopped.
+UNIT_SECONDS = 600
 
 SPAWN_CODE = """
 import sys
@@ -124,6 +127,8 @@ def schedule_key(unit: Tuple[List[str], int]) -> Tuple[int, int, str]:
 
 def _run_unit_and_exit(targets: Sequence[str]) -> NoReturn:
     os.chdir(ROOT)
+    # Without this, one hanging test holds up the whole run and nothing says which one it is.
+    faulthandler.dump_traceback_later(UNIT_SECONDS, exit=True)
     suite = unittest.defaultTestLoader.loadTestsFromNames(targets)
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     print(f"__PARALLEL_COUNT__={result.testsRun}", flush=True)

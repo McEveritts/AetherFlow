@@ -10,7 +10,6 @@ use self::hardware::HardwareProfile;
 use self::live::LiveTelemetry;
 use self::processes::TopProcesses;
 use self::service_health::ServiceHealth;
-pub(crate) use self::telemetry::Sample;
 use self::telemetry::*;
 use self::widgets::{CapacityPredictions, DataUsageHistory, StorageGpuTelemetry, TelemetrySummary};
 use super::contracts::{grid_resource, TopologyEnvelope};

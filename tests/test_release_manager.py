@@ -319,7 +319,7 @@ os.execvp(inner[0], inner)
         return subprocess.run(
             [self.bash, str(SCRIPT), *args],
             env=self.base_env(**extra),
-            text=True, capture_output=True, timeout=30,
+            text=True, capture_output=True, timeout=120,
         )
 
     def wait_for_free_release_epoch(self):

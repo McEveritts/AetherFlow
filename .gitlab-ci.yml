@@ -1,7 +1,12 @@
 workflow:
+  auto_cancel:
+    # A newer push still cancels the checks of an older one, but never nightly-tag.
+    on_new_commit: interruptible
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_PIPELINE_SOURCE == "web"'
+    # Always run for nightly, also while a merge request from nightly is open: nightly-tag needs it.
+    - if: '$CI_COMMIT_BRANCH == "nightly"'
     - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
       when: never
     - if: '$CI_COMMIT_BRANCH == "master" || $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "nightly"'
@@ -49,7 +54,12 @@ variables:
 .outside_merge_requests: &outside_merge_requests
   if: '$CI_PIPELINE_SOURCE != "merge_request_event"'
 
+# These checks compile all Leptos views as one type, which is far less work for the compiler. Some
+# code compiles only that way. frontend-rs-build builds the normal form and finds it. See "Faster
+# Checks While You Work" in docs/testing.md.
 .frontend_checks: &frontend_checks
+  variables:
+    RUSTFLAGS: "--cfg erase_components"
   rules:
     - *not_on_nightly_push
     - *outside_merge_requests
@@ -62,6 +72,23 @@ variables:
     - *outside_merge_requests
     - changes:
         regexp: $BROWSER_TEST_PATHS
+
+# Every nightly gets its version here. The push mirror copies the tag to GitHub, where
+# .github/workflows/release.yml waits for it, then builds and publishes it.
+# Needs "Allow Git push requests to the repository" (Settings > CI/CD > Job token permissions).
+nightly-tag:
+  stage: verify
+  needs: []
+  interruptible: false
+  resource_group: nightly-tag
+  retry: 1
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "nightly"'
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH == "nightly"'
+      when: manual
+      allow_failure: true
+  script:
+    - python3 scripts/ci/nightly_tag.py
 
 release-routing:
   stage: verify

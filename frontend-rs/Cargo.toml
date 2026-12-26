@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/af-web-core", "crates/af-web-worker", "crates/af-web-ui", "crates/af-web-app"]
+members = [
+  "crates/af-web-core", "crates/af-web-worker", "crates/af-web-ui", "crates/af-web-shared",
+  "crates/af-web-tab-streaming", "crates/af-web-tab-cluster", "crates/af-web-app",
+]
 
 [workspace.package]
 version = "4.1.0"
@@ -11,6 +14,9 @@ license = "GPL-3.0-only"
 af-models = { path = "../backend-rs/crates/af-models", version = "=4.1.0" }
 af-web-core = { path = "crates/af-web-core", version = "=4.1.0", default-features = false }
 af-web-ui = { path = "crates/af-web-ui", version = "=4.1.0" }
+af-web-shared = { path = "crates/af-web-shared", version = "=4.1.0" }
+af-web-tab-streaming = { path = "crates/af-web-tab-streaming", version = "=4.1.0" }
+af-web-tab-cluster = { path = "crates/af-web-tab-cluster", version = "=4.1.0" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 leptos = { version = "0.8", features = ["csr"] }
@@ -35,6 +41,18 @@ web-sys = { version = "=0.3.107", features = [
   "ServiceWorkerContainer", "BroadcastChannel", "console"
 ] }
 
+# Backtraces need only file and line numbers. Full debug information, above all for dependencies,
+# costs disk space, memory and link time. `test` inherits the dependency setting from `dev`.
+# For a debugger, set CARGO_PROFILE_DEV_DEBUG=2 or CARGO_PROFILE_TEST_DEBUG=2.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.test]
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = "z"
 lto = true
@@ -43,6 +61,15 @@ panic = "abort"
 # wasm-bindgen reads target feature metadata before wasm-opt and the finalizer
 # remove development sections from the published modules.
 strip = "none"
+
+# Local bundles only: `scripts/build_wasm_frontend.sh --fast`. Some optimization
+# pays off, because wasm-bindgen takes longer the more code it has to read.
+[profile.wasm-fast]
+inherits = "release"
+opt-level = 1
+lto = "off"
+codegen-units = 256
+incremental = true
 
 # Build-machine helpers such as `compress-assets` never ship, so favor compile
 # time over size: no LTO, parallel codegen.

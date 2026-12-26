@@ -1,8 +1,8 @@
 """scripts/build_slot.py: builds share one machine without overloading it.
 
-The machine is made up: fake systemd tools, 16 GB of available memory in a fake /proc/meminfo, and
-private folders. No test waits for time to pass. A build prints "started" and then ends when it is
-released, or never.
+The machine is made up: fake systemd tools, 16 GB of available memory in a fake /proc/meminfo, 64
+processors, and private folders. No test waits for time to pass. A build prints "started" and then
+ends when it is released, or never.
 """
 
 import fcntl
@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -23,6 +24,7 @@ import build_slot  # noqa: E402
 
 DEADLINE = 60  # only reached when something is broken
 DRIVER = """
+import os
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
@@ -30,6 +32,7 @@ import build_slot
 root = Path(sys.argv[2])
 build_slot.MEMINFO, build_slot.CGROUPS = root / "meminfo", root / "cgroups"
 build_slot.POLL_SECONDS = 0.01
+os.cpu_count = lambda: 64
 sys.exit(build_slot.main(sys.argv[3:]))
 """
 SYSTEMD_RUN = """#!/bin/sh
@@ -54,8 +57,9 @@ class Build:
         self.seen = ""
 
     def expect(self, wanted):
+        end = time.monotonic() + DEADLINE  # in all: a build that waits prints something every minute
         while wanted not in self.seen:
-            ready, _, _ = select.select([self.process.stdout], [], [], DEADLINE)
+            ready, _, _ = select.select([self.process.stdout], [], [], max(0, end - time.monotonic()))
             data = os.read(self.process.stdout.fileno(), 65536) if ready else b""
             if not data:
                 raise AssertionError(f"never saw {wanted!r}, only {self.seen!r}")
@@ -273,8 +277,8 @@ class BuildSlotTests(unittest.TestCase):
             ("cargo clippy --workspace --all-targets --locked -- -D warnings", build_slot.NORMAL_MB),
             ("cargo +1.99.1 test --locked -p af-api", build_slot.NORMAL_MB),
             ("cargo build --locked --bin aetherflow-api", build_slot.NORMAL_MB),
-            ("cargo test -p af-web-app --lib", build_slot.NORMAL_MB),
-            ("cargo test -p af-web-app", build_slot.BIG_MB),
+            ("cargo test -p af-web-app", build_slot.NORMAL_MB),
+            ("cargo build -p af-web-app", build_slot.BIG_MB),
             ("cargo nextest run --workspace", build_slot.BIG_MB),
             ("cargo build -p af-api --release", build_slot.BIG_MB),
             ("bash scripts/build_wasm_frontend.sh --stage", build_slot.BIG_MB),

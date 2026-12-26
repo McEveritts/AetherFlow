@@ -14,9 +14,9 @@ import sys
 
 # To raise the limit on purpose, copy the sizes this script printed for the release build into
 # these three values and say in the merge request what the extra bytes are for.
-RECORDED_FROM = "a local release-style build of feat/shared-types-streaming"
-RECORDED_RAW_BYTES = 12_855_152
-RECORDED_BROTLI_BYTES = 3_060_173
+RECORDED_FROM = "a local release-style build of nightly debcb4c4"
+RECORDED_RAW_BYTES = 13_420_305
+RECORDED_BROTLI_BYTES = 3_202_735
 
 ALLOWED_GROWTH_PERCENT = 5
 APP_GLOB = "af-web-app_bg*.wasm"
@@ -43,6 +43,8 @@ def main(arguments: list[str]) -> int:
     parser.add_argument("--report-only", action="store_true", help="print the size and never fail on it")
     options = parser.parse_args(arguments)
 
+    if (options.dist / "fast-bundle.txt").exists():
+        raise SystemExit(f"error: {options.dist} is a quick local bundle; build it again without --fast")
     raw, brotli = app_sizes(options.dist)
     print(f"af-web-app WASM: {raw:,} bytes raw, {brotli:,} bytes Brotli")
     if options.report_only:

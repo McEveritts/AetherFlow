@@ -4,9 +4,22 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+# `cargo test` skips examples in this crate's doc comments and tests in main.rs, so put tests into
+# the library. There are none of either today, and looking for them compiled the library twice.
+[lib]
+doctest = false
+
+[[bin]]
+name = "af-web-app"
+path = "src/main.rs"
+test = false
+
 [dependencies]
 af-web-core = { workspace = true, features = ["ui"] }
 af-web-ui.workspace = true
+af-web-shared.workspace = true
+af-web-tab-streaming.workspace = true
+af-web-tab-cluster.workspace = true
 af-models.workspace = true
 leptos.workspace = true
 serde.workspace = true
