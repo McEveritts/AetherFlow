@@ -911,7 +911,8 @@ run_as_app_account() (
 )
 
 # Copies what is in the folder SOURCE into a folder the app's account can change: ACCOUNT HOME SOURCE
-# DESTINATION [TAR_OPTION...]. Root reads, the account writes. The folder SOURCE is in must be root's.
+# DESTINATION [TAR_OPTION...]. Root reads, the account writes. SOURCE may be a link, which is then not
+# followed, but nobody except root may be able to replace a folder above it.
 copy_folder_as_app_account() {
     local account="$1" home="$2" source="$3" destination="$4"
     shift 4

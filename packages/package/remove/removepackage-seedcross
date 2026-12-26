@@ -44,10 +44,20 @@ af_logged systemctl daemon-reload
 
 report_progress 60 "Removing ${APP_NAME} runtime files..."
 if [[ "${DELETE_DATA:-false}" != true ]]; then
-    retain_app_data_directory "$INSTALL_DIR/db" "$DATA_DIR/db"
+    mkdir -p -- "$DATA_DIR"
+    # The app's account can change its data and, in older installs, the app folder too. So it copies its own
+    # files. Root does that only when the account no longer exists.
+    as_seedcross() { "$@"; }
+    own_by_seedcross() { :; }
+    if id -u "$APP_USER" >/dev/null 2>&1; then
+        as_seedcross() { run_as_app_account "$APP_USER" "$DATA_DIR" "$@"; }
+        own_by_seedcross() { chown -h "${APP_USER}:${APP_USER}" "$1"; }
+    fi
+    own_by_seedcross "$DATA_DIR"
+    retain_app_data_directory "$APP_USER" "$DATA_DIR" "$INSTALL_DIR/db" "$DATA_DIR/db"
     if [[ -f "$INSTALL_DIR/csui/settings.py" && ! -L "$INSTALL_DIR/csui/settings.py" ]]; then
-        write_config_file "$DATA_DIR/legacy-settings.py" 0640 < "$INSTALL_DIR/csui/settings.py"
-        chown -h "${APP_USER}:${APP_USER}" "$DATA_DIR/legacy-settings.py"
+        as_seedcross cat -- "$INSTALL_DIR/csui/settings.py" | write_config_file "$DATA_DIR/legacy-settings.py" 0640
+        own_by_seedcross "$DATA_DIR/legacy-settings.py"
     fi
 fi
 safe_rm_rf "${INSTALL_DIR}"
