@@ -544,8 +544,7 @@ impl<R: CommandRunner> DeclarativePackageExecutor<R> {
                     subject.clone(),
                 ];
                 let out = self.runner.run_command("openssl", &args, &[], cancel).await;
-                let made = fs::read(&cert_staged).unwrap_or_default();
-                let made_key = fs::read(&key_staged).unwrap_or_default();
+                let made = [&cert_staged, &key_staged].map(fs::read);
                 let _ = fs::remove_dir_all(&staging);
                 let out = out?;
                 if !out.success() {
@@ -559,15 +558,29 @@ impl<R: CommandRunner> DeclarativePackageExecutor<R> {
                     });
                 }
 
-                for (target, mut pem) in [(&cert_resolved, made), (&key_resolved, made_key)] {
-                    if pem.is_empty() && self.env_cfg.fs_root.is_some() {
+                // Both are checked before either is written.
+                let mut pems = Vec::new();
+                for pem in made {
+                    pems.push(match pem {
+                        Ok(pem) if !pem.is_empty() => pem,
                         // In isolated test roots `openssl` is mocked via `CommandRunner`.
-                        pem = format!(
+                        _ if self.env_cfg.fs_root.is_some() => format!(
                             "# AETHERFLOW-MOCK-TLS-KEY (isolated test sentinel - not a real key)\nsubject={}\ndays={}\n",
                             subject, days
                         )
-                        .into_bytes();
-                    }
+                        .into_bytes(),
+                        unusable => {
+                            return Err(PackageExecutorError::StepFailed {
+                                step: "generate_self_signed_tls_cert".to_string(),
+                                reason: match unusable {
+                                    Ok(_) => "openssl made an empty file".to_string(),
+                                    Err(err) => format!("cannot read what openssl made: {err}"),
+                                },
+                            });
+                        }
+                    });
+                }
+                for (target, pem) in [&cert_resolved, &key_resolved].into_iter().zip(pems) {
                     write_file_atomic_with_mode_bounded(
                         target,
                         &pem,

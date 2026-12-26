@@ -1497,8 +1497,10 @@ if [[ -n "${GOKAPI_PRIVATE_SCRATCH:-}" ]]; then
     GOKAPI_PRIVATE_SCRATCH=""
 fi
 
-# af-gokapi is now stopped by stage_app_archive; re-verify no symlinks or hard links exist
-# under /var/lib/gokapi and /etc/gokapi to close TOCTOU from while the gokapi process was running.
+# af-gokapi is now stopped by stage_app_archive. End what else runs under its account, so that nothing
+# can change the database between the checks below and the writes to it, then re-verify no symlinks or
+# hard links exist under /var/lib/gokapi and /etc/gokapi.
+end_app_account_processes gokapi /var/lib/gokapi
 gokapi_assert_no_symlinks "${GOKAPI_SQLITE_DB:-}"
 validate_config_paths "$GOKAPI_CONFIG_FILE" "$GOKAPI_ENV_FILE" "$GOKAPI_SERVER_URL_MARKER"
 if [[ "$GOKAPI_EXTERNAL_DB" != true && -n "$GOKAPI_SQLITE_DB" ]]; then
