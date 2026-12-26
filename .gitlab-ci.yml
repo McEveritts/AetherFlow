@@ -1,7 +1,12 @@
 workflow:
+  auto_cancel:
+    # A newer push still cancels the checks of an older one, but never nightly-tag.
+    on_new_commit: interruptible
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_PIPELINE_SOURCE == "web"'
+    # Always run for nightly, also while a merge request from nightly is open: nightly-tag needs it.
+    - if: '$CI_COMMIT_BRANCH == "nightly"'
     - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
       when: never
     - if: '$CI_COMMIT_BRANCH == "master" || $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "nightly"'
@@ -22,6 +27,14 @@ variables:
   CARGO_INCREMENTAL: "0"
   RUSTUP_TOOLCHAIN: "1.99.1"
   AF_BROTLI_QUALITY: "6"
+  # Which jobs a merge request runs. A job runs when a changed path matches its pattern. Each pattern
+  # lists the paths the job is known not to read, so a path nobody has thought of runs every job, and
+  # so does a change to this file, scripts/, the toolchain or a lockfile. GitLab allows 255 characters.
+  # tests/test_ci_job_paths.py fails when a job reads a path that its pattern leaves out.
+  FRONTEND_CHECK_PATHS: 'Cargo\.lock\z|\A(?!(apps|config|deploy|docs|e2e|packages|plugins|setup|tests)/|backend-rs/crates/af-(?!models/)|(.*/)?(README|CHANGELOG|SECURITY)\.md\z)'
+  BACKEND_CHECK_PATHS: 'Cargo\.lock\z|\A(?!(apps|docs|e2e|frontend-rs|packages|setup)/|tests/(?!fixtures/|self_update)|(.*/)?(README|CHANGELOG|SECURITY)\.md\z)'
+  BROWSER_TEST_PATHS: 'Cargo\.lock\z|\A(?!(docs|setup)/|packages/(?!system/)|apps/website/(?!package\.json\z)|tests/(?!e2e/|fixtures/|run_e2e|self_update|test_zero_go)|(.*/)?(README|CHANGELOG|SECURITY)\.md\z)'
+  WEBSITE_PATHS: 'Cargo\.lock\z|\A(?!(backend-rs|deploy|frontend-rs|packages|plugins|setup|tests)/|config/(?!packages\.json\z)|docs/(?!assets/)|e2e/(?!package\.json\z)|(.*/)?(README|CHANGELOG|SECURITY)\.md\z)'
 
 .rust_env: &rust_env
   before_script:
@@ -30,11 +43,52 @@ variables:
         export RUSTC_WRAPPER="$(command -v sccache)"
       fi
 
-.skip_on_nightly_push: &skip_on_nightly_push
+# Pushes to nightly run the light jobs only: .github/workflows/release.yml repeats every heavy check
+# there, on the merged result.
+.not_on_nightly_push: &not_on_nightly_push
+  if: '$CI_PIPELINE_SOURCE == "push" && ($CI_COMMIT_BRANCH == "nightly" || $CI_COMMIT_BRANCH == "Nightly")'
+  when: never
+
+# Only merge requests pick jobs by path. A push to master or main and a pipeline started by hand run
+# every job. Without this rule GitLab would compare a push with the previous commit.
+.outside_merge_requests: &outside_merge_requests
+  if: '$CI_PIPELINE_SOURCE != "merge_request_event"'
+
+# These checks compile all Leptos views as one type, which is far less work for the compiler. Some
+# code compiles only that way. frontend-rs-build builds the normal form and finds it. See "Faster
+# Checks While You Work" in docs/testing.md.
+.frontend_checks: &frontend_checks
+  variables:
+    RUSTFLAGS: "--cfg erase_components"
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "push" && ($CI_COMMIT_BRANCH == "nightly" || $CI_COMMIT_BRANCH == "Nightly")'
-      when: never
-    - when: on_success
+    - *not_on_nightly_push
+    - *outside_merge_requests
+    - changes:
+        regexp: $FRONTEND_CHECK_PATHS
+
+.browser_tests: &browser_tests
+  rules:
+    - *not_on_nightly_push
+    - *outside_merge_requests
+    - changes:
+        regexp: $BROWSER_TEST_PATHS
+
+# Every nightly gets its version here. The push mirror copies the tag to GitHub, where
+# .github/workflows/release.yml waits for it, then builds and publishes it.
+# Needs "Allow Git push requests to the repository" (Settings > CI/CD > Job token permissions).
+nightly-tag:
+  stage: verify
+  needs: []
+  interruptible: false
+  resource_group: nightly-tag
+  retry: 1
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == "nightly"'
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH == "nightly"'
+      when: manual
+      allow_failure: true
+  script:
+    - python3 scripts/ci/nightly_tag.py
 
 release-routing:
   stage: verify
@@ -45,12 +99,27 @@ release-routing:
         --pattern 'test_verify_provenance.py' \
         --pattern 'test_modern_stack_env.py'
 
+# Runs for every merge request: its tests read files from the whole repository.
 node-installers:
   stage: verify
-  <<: *skip_on_nightly_push
+  rules:
+    - *not_on_nightly_push
+    - *outside_merge_requests
+    - changes:
+        regexp: '.'
+      variables:
+        CHANGED_FILES_KNOWN: "yes"
+    - when: on_success
   variables:
     PYTHONDONTWRITEBYTECODE: "1"
   script:
+    # If GitLab cannot read the diff it reports no changed files, and leaves out every job that goes by path.
+    - |
+      if [ "${CI_PIPELINE_SOURCE}" = merge_request_event ] && [ "${CHANGED_FILES_KNOWN:-}" != yes ]; then
+        echo "GitLab found no changed files, so jobs are missing from this pipeline. Run a new one." >&2
+        exit 1
+      fi
+    - test -z "$(git ls-files '*.go' '*go.mod' '*go.sum')"
     - bash -n packages/common.sh packages/lib/*.sh
     - python3 tests/check_shell_hygiene.py
     - PATH="$PATH:/usr/sbin" /usr/bin/python3 tests/run_parallel_tests.py --shard "1/1"
@@ -68,37 +137,56 @@ release-lifecycle-smoke:
 
 website:
   stage: verify
+  rules:
+    - *outside_merge_requests
+    - changes:
+        regexp: $WEBSITE_PATHS
   script:
     - npm ci --prefer-offline
     - npm --prefix apps/website run lint
     - npm --prefix apps/website run build
 
-frontend-rs-checks:
+# Two jobs side by side. The tests share little compiled code with Clippy, so one job gained nothing.
+frontend-rs-lint:
   stage: verify
-  <<: [*rust_env, *skip_on_nightly_push]
+  <<: [*rust_env, *frontend_checks]
   script:
     - cargo +1.99.1 fmt --manifest-path frontend-rs/Cargo.toml --all -- --check
     - cargo +1.99.1 clippy --manifest-path frontend-rs/Cargo.toml --workspace --all-targets --locked -- -D warnings
     - cargo +1.99.1 clippy --manifest-path frontend-rs/Cargo.toml --workspace --target wasm32-unknown-unknown --locked -- -D warnings
-    - cargo +1.99.1 test --manifest-path frontend-rs/Cargo.toml --workspace --locked
     - cargo deny --manifest-path frontend-rs/Cargo.toml --locked check advisories bans licenses sources
     - cargo audit --file frontend-rs/Cargo.lock
     - python3 scripts/finalize_wasm_assets.py --self-test
 
+frontend-rs-tests:
+  stage: verify
+  <<: [*rust_env, *frontend_checks]
+  script:
+    - cargo +1.99.1 test --manifest-path frontend-rs/Cargo.toml --workspace --locked
+
+# The builds start at once: they use nothing from the checks. They have the rules of the browser jobs,
+# because GitLab refuses a pipeline in which a needed job is missing.
 frontend-rs-build:
   stage: build
-  <<: [*rust_env, *skip_on_nightly_push]
+  needs: []
+  <<: [*rust_env, *browser_tests]
   variables:
     CARGO_PROFILE_RELEASE_LTO: "off"
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
   script:
     - |
       set -euo pipefail
-      export WASM_TOOL_DIR="${HOME}/.cache/gitlab-runner/aetherflow-wasm-tools"
-      mkdir -p "$(dirname "${WASM_TOOL_DIR}")"
-      flock -w 300 "${WASM_TOOL_DIR}.lock" env WASM_TOOL_DIR="${WASM_TOOL_DIR}" RUSTUP_TOOLCHAIN=1.99.1 bash scripts/install_wasm_build_tools.sh --ensure
-      export PATH="${WASM_TOOL_DIR}/bin:${PATH}"
-      bash scripts/build_wasm_frontend.sh --stage
+      # A change that leaves the frontend alone still needs the bundle for the browser jobs. Take the
+      # one an earlier job built from the same files, if there is one.
+      export WASM_BUNDLE_DIR="${HOME}/.cache/gitlab-runner/aetherflow-wasm-bundles"
+      if ! python3 scripts/ci_wasm_bundle.py restore web/dist; then
+        export WASM_TOOL_DIR="${HOME}/.cache/gitlab-runner/aetherflow-wasm-tools"
+        mkdir -p "$(dirname "${WASM_TOOL_DIR}")"
+        flock -w 300 "${WASM_TOOL_DIR}.lock" env WASM_TOOL_DIR="${WASM_TOOL_DIR}" RUSTUP_TOOLCHAIN=1.99.1 bash scripts/install_wasm_build_tools.sh --ensure
+        export PATH="${WASM_TOOL_DIR}/bin:${PATH}"
+        bash scripts/build_wasm_frontend.sh --stage
+        python3 scripts/ci_wasm_bundle.py save web/dist
+      fi
       python3 scripts/check_wasm_size.py --report-only web/dist
   artifacts:
     name: "frontend-wasm-dist-${CI_COMMIT_SHORT_SHA}"
@@ -108,7 +196,12 @@ frontend-rs-build:
 
 backend-rs-checks:
   stage: verify
-  <<: [*rust_env, *skip_on_nightly_push]
+  <<: *rust_env
+  rules:
+    - *not_on_nightly_push
+    - *outside_merge_requests
+    - changes:
+        regexp: $BACKEND_CHECK_PATHS
   variables:
     JWT_SECRET: "ci-test-secret-exactly-32bytes!!"
     AES_MASTER_KEY: "ci-test-aes-key-exactly-32bytes!"
@@ -116,7 +209,6 @@ backend-rs-checks:
     AETHERFLOW_DISABLE_BACKGROUND_WORKERS: "1"
     TMPDIR: "/tmp"
   script:
-    - test -z "$(git ls-files '*.go' '*go.mod' '*go.sum')"
     # The same checks as in the release. cargo-audit reads backend-rs/.cargo/audit.toml.
     - |
       (
@@ -150,14 +242,14 @@ backend-rs-checks:
 
 backend-rs-build:
   stage: build
-  <<: [*rust_env, *skip_on_nightly_push]
+  needs: []
+  <<: [*rust_env, *browser_tests]
   variables:
     CARGO_PROFILE_RELEASE_LTO: "off"
     CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
     AETHERFLOW_SKIP_ENV_FILES: "1"
   script:
-    - test -z "$(git ls-files '*.go' '*go.mod' '*go.sum')"
     - |
       set -euo pipefail
       (
@@ -176,7 +268,7 @@ backend-rs-build:
 
 embedded-e2e:
   stage: e2e
-  <<: *skip_on_nightly_push
+  <<: *browser_tests
   needs:
     - job: backend-rs-build
       artifacts: true
@@ -211,7 +303,7 @@ embedded-e2e:
 
 embedded-contracts:
   stage: e2e
-  <<: *skip_on_nightly_push
+  <<: *browser_tests
   needs:
     - job: backend-rs-build
       artifacts: true

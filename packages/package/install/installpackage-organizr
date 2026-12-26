@@ -146,15 +146,38 @@ as_www_data() { run_as_app_account www-data /var/www "$@"; }
 database="$(as_www_data cat /var/www/organizr/data/config/config.php /var/www/organizr/api/config/config.php 2>/dev/null |
     sed -nE "s/^\s*'db(Location|Name)' => '(.*)',?$/\1 \2/p" | sort -u -k1,1 | cut -d' ' -f2- | tr -d '\n')" || true
 [[ "$database" != /var/www/organizr/data/* ]] || database=""
+# The web server's account can change this folder at any moment. So root first copies the top folders, links as
+# links, to a place only root can change, and then looks at that copy.
+saved="$RUNTIME_BACKUP/kept"
+mkdir -m 0700 "$saved"
+linked=()
 for kept in data api/config api/db api/functions/cert/custom.pem api/pages/custom api/plugins/plexLibraries \
     api/v2/routes/custom plugins/images/faviconCustom plugins/images/userTabs "${database#/var/www/organizr/}"; do
-    [[ -n "$kept" && "/$kept" != //* && "/$kept" != */../* && -e "/var/www/organizr/$kept" ]] || continue
-    # Copies without following links: the web server's account can change this folder.
+    [[ -n "$kept" && "/$kept" != //* && "/$kept/" != */../* ]] || continue
+    top="${kept%%/*}"
+    if [[ ! -e "$saved/$top" && ! -L "$saved/$top" && ( -e "/var/www/organizr/$top" || -L "/var/www/organizr/$top" ) ]]; then
+        safe_restore_path_from_backup "/var/www/organizr/$top" "$saved/$top"
+    fi
+    above="$kept"
+    while [[ "$above" == */* ]]; do
+        above="${above%/*}"
+        if [[ -L "$saved/$above" ]]; then kept="$above"; fi
+    done
+    [[ -e "$saved/$kept" || -L "$saved/$kept" ]] || continue
+    if [[ -L "$saved/$kept" ]]; then
+        # The folder is somewhere else. The link stays, and root doesn't read what is behind it.
+        [[ ! -L "$BUILD_DIR/$kept" ]] || continue
+        if [[ -e "$BUILD_DIR/$kept" && "$kept" != api/config ]]; then
+            print_error "/var/www/organizr/$kept is a link, but Organizr's own files belong there. Put the folder itself there and try again."
+            exit 1
+        fi
+        linked+=(":(exclude)$kept")
+    fi
     mkdir -p "$(dirname "$BUILD_DIR/$kept")"
-    safe_restore_path_from_backup "/var/www/organizr/$kept" "$BUILD_DIR/$kept"
+    safe_restore_path_from_backup "$saved/$kept" "$BUILD_DIR/$kept"
 done
 # The new version's own files win, such as api/config/default.php.
-af_logged git -C "$BUILD_DIR" checkout -- .
+af_logged git -C "$BUILD_DIR" checkout -- . "${linked[@]}"
 # Both sides are version 2. An older record can be a number or a branch name, which can't be compared with a commit.
 rm -f -- /var/www/organizr/.af-version
 replace_app_tree "$BUILD_DIR" /var/www/organizr

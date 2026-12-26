@@ -98,6 +98,34 @@ copy_folder_as_app_account app /home/app "$1" "$2" --skip-old-files
             subprocess.run(["bash", "-c", helper, "copy", old / "linked", data], capture_output=True, timeout=10)
             self.assertEqual(sorted(path.name for path in data.iterdir()), ["settings.json", "sub"])
 
+    def test_retained_app_data_is_written_by_the_app_account_and_by_root_only_without_one(self):
+        helper = common_functions("retain_app_data_directory", "copy_folder_as_app_account") + """
+set -euo pipefail
+print_error() { echo "$1" >&2; }
+id() { [[ "$2" == app ]]; }
+run_as_app_account() { echo "$1: $3" >> "$CALLS"; shift 2; "$@"; }
+retain_app_data_directory "$@"
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for account, writes in (("app", ["app: chmod", "app: mkdir", "app: tar"]), ("gone", [])):
+                with self.subTest(account=account):
+                    old, new, calls = root / account / "old", root / account / "new", root / account / "calls"
+                    (old / "sub").mkdir(parents=True)
+                    (old / "sub/data.db").write_text("mine")
+                    old.chmod(0o750)
+                    calls.touch()
+
+                    def retain():
+                        return subprocess.run(["bash", "-c", helper, "retain", account, "/home/app", old, new],
+                                              env={**os.environ, "CALLS": str(calls)}, capture_output=True, timeout=10)
+
+                    self.assertEqual(retain().returncode, 0)
+                    self.assertEqual(sorted(calls.read_text().splitlines()), writes)
+                    self.assertEqual((new / "sub/data.db").read_text(), "mine")
+                    self.assertEqual(stat.S_IMODE(new.stat().st_mode), 0o750)
+                    self.assertIn(b"reconcile", retain().stderr)
+
     def test_postgresql_restore_reads_private_backup_through_inherited_stdin(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

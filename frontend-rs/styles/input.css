@@ -3,6 +3,9 @@
 @source "../crates/af-web-ui/src";
 @source "../crates/af-web-core/src";
 @source "../crates/af-web-worker/src";
+@source "../crates/af-web-shared/src";
+@source "../crates/af-web-tab-streaming/src";
+@source "../crates/af-web-tab-cluster/src";
 @source "../index.html";
 
 @theme inline {

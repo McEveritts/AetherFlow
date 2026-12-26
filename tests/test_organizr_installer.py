@@ -105,6 +105,32 @@ class OrganizrInstallerTests(unittest.TestCase):
         again = host.files()
         self.assertEqual({path: again.get(path) for path in ADDED}, mine)
 
+    def test_update_keeps_a_linked_folder_unread_and_refuses_a_linked_api(self):
+        host = OrganizrHost(self)
+        private = host.path("srv/private")
+        host.write("srv/private/config/key", "secret")
+        host.add("index.php", "old")
+        host.add("data/userTabs/tab.png", "mine")
+        host.path("var/www/organizr/api").symlink_to(private)
+        before = host.files()
+        result = self.run_host(host, "update")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("api is a link", result.stderr)
+        self.assertEqual(host.files(), before)
+        self.assertTrue(host.path("var/www/organizr/api").is_symlink())
+
+        host.path("var/www/organizr/api").unlink()
+        host.path("var/www/organizr/api").mkdir()
+        host.add("data/config/config.php", f"\t'dbLocation' => '{host.app_folder}/own/',\n\t'dbName' => 'users.db',\n")
+        for link in ("api/config", "own"):
+            path = host.path(f"var/www/organizr/{link}")
+            path.symlink_to(private / "config")
+            self.ok(self.run_host(host, "update"))
+            self.assertEqual(path.readlink(), private / "config")
+            path.unlink()
+        self.assertEqual(host.files()["index.php"], "new")
+        self.assertEqual(sorted(path.name for path in (private / "config").iterdir()), ["key"])
+
     def test_version_1_and_2_never_replace_each_other(self):
         host = OrganizrHost(self)
         host.add("user.php", "version 1")

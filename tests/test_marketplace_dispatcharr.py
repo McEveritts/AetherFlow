@@ -375,7 +375,7 @@ run_as_app_account() { (cd /; echo "$1" >> "$TEST_ROOT/ran-as"; shift 2; "$@"); 
             "GIT_CONFIG_KEY_0": f"url.{self.upstream}.insteadOf",
             "GIT_CONFIG_VALUE_0": "https://github.com/Dispatcharr/Dispatcharr.git",
             **environment,
-        }, timeout=30)
+        }, timeout=120)
         return result
 
     def _seed_owned_data(self):

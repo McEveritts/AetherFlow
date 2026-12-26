@@ -63,7 +63,10 @@ patch_*.py
 !/config/openapi-v1.yaml
 
 # Agent teamwork & IDE state
-.agents/
+.agents/*
+!.agents/hooks.json
+.claude/settings.local.json
+.claude/worktrees/
 .vscode/
 tag_message.txt
 lint_results.txt

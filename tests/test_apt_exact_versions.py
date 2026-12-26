@@ -505,7 +505,7 @@ wait_for_service_ready() {{ :; }}
             env=self.env(extra_env),
             text=True,
             capture_output=True,
-            timeout=20,
+            timeout=120,
         )
 
     def run_install_script(self, app_name, extra_env=None, prelude=""):

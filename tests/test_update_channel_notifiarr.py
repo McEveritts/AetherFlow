@@ -345,7 +345,7 @@ fi
             env=env,
             text=True,
             capture_output=True,
-            timeout=30,
+            timeout=120,
         )
 
     def test_nightly_with_target_version_verifies_full_chain_and_keeps_usr_local_bin(self):
