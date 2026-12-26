@@ -321,6 +321,14 @@ The test follows scripts, `include_str!`, and paths that start with `../`. It ca
 
 When the frontend is unchanged, `frontend-rs-build` takes the bundle from an earlier job that built exactly the same files (`scripts/ci_wasm_bundle.py`) instead of building it again.
 
+### GitLab's Hosted Machines
+
+All GitLab jobs run on our own runner. For merge requests, the project CI/CD variable `HOSTED_MACHINES` with the value `on` moves `frontend-rs-lint`, `frontend-rs-tests`, and `frontend-rs-build` to machines that GitLab hosts. Turn it off by deleting the variable. Pipelines that already exist keep their machines.
+
+`.gitlab/hosted-machines.yml` holds everything that differs there: the machine sizes, the container image, and the settings an empty machine needs. The scripts and rules stay in `.gitlab-ci.yml`, so a job runs the same checks on both kinds of machine. The frontend tests are compiled with short debug information there, because the machine has 8 GB of memory.
+
+Hosted machines use up the group's monthly compute minutes, about 45 for a change to the frontend. When the minutes are gone, these three jobs fail at once with "No more compute minutes available". Delete the variable and start a new pipeline. Our own runner needs no minutes.
+
 ---
 
 ## 7. Specialized Validation & Guest Drill Runbooks
