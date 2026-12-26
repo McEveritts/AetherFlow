@@ -98,6 +98,7 @@ jobs:
     # on a pull request also passes here. Do not move the build jobs to ubuntu-latest: its glibc is newer
     # than Debian 13's, so the binaries might not start there.
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
