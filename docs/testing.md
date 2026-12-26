@@ -323,9 +323,9 @@ When the frontend is unchanged, `frontend-rs-build` takes the bundle from an ear
 
 ### GitLab's Hosted Machines
 
-All GitLab jobs run on our own runner. For merge requests, the project CI/CD variable `HOSTED_MACHINES` with the value `on` moves `frontend-rs-lint`, `frontend-rs-tests`, and `frontend-rs-build` to machines that GitLab hosts. Turn it off by deleting the variable. Pipelines that already exist keep their machines.
+All GitLab jobs run on our own runner. For merge requests, the project CI/CD variable `HOSTED_MACHINES` with the value `on` moves `frontend-rs-lint`, `frontend-rs-tests`, and `frontend-rs-build` to machines that GitLab hosts. Leave "Protect variable" off when you create it. Our merge request branches are not protected, so GitLab would hide a protected variable from their pipelines and nothing would change. To go back to our own runner, delete the variable. Pipelines that already exist keep their machines.
 
-`.gitlab/hosted-machines.yml` holds everything that differs there: the machine sizes, the container image, and the settings an empty machine needs. The scripts and rules stay in `.gitlab-ci.yml`, so a job runs the same checks on both kinds of machine. The frontend tests are compiled with short debug information there, because the machine has 8 GB of memory.
+`.gitlab/hosted-machines.yml` holds everything that differs there: the machine sizes, the container image, and the settings an empty machine needs. The scripts and rules stay in `.gitlab-ci.yml`, so a job runs the same checks on both kinds of machine.
 
 Hosted machines use up the group's monthly compute minutes, about 45 for a change to the frontend. When the minutes are gone, these three jobs fail at once with "No more compute minutes available". Delete the variable and start a new pipeline. Our own runner needs no minutes.
 
