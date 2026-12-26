@@ -277,6 +277,40 @@ chown -hRP root:root "$BUILD_DIR"
 chmod -R go-w,a+rX "$BUILD_DIR"
 chown -hRP paperless:paperless /var/lib/paperless
 
+# Copies the static files to the folder that the settings name. Links are never followed, and other files there stay.
+copy_static_files() {
+    safe_config_python <<'PYEOF'
+import shlex, shutil
+os.umask(0o022)
+source = '/opt/paperless/static'
+destination = source
+for line in safe_read_text('/etc/paperless.conf').splitlines():
+    key, separator, value = line.partition('=')
+    if separator and key.strip() == 'PAPERLESS_STATICDIR':
+        # A relative path starts in the services' working directory.
+        destination = os.path.normpath(os.path.join('/opt/paperless/src', *shlex.split(value, comments=True)[:1]))
+if destination == source:
+    raise SystemExit
+for folder, _, names, original in os.fwalk(source):
+    parent, name = config_directory(os.path.normpath(os.path.join(destination, os.path.relpath(folder, source))), create=False)
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(name, dir_fd=parent)
+    target = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    os.close(parent)
+    for name in names:
+        temporary = '.af-static.' + secrets.token_hex(12)
+        try:
+            with open(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=original), 'rb') as content, \
+                    open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=target), 'wb') as copy:
+                shutil.copyfileobj(content, copy)
+            os.replace(temporary, name, src_dir_fd=target, dst_dir_fd=target)
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temporary, dir_fd=target)
+    os.close(target)
+PYEOF
+}
+
 report_progress 78 "Configuring /etc/paperless.conf and backing up state..."
 validate_config_paths /etc/paperless.conf
 if [[ -f /etc/paperless.conf ]]; then
@@ -372,7 +406,14 @@ if not UserModel.objects.filter(is_superuser=True).exists():
         password=os.environ['DJANGO_SUPERUSER_PASSWORD'],
     )
 PYEOF
-    af_logged as_paperless /opt/paperless/.venv/bin/python /opt/paperless/src/manage.py collectstatic --no-input
+    if ! af_logged as_paperless /opt/paperless/.venv/bin/python /opt/paperless/src/manage.py collectstatic --no-input; then
+        # PAPERLESS_STATICDIR can name a folder that Paperless may only read. Root then puts the finished files there.
+        af_logged as_paperless env PAPERLESS_STATICDIR=/opt/paperless/static /opt/paperless/.venv/bin/python /opt/paperless/src/manage.py collectstatic --no-input
+        if ! af_logged copy_static_files; then
+            print_error "Paperless-ngx's static files couldn't be copied to the folder set as PAPERLESS_STATICDIR in /etc/paperless.conf. The folder above it must exist, and no part of the path may be a link."
+            exit 1
+        fi
+    fi
 fi
 
 chown -hRP root:root /opt/paperless
