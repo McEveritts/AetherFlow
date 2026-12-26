@@ -37,6 +37,9 @@ plugins/**/Cargo.lock
 plugins/**/bin/
 plugins/**/ui-link
 
+# Kept between jobs on GitLab's hosted machines
+/.ci-cache/
+
 # External WASM frontend staging (keep placeholder)
 /web/dist/*
 !/web/dist/.keep
@@ -63,7 +66,10 @@ patch_*.py
 !/config/openapi-v1.yaml
 
 # Agent teamwork & IDE state
-.agents/
+.agents/*
+!.agents/hooks.json
+.claude/settings.local.json
+.claude/worktrees/
 .vscode/
 tag_message.txt
 lint_results.txt

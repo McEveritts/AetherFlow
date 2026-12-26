@@ -1,4 +1,4 @@
-## Nightly Patch Notes — December 25, 2026 — v4.1.0
+## Nightly Patch Notes — December 26, 2026 — v4.1.0
 
 **If you use Scrutiny, choose Repair for it in the Marketplace once after you upgrade.** Upgrading AetherFlow alone doesn't bring the Scrutiny fix below to an existing install. Your disk history and settings stay as they are.
 

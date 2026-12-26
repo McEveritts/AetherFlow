@@ -104,7 +104,8 @@ needs_tool() {
         tailwindcss) expected=v4.3.5 ;;
         *) return 0 ;;
     esac
-    version="$("$1" --version 2>&1)" || return 0
+    # With CI set, Tailwind prints its version in color, which would never match.
+    version="$(NO_COLOR=1 "$1" --version 2>&1)" || return 0
     version="$(printf '%s\n' "${version}" | awk -v tool="$1" '
         {
             for (i = 1; i < NF; i++) {

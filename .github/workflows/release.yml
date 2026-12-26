@@ -7,10 +7,8 @@ on:
       - Nightly
     tags:
       - 'v*'
-      # Nightly prereleases create their own v<version>-nightly.<run>.<attempt> tag through the
-      # McEveritts RELEASE_PUBLISH_TOKEN. Unlike GITHUB_TOKEN, PAT-created tags trigger workflows,
-      # so without this exclusion every nightly publish re-ran the whole pipeline for its own tag
-      # and failed with "a release with the same tag name already exists".
+      # GitLab creates every tag and mirrors it here. The push to nightly already builds its nightly
+      # tag (see "Resolve Release Identity"), so the tag itself must not start a second build.
       - '!v*-nightly.*'
   workflow_dispatch:
     inputs:
@@ -72,7 +70,25 @@ jobs:
               echo "Invalid base release version: ${REPO_VERSION}" >&2
               exit 1
             fi
-            RELEASE_TAG="${REPO_VERSION}-${RELEASE_CHANNEL}.${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+            # The nightly-tag job in .gitlab-ci.yml names every nightly. The mirror brings its tag here
+            # shortly after the branch, or later when the GitLab runner is busy.
+            RELEASE_TAG=""
+            deadline=$((SECONDS + ${NIGHTLY_TAG_WAIT_SECONDS:-10800}))
+            while true; do
+              refs="$(git ls-remote --tags origin "${REPO_VERSION}-nightly.*" || true)"
+              RELEASE_TAG="$(awk -v sha="${GITHUB_SHA}" '$1 == sha { sub("refs/tags/", "", $2); sub(/\^\{\}$/, "", $2); print $2 }' <<<"${refs}" | sort -V | tail -n 1)"
+              if [[ -n "${RELEASE_TAG}" ]]; then break; fi
+              if (( SECONDS >= deadline )); then
+                echo "::error::GitLab has no ${REPO_VERSION} nightly tag for ${GITHUB_SHA}. Check the nightly-tag job in the GitLab pipeline for this commit, then re-run this workflow." >&2
+                exit 1
+              fi
+              echo "Waiting for GitLab's nightly tag for ${GITHUB_SHA}."
+              sleep "${NIGHTLY_TAG_POLL_SECONDS:-15}"
+            done
+            if [[ ! "${RELEASE_TAG}" =~ -nightly\.[1-9][0-9]*\.[1-9][0-9]*$ ]]; then
+              echo "Malformed nightly tag: ${RELEASE_TAG}" >&2
+              exit 1
+            fi
           fi
           printf 'RELEASE_TAG=%s\nVERSION_STAMP=%s\n' "${RELEASE_TAG}" "${RELEASE_TAG}" >> "$GITHUB_ENV"
           if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
@@ -98,6 +114,7 @@ jobs:
     # on a pull request also passes here. Do not move the build jobs to ubuntu-latest: its glibc is newer
     # than Debian 13's, so the binaries might not start there.
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -626,6 +643,7 @@ jobs:
               ':!scripts/verify_wasm_reproducibility.py' ':!scripts/check_wasm_size.py' ':!scripts/validate-streaming.sh' \
               ':!scripts/build_wsl.ps1' ':!scripts/setup_wsl_dev.sh' ':!scripts/create-plugin-sdk.sh' \
               ':!package.json' ':!package-lock.json' ':!.nvmrc' ':!.gitleaks.toml' \
+              ':!.agents' ':!.claude' ':!.npmrc' ':!AGENTS.md' ':!CLAUDE.md' ':!scripts/agent_guard.py' \
               ':!plugins/sdk-template-rust' \
               ':(exclude,glob)EGM.md' ':(exclude,glob)**/EGM.md' \
               ':(exclude,glob)*_DRIFT_REPORT.md' ':(exclude,glob)**/*_DRIFT_REPORT.md' \
@@ -1027,6 +1045,7 @@ jobs:
           done
           gh release create "${RELEASE_TAG}" \
             "${RELEASE_ASSETS[@]}" \
+            --verify-tag \
             --target "${GITHUB_SHA}" \
             --title "AetherFlow ${RELEASE_TAG} (${GITHUB_SHA::8})" \
             "${RELEASE_FLAGS[@]}"

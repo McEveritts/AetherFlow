@@ -3099,6 +3099,8 @@ build_from_source() {
         --exclude='/CHANGELOG.md' --exclude='/README.md' --exclude='/SECURITY.md' \
         --exclude='/package.json' --exclude='/package-lock.json' --exclude='/.gitleaks.toml' \
         --exclude='/.gitignore' --exclude='/.gitattributes' --exclude='/.nvmrc' --exclude='/.env.example' \
+        --exclude='/.agents/' --exclude='/.claude/' --exclude='/.npmrc' --exclude='/AGENTS.md' \
+        --exclude='/CLAUDE.md' --exclude='/scripts/agent_guard.py' \
         "${REPO_DIR}/" "${RELEASE_DIR}/" >> "${LOG_FILE}" 2>&1; then
         log_error "rsync source tree into ${RELEASE_DIR} failed."
         return 1

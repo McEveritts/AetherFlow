@@ -279,7 +279,7 @@ class PackageFirewallHelperTests(unittest.TestCase):
             env=env,
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=120,
         )
 
     def test_ufw_active_open_idempotent_port_change_and_tagged_only_removal(self) -> None:

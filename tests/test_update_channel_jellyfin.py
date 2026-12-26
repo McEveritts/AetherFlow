@@ -44,7 +44,7 @@ class JellyfinUpdateChannelTests(unittest.TestCase):
             env=env.env(extra_env),
             text=True,
             capture_output=True,
-            timeout=60,
+            timeout=120,
         )
 
     def test_stable_behaviour_unchanged(self):

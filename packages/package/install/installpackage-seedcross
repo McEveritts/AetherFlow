@@ -93,7 +93,8 @@ else
 fi
 [[ -s "$BUILD_DIR/manage.py" && -s "$BUILD_DIR/csui/settings.py" ]]
 if [[ -f "$INSTALL_DIR/csui/settings.py" ]]; then
-    cp -a "$INSTALL_DIR/csui/settings.py" "$BUILD_DIR/csui/settings.py"
+    # In older installs the app folder belongs to the app's account, so that account reads the file.
+    run_as_app_account "$APP_USER" "$DATA_DIR" cat -- "$INSTALL_DIR/csui/settings.py" > "$BUILD_DIR/csui/settings.py"
 elif [[ -f "$DATA_DIR/legacy-settings.py" ]]; then
     cp -a "$DATA_DIR/legacy-settings.py" "$BUILD_DIR/csui/settings.py"
 fi
@@ -147,7 +148,7 @@ export DJANGO_SETTINGS_MODULE=af_settings
 exec "${INSTALL_DIR}/.venv/bin/python" -m gunicorn csui.wsgi:application --bind 127.0.0.1:${APP_PORT} --workers 2
 EOF
 stage_app_archive "$BUILD_DIR" "$INSTALL_DIR" "start-seedcross.sh" "$DATA_DIR" "$PACKAGE_NAME" "."
-retain_app_data_directory "$AF_ARCHIVE_BACKUP/app/db" "$DATA_DIR/db"
+retain_app_data_directory "$APP_USER" "$DATA_DIR" "$AF_ARCHIVE_BACKUP/app/db" "$DATA_DIR/db"
 rm -rf -- "$INSTALL_DIR/db"
 ln -s "$DATA_DIR/db" "$INSTALL_DIR/db"
 PUBLIC_DOMAIN="$(get_base_domain)"

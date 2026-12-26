@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -97,6 +98,64 @@ copy_folder_as_app_account app /home/app "$1" "$2" --skip-old-files
             (old / "linked").symlink_to(private)
             subprocess.run(["bash", "-c", helper, "copy", old / "linked", data], capture_output=True, timeout=10)
             self.assertEqual(sorted(path.name for path in data.iterdir()), ["settings.json", "sub"])
+
+    def test_retained_app_data_is_written_by_the_app_account_and_by_root_only_without_one(self):
+        helper = common_functions("retain_app_data_directory", "copy_folder_as_app_account") + """
+set -euo pipefail
+print_error() { echo "$1" >&2; }
+id() { [[ "$2" == app ]]; }
+run_as_app_account() { echo "$1: $3" >> "$CALLS"; shift 2; "$@"; }
+retain_app_data_directory "$@"
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for account, writes in (("app", ["app: chmod", "app: mkdir", "app: tar"]), ("gone", [])):
+                with self.subTest(account=account):
+                    old, new, calls = root / account / "old", root / account / "new", root / account / "calls"
+                    (old / "sub").mkdir(parents=True)
+                    (old / "sub/data.db").write_text("mine")
+                    old.chmod(0o750)
+                    calls.touch()
+
+                    def retain():
+                        return subprocess.run(["bash", "-c", helper, "retain", account, "/home/app", old, new],
+                                              env={**os.environ, "CALLS": str(calls)}, capture_output=True, timeout=10)
+
+                    self.assertEqual(retain().returncode, 0)
+                    self.assertEqual(sorted(calls.read_text().splitlines()), writes)
+                    self.assertEqual((new / "sub/data.db").read_text(), "mine")
+                    self.assertEqual(stat.S_IMODE(new.stat().st_mode), 0o750)
+                    self.assertIn(b"reconcile", retain().stderr)
+
+    def test_paperless_static_files_reach_the_folder_in_its_settings_but_no_link(self):
+        installer = (Path(__file__).resolve().parents[1] / "packages/package/install/installpackage-paperless-ngx").read_text()
+        function = installer[installer.index("\ncopy_static_files() {"):installer.index("\nreport_progress 78")]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            app, web, private, settings = root / "paperless", root / "web", root / "private", root / "paperless.conf"
+            for folder in (app / "static/admin", app / "src", web, private):
+                folder.mkdir(parents=True)
+            (app / "static/base.css").write_text("new")
+            (app / "static/admin/admin.css").write_text("new")
+            (web / "base.css").write_text("old")
+            (web / "mine.txt").write_text("mine")
+            script = common_functions("safe_config_python") + function.replace("/opt/paperless", str(app)).replace(
+                "/etc/paperless.conf", str(settings)) + "\ncopy_static_files"
+
+            def copy(setting):
+                settings.write_text(f"PAPERLESS_STATICDIR={setting}\n")
+                return subprocess.run(["bash", "-c", script], capture_output=True, timeout=10).returncode
+
+            self.assertEqual(copy("../static"), 0)
+            self.assertEqual(copy(f'"{web}" # served by nginx'), 0)
+            self.assertEqual({path.relative_to(web).as_posix(): path.read_text() for path in web.rglob("*.*")},
+                             {"base.css": "new", "admin/admin.css": "new", "mine.txt": "mine"})
+            self.assertEqual(stat.S_IMODE((web / "admin").stat().st_mode), 0o755)
+
+            shutil.rmtree(web / "admin")
+            (web / "admin").symlink_to(private)
+            self.assertNotEqual(copy(web), 0)
+            self.assertEqual(list(private.iterdir()), [])
 
     def test_postgresql_restore_reads_private_backup_through_inherited_stdin(self):
         with tempfile.TemporaryDirectory() as directory:
