@@ -132,6 +132,16 @@ shutil.copyfile(Path(os.environ['TEST_FIXTURES']) / fixture, destination)
                                                   env=self.environment, text=True).strip()
                 self.assertEqual(version, VERSIONS[tool])
 
+    def test_a_kept_tool_that_prints_its_version_in_color_is_not_downloaded_again(self):
+        # Tailwind does this whenever CI is set, unless NO_COLOR is set as well.
+        self.environment.pop("NO_COLOR", None)
+        self.write_tool("tailwindcss", """#!/bin/sh
+if [ -n "$NO_COLOR" ]; then echo 'tailwindcss v4.3.5'; else printf 'tailwindcss \\033[34mv4.3.5\\033[39m\\n'; fi
+""")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / "downloads.log").exists())
+
 
     def test_stage_copies_external_assets_to_the_neutral_directory(self):
         (self.root / "scripts").mkdir()

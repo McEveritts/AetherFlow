@@ -1,3 +1,4 @@
+import './support/live';
 import { expect, test, type Route } from '@playwright/test';
 
 const badGateway = (route: Route) => route.fulfill({ status: 502, contentType: 'text/html', body: 'Bad Gateway' });

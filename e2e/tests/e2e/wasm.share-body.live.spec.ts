@@ -1,3 +1,4 @@
+import './support/live';
 import { createHash } from 'node:crypto';
 import { createServer, request as httpRequest, type ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';

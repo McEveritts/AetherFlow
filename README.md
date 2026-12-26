@@ -429,12 +429,12 @@ Browser suites (Playwright against the real WASM bundle) are covered in [e2e/tes
 | Channel | Branch | Cadence |
 | :--- | :--- | :--- |
 | **`stable`** | `master` | Promoted releases (`vX.Y.Z`), currently **v4.1.0** |
-| **`nightly`** | `nightly` | Continuous prereleases (`v4.1.0-nightly.<run>.<attempt>`) with patch notes in [CHANGELOG.md](./CHANGELOG.md) |
+| **`nightly`** | `nightly` | Continuous prereleases (`v4.1.0-nightly.<number>.1`) with patch notes in [CHANGELOG.md](./CHANGELOG.md) |
 
 Every release artifact ships with `SHA256SUMS` and Sigstore bundles, and the updater verifies both before it switches binaries.
 
 > [!NOTE]
-> In `v4.1.0`, **Check for updates** on `nightly` strips `-nightly.<run>.<attempt>` during version comparisons, so any different release tag sharing `v4.1.0` (including older nightlies) can appear available — confirm `<run>.<attempt>` is newer before applying an update.
+> In `v4.1.0`, **Check for updates** on `nightly` strips `-nightly.<number>.1` during version comparisons, so any different release tag sharing `v4.1.0` (including older nightlies) can appear available — confirm `<number>` is higher before applying an update.
 
 ---
 

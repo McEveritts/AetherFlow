@@ -97,6 +97,18 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pki-types = "1.15"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
+# Backtraces need only file and line numbers. Full debug information, above all for dependencies,
+# costs disk space, memory and link time. `test` inherits the dependency setting from `dev`.
+# For a debugger, set CARGO_PROFILE_DEV_DEBUG=2 or CARGO_PROFILE_TEST_DEBUG=2.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
+
+[profile.test]
+debug = "line-tables-only"
+
 [profile.release]
 opt-level = 3
 lto = "thin"

@@ -1,0 +1,18 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "if": "Bash(*grep*)",
+            "command": "python3 -I -S \"$CLAUDE_PROJECT_DIR/scripts/agent_guard.py\" 2>/dev/null || exit 0",
+            "timeout": 5,
+            "onFailure": "continue"
+          }
+        ]
+      }
+    ]
+  }
+}

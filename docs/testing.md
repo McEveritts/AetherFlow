@@ -1,6 +1,6 @@
 # Testing AetherFlow
 
-AetherFlow verification spans the **Rust control plane (`backend-rs`, 12 crates)**, the **Rust WASM dashboard (`frontend-rs`, 4 crates)**, the **Rust Plugin SDK (`plugins/sdk-template-rust/backend`)**, the **Python release, marketplace, and hygiene regression suites (`tests/`)**, and **Playwright browser tests (`e2e/`)**.
+AetherFlow verification spans the **Rust control plane (`backend-rs`, 12 crates)**, the **Rust WASM dashboard (`frontend-rs`, 7 crates)**, the **Rust Plugin SDK (`plugins/sdk-template-rust/backend`)**, the **Python release, marketplace, and hygiene regression suites (`tests/`)**, and **Playwright browser tests (`e2e/`)**.
 
 ---
 
@@ -11,6 +11,47 @@ Ensure your development environment provides:
 - **Rust `1.99.1`**: Selected automatically via `rust-toolchain.toml`, with `cargo`, `rustc`, `clippy`, `rustfmt`, and the `wasm32-unknown-unknown` target. On Linux, `backend-rs/.cargo/config.toml` configures `-fuse-ld=mold` for `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu` (install `mold` for direct `cargo test` / `cargo build` inside `backend-rs/`, override with `RUSTFLAGS=""`, or rely on `build_gold.sh`'s automatic `bfd` fallback), alongside `pkg-config` and `libssl-dev`.
 - **Node.js `24.22.2` (`.nvmrc`; minimum `>= 22.19.0`) & `npm`**: Required for the Playwright E2E harness (`e2e/`). The dashboard itself compiles via Rust and Trunk.
 - **Python 3.10+**: Required for release-manager, installer, shell hygiene, and VM guest drill test suites.
+
+---
+
+## Sharing One Machine
+
+Several people or agents that build on the same computer can run it out of memory. Start heavy commands through `scripts/build_slot.py`, from the folder where you would run the command itself:
+
+```bash
+cd backend-rs
+../scripts/build_slot.py cargo clippy -p af-api --all-targets --locked -- -D warnings
+cd ..
+scripts/build_slot.py bash scripts/build_wasm_frontend.sh --fast --stage
+```
+
+Use it for `cargo check`, `clippy`, `test`, `nextest`, `build` and `run`, for the WASM build, and for scripts that contain them. `cargo fmt` and the Python suites do not need it.
+
+The command starts when its memory and four CPU threads fit next to the builds that already run. Otherwise it waits in order of arrival and prints what it waits for, at once and then every minute. The reserved memory is also a hard limit: a build that grows too large is stopped before it harms another program, and the script says which `--mem` to try next. Output and exit code are those of the command.
+
+| Reserved | For |
+| :--- | :--- |
+| 4.5 GB | `cargo check` and `cargo clippy`, and other `cargo` commands with `-p` or `--bin` |
+| 8 GB | whole-workspace tests, `cargo build` for `af-web-app`, release and WASM builds, and scripts |
+
+- Reserve another amount with `--mem`, such as `--mem 2G` for a script you know is small. Set `CARGO_BUILD_JOBS` for more or fewer CPU threads.
+- Debug information is off to save memory and disk. Set `CARGO_PROFILE_DEV_DEBUG=1` or `CARGO_PROFILE_TEST_DEBUG=1` when you need it, and reserve more memory.
+- Incremental compilation keeps Cargo's default, which is on for these builds. After a small edit, `cargo check -p af-web-app` takes 4 seconds instead of 66. It costs disk space: about 4 GB per checkout for `af-api` alone. Set `CARGO_INCREMENTAL=0` where disk space is short.
+- `TMPDIR` is a private folder that is removed at the end, so write results elsewhere.
+- Do not put it inside another lock such as `flock`. Two builds in one checkout still wait for each other, because Cargo locks its build folder.
+- It needs Linux with a systemd user session. Anywhere else it says so and runs the command without limits.
+
+### The Shared Folder
+
+Build scripts of other projects can use the same budget. The folder is `$BUILD_SLOTS_DIR`, or `build-slots` in `$XDG_RUNTIME_DIR`.
+
+- Hold `flock` on `admit.lock` to look at or change anything, for milliseconds only.
+- Each build, waiting or running, has a file `job-<10-digit number>-<pid>`. The number is one more than the highest in use and sets the order. Its owner holds `flock` on the file until the build has ended, so a file that nobody holds belongs to a dead build and can be deleted. The build must not inherit that file descriptor.
+- The file has `key=value` lines: `state` (`waiting` or `running`), `mem_mb`, `cpus`, `pid`, `since` (epoch seconds), `label`, and optionally `cgroup`. Ignore unknown keys.
+- A build may start when no build with a lower number is waiting, its CPU threads fit, and `MemAvailable`, minus a margin, minus what running builds reserved but do not use yet, covers its reservation.
+- The command runs with `BUILD_SLOTS_HELD=1`. A script that sees it takes no place of its own.
+
+`~/.config/build-slots.conf` is optional and belongs to the machine: `margin_mb=` (memory that builds leave free, default 2048), `cpus=` (default all), and `extra_lock=<MB> <threads> <lock file>...`, which counts that much as taken while another tool holds one of the lock files.
 
 ---
 
@@ -99,6 +140,30 @@ python3 scripts/finalize_wasm_assets.py --self-test
 bash scripts/build_wasm_frontend.sh --stage
 ```
 
+### Faster Checks While You Work
+
+The compiler spends most of its time on the nested types of Leptos views. With `--cfg erase_components`, all views have one type, and Clippy for `af-web-app` needs about a third of the CPU time after an edit. Tests gain in a new checkout and after larger edits:
+
+```bash
+RUSTFLAGS="--cfg erase_components" cargo clippy --manifest-path frontend-rs/Cargo.toml -p af-web-app --target wasm32-unknown-unknown --locked -- -D warnings
+RUSTFLAGS="--cfg erase_components" cargo test --manifest-path frontend-rs/Cargo.toml -p af-web-app --locked NAME
+bash scripts/build_wasm_frontend.sh --fast --stage   # sets the switch itself; for browser tests and pictures
+```
+
+Name the crate you changed: `af-web-tab-streaming` or `af-web-tab-cluster` for those two tabs, `af-web-shared` for code that several tabs use, and `af-web-app` for every other tab.
+
+WebKit runs such a bundle much more slowly than the normal form. On a busy machine, live specs can then run into their time limits, so leave out `--fast` for those.
+
+The jobs `frontend-rs-lint` and `frontend-rs-tests` use the switch too. Releases and `frontend-rs-build` compile the normal form, and the two forms accept slightly different code:
+
+| Code | With the switch | Normal form |
+| :--- | :--- | :--- |
+| `if` and `else` return the same element with other children or attributes | Compiles | Error E0308. Add `.into_any()` to both views. |
+| A returned view borrows a local value, as in `view! { <b>{&name[..]}</b> }` | Compiles | Error E0597. Pass an owned value. |
+| A return type names an element with its children, as in `View<HtmlElement<Div, (), (&'static str,)>>` | Error E0308. Return `impl IntoView`. | Compiles |
+
+Use the switch only for `frontend-rs/`, because `RUSTFLAGS` replaces the linker settings in `backend-rs/.cargo/config.toml`. Cargo keeps the compiled packages of both forms side by side: changing the form compiles no package again, but takes more disk space.
+
 `.gitlab-ci.yml` also runs `cargo audit` and `cargo deny check` for `frontend-rs/`, `backend-rs/` and `plugins/sdk-template-rust/backend/`, as the GitHub workflows do.
 
 Native Rust tests exercise shared algorithms and state policies; they do not verify browser DOM rendering, and no Rust test reads the stylesheet (see [Design System: Enforcement](./design-system.md#enforcement)). Run Playwright against the built WASM assets staged in `web/dist/`.
@@ -147,34 +212,47 @@ bash scripts/build_gold.sh
 
 ## 5. Browser Verification Against Runtime Assets (`e2e/`)
 
-Install workspace npm dependencies at the repository root and install the Chromium, Firefox, and WebKit browser engines inside `e2e/`, and then launch the isolated Rust API and Playwright runner:
+Install the npm packages at the repository root and the three browsers once:
 
 ```bash
 npm ci
 (cd e2e && npx playwright install --with-deps chromium firefox webkit)
+```
 
-# Build and stage web/dist plus the debug API binary if not already built or packaged
+### Fixture-Backed Specs: A Web Bundle Is Enough
+
+Every spec that is not a `*.live.spec.ts` runs the real compiled dashboard against mocked API answers. No Rust API and no database is needed:
+
+```bash
 bash scripts/install_wasm_build_tools.sh --ensure
-bash scripts/build_wasm_frontend.sh --stage
+bash scripts/build_wasm_frontend.sh --fast --stage   # fills web/dist; or set AETHERFLOW_WEB_DIST to another built bundle
+
+cd e2e
+npx playwright test tests/e2e/wasm.settings.spec.ts --project=chromium   # one spec
+npm run test:e2e -- --project=chromium                                   # all fixture-backed specs
+```
+
+Without `PLAYWRIGHT_BASE_URL`, `e2e/playwright.config.ts` starts `e2e/static-server.mjs` on a free port and stops it when the run ends. That server sends the same status codes, security headers, cache rules, and compressed files as the API. It answers an API request that no fixture handled with `401`, as the API does for a signed-out browser. `tests/test_e2e_static_server.py` compares it with the Rust source.
+
+Playwright starts one worker for every two CPU cores. Pass `--workers=4` on a shared machine. Outside CI, Playwright waits up to 15 seconds for an expected change instead of 5, because a busy machine starts the dashboard slowly. A run prints its results as a list, writes the HTML report to `e2e/playwright-report/`, and ends. `npx playwright show-report` opens the report.
+
+### Live Specs: The Real API
+
+`scripts/run_embedded_e2e.sh` runs against disposable temporary state and unconditionally keeps the privileged runner disabled (`--with-runner` exits `2`). It runs the live API checks in `tests/run_e2e.py` first, and then Playwright when you pass `--playwright`:
+
+```bash
+# Build the debug API binary, unless you use the one from a release archive
 cargo build --manifest-path backend-rs/Cargo.toml --locked --bin aetherflow-api
 
-# Run the default live Playwright specs (*.live.spec.ts) against a built binary and staged web/dist
-# (e.g., dist/gold/<version>/linux-amd64/aetherflow-api + .../web/dist, or backend-rs/target/debug/aetherflow-api + web/dist)
-bash scripts/run_embedded_e2e.sh \
-  --binary backend-rs/target/debug/aetherflow-api \
-  --static-dir web/dist \
-  --port 18080 --playwright
-
-# Pass a non-empty E2E_PLAYWRIGHT_SPECS override (paths relative to e2e/; note "" falls back to [.]live[.]spec[.]ts$)
-# to run fixture-backed specs (or E2E_PLAYWRIGHT_SPECS="tests/e2e" for every spec)
-E2E_PLAYWRIGHT_SPECS="tests/e2e/wasm.cluster.spec.ts tests/e2e/wasm.peer-switching.spec.ts" \
 bash scripts/run_embedded_e2e.sh \
   --binary backend-rs/target/debug/aetherflow-api \
   --static-dir web/dist \
   --port 18080 --playwright
 ```
 
-`scripts/run_embedded_e2e.sh` runs against disposable temporary state and unconditionally keeps the privileged runner disabled (`--with-runner` exits `2`). It runs the live API checks in `tests/run_e2e.py` first, and then Playwright when you pass `--playwright`.
+**Choosing specs (`E2E_PLAYWRIGHT_SPECS`)**: `scripts/run_embedded_e2e.sh --playwright` runs only the live specs when `E2E_PLAYWRIGHT_SPECS` is unset or empty (it defaults to `[.]live[.]spec[.]ts$`). Set it to a list of spec paths relative to `e2e/`, or to `tests/e2e` for every spec. You can put Playwright options in the same variable, for example `--project=chromium tests/e2e/login.spec.ts`. The script sets `PLAYWRIGHT_BASE_URL`, so fixture-backed specs then get the bundle from the API.
+
+A live spec started without `PLAYWRIGHT_BASE_URL` stops with a message that names this script.
 
 ### Playwright Specs
 
@@ -183,17 +261,17 @@ The specs live in `e2e/tests/e2e/`, and [Playwright E2E Suite](../e2e/tests/e2e/
 ```bash
 git ls-files 'e2e/tests/e2e/*.spec.ts'        # every spec
 git ls-files 'e2e/tests/e2e/*.live.spec.ts'   # only the live specs
-(cd e2e && npx playwright test --list)        # every test in each browser; needs npm ci, but no running API
+(cd e2e && npx playwright test --list)        # every test in each browser; needs npm ci, but no API and no bundle
 ```
 
 - **Live specs (`*.live.spec.ts`)**: Run against the real Rust API. They cover sign-in, SQLite persistence, McBrowser operations, uploads and WASM worker hashing, service-worker cache boundaries, and the real Marketplace catalog. `wasm.body.live.spec.ts` and `wasm.share-body.live.spec.ts` pair mocked JSON metadata (`mockAetherFlow.ts`) with real streamed HTTP responses from an ephemeral same-origin loopback proxy.
 - **Fixture-backed specs (every other `*.spec.ts`)**: Run the real compiled WASM dashboard against mocked API responses with service workers blocked.
 
-**Choosing specs (`E2E_PLAYWRIGHT_SPECS`)**: `scripts/run_embedded_e2e.sh --playwright` runs only the live specs when `E2E_PLAYWRIGHT_SPECS` is unset or empty (it defaults to `[.]live[.]spec[.]ts$`). Set it to a list of spec paths relative to `e2e/`, or to `tests/e2e` for every spec. You can put Playwright options in the same variable, for example `--project=chromium tests/e2e/login.spec.ts`.
+`npm run typecheck` in `e2e/` checks the TypeScript.
 
-**npm scripts (`e2e/package.json`)**: `npm run test:e2e` runs every spec, including the live ones, which need the settings that `run_embedded_e2e.sh` supplies. `npm run typecheck` checks the TypeScript. `npm run test:e2e:visual` and `npm run test:e2e:update` select tests tagged `@visual`, and no test has that tag, so neither script runs anything.
+### Pictures and Measurements of Many Views
 
-`e2e/playwright.config.ts` requires `PLAYWRIGHT_BASE_URL` pointing to a running Rust API serving `web/dist` (supplied automatically by `run_embedded_e2e.sh`), except with `--list`.
+`scripts/docs/capture_screenshots.mjs` opens the dashboard views with synthetic data, several at a time. It takes pictures in any browser size, theme, and browser, or runs a small function of yours on every view to measure something. Use it instead of a new script. See [its README](../scripts/docs/README.md).
 
 **Not covered**: There are no screenshot comparisons, no automated accessibility scans, and no browser checks of the design rules. Those suites were deleted in December 2026. See [Design System: Enforcement](./design-system.md#enforcement) for what to check by hand.
 
@@ -212,13 +290,36 @@ GitLab CI (`.gitlab-ci.yml`) checks merge requests, pushes to `master`, `main` a
 | `node-installers` | `bash -n` on `packages/common.sh` and `packages/lib/`, shell hygiene, and every `tests/test_*.py` suite. |
 | `release-lifecycle-smoke` | `scripts/smoke_v4_release_lifecycle.sh`, build-tool and bootstrap suites, and shell hygiene. |
 | `website` | Lint and build of `apps/website/`. |
-| `frontend-rs-checks` | Format, Clippy (native and WASM), tests, `cargo deny`, and `cargo audit` for `frontend-rs/`. |
+| `frontend-rs-lint` | Format, Clippy (native and WASM), `cargo deny`, and `cargo audit` for `frontend-rs/`, with [one type for all views](#faster-checks-while-you-work). |
+| `frontend-rs-tests` | `cargo test` for `frontend-rs/`, with one type for all views. |
 | `backend-rs-checks` | `cargo deny`, `cargo audit`, format, Clippy, `cargo nextest`, and doc tests for `backend-rs/`, plus the Plugin SDK template. |
 | `frontend-rs-build`, `backend-rs-build` | The WASM bundle and API binaries that the browser jobs use, plus `test_zero_go_cutover.py`. |
 | `embedded-e2e` | E2E typecheck, the live API checks, and the live specs, in Chromium, Firefox, and WebKit. |
 | `embedded-contracts` | The fixture-backed specs, in Chromium only. |
 
-A push to `nightly`, which includes a merge, runs only `release-routing`, `release-lifecycle-smoke`, and `website`. The other jobs already ran on the merge request. The workflows in `.github/workflows/` run the same browser jobs, and add the security and release pipelines.
+A push to `nightly`, which includes a merge, runs only `release-routing`, `release-lifecycle-smoke`, and `website`. The other jobs already ran on the merge request if its changes could affect them, and `release.yml` runs their checks again on the merged result. The workflows in `.github/workflows/` run the same browser jobs, and add the security and release pipelines.
+
+### Which Jobs a Merge Request Runs
+
+A merge request runs only the jobs its changed files can affect. Pushes to `master` and `main` and pipelines started by hand run every job.
+
+| Jobs | Changes that do not start them |
+| :--- | :--- |
+| `release-routing`, `node-installers`, `release-lifecycle-smoke` | None: they always run. |
+| `frontend-rs-lint`, `frontend-rs-tests` | `apps/`, backend crates other than `af-models`, `config/`, `deploy/`, `docs/`, `e2e/`, `packages/`, `plugins/`, `setup/`, `tests/` |
+| `backend-rs-checks` | `apps/`, `docs/`, `e2e/`, `frontend-rs/`, `packages/`, `setup/`, most of `tests/` |
+| `website` | `backend-rs/`, `config/` except `packages.json`, `deploy/`, `docs/` except `assets/`, `e2e/`, `frontend-rs/`, `packages/`, `plugins/`, `setup/`, `tests/` |
+| Both builds and the browser jobs | `apps/website/`, `docs/`, `packages/` except `packages/system/`, `setup/`, most of `tests/` |
+
+A `README.md`, `CHANGELOG.md`, or `SECURITY.md` starts only the jobs that always run, wherever it is.
+
+The patterns are the `*_PATHS` variables at the top of `.gitlab-ci.yml`. They list the paths a job is known not to read, so a new top-level file or folder runs every job. So does a change to CI, `scripts/`, the toolchain, or a lockfile.
+
+`tests/test_ci_job_paths.py` works out what each job reads and fails when a pattern leaves such a file out. This happens, for example, when a crate starts to embed a file from `docs/`. Take the path out of the ignored ones in the pattern that the test names.
+
+The test follows scripts, `include_str!`, and paths that start with `../`. It cannot follow a path that a test puts together while it runs. Write such a path as one string, so that the test sees it.
+
+When the frontend is unchanged, `frontend-rs-build` takes the bundle from an earlier job that built exactly the same files (`scripts/ci_wasm_bundle.py`) instead of building it again.
 
 ---
 

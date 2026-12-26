@@ -19,6 +19,9 @@ from html.parser import HTMLParser
 
 CATALOG_DIR = Path(__file__).resolve().parents[1] / "frontend-rs/crates/af-web-core/catalogs"
 LAZY_LOCALES = ("de", "dk", "es", "fr", "zh")
+# `build_wasm_frontend.sh --fast` leaves this file in its bundle. scripts/build_gold.sh
+# and scripts/check_wasm_size.py look for it, so that no release ships such a bundle.
+FAST_MARKER = "fast-bundle.txt"
 # Group 1: start-tag attributes; group 2: body. The end tag tolerates browser-accepted
 # variants such as `</script\t\n bar>`.
 SCRIPT_BLOCK_RE = re.compile(r"<script\b([^>]*)>(.*?)</script\b[^>]*>", re.IGNORECASE | re.DOTALL)
@@ -160,11 +163,18 @@ def write_sidecars(path: Path):
             sidecar.unlink()
 
 
+def fast_build() -> bool:
+    """True inside `build_wasm_frontend.sh --fast`, the quick build for local work."""
+    return os.environ.get("AF_WASM_FAST") == "1"
+
+
 def write_all_sidecars(paths: list[Path]):
     """Compress on every core: zlib and libbrotlienc both release the GIL.
 
     Start with the largest file, which bounds the total time.
     """
+    if fast_build():
+        return  # Servers send the plain file when it has no sidecar.
     with ThreadPoolExecutor(max_workers=os.cpu_count()) as pool:
         # Consuming the results raises the first worker error.
         list(pool.map(write_sidecars, sorted(paths, key=lambda path: (-path.stat().st_size, path))))
@@ -395,6 +405,11 @@ def finalize(dist: Path):
         build_hash = hashlib.sha256(index.read_bytes()).hexdigest()[:16]
         service_worker.write_text(
             rewrite_references(service_worker.read_text(encoding="utf-8"), replacements).replace("__BUILD_HASH__", build_hash),
+            encoding="utf-8",
+        )
+    if fast_build():
+        (dist / FAST_MARKER).write_text(
+            "Built with scripts/build_wasm_frontend.sh --fast for local work. Not for a release.\n",
             encoding="utf-8",
         )
     # Trunk's lock/staging metadata must never become an immutable public asset.
@@ -756,6 +771,20 @@ def self_test():
                         self.assertFalse(asset.with_name(f"{asset.name}.{extension}").exists())
                 self.assertFalse((dist / "af-web-worker.js.gz").exists())
                 self.assertFalse((dist / "index.html.gz").exists())
+
+        def test_only_a_fast_build_is_marked_and_uncompressed(self):
+            for fast in (False, True):
+                with (self.subTest(fast=fast), tempfile.TemporaryDirectory() as tmp,
+                      patch.dict(os.environ, {"AF_WASM_FAST": "1" if fast else ""})):
+                    dist = Path(tmp)
+                    (dist / "af-web-worker_bg.wasm").write_bytes(executable)
+                    for name in ["af-web-worker.js", "af-web-worker_loader.js"]:
+                        (dist / name).write_text("// worker\n" * 64)
+                    (dist / "index.html").write_text("<p></p>")
+                    finalize(dist)
+                    self.assertEqual((dist / FAST_MARKER).is_file(), fast)
+                    sidecars = [path for path in dist.rglob("*") if path.suffix in {".gz", ".br"}]
+                    self.assertEqual(not sidecars, fast)
 
         def test_brotli_quality_is_validated_and_applied(self):
             data = b"".join(b"%d squared is %d\n" % (n, n * n) for n in range(4000))

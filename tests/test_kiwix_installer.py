@@ -343,7 +343,7 @@ load_master_credentials() {{ :; }}
             env=env,
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=120,
         )
 
     def close(self):

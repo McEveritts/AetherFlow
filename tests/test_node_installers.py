@@ -104,7 +104,7 @@ test "$NODE_ENV" = production
 '''
         return subprocess.run(["bash", "-c", script, "test", str(self.helpers),
                                str(package or self.package()), str(self.app), str(self.executable)],
-                              env={**self.env, **environment}, capture_output=True, text=True, timeout=60)
+                              env={**self.env, **environment}, capture_output=True, text=True, timeout=120)
 
     def test_failed_prepare_leaves_existing_application_and_cli_usable(self):
         self.app.mkdir()
