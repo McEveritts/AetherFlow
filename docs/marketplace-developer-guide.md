@@ -114,6 +114,7 @@ Uninstalling an application (`removepackage-<app_id>`) must stop and remove the 
 ### 3. Systemd Unit & Sandbox Conventions
 
 - Name managed units `af-<app_id>.service` (or register the exact unit name in `config/packages.json` and `af-runner` allowlists).
+- A unit that runs as `root`, and an installer, may only start programs from folders that belong to `root`. Start everything in the app account's own folders as that account, with `User=` or `run_as_app_account`.
 - Bind web listeners to `127.0.0.1:<allocated_port>` behind the AetherFlow Apache2 Subdomain Gateway rather than exposing unencrypted ports on `0.0.0.0`.
 - Where supported, `AF_BIND_ADDRESS` explicitly overrides the loopback default; keep the allocated `AF_APP_PORT` unchanged. Retain existing application authentication and whitelist policies during updates.
 - Create credential/configuration files privately before writing secret bytes: use `write_config_file <path> 0600` under `umask 077`, and maintain credential-log directories at `0700`. Pass secrets through environment variables or standard input, never external command arguments.

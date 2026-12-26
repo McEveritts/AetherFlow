@@ -980,7 +980,8 @@ replace_app_tree() {
     if [[ -f "$destination/.af-version" && ! -L "$destination/.af-version" ]]; then
         validate_config_paths "$destination/.af-version" || return 1
         [[ ! -L "$staged/.af-version" ]] || return 1
-        cp -pT --remove-destination -- "$destination/.af-version" "$staged/.af-version" || return 1
+        cp -pPT --remove-destination -- "$destination/.af-version" "$staged/.af-version" || return 1
+        [[ ! -L "$staged/.af-version" ]] || return 1
     fi
     if [[ -e "$destination" ]]; then
         backup="$(mktemp -d "${destination}.af-backup.XXXXXX")"
@@ -1109,7 +1110,7 @@ stage_app_archive() {
         if [[ -f "$entry/.af-version" && ! -L "$entry/.af-version" ]]; then
             validate_config_paths "$entry/.af-version" || return 1
             mkdir -p -m 0700 -- "$AF_TX_DIR/pre_versions$entry" || return 1
-            install -m 0600 -- "$entry/.af-version" "$AF_TX_DIR/pre_versions$entry/.af-version" || return 1
+            copy_app_version_file "$entry/.af-version" "$AF_TX_DIR/pre_versions$entry/.af-version" || return 1
         fi
     done
     mkdir "$AF_ARCHIVE_BACKUP/release"

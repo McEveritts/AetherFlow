@@ -469,6 +469,14 @@ install_npm_app() (
     ln -sfn -- "$destination/node_modules/.bin/$bin_name" "$executable"
 )
 
+# Copies an app's version file into a folder only root can change. The app's account may be able to put
+# a link in its place at any moment, so this never follows one.
+copy_app_version_file() {
+    cp -PT --remove-destination -- "$1" "$2" || return 1
+    [[ -f "$2" && ! -L "$2" ]] || return 1
+    chmod 0600 -- "$2"
+}
+
 # Stage on the destination filesystem so replacement uses rename(), including
 # when /tmp lives on a different mount. Never truncate an executing inode.
 queue_app_version() {
@@ -483,7 +491,7 @@ queue_app_version() {
             snapshot="$AF_TX_DIR/pre_versions$version_path"
             mkdir -p -m 0700 -- "$(dirname "$snapshot")" || return 1
             if [[ ! -f "$snapshot" ]]; then
-                install -m 0600 -- "$version_path" "$snapshot" || return 1
+                copy_app_version_file "$version_path" "$snapshot" || return 1
             fi
             [[ ! -L "$staged/.af-version" ]] || return 1
             cp -pT --remove-destination -- "$snapshot" "$staged/.af-version" || return 1

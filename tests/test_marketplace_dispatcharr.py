@@ -328,6 +328,7 @@ print_error() { printf '%s\\n' "$*" >&2; }
 ensure_node() { printf 'node %s\\n' "$1" >> "$TEST_ROOT/commands"; }
 write_lock() { touch "$TEST_ROOT/install/.$1.lock"; INSTALL_COMMITTED=true; [[ -z "${AF_ARCHIVE_BACKUP:-}" ]] || rm -f "$AF_ARCHIVE_BACKUP/.af-archive-pending"; }
 lock_path() { printf '%s/install/.%s.lock\\n' "$TEST_ROOT" "$1"; }
+run_as_app_account() { (cd /; echo "$1" >> "$TEST_ROOT/ran-as"; shift 2; "$@"); }
 ''')
         with common.open("a") as output:
             helpers = common_functions("node_build", "queue_app_version", "commit_app_versions", "safe_restore_path_from_backup", "write_app_version", "git_stage_exact_revision", "safe_config_python", "validate_config_paths", "write_config_file", "backup_postgresql_database", "restore_postgresql_database", "safe_rm_rf", "stop_systemd_unit", "systemd_unit_inactive")
@@ -421,6 +422,12 @@ lock_path() { printf '%s/install/.%s.lock\\n' "$TEST_ROOT" "$1"; }
         for excluded in ("media/cached_epg", "media/cached_m3u", "cache", "logo_cache", "logs", "backups", "recordings"):
             self.assertFalse((backup_state / excluded).exists(), f"excluded {excluded} must not be copied")
         self.assertEqual((data / "media/cached_epg/2.xml").read_text(), "epg-cache")
+
+        # Media kept inside the old program folder moves to the data folder, copied by the app's account.
+        for name in ("media", "logo_cache"):
+            self.assertEqual((data / name / "retained").read_text(), "retained")
+            self.assertEqual((self.install / name).readlink(), data / name)
+        self.assertEqual(set((self.root / "ran-as").read_text().split()), {"dispatcharr"})
 
     def test_failed_upgrade_rollback_retains_excluded_dispatcharr_data_in_place(self):
         data = self._seed_owned_data()

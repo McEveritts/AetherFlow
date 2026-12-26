@@ -52,6 +52,22 @@ class MarketplaceHelperContractsTest(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(installed.stat().st_mode) & 0o4111, 0o111)
 
 
+    def test_version_file_copy_never_follows_a_link(self):
+        helper = common_functions("copy_app_version_file") + '\ncopy_app_version_file "$@"'
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            version, private, copy = root / ".af-version", root / "private", root / "copy"
+            private.write_text("not for the app")
+            version.write_text("1.2.3\n")
+            subprocess.run(["bash", "-c", helper, "copy", version, copy], check=True, timeout=10)
+            self.assertEqual((copy.read_text(), stat.S_IMODE(copy.stat().st_mode)), ("1.2.3\n", 0o600))
+
+            version.unlink()
+            version.symlink_to(private)
+            result = subprocess.run(["bash", "-c", helper, "copy", version, copy], timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue(copy.is_symlink())
+
     def test_postgresql_restore_reads_private_backup_through_inherited_stdin(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
