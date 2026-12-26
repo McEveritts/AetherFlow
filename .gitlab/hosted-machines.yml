@@ -1,0 +1,32 @@
+# Included by .gitlab-ci.yml when HOSTED_MACHINES is "on". It moves the three jobs a merge request waits for
+# to GitLab's hosted machines and changes nothing else about them: same scripts, same rules.
+#
+# Hosted machines use up compute minutes: small costs 1 per minute, medium 2, large 3. Most of each job is one
+# crate, af-web-app, which a compiler works on with one or two processors, so a bigger machine mostly costs
+# more. Only the web build gets enough faster on large, and the browser jobs wait for it.
+.hosted_machine:
+  image: rust:1.99.1-bookworm
+  timeout: 30 minutes
+
+frontend-rs-lint:
+  extends: .hosted_machine
+  tags: [saas-linux-small-amd64]
+  variables:
+    MACHINE_SETUP: scripts/ci_hosted_tools.sh
+
+frontend-rs-tests:
+  extends: .hosted_machine
+  tags: [saas-linux-small-amd64]
+  variables:
+    # With full debug information the compiler needs 9.5 GB, and small has 8. Backtraces keep file and line.
+    CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+frontend-rs-build:
+  extends: .hosted_machine
+  tags: [saas-linux-large-amd64]
+  variables:
+    WASM_BUNDLE_DIR: "${CI_PROJECT_DIR}/.ci-cache/wasm-bundles"
+  # For scripts/ci_wasm_bundle.py: a change that leaves the frontend alone reuses an earlier bundle.
+  cache:
+    key: wasm-bundles
+    paths: [.ci-cache/wasm-bundles/]
