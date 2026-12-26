@@ -139,6 +139,23 @@ async fn test_a_folder_exchanged_during_a_change_is_not_followed() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[tokio::test]
+async fn test_rollback_says_when_a_created_file_could_not_be_removed() {
+    let root = create_isolated_test_dir("created-file-stays");
+    let target = root.join("app.conf");
+    let mut journal = RollbackJournal::new(Some(root.clone()));
+    journal.stage_file_mutation(&target).unwrap();
+    // Removing a file fails on a folder, for root too.
+    fs::create_dir(&target).unwrap();
+
+    let notes = journal.rollback(&MockCommandRunner::default()).await;
+    assert!(notes
+        .iter()
+        .any(|note| note.contains("failed to remove newly created file")));
+    assert!(!notes.iter().any(|note| note.starts_with("removed")));
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn test_isolated_root_checks_ancestors_above_root() {

@@ -836,19 +836,7 @@ impl RollbackJournal {
                     }
                 }
                 RollbackEntry::CreatedFile { target } => {
-                    if let Err(err) =
-                        validate_filesystem_symlink_path(&target, self.fs_root.as_deref())
-                    {
-                        notes.push(format!(
-                            "skipped unsafe rollback removal for {}: {}",
-                            target.display(),
-                            err
-                        ));
-                        continue;
-                    }
-                    if remove_app_file(&target) {
-                        notes.push(format!("removed newly created file {}", target.display()));
-                    }
+                    notes.extend(undo_created_file(&target, self.fs_root.as_deref()));
                 }
             }
         }
@@ -1004,12 +992,7 @@ impl RollbackJournal {
                         }
                     }
                     RollbackEntry::CreatedFile { target } => {
-                        if validate_filesystem_symlink_path(&target, self.fs_root.as_deref())
-                            .is_ok()
-                            && remove_app_file(&target)
-                        {
-                            notes.push(format!("removed newly created file {}", target.display()));
-                        }
+                        notes.extend(undo_created_file(&target, self.fs_root.as_deref()));
                     }
                     RollbackEntry::CreatedSystemdUnit { .. } => {}
                 }
@@ -1066,15 +1049,25 @@ fn sibling_of(path: &Path, name: &Path) -> PathBuf {
 }
 
 /// Removes a file, or a link in its place. False if there was none.
-fn remove_app_file(target: &Path) -> bool {
-    let Ok(pinned) = PinnedPath::new(target) else {
-        return false;
-    };
-    let found = fs::symlink_metadata(&pinned.path).is_ok();
-    if found {
-        let _ = fs::remove_file(&pinned.path);
+fn remove_app_file(target: &Path) -> std::io::Result<bool> {
+    match PinnedPath::new(target).and_then(|pinned| fs::remove_file(&pinned.path)) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
     }
-    found
+}
+
+/// Removes a file that the change created. Returns the note about it, if there was anything to do.
+fn undo_created_file(target: &Path, root_bound: Option<&Path>) -> Option<String> {
+    let name = target.display();
+    if let Err(err) = validate_filesystem_symlink_path(target, root_bound) {
+        return Some(format!("skipped unsafe rollback removal for {name}: {err}"));
+    }
+    match remove_app_file(target) {
+        Ok(true) => Some(format!("removed newly created file {name}")),
+        Ok(false) => None,
+        Err(err) => Some(format!("failed to remove newly created file {name}: {err}")),
+    }
 }
 
 /// Puts a file's backup back, with the owner the file had. False if there is no backup.
