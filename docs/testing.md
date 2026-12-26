@@ -1,6 +1,6 @@
 # Testing AetherFlow
 
-AetherFlow verification spans the **Rust control plane (`backend-rs`, 12 crates)**, the **Rust WASM dashboard (`frontend-rs`, 4 crates)**, the **Rust Plugin SDK (`plugins/sdk-template-rust/backend`)**, the **Python release, marketplace, and hygiene regression suites (`tests/`)**, and **Playwright browser tests (`e2e/`)**.
+AetherFlow verification spans the **Rust control plane (`backend-rs`, 12 crates)**, the **Rust WASM dashboard (`frontend-rs`, 7 crates)**, the **Rust Plugin SDK (`plugins/sdk-template-rust/backend`)**, the **Python release, marketplace, and hygiene regression suites (`tests/`)**, and **Playwright browser tests (`e2e/`)**.
 
 ---
 
@@ -22,7 +22,7 @@ Several people or agents that build on the same computer can run it out of memor
 cd backend-rs
 ../scripts/build_slot.py cargo clippy -p af-api --all-targets --locked -- -D warnings
 cd ..
-scripts/build_slot.py bash scripts/build_wasm_frontend.sh --stage
+scripts/build_slot.py bash scripts/build_wasm_frontend.sh --fast --stage
 ```
 
 Use it for `cargo check`, `clippy`, `test`, `nextest`, `build` and `run`, for the WASM build, and for scripts that contain them. `cargo fmt` and the Python suites do not need it.
@@ -32,7 +32,7 @@ The command starts when its memory and four CPU threads fit next to the builds t
 | Reserved | For |
 | :--- | :--- |
 | 4.5 GB | `cargo check` and `cargo clippy`, and other `cargo` commands with `-p` or `--bin` |
-| 8 GB | whole-workspace tests, `af-web-app` tests without `--lib`, release and WASM builds, and scripts |
+| 8 GB | whole-workspace tests, `cargo build` for `af-web-app`, release and WASM builds, and scripts |
 
 - Reserve another amount with `--mem`, such as `--mem 2G` for a script you know is small. Set `CARGO_BUILD_JOBS` for more or fewer CPU threads.
 - Debug information is off to save memory and disk. Set `CARGO_PROFILE_DEV_DEBUG=1` or `CARGO_PROFILE_TEST_DEBUG=1` when you need it, and reserve more memory.
@@ -140,6 +140,30 @@ python3 scripts/finalize_wasm_assets.py --self-test
 bash scripts/build_wasm_frontend.sh --stage
 ```
 
+### Faster Checks While You Work
+
+The compiler spends most of its time on the nested types of Leptos views. With `--cfg erase_components`, all views have one type, and Clippy for `af-web-app` needs about a third of the CPU time after an edit. Tests gain in a new checkout and after larger edits:
+
+```bash
+RUSTFLAGS="--cfg erase_components" cargo clippy --manifest-path frontend-rs/Cargo.toml -p af-web-app --target wasm32-unknown-unknown --locked -- -D warnings
+RUSTFLAGS="--cfg erase_components" cargo test --manifest-path frontend-rs/Cargo.toml -p af-web-app --locked NAME
+bash scripts/build_wasm_frontend.sh --fast --stage   # sets the switch itself; for browser tests and pictures
+```
+
+Name the crate you changed: `af-web-tab-streaming` or `af-web-tab-cluster` for those two tabs, `af-web-shared` for code that several tabs use, and `af-web-app` for every other tab.
+
+WebKit runs such a bundle much more slowly than the normal form. On a busy machine, live specs can then run into their time limits, so leave out `--fast` for those.
+
+The jobs `frontend-rs-lint` and `frontend-rs-tests` use the switch too. Releases and `frontend-rs-build` compile the normal form, and the two forms accept slightly different code:
+
+| Code | With the switch | Normal form |
+| :--- | :--- | :--- |
+| `if` and `else` return the same element with other children or attributes | Compiles | Error E0308. Add `.into_any()` to both views. |
+| A returned view borrows a local value, as in `view! { <b>{&name[..]}</b> }` | Compiles | Error E0597. Pass an owned value. |
+| A return type names an element with its children, as in `View<HtmlElement<Div, (), (&'static str,)>>` | Error E0308. Return `impl IntoView`. | Compiles |
+
+Use the switch only for `frontend-rs/`, because `RUSTFLAGS` replaces the linker settings in `backend-rs/.cargo/config.toml`. Cargo keeps the compiled packages of both forms side by side: changing the form compiles no package again, but takes more disk space.
+
 `.gitlab-ci.yml` also runs `cargo audit` and `cargo deny check` for `frontend-rs/`, `backend-rs/` and `plugins/sdk-template-rust/backend/`, as the GitHub workflows do.
 
 Native Rust tests exercise shared algorithms and state policies; they do not verify browser DOM rendering, and no Rust test reads the stylesheet (see [Design System: Enforcement](./design-system.md#enforcement)). Run Playwright against the built WASM assets staged in `web/dist/`.
@@ -201,7 +225,7 @@ Every spec that is not a `*.live.spec.ts` runs the real compiled dashboard again
 
 ```bash
 bash scripts/install_wasm_build_tools.sh --ensure
-bash scripts/build_wasm_frontend.sh --stage   # fills web/dist; or set AETHERFLOW_WEB_DIST to another built bundle
+bash scripts/build_wasm_frontend.sh --fast --stage   # fills web/dist; or set AETHERFLOW_WEB_DIST to another built bundle
 
 cd e2e
 npx playwright test tests/e2e/wasm.settings.spec.ts --project=chromium   # one spec
@@ -266,8 +290,8 @@ GitLab CI (`.gitlab-ci.yml`) checks merge requests, pushes to `master`, `main` a
 | `node-installers` | `bash -n` on `packages/common.sh` and `packages/lib/`, shell hygiene, and every `tests/test_*.py` suite. |
 | `release-lifecycle-smoke` | `scripts/smoke_v4_release_lifecycle.sh`, build-tool and bootstrap suites, and shell hygiene. |
 | `website` | Lint and build of `apps/website/`. |
-| `frontend-rs-lint` | Format, Clippy (native and WASM), `cargo deny`, and `cargo audit` for `frontend-rs/`. |
-| `frontend-rs-tests` | `cargo test` for `frontend-rs/`. |
+| `frontend-rs-lint` | Format, Clippy (native and WASM), `cargo deny`, and `cargo audit` for `frontend-rs/`, with [one type for all views](#faster-checks-while-you-work). |
+| `frontend-rs-tests` | `cargo test` for `frontend-rs/`, with one type for all views. |
 | `backend-rs-checks` | `cargo deny`, `cargo audit`, format, Clippy, `cargo nextest`, and doc tests for `backend-rs/`, plus the Plugin SDK template. |
 | `frontend-rs-build`, `backend-rs-build` | The WASM bundle and API binaries that the browser jobs use, plus `test_zero_go_cutover.py`. |
 | `embedded-e2e` | E2E typecheck, the live API checks, and the live specs, in Chromium, Firefox, and WebKit. |

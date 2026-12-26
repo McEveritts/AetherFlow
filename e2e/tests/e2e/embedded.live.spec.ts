@@ -428,8 +428,10 @@ test.describe('Real Rust API and external WASM frontend E2E (Zero Mocks)', () =>
         if (sidecarExists && encoding === 'br') brotliSidecars += 1;
       }
     }
-    expect(gzipSidecars).toBeGreaterThan(0);
-    expect(brotliSidecars).toBeGreaterThan(0);
+    // A bundle from `build_wasm_frontend.sh --fast` contains this mark and no compressed copies.
+    const compressedCopies = !existsSync(join(staticDir, 'fast-bundle.txt'));
+    expect(gzipSidecars > 0, 'gzip copies').toBe(compressedCopies);
+    expect(brotliSidecars > 0, 'Brotli copies').toBe(compressedCopies);
     const rejectedBrotli = await request.get(appWasm!, {
       headers: { 'Accept-Encoding': 'br;q=0, gzip' },
     });

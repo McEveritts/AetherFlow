@@ -49,7 +49,12 @@ variables:
 .outside_merge_requests: &outside_merge_requests
   if: '$CI_PIPELINE_SOURCE != "merge_request_event"'
 
+# These checks compile all Leptos views as one type, which is far less work for the compiler. Some
+# code compiles only that way. frontend-rs-build builds the normal form and finds it. See "Faster
+# Checks While You Work" in docs/testing.md.
 .frontend_checks: &frontend_checks
+  variables:
+    RUSTFLAGS: "--cfg erase_components"
   rules:
     - *not_on_nightly_push
     - *outside_merge_requests

@@ -12,7 +12,7 @@ Every view and every guide step gets a page of its own with fresh data, and four
 
 - Node.js 22+ with Playwright installed (`npm ci` at repo root, or `PLAYWRIGHT_MODULE_PATH` set).
 - Playwright Chromium browser installed (`npx --workspace @aetherflow/e2e playwright install chromium`).
-- Either a built and staged `web/dist/` directory (`./scripts/build_wasm_frontend.sh --stage`, or pass `--dist frontend-rs/dist` directly) **or** `gh` CLI authenticated to download a prebuilt release bundle (`aetherflow-linux-amd64.tar.gz`).
+- Either a built and staged `web/dist/` directory (`./scripts/build_wasm_frontend.sh --fast --stage`, or pass `--dist frontend-rs/dist` directly) **or** `gh` CLI authenticated to download a prebuilt release bundle (`aetherflow-linux-amd64.tar.gz`).
 - For smaller PNG files, one of `oxipng`, `pngquant`, ImageMagick (`convert`), or the `sharp` Node module (resolved from the repo, from `e2e/`, or from `SHARP_MODULE_PATH`), tried in this order. Without any of them, or with `--no-optimize`, the files stay as the browser wrote them (`opt=none` or `opt=skipped` in the output).
 
 ## Full-Tab Screenshots (Dark & Light)

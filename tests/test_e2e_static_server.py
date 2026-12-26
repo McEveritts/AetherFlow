@@ -164,7 +164,7 @@ class StaticServerTests(unittest.TestCase):
         nowhere = self.dist / "nowhere"
         result = serve(nowhere)
         self.assertEqual((3, 1), (result.returncode, result.stderr.count("\n")), result.stderr)
-        self.assertIn(f'No web bundle in {nowhere}. Run "bash scripts/build_wasm_frontend.sh --stage"', result.stderr)
+        self.assertIn(f'No web bundle in {nowhere}. Run "bash scripts/build_wasm_frontend.sh --fast --stage"', result.stderr)
 
     def test_every_live_spec_stops_without_an_api(self):
         specs = sorted(SPECS.glob("*.live.spec.ts"))

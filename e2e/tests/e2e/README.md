@@ -41,7 +41,7 @@ npm ci
 They need a built bundle and no API. `e2e/static-server.mjs` serves `web/dist`, or the folder in `AETHERFLOW_WEB_DIST`, with the same status codes and headers as the API:
 
 ```bash
-bash scripts/build_wasm_frontend.sh --stage   # only when web/dist has no bundle
+bash scripts/build_wasm_frontend.sh --fast --stage   # only when web/dist has no bundle
 
 cd e2e
 npx playwright test tests/e2e/login.spec.ts tests/e2e/wasm.cluster.spec.ts --project=chromium
