@@ -1453,10 +1453,14 @@ finish_app_archive_update() {
 retain_app_data_directory() {
     local account="$1" home="$2" source="$3" destination="$4"
     local -a writer=()
-    [[ ! -L "$destination" ]] || return 1
+    if [[ -L "$destination" ]]; then
+        print_error "$destination is a link. Replace it with the folder itself and try again."
+        return 1
+    fi
     if [[ -L "$source" ]]; then
-        [[ "$(readlink -f -- "$source")" == "$(readlink -f -- "$destination")" ]] || return 1
-        return 0
+        [[ "$(readlink -f -- "$source")" == "$(readlink -f -- "$destination")" ]] && return 0
+        print_error "The app's ${source##*/} folder is a link, but not to $destination. Replace it with the folder itself and try again."
+        return 1
     fi
     if id -u "$account" >/dev/null 2>&1; then
         writer=(run_as_app_account "$account" "$home")
