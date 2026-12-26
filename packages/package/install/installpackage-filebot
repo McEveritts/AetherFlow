@@ -176,13 +176,15 @@ RUNTIME_CHANGED=true
 replace_app_tree "$FB_BUILD" "$FB_DIR"
 replace_app_tree "$NODE_BUILD" "$NODE_DIR"
 ln -sf "${FB_DIR}/filebot.sh" /usr/local/bin/filebot
-mkdir -p "${DATA_DIR}/data"
+mkdir -p "${DATA_DIR}"
+chown -hRP "${APP_USER}:${APP_USER}" "${DATA_DIR}"
+run_as_app_account "${APP_USER}" "${DATA_DIR}" mkdir -p "${DATA_DIR}/data"
 
 FB_UID="$(id -u "${APP_USER}")"
 FB_GID="$(id -g "${APP_USER}")"
 
 if [[ ! -f "${DATA_DIR}/filebot-node.env" ]]; then
-    cat > "${DATA_DIR}/filebot-node.env" <<EOF
+    write_config_file "${DATA_DIR}/filebot-node.env" 0600 <<EOF
 FILEBOT_NODE_HOST=127.0.0.1
 FILEBOT_NODE_AUTH=BASIC
 FILEBOT_NODE_AUTH_USER=${ADMIN_USER}
@@ -199,9 +201,9 @@ FILEBOT_NODE_CLIENT=client
 JAVA_OPTS=-Djava.awt.headless=true
 EOF
 else
-    sed -i "s|^FILEBOT_NODE_HTTP_PORT=.*|FILEBOT_NODE_HTTP_PORT=${APP_PORT}|" "${DATA_DIR}/filebot-node.env" || true
+    set_config_value "${DATA_DIR}/filebot-node.env" env FILEBOT_NODE_HTTP_PORT "${APP_PORT}"
 fi
-chmod 600 "${DATA_DIR}/filebot-node.env"
+set_config_file_mode 0600 "${DATA_DIR}/filebot-node.env"
 chown -hRP "${APP_USER}:${APP_USER}" "${FB_DIR}" "${NODE_DIR}" "${DATA_DIR}"
 
 NODE_BIN="$(command -v node || echo /usr/bin/node)"

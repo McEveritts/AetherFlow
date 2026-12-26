@@ -228,7 +228,7 @@ run_as_bazarr_builder() {
 af_logged run_as_bazarr_builder python3 -m venv "$BUILD_DIR/.venv"
 af_logged run_as_bazarr_builder "$BUILD_DIR/.venv/bin/pip" install --no-cache-dir --upgrade pip wheel setuptools
 af_logged run_as_bazarr_builder "$BUILD_DIR/.venv/bin/pip" install --no-cache-dir -r "$BUILD_DIR/requirements.txt"
-python3 - "$BUILD_DIR/.venv" "/opt/bazarr/.venv" <<'VENV_PYEOF'
+run_as_bazarr_builder python3 -I - "$BUILD_DIR/.venv" "/opt/bazarr/.venv" <<'VENV_PYEOF'
 import os, pathlib, stat, sys
 old_venv, new_venv = sys.argv[1], sys.argv[2]
 old_bytes, new_bytes = old_venv.encode(), new_venv.encode()

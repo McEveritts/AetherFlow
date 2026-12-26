@@ -910,6 +910,16 @@ run_as_app_account() (
     exec setsid -w env -i PATH="$PATH" HOME="$home" LANG=C.UTF-8 runuser -u "$account" -- "$@"
 )
 
+# Copies what is in the folder SOURCE into a folder the app's account can change: ACCOUNT HOME SOURCE
+# DESTINATION [TAR_OPTION...]. Root reads, the account writes. SOURCE may be a link, which is then not
+# followed, but nobody except root may be able to replace a folder above it.
+copy_folder_as_app_account() {
+    local account="$1" home="$2" source="$3" destination="$4"
+    shift 4
+    tar -C "$(dirname "$source")" -cf - -- "$(basename "$source")" |
+        run_as_app_account "$account" "$home" tar -C "$destination" --strip-components=1 "$@" -xpf -
+}
+
 # For an account that belongs to one app. Its users can keep programs running without the service (a
 # desktop, a terminal or a script can ask systemd or cron for that), so end everything that still runs
 # as it. A short name like "novnc" may also be someone else's account: with HOME given, an account that

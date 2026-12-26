@@ -426,22 +426,18 @@ APP_ACTIVATED=1
 chown -hRP root:root "${INSTALL_DIR}"
 chmod -R go-w "${INSTALL_DIR}"
 chmod 755 "${INSTALL_DIR}"
-# Copies as the app's account, which can put links in the target folder.
-copy_into_dispatcharr_data() {
-    chown -hRP "${APP_USER}:${APP_USER}" "${DATA_DIR}/$2"
-    tar -C "$1" -cf - . | run_as_app_account "${APP_USER}" "${DATA_DIR}" tar -C "${DATA_DIR}/$2" -xpf -
-}
 for relative in logo_cache media; do
     if [[ -L "${INSTALL_DIR}/${relative}" || ( -e "${INSTALL_DIR}/${relative}" && ! -d "${INSTALL_DIR}/${relative}" ) ]]; then
         log_error "Release ${relative} path must be a real directory."
         exit 1
     fi
+    chown -hRP "${APP_USER}:${APP_USER}" "${DATA_DIR}/${relative}"
     if [[ -d "${INSTALL_DIR}/${relative}" ]]; then
-        copy_into_dispatcharr_data "${INSTALL_DIR}/${relative}" "${relative}"
+        copy_folder_as_app_account "${APP_USER}" "${DATA_DIR}" "${INSTALL_DIR}/${relative}" "${DATA_DIR}/${relative}"
         rm -rf -- "${INSTALL_DIR}/${relative}"
     fi
     if [[ -d "${BACKUP_DIR}/app/${relative}" && ! -L "${BACKUP_DIR}/app/${relative}" ]]; then
-        copy_into_dispatcharr_data "${BACKUP_DIR}/app/${relative}" "${relative}"
+        copy_folder_as_app_account "${APP_USER}" "${DATA_DIR}" "${BACKUP_DIR}/app/${relative}" "${DATA_DIR}/${relative}"
     fi
     ln -s "${DATA_DIR}/${relative}" "${INSTALL_DIR}/${relative}"
 done
