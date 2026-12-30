@@ -35,6 +35,15 @@ fi
 
 require_root
 validate_config_paths /var/www/organizr/.af-directory-check
+refuse() {
+    af_write_failure_receipt 1 preflight unsupported_version "$1"
+    print_error "$1"
+    exit 1
+}
+# Versions 1 and 2 keep users and settings in different ways, so neither can take over from the other.
+if [[ ! -e /var/www/organizr/api && ( -e /var/www/organizr/user.php || -e /var/www/organizr/config ) ]]; then
+    refuse "Nothing was changed. Organizr 1 is in /var/www/organizr. AetherFlow installs Organizr 2, which can't use its data. To switch, move that folder to another place, then install or repair Organizr."
+fi
 log_info "Starting installation for ${PACKAGE_NAME}..."
 report_progress 15 "Installing Apache and PHP dependencies for Organizr..."
 
@@ -47,10 +56,10 @@ report_progress 45 "Cloning Organizr repository..."
 REPO_URL="https://github.com/causefx/Organizr.git"
 BUILD_DIR="$(mktemp -d /var/www/.organizr-build.XXXXXX)"
 trap '[[ -z "$BUILD_DIR" ]] || rm -rf "$BUILD_DIR"' EXIT
-git_stage_exact_revision "$REPO_URL" "$BUILD_DIR" "${AF_TARGET_VERSION:-}"
-ORGANIZR_VERSION="${AF_STAGED_GIT_VERSION#release-}"
-ORGANIZR_VERSION="${ORGANIZR_VERSION#Release-}"
-ORGANIZR_VERSION="${ORGANIZR_VERSION#[vV]}"
+# Version 2 has no tags. It is the default branch, v2-master.
+git_stage_exact_revision "$REPO_URL" "$BUILD_DIR" "${AF_TARGET_VERSION:-}" head
+grep -qE "version = '2\." "$BUILD_DIR/api/classes/organizr.class.php" 2>/dev/null ||
+    refuse "Nothing was changed. The download is not Organizr 2${AF_TARGET_VERSION:+ (requested: $AF_TARGET_VERSION)}."
 RUNTIME_BACKUP="$(af_create_recovery_backup_dir "af-web-runtime-")"
 APACHE_CONFIG_BACKED_UP=false
 RUNTIME_SNAPSHOT_READY=false
@@ -122,42 +131,65 @@ for runtime_index in "${!RUNTIME_PATHS[@]}"; do
         */etc/apache2/sites-*|*/etc/apache2/conf-*) continue ;;
     esac
     if [[ -e "$runtime_path" || -L "$runtime_path" ]]; then
-        cp -a -- "$runtime_path" "$RUNTIME_BACKUP/$runtime_index"
+        safe_restore_path_from_backup "$runtime_path" "$RUNTIME_BACKUP/$runtime_index"
     fi
 done
 RUNTIME_SNAPSHOT_READY=true
-if [[ -d /var/www/organizr ]]; then
-    find /var/www/organizr -mindepth 1 -maxdepth 1 -type f \
+# The download's git folder stays apart from Organizr's files. The installed app doesn't need it.
+mv -T "$BUILD_DIR/.git" "$RUNTIME_BACKUP/git"
+# The web server's account can change its folder at any moment. So root only looks at its own copy from above, in
+# which links are still links.
+saved="$RUNTIME_BACKUP/0"
+if [[ -d "$saved" ]]; then
+    find "$saved" -mindepth 1 -maxdepth 1 -type f \
         ! -name '*.php' ! -name '*.js' ! -name '*.css' ! -name '*.html' ! -name '*.map' \
-        ! -name .af-version ! -name composer.json ! -name composer.lock \
+        ! -name .git ! -name .af-version ! -name composer.json ! -name composer.lock \
         ! -name package.json ! -name package-lock.json -exec cp -a -t "$BUILD_DIR" -- {} +
 fi
-if [[ -e /var/www/organizr/api || -L /var/www/organizr/api ]]; then
-    # The web server's account can change this folder at any moment. So root first copies all of it, links
-    # as links, to a place only root can change, and then looks at that copy.
-    safe_restore_path_from_backup /var/www/organizr/api "$RUNTIME_BACKUP/api"
-    if [[ -L "$RUNTIME_BACKUP/api" ]]; then
-        print_error "/var/www/organizr/api is a link. Put the folder itself there and try again."
-        exit 1
-    fi
-    for kept in config db; do
-        if [[ -L "$RUNTIME_BACKUP/api/$kept" ]]; then
-            # The folder is somewhere else. The link stays, and root doesn't read what is behind it.
-            mkdir -p "$BUILD_DIR/api"
-            rm -rf -- "$BUILD_DIR/api/$kept"
-            cp -a -- "$RUNTIME_BACKUP/api/$kept" "$BUILD_DIR/api/$kept"
-        elif [[ -d "$RUNTIME_BACKUP/api/$kept" ]]; then
-            mkdir -p "$BUILD_DIR/api/$kept"
-            cp -a -- "$RUNTIME_BACKUP/api/$kept/." "$BUILD_DIR/api/$kept/"
-        fi
+# Everything that Organizr and its users add. Newer versions keep it in data/ and move it there from the older places.
+as_www_data() { run_as_app_account www-data /var/www "$@"; }
+declare -A setting=([dbLocation]="" [dbName]="" [backupLocation]="")
+while read -r name value; do
+    setting[$name]="${setting[$name]:-$value}"
+done < <(as_www_data cat /var/www/organizr/data/config/config.php /var/www/organizr/api/config/config.php 2>/dev/null |
+    sed -nE "s/^\s*'(dbLocation|dbName|backupLocation)' => '(.*)',?$/\1 \2/p")
+linked=()
+for kept in data api/config api/db api/functions/cert/custom.pem api/pages/custom api/plugins/plexLibraries \
+    api/v2/routes/custom plugins/images/faviconCustom plugins/images/userTabs \
+    "${setting[dbLocation]}${setting[dbName]}" "${setting[dbLocation]}backups" "${setting[backupLocation]}"; do
+    # Organizr saves a folder the way it was typed, such as /var/www/organizr//own/.
+    [[ "$kept" == /* ]] || kept="/var/www/organizr/$kept"
+    kept="$(realpath -ms -- "$kept")"
+    [[ "$kept" == /var/www/organizr/* ]] || continue
+    kept="${kept#/var/www/organizr/}"
+    [[ "$kept" != data/* && "$kept/" != .git/* ]] || continue
+    above="$kept"
+    while [[ "$above" == */* ]]; do
+        above="${above%/*}"
+        if [[ -L "$saved/$above" ]]; then kept="$above"; fi
     done
-fi
+    [[ -e "$saved/$kept" || -L "$saved/$kept" ]] || continue
+    if [[ -L "$saved/$kept" ]]; then
+        # The folder is somewhere else. The link stays, and root doesn't read what is behind it.
+        [[ ! -L "$BUILD_DIR/$kept" ]] || continue
+        if [[ -e "$BUILD_DIR/$kept" && "$kept" != api/config ]]; then
+            print_error "/var/www/organizr/$kept is a link, but Organizr's own files belong there. Put the folder itself there and try again."
+            exit 1
+        fi
+        linked+=(":(exclude)$kept")
+    fi
+    mkdir -p "$(dirname "$BUILD_DIR/$kept")"
+    safe_restore_path_from_backup "$saved/$kept" "$BUILD_DIR/$kept"
+done
+# The new version's own files win, such as api/config/default.php.
+af_logged git -C "$BUILD_DIR" --git-dir="$RUNTIME_BACKUP/git" --work-tree=. checkout -- . "${linked[@]}"
+# Both sides are version 2. An older record can be a number or a branch name, which can't be compared with a commit.
+rm -f -- /var/www/organizr/.af-version
 replace_app_tree "$BUILD_DIR" /var/www/organizr
 BUILD_DIR=""
-queue_app_version /var/www/organizr/.af-version "${ORGANIZR_VERSION}"
+queue_app_version /var/www/organizr/.af-version "$AF_STAGED_GIT_VERSION"
 chown -hRP www-data:www-data /var/www/organizr
 # Everything in here belongs to www-data now, so that account sets the modes.
-as_www_data() { run_as_app_account www-data /var/www "$@"; }
 as_www_data find -P /var/www/organizr -type d -exec chmod 0750 -- {} +
 as_www_data find -P /var/www/organizr -type f -exec chmod 0640 -- {} +
 if [[ -d /var/www/organizr/api/config && ! -L /var/www/organizr/api/config ]]; then
@@ -165,6 +197,9 @@ if [[ -d /var/www/organizr/api/config && ! -L /var/www/organizr/api/config ]]; t
     if [[ -f /var/www/organizr/api/config/config.php && ! -L /var/www/organizr/api/config/config.php ]]; then
         as_www_data chmod 0600 -- /var/www/organizr/api/config/config.php
     fi
+fi
+if [[ -d /var/www/organizr/data && ! -L /var/www/organizr/data ]]; then
+    as_www_data chmod 0700 -- /var/www/organizr/data
 fi
 if [[ -d /var/www/organizr/api/db && ! -L /var/www/organizr/api/db ]]; then
     as_www_data chmod 0700 -- /var/www/organizr/api/db
