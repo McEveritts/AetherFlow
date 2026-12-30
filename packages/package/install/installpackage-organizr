@@ -42,7 +42,7 @@ refuse() {
 }
 # Versions 1 and 2 keep users and settings in different ways, so neither can take over from the other.
 if [[ ! -e /var/www/organizr/api && ( -e /var/www/organizr/user.php || -e /var/www/organizr/config ) ]]; then
-    refuse "Nothing was changed. Organizr 1 is in /var/www/organizr. AetherFlow installs Organizr 2, which can't use its data. To switch, save a copy of that folder, remove Organizr with its data, and install it again."
+    refuse "Nothing was changed. Organizr 1 is in /var/www/organizr. AetherFlow installs Organizr 2, which can't use its data. To switch, move that folder to another place, then install or repair Organizr."
 fi
 log_info "Starting installation for ${PACKAGE_NAME}..."
 report_progress 15 "Installing Apache and PHP dependencies for Organizr..."

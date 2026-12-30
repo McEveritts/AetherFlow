@@ -134,10 +134,12 @@ class OrganizrInstallerTests(unittest.TestCase):
     def test_version_1_and_2_never_replace_each_other(self):
         host = OrganizrHost(self)
         host.add("user.php", "version 1")
-        host.add("config/users.db", "mine")
+        kept = {"config/users.db": "mine", "config/config.php": "mine", "databaseLocation.ini.php": "mine"}
+        for path, text in kept.items():
+            host.add(path, text)
         self.refused(host, "Organizr 1 is in ")
         self.ok(self.run_host(host, "remove"))
-        self.assertEqual(host.files(), {"config/users.db": "mine"})
+        self.assertEqual(host.files(), kept)
         self.refused(host, "Organizr 1 is in ")
 
         self.ok(self.run_host(host, "remove", DELETE_DATA="true"))

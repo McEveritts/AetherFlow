@@ -47,9 +47,11 @@ if [[ "${DELETE_DATA:-false}" == true ]]; then
     purge_app_archive_backups "${PACKAGE_NAME}" "/var/www/organizr"
 elif [[ -d /var/www/organizr && ! -L /var/www/organizr ]]; then
     safe_rm_rf /var/www/organizr/.git
-    # The same folders that the installer keeps during an update. With -delete, find doesn't follow a folder that
-    # the web server's account turns into a link meanwhile.
+    # The folders that the installer keeps during an update, and the settings of version 1: its config folder and the
+    # .ini.php files. With -delete, find doesn't follow a folder that the web server's account turns into a link
+    # meanwhile.
     find -P /var/www/organizr \( -type f -o -type l \) ! -path '/var/www/organizr/data/*' ! -path '/var/www/organizr/api/config/*' \
+        ! -path '/var/www/organizr/config/*' ! -path '/var/www/organizr/*.ini.php' \
         ! -path '/var/www/organizr/api/db/*' ! -path '/var/www/organizr/api/pages/custom/*' \
         ! -path '/var/www/organizr/api/plugins/plexLibraries/*' ! -path '/var/www/organizr/api/v2/routes/custom/*' \
         \( -name '*.php' -o -name '*.js' -o -name '*.css' -o -name '*.html' -o -name '*.map' -o -name '.af-version' -o -name 'composer.json' -o -name 'composer.lock' -o -name 'package.json' -o -name 'package-lock.json' \) -delete
