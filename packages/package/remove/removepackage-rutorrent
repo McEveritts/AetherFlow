@@ -35,8 +35,13 @@ report_progress 25 "Disabling Apache ruTorrent site..."
 
 af_logged a2dissite rutorrent.conf || true
 rm -f /etc/apache2/sites-available/rutorrent.conf /etc/apache2/sites-enabled/rutorrent.conf /etc/apache2/sites-available/aetherflow-rutorrent-maintenance.conf
-rm -f /etc/aetherflow/rutorrent-proxy-token /etc/aetherflow/rutorrent-proxy-token.conf
 remove_apache_app_listener "$PACKAGE_NAME"
+
+# AetherFlow's site for ruTorrent includes this file until the removal is done, and Apache's configuration test fails
+# without it. An earlier removal that failed may have deleted it: this one refuses everyone.
+if [[ ! -e /etc/aetherflow/rutorrent-proxy-token.conf ]]; then
+    write_config_file /etc/aetherflow/rutorrent-proxy-token.conf 0640 <<< "Require all denied"
+fi
 
 # Detach this application before any data or database removal.
 detach_apache_app_site
@@ -56,6 +61,7 @@ else
     if [[ -L /srv/rutorrent ]]; then rm -f /srv/rutorrent; fi
 fi
 
+rm -f /etc/aetherflow/rutorrent-proxy-token /etc/aetherflow/rutorrent-proxy-token.conf
 remove_lock "${PACKAGE_NAME}"
 report_progress 100 "ruTorrent removed; application data retained unless DELETE_DATA=true."
 log_info "${PACKAGE_NAME} removed successfully"
