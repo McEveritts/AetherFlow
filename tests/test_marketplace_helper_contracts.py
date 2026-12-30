@@ -112,6 +112,13 @@ class MarketplaceHelperContractsTest(unittest.TestCase):
                     self.assertEqual(names(part, mine), ["damaged.txt", "waits.txt"])
                     self.assertEqual(names(part, other), sorted(about))
 
+                # "Can't look" must never read as "nothing waits". A file in its place stops root as well.
+                (cache / "vfsMeta").rename(cache / "moved")
+                self.assertEqual(run("rclone_waiting_uploads", "", ""), "0\n")
+                (cache / "vfsMeta").write_text("")
+                with self.assertRaises(subprocess.CalledProcessError):
+                    run("rclone_waiting_uploads", "", "")
+
     @unittest.skipUnless(os.geteuid() == 0, "compares root with another account")
     def test_rclone_finds_what_its_account_cannot_use(self):
         helper = common_functions("rclone_config_python", "rclone_local_obstacles")

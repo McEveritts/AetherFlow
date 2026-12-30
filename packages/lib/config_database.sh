@@ -166,23 +166,32 @@ PYHELPER
 
 # Rclone's mount keeps files that still wait for their upload in its cache folder. Prints how many there are in
 # CACHE, or only in its FOLDERs. With FORGET, copies that are already uploaded are deleted. ACCOUNT is the app's
-# account when that one can change CACHE.
+# account, which looks through CACHE unless that belongs to root. Fails if something can't be read.
 rclone_waiting_uploads() {
     local cache="$1" forget="$2" account="$3"
     shift 3
+    # Kept by an earlier removal: the app can't open that folder, and can't change it either.
+    [[ ! -O "$cache" ]] || account=""
     ${account:+run_as_app_account "$account" /} python3 -I - "$cache" "$forget" "$@" <<'PYEOF'
 import contextlib, json, os, stat, sys
 cache, forget, *folders = sys.argv[1:]
 waiting = 0
+
+def unreadable(error):
+    if not isinstance(error, FileNotFoundError):
+        sys.exit(f"Can't look for files that wait for their upload: {error}")
+
 for top in folders or ['']:
-    for folder, _, names in os.walk(os.path.join(cache, 'vfsMeta', top)):
+    for folder, _, names in os.walk(os.path.join(cache, 'vfsMeta', top), onerror=unreadable):
         for name in names:
             about = os.path.join(folder, name)
-            if not stat.S_ISREG(os.lstat(about).st_mode):
-                continue
             try:
+                if not stat.S_ISREG(os.lstat(about).st_mode):
+                    continue
                 with open(about) as source:
                     uploaded = json.load(source)['Dirty'] is False
+            except FileNotFoundError:
+                continue  # Another mount that is running just removed it.
             except (KeyError, TypeError, ValueError):
                 uploaded = False
             waiting += not uploaded

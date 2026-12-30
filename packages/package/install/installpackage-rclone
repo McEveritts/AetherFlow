@@ -222,6 +222,7 @@ cleanup_and_rollback() {
     fi
     [[ -z "${TMP_DIR:-}" ]] || rm -rf -- "$TMP_DIR" || true
     [[ -z "${TMP_ZIP:-}" ]] || rm -f -- "$TMP_ZIP" || true
+    [[ -z "${RCLONE_CACHE_STAGE:-}" ]] || rm -rf -- "$RCLONE_CACHE_STAGE" || true
     local scratch_has_recovery=0
     local check_rec="${RCLONE_BACKUP_ARCHIVE:-${AF_ARCHIVE_BACKUP:-}}"
     if [[ -n "${AF_JOB_SCRATCH_DIR:-}" && -d "${AF_JOB_SCRATCH_DIR}" && -n "$check_rec" ]]; then
@@ -246,8 +247,9 @@ trap cleanup_and_rollback EXIT
 # stay where they are, as second names of the same files, so the old mount finds them if this update is undone.
 # Root's folder can hold files of other mounts too. Those are left alone.
 RCLONE_CARRIED=()
+RCLONE_CACHE_STAGE=""
 carry_waiting_uploads() {
-    local stage waiting others undone unit="$AF_ARCHIVE_BACKUP/vfs-unit"
+    local waiting others undone unit="$AF_ARCHIVE_BACKUP/vfs-unit"
     local -a second_names=("$RCLONE_ROOT_CACHE" -user rclone "(" -type f -o -type d -empty ")") folders
     if grep -qs '^User=rclone$' "$unit"; then
         # The switch was made before, so those second names aren't needed any more.
@@ -259,13 +261,13 @@ carry_waiting_uploads() {
     fi
     if [[ -e "$RCLONE_MOUNT_CACHE" ]]; then
         # Left by an update that was undone. The old mount was used since then, so its files are newer.
-        waiting="$(rclone_waiting_uploads "$RCLONE_MOUNT_CACHE" "" rclone)"
+        waiting="$(rclone_waiting_uploads "$RCLONE_MOUNT_CACHE" "" rclone || true)"
         undone="$(mktemp -u "${RCLONE_MOUNT_CACHE}.undone.XXXXXX")"
         mv -T -- "$RCLONE_MOUNT_CACHE" "$undone"
         if [[ "$waiting" == 0 ]]; then
             rm -rf -- "$undone"
         else
-            print_warn "${waiting} file(s) from an earlier update that was undone were never uploaded. They're in ${undone}/vfs."
+            print_warn "${waiting:-Some} file(s) from an earlier update that was undone were never uploaded. They're in ${undone}/vfs."
         fi
     fi
     RCLONE_CACHE_CREATED=1
@@ -276,24 +278,26 @@ carry_waiting_uploads() {
     waiting=0
     [[ "${#folders[@]}" == 0 ]] ||
         waiting="$(rclone_waiting_uploads "$RCLONE_ROOT_CACHE" forget "" "${folders[@]}")"
-    others="$(($(rclone_waiting_uploads "$RCLONE_ROOT_CACHE" "" "") - waiting))"
+    others="$(rclone_waiting_uploads "$RCLONE_ROOT_CACHE" "" "")"
+    others="$((others - waiting))"
     [[ "$others" == 0 ]] ||
         print_warn "${others} other file(s) in ${RCLONE_ROOT_CACHE}/vfs were never uploaded and stay there. They don't seem to belong to the mount at /mnt/remote. If no other Rclone mount uploads them, copy them to your remote yourself."
     [[ "$waiting" != 0 ]] || return 0
     log_info "${waiting} file(s) still wait for their upload. The new mount uploads them."
     RCLONE_CARRIED=("${folders[@]}")
     folders=("${folders[@]/#/vfs/}" "${folders[@]/#/vfsMeta/}")
-    stage="$(mktemp -d /var/cache/.rclone-vfs.XXXXXX)"
+    RCLONE_CACHE_STAGE="$(mktemp -d /var/cache/.rclone-vfs.XXXXXX)"
     (
         cd "$RCLONE_ROOT_CACHE"
         chown -hRP rclone:rclone -- "${folders[@]}"
-        if ! cp -al --parents -- "${folders[@]}" "$stage/" 2>/dev/null; then
-            find "$stage" -mindepth 1 -delete
-            cp -a --parents -- "${folders[@]}" "$stage/"
+        if ! cp -al --parents -- "${folders[@]}" "$RCLONE_CACHE_STAGE/" 2>/dev/null; then
+            find "$RCLONE_CACHE_STAGE" -mindepth 1 -delete
+            cp -a --parents -- "${folders[@]}" "$RCLONE_CACHE_STAGE/"
         fi
     )
-    chown -hRP rclone:rclone "$stage"
-    mv -T -- "$stage" "$RCLONE_MOUNT_CACHE"
+    chown -hRP rclone:rclone "$RCLONE_CACHE_STAGE"
+    mv -T -- "$RCLONE_CACHE_STAGE" "$RCLONE_MOUNT_CACHE"
+    RCLONE_CACHE_STAGE=""
 }
 stop_systemd_unit rclone-vfs
 carry_waiting_uploads
