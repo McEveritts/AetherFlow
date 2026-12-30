@@ -145,6 +145,17 @@ class CiJobPathTests(unittest.TestCase):
         pipeline.jobs["frontend-rs-lint"]["script"].append("bash packages/system/af-tune --check")
         self.assertEqual(pipeline.missing("frontend-rs-lint", Repo()), {"packages/system/af-tune"})
 
+    def test_the_key_of_a_reused_web_bundle_covers_what_the_build_reads(self):
+        # scripts/ci_wasm_bundle.py takes its key from the pattern of the frontend checks. The build itself
+        # starts by the wider pattern of the browser jobs, so the tests above do not cover this.
+        pipeline = Pipeline()
+        pipeline.jobs["frontend-rs-build"]["rules"] = pipeline.jobs["frontend-rs-lint"]["rules"]
+        self.assertEqual(pipeline.missing("frontend-rs-build", Repo()), set())
+        copy = read("scripts/build_wasm_frontend.sh") + 'cp "${ROOT_DIR}/packages/system/af-tune" .\n'
+        repo = Repo({"scripts/build_wasm_frontend.sh": copy})
+        self.assertEqual(pipeline.missing("frontend-rs-build", repo), {"packages/system/af-tune"})
+        self.assertEqual(self.pipeline.missing("frontend-rs-build", repo), set())
+
     def test_unknown_ci_toolchain_and_lockfile_changes_run_every_job(self):
         for path in (
             "new-folder/file.txt", "new-root-file", ".gitlab-ci.yml", ".github/workflows/ci.yml", "rust-toolchain.toml",
@@ -165,6 +176,20 @@ class CiJobPathTests(unittest.TestCase):
                 self.assertEqual(self.pipeline.jobs[need["job"]]["rules"], job["rules"], f"{name} needs {need['job']}")
         # Its tests read the whole repository, and a pipeline without jobs would block its merge request.
         self.assertNotIn("node-installers", self.pipeline.skippable)
+
+    def test_hosted_machines_change_only_where_a_job_runs(self):
+        config = self.pipeline.config
+        self.assertEqual(config["include"], [{
+            "local": ".gitlab/hosted-machines.yml",
+            "rules": [{"if": '$CI_PIPELINE_SOURCE == "merge_request_event" && $HOSTED_MACHINES == "on"'}],
+        }])
+        self.assertNotIn("HOSTED_MACHINES", config["variables"])
+        for name, job in yaml.safe_load(read(".gitlab/hosted-machines.yml")).items():
+            if name[0] != ".":
+                self.assertIn(name, self.pipeline.jobs)
+                # A key in .gitlab-ci.yml wins over the same key in an included file.
+                self.assertFalse({"tags", "image", "timeout", "cache"} & set(self.pipeline.jobs[name]), name)
+            self.assertLessEqual(set(job), {"extends", "image", "tags", "timeout", "variables", "cache"}, name)
 
 
 if __name__ == "__main__":

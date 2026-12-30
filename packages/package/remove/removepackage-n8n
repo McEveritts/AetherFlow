@@ -34,6 +34,7 @@ log_info "Starting removal for ${PACKAGE_NAME}..."
 report_progress 25 "Stopping and removing n8n.service..."
 
 purge_systemd_unit "n8n"
+end_app_account_processes n8n /var/lib/n8n
 
 report_progress 65 "Uninstalling npm package and removing private Node.js runtime..."
 if command_exists npm; then

@@ -809,7 +809,7 @@ PYEOF
 )"
 unset SEED_PASS
 chown -h "${SERVICE_USER}:${SERVICE_USER}" "$APP_CONFIG_FILE"
-chmod 0600 "$APP_CONFIG_FILE"
+set_config_file_mode 0600 "$APP_CONFIG_FILE"
 
 report_progress 85 "Configuring and starting ${SERVICE_NAME}.service on port ${APP_PORT}..."
 write_config_file "$UNIT_PATH" 0644 <<EOF

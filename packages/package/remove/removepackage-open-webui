@@ -86,6 +86,7 @@ fi
 report_progress 20 "Stopping and removing ${SERVICE_NAME}.service..."
 
 purge_systemd_unit "${SERVICE_NAME}"
+end_app_account_processes open-webui /var/lib/open-webui
 
 cleanup_stale_staging_dirs() {
     local stale_dir entry=""

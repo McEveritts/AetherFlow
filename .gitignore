@@ -37,6 +37,9 @@ plugins/**/Cargo.lock
 plugins/**/bin/
 plugins/**/ui-link
 
+# Kept between jobs on GitLab's hosted machines
+/.ci-cache/
+
 # External WASM frontend staging (keep placeholder)
 /web/dist/*
 !/web/dist/.keep

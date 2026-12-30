@@ -61,6 +61,7 @@ if [[ -n "$unit_cgroup" ]]; then
     done
 fi
 purge_systemd_unit "rtorrent"
+end_app_account_processes rtorrent /var/lib/rtorrent
 
 report_progress 65 "Removing the rTorrent package..."
 APT_REMOVE_ACTION=remove

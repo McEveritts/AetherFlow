@@ -1133,7 +1133,8 @@ for managed_dir in "$CONFIG_DIR" "$DATA_DIR" "$FILES_DIR" "$HIST_DIR" "$XDG_CONF
     fi
 done
 chown -h root:"${APP_USER}" "$CONFIG_DIR"
-chown -h "${APP_USER}:${APP_USER}" "$DATA_DIR" "$HIST_DIR" "$XDG_CONFIG_DIR" "${XDG_CONFIG_DIR}/copyparty"
+chown -h "${APP_USER}:${APP_USER}" "$DATA_DIR" "$HIST_DIR"
+chown -hRP "${APP_USER}:${APP_USER}" "$XDG_CONFIG_DIR"
 if [[ "$CREATED_FILES_DIR" -eq 1 ]]; then
     chown -h "${APP_USER}:${APP_USER}" "$FILES_DIR"
 fi

@@ -34,6 +34,7 @@ log_info "Starting removal for ${PACKAGE_NAME}..."
 report_progress 25 "Stopping and removing autobrr.service..."
 
 purge_systemd_unit "autobrr"
+end_app_account_processes autobrr /var/lib/autobrr
 
 report_progress 65 "Removing Autobrr binaries, state directories, and user account..."
 rm -f /usr/local/bin/autobrr /usr/local/bin/autobrrctl /var/lib/autobrr/.af-version

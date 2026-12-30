@@ -240,7 +240,7 @@ queue_app_version "${INSTALL_DIR}/.af-version" "${UNMANIC_VER}"
 report_progress 75 "Configuring ${APP_NAME} on port ${APP_PORT}..."
 BIND_ADDRESS="${AF_BIND_ADDRESS:-127.0.0.1}"
 if [[ ! -f "${SETTINGS_FILE}" ]]; then
-    cat > "${SETTINGS_FILE}" <<EOF
+    write_config_file "${SETTINGS_FILE}" 0600 <<EOF
 {
   "ui_address": "${BIND_ADDRESS}",
   "ui_port": ${APP_PORT},

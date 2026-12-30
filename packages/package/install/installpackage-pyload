@@ -218,7 +218,7 @@ STAGE_BASE=""
 
 report_progress 75 "Configuring ${APP_NAME} Web UI settings on port ${APP_PORT}..."
 if [[ ! -f "${DATA_DIR}/settings/pyload.cfg" ]]; then
-    cat > "${DATA_DIR}/settings/pyload.cfg" <<EOF
+    write_config_file "${DATA_DIR}/settings/pyload.cfg" 0600 <<EOF
 version: 2
 
 download - "Download":

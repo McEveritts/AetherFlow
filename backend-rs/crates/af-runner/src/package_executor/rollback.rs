@@ -25,6 +25,25 @@ pub(super) enum RollbackEntry {
 pub(super) struct DirectorySnapshot {
     target_dir: PathBuf,
     backup_dir: PathBuf,
+    /// What `target_dir` had. The backup itself is only for root, so the app can't change what is in it.
+    access: Access,
+}
+
+/// Owner, group and mode of a file or folder.
+type Access = (u32, u32, u32);
+
+fn access_of(meta: &fs::Metadata) -> Access {
+    use std::os::unix::fs::MetadataExt;
+    (meta.uid(), meta.gid(), meta.mode() & 0o7777)
+}
+
+fn set_access(file: &File, (uid, gid, mode): Access) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    // Only root can give a file to another account, and nothing else runs recipes for real.
+    if unsafe { libc::geteuid() } == 0 {
+        std::os::unix::fs::fchown(file, Some(uid), Some(gid))?;
+    }
+    file.set_permissions(fs::Permissions::from_mode(mode))
 }
 
 pub(super) fn is_version_receipt_path(path: &Path) -> bool {
@@ -56,9 +75,48 @@ pub(super) fn open_read_nofollow(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        // Without O_NONBLOCK, a named pipe in the file's place would block here forever.
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     options.open(path)
+}
+
+/// The path of an open folder. It stays the same folder, whatever is renamed or linked meanwhile. Programs
+/// started from here can use it as well.
+fn open_folder_path(folder: &File) -> PathBuf {
+    use std::os::fd::AsRawFd;
+    PathBuf::from(format!(
+        "/proc/{}/fd/{}",
+        std::process::id(),
+        folder.as_raw_fd()
+    ))
+}
+
+/// A file or folder in a folder that may belong to an app's account. The parent folder was opened without
+/// following links and stays open, so `path` can't lead anywhere else. The last name can still become a link:
+/// open it with [`open_read_nofollow`] and change its owner with `chown -h`.
+pub(super) struct PinnedPath {
+    _parent: crate::job_receipts::ReceiptDirectory,
+    pub(super) path: PathBuf,
+}
+
+impl PinnedPath {
+    pub(super) fn new(target: &Path) -> std::io::Result<Self> {
+        let parent = crate::job_receipts::ReceiptDirectory::open_existing(
+            target.parent().unwrap_or(Path::new("/")),
+        )?
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+        let path = open_folder_path(parent.file()).join(crate::confined_file_name(target)?);
+        Ok(Self {
+            _parent: parent,
+            path,
+        })
+    }
+}
+
+/// Opens an app's file for reading. A link anywhere in its path is refused.
+pub(super) fn open_app_file(path: &Path) -> std::io::Result<File> {
+    open_read_nofollow(&PinnedPath::new(path)?.path)
 }
 
 pub(super) fn scan_dir_snapshot_bytes(
@@ -120,9 +178,35 @@ pub(super) fn scan_dir_snapshot_bytes(
     Ok(dir_bytes)
 }
 
-pub(super) fn copy_dir_snapshot_recursive(
+/// Copies a folder with everything in it, owners included. The copy of the folder itself gets `access`.
+/// Returns what the original has.
+fn copy_dir_snapshot(
     src_dir: &Path,
     dst_dir: &Path,
+    access: Access,
+    root_bound: Option<&Path>,
+    budget: Option<&mut SnapshotBudget>,
+    cancel: Option<(&CancellationToken, &str)>,
+) -> Result<Access, PackageExecutorError> {
+    validate_filesystem_path(src_dir, root_bound)?;
+    if fs::symlink_metadata(src_dir)?.file_type().is_symlink() {
+        return Err(PackageExecutorError::SecurityViolation(format!(
+            "refusing to snapshot symlink directory: {}",
+            src_dir.display()
+        )));
+    }
+    let src = open_app_file(src_dir)?;
+    copy_open_dir_snapshot(&src, src_dir, dst_dir, access, root_bound, budget, cancel)?;
+    Ok(access_of(&src.metadata()?))
+}
+
+/// Copies an open folder. `src_dir` is only its name for messages: the app's account may exchange the
+/// folders on the way there.
+fn copy_open_dir_snapshot(
+    src: &File,
+    src_dir: &Path,
+    dst_dir: &Path,
+    access: Access,
     root_bound: Option<&Path>,
     mut budget: Option<&mut SnapshotBudget>,
     cancel: Option<(&CancellationToken, &str)>,
@@ -130,18 +214,10 @@ pub(super) fn copy_dir_snapshot_recursive(
     if let Some((token, pkg_id)) = cancel {
         token.check(pkg_id)?;
     }
-    validate_filesystem_path(src_dir, root_bound)?;
     validate_filesystem_path(dst_dir, root_bound)?;
-    let src_meta = fs::symlink_metadata(src_dir)?;
-    if src_meta.file_type().is_symlink() {
-        return Err(PackageExecutorError::SecurityViolation(format!(
-            "refusing to snapshot symlink directory: {}",
-            src_dir.display()
-        )));
-    }
     create_dir_all_0755(dst_dir)?;
 
-    for entry_res in fs::read_dir(src_dir)? {
+    for entry_res in fs::read_dir(open_folder_path(src))? {
         if let Some((token, pkg_id)) = cancel {
             token.check(pkg_id)?;
         }
@@ -151,9 +227,10 @@ pub(super) fn copy_dir_snapshot_recursive(
         if is_transient_af_artifact_name(&name_str) {
             continue;
         }
-        let child_src = entry.path();
+        let child_path = entry.path();
+        let child_src = src_dir.join(&file_name);
         let child_dst = dst_dir.join(&file_name);
-        let meta = fs::symlink_metadata(&child_src)?;
+        let meta = fs::symlink_metadata(&child_path)?;
         if meta.file_type().is_symlink() {
             return Err(PackageExecutorError::SecurityViolation(format!(
                 "refusing to snapshot symlink entry: {}",
@@ -161,9 +238,11 @@ pub(super) fn copy_dir_snapshot_recursive(
             )));
         }
         if meta.is_dir() {
-            copy_dir_snapshot_recursive(
+            copy_open_dir_snapshot(
+                &open_read_nofollow(&child_path)?,
                 &child_src,
                 &child_dst,
+                access_of(&meta),
                 root_bound,
                 budget.as_deref_mut(),
                 cancel,
@@ -174,7 +253,7 @@ pub(super) fn copy_dir_snapshot_recursive(
                     .charge(&child_src, meta.len())
                     .map_err(PackageExecutorError::ExecutionError)?;
             }
-            let mut src_file = open_read_nofollow(&child_src)?;
+            let mut src_file = open_read_nofollow(&child_path)?;
             let mut dst_file = open_new_private_file(&child_dst, 0o600)?;
             let copied = std::io::copy(&mut src_file, &mut dst_file)?;
             if copied > meta.len() {
@@ -184,17 +263,18 @@ pub(super) fn copy_dir_snapshot_recursive(
                         .map_err(PackageExecutorError::ExecutionError)?;
                 }
             }
-            dst_file.set_permissions(meta.permissions())?;
+            set_access(&dst_file, access_of(&meta))?;
             dst_file.sync_all()?;
         }
     }
-    let _ = fs::set_permissions(dst_dir, src_meta.permissions());
+    set_access(&open_read_nofollow(dst_dir)?, access)?;
     Ok(())
 }
 
 pub(super) fn restore_directory_snapshot_atomic(
     target_dir: &Path,
     backup_dir: &Path,
+    access: Access,
     root_bound: Option<&Path>,
 ) -> Result<(), PackageExecutorError> {
     validate_filesystem_path(target_dir, root_bound)?;
@@ -216,8 +296,7 @@ pub(super) fn restore_directory_snapshot_atomic(
     validate_filesystem_path(&staging_dir, root_bound)?;
     validate_filesystem_path(&old_dir, root_bound)?;
 
-    if let Err(err) = copy_dir_snapshot_recursive(backup_dir, &staging_dir, root_bound, None, None)
-    {
+    if let Err(err) = copy_dir_snapshot(backup_dir, &staging_dir, access, root_bound, None, None) {
         let _ = fs::remove_dir_all(&staging_dir);
         return Err(err);
     }
@@ -235,11 +314,11 @@ pub(super) fn restore_directory_snapshot_atomic(
                     if let Ok(meta) = fs::symlink_metadata(&src_path) {
                         if meta.is_file() {
                             if let (Ok(mut s), Ok(mut d)) = (
-                                File::open(&src_path),
+                                open_read_nofollow(&src_path),
                                 open_new_private_file(&dst_path, 0o600),
                             ) {
                                 let _ = std::io::copy(&mut s, &mut d);
-                                let _ = d.set_permissions(meta.permissions());
+                                let _ = set_access(&d, access_of(&meta));
                                 let _ = d.sync_all();
                             }
                         }
@@ -414,7 +493,7 @@ impl RollbackJournal {
         let initial_staged_bytes = self.staged_snapshot_bytes;
 
         for plan in plans {
-            let copy_res = (|| -> Result<u64, PackageExecutorError> {
+            let copy_res = (|| -> Result<(u64, Access), PackageExecutorError> {
                 if let Some((token, pkg_id)) = cancel {
                     token.check(pkg_id)?;
                 }
@@ -428,23 +507,25 @@ impl RollbackJournal {
                 let budget_cap =
                     remaining_global.min(available_now.saturating_sub(SNAPSHOT_RESERVE_BYTES));
                 let mut budget = SnapshotBudget::new(budget_cap);
-                copy_dir_snapshot_recursive(
+                let access = copy_dir_snapshot(
                     &plan.target_dir,
                     &plan.backup_dir,
+                    (0, 0, 0o700),
                     self.fs_root.as_deref(),
                     Some(&mut budget),
                     cancel,
                 )?;
-                Ok(budget_cap.saturating_sub(budget.remaining()))
+                Ok((budget_cap.saturating_sub(budget.remaining()), access))
             })();
 
             match copy_res {
-                Ok(copied_bytes) => {
+                Ok((copied_bytes, access)) => {
                     self.staged_snapshot_bytes =
                         self.staged_snapshot_bytes.saturating_add(copied_bytes);
                     self.dir_snapshots.push(DirectorySnapshot {
                         target_dir: plan.target_dir,
                         backup_dir: plan.backup_dir,
+                        access,
                     });
                 }
                 Err(err) => {
@@ -521,8 +602,12 @@ impl RollbackJournal {
             return Ok(());
         }
 
-        match fs::symlink_metadata(target) {
-            Ok(meta) => {
+        let found = PinnedPath::new(target).and_then(|pinned| {
+            let meta = fs::symlink_metadata(&pinned.path)?;
+            Ok((pinned, meta))
+        });
+        match found {
+            Ok((pinned, meta)) => {
                 if meta.file_type().is_symlink() {
                     return Err(PackageExecutorError::SecurityViolation(format!(
                         "refusing to stage or overwrite symlink target: {}",
@@ -530,8 +615,10 @@ impl RollbackJournal {
                     )));
                 }
                 if meta.is_file() {
-                    let mut source = File::open(target)?;
-                    let mut destination = open_new_private_file(&backup, 0o600)?;
+                    let mut source = open_read_nofollow(&pinned.path)?;
+                    let meta = source.metadata()?;
+                    let mut destination =
+                        open_new_private_file(&sibling_of(&pinned.path, &backup), 0o600)?;
                     std::io::copy(&mut source, &mut destination)?;
                     destination.set_permissions(meta.permissions())?;
                     destination.sync_all()?;
@@ -730,81 +817,26 @@ impl RollbackJournal {
                     backup,
                     ownership,
                 } => {
-                    if let Err(err) = validate_filesystem_path(&target, self.fs_root.as_deref())
-                        .and_then(|_| validate_filesystem_path(&backup, self.fs_root.as_deref()))
+                    match restore_file_backup(
+                        runner,
+                        &target,
+                        &backup,
+                        ownership,
+                        self.fs_root.as_deref(),
+                    )
+                    .await
                     {
-                        let msg = format!(
-                            "skipped unsafe backup restore for {}: {}",
-                            target.display(),
-                            err
-                        );
-                        notes.push(msg.clone());
-                        incomplete_errors.push(msg);
-                        state_restore_failed = true;
-                        continue;
-                    }
-                    if backup.is_file() {
-                        if let Some((owner_uid, owner_gid)) = ownership {
-                            let result = runner
-                                .run_command(
-                                    "chown",
-                                    &[
-                                        "-h".to_string(),
-                                        format!("{}:{}", owner_uid, owner_gid),
-                                        backup.to_string_lossy().to_string(),
-                                    ],
-                                    &[],
-                                    &noop_cancel,
-                                )
-                                .await;
-                            if !matches!(result, Ok(output) if output.success()) {
-                                let msg =
-                                    format!("failed to restore ownership for {}", target.display());
-                                notes.push(msg.clone());
-                                incomplete_errors.push(msg);
-                                state_restore_failed = true;
-                                continue;
-                            }
-                        }
-                        match fs::rename(&backup, &target) {
-                            Ok(()) => {
-                                notes.push(format!("restored backup for {}", target.display()));
-                            }
-                            Err(_rename_err) => match fs::copy(&backup, &target) {
-                                Ok(_) => {
-                                    let _ = fs::remove_file(&backup);
-                                    notes.push(format!("restored backup for {}", target.display()));
-                                }
-                                Err(copy_err) => {
-                                    let msg = format!(
-                                        "failed to restore backup for {} ({}); recovery backup preserved at {}",
-                                        target.display(),
-                                        copy_err,
-                                        backup.display()
-                                    );
-                                    notes.push(msg.clone());
-                                    incomplete_errors.push(msg);
-                                    state_restore_failed = true;
-                                }
-                            },
+                        Ok(false) => {}
+                        Ok(true) => notes.push(format!("restored backup for {}", target.display())),
+                        Err(msg) => {
+                            notes.push(msg.clone());
+                            incomplete_errors.push(msg);
+                            state_restore_failed = true;
                         }
                     }
                 }
                 RollbackEntry::CreatedFile { target } => {
-                    if let Err(err) =
-                        validate_filesystem_symlink_path(&target, self.fs_root.as_deref())
-                    {
-                        notes.push(format!(
-                            "skipped unsafe rollback removal for {}: {}",
-                            target.display(),
-                            err
-                        ));
-                        continue;
-                    }
-                    if target.is_file() || fs::symlink_metadata(&target).is_ok() {
-                        let _ = fs::remove_file(&target);
-                        notes.push(format!("removed newly created file {}", target.display()));
-                    }
+                    notes.extend(undo_created_file(&target, self.fs_root.as_deref()));
                 }
             }
         }
@@ -814,6 +846,7 @@ impl RollbackJournal {
             match restore_directory_snapshot_atomic(
                 &snapshot.target_dir,
                 &snapshot.backup_dir,
+                snapshot.access,
                 self.fs_root.as_deref(),
             ) {
                 Ok(()) => {
@@ -939,78 +972,27 @@ impl RollbackJournal {
                         backup,
                         ownership,
                     } => {
-                        if let Err(err) = validate_filesystem_path(&target, self.fs_root.as_deref())
-                            .and_then(|_| {
-                                validate_filesystem_path(&backup, self.fs_root.as_deref())
-                            })
+                        match restore_file_backup(
+                            runner,
+                            &target,
+                            &backup,
+                            ownership,
+                            self.fs_root.as_deref(),
+                        )
+                        .await
                         {
-                            let msg = format!(
-                                "skipped unsafe receipt restore for {}: {}",
-                                target.display(),
-                                err
-                            );
-                            notes.push(msg.clone());
-                            incomplete_errors.push(msg);
-                            continue;
-                        }
-                        if backup.is_file() {
-                            if let Some((owner_uid, owner_gid)) = ownership {
-                                let result = runner
-                                    .run_command(
-                                        "chown",
-                                        &[
-                                            "-h".to_string(),
-                                            format!("{}:{}", owner_uid, owner_gid),
-                                            backup.to_string_lossy().to_string(),
-                                        ],
-                                        &[],
-                                        &noop_cancel,
-                                    )
-                                    .await;
-                                if !matches!(result, Ok(output) if output.success()) {
-                                    let msg = format!(
-                                        "failed to restore ownership for {}",
-                                        target.display()
-                                    );
-                                    notes.push(msg.clone());
-                                    incomplete_errors.push(msg);
-                                    continue;
-                                }
+                            Ok(false) => {}
+                            Ok(true) => {
+                                notes.push(format!("restored backup for {}", target.display()))
                             }
-                            match fs::rename(&backup, &target) {
-                                Ok(()) => {
-                                    notes.push(format!("restored backup for {}", target.display()));
-                                }
-                                Err(_rename_err) => match fs::copy(&backup, &target) {
-                                    Ok(_) => {
-                                        let _ = fs::remove_file(&backup);
-                                        notes.push(format!(
-                                            "restored backup for {}",
-                                            target.display()
-                                        ));
-                                    }
-                                    Err(copy_err) => {
-                                        let msg = format!(
-                                            "failed to restore backup for {} ({}); recovery backup preserved at {}",
-                                            target.display(),
-                                            copy_err,
-                                            backup.display()
-                                        );
-                                        notes.push(msg.clone());
-                                        incomplete_errors.push(msg);
-                                    }
-                                },
+                            Err(msg) => {
+                                notes.push(msg.clone());
+                                incomplete_errors.push(msg);
                             }
                         }
                     }
                     RollbackEntry::CreatedFile { target } => {
-                        if validate_filesystem_symlink_path(&target, self.fs_root.as_deref())
-                            .is_ok()
-                            && (target.is_file() || fs::symlink_metadata(&target).is_ok())
-                        {
-                            let _ = fs::remove_file(&target);
-                            notes.push(format!("removed newly created file {}", target.display()));
-                        }
+                        notes.extend(undo_created_file(&target, self.fs_root.as_deref()));
                     }
                     RollbackEntry::CreatedSystemdUnit { .. } => {}
                 }
@@ -1061,6 +1043,106 @@ impl RollbackJournal {
     }
 }
 
+/// `name`'s file name in the folder of `path`.
+fn sibling_of(path: &Path, name: &Path) -> PathBuf {
+    path.with_file_name(name.file_name().unwrap_or_default())
+}
+
+/// Removes a file, or a link in its place. False if there was none.
+fn remove_app_file(target: &Path) -> std::io::Result<bool> {
+    match PinnedPath::new(target).and_then(|pinned| fs::remove_file(&pinned.path)) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// Removes a file that the change created. Returns the note about it, if there was anything to do.
+fn undo_created_file(target: &Path, root_bound: Option<&Path>) -> Option<String> {
+    let name = target.display();
+    if let Err(err) = validate_filesystem_symlink_path(target, root_bound) {
+        return Some(format!("skipped unsafe rollback removal for {name}: {err}"));
+    }
+    match remove_app_file(target) {
+        Ok(true) => Some(format!("removed newly created file {name}")),
+        Ok(false) => None,
+        Err(err) => Some(format!("failed to remove newly created file {name}: {err}")),
+    }
+}
+
+/// Puts a file's backup back, with the owner the file had. False if there is no backup.
+async fn restore_file_backup<R: CommandRunner>(
+    runner: &R,
+    target: &Path,
+    backup: &Path,
+    ownership: Option<(u32, u32)>,
+    root_bound: Option<&Path>,
+) -> Result<bool, String> {
+    validate_filesystem_path(target, root_bound)
+        .and_then(|_| validate_filesystem_path(backup, root_bound))
+        .map_err(|err| {
+            format!(
+                "skipped unsafe backup restore for {}: {}",
+                target.display(),
+                err
+            )
+        })?;
+    let failed = |err: std::io::Error| {
+        format!(
+            "failed to restore backup for {} ({}); recovery backup preserved at {}",
+            target.display(),
+            err,
+            backup.display()
+        )
+    };
+    let to = match PinnedPath::new(target) {
+        Ok(pinned) => pinned,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(failed(err)),
+    };
+    let from = sibling_of(&to.path, backup);
+    if !fs::symlink_metadata(&from).is_ok_and(|meta| meta.is_file()) {
+        return Ok(false);
+    }
+    if let Some((owner_uid, owner_gid)) = ownership {
+        let result = runner
+            .run_command(
+                "chown",
+                &[
+                    "-h".to_string(),
+                    format!("{}:{}", owner_uid, owner_gid),
+                    from.to_string_lossy().to_string(),
+                ],
+                &[],
+                &CancellationToken::new(),
+            )
+            .await;
+        if !matches!(result, Ok(output) if output.success()) {
+            return Err(format!(
+                "failed to restore ownership for {}",
+                target.display()
+            ));
+        }
+    }
+    fs::rename(&from, &to.path)
+        .or_else(|_| {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut source = open_read_nofollow(&from)?;
+            let mut destination = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&to.path)?;
+            std::io::copy(&mut source, &mut destination)?;
+            destination.set_permissions(source.metadata()?.permissions())?;
+            let _ = fs::remove_file(&from);
+            Ok(())
+        })
+        .map_err(failed)?;
+    Ok(true)
+}
+
 pub(super) fn backup_path_for(target: &Path) -> PathBuf {
     let mut os = target.as_os_str().to_os_string();
     os.push(format!(".bak-af.{}", uuid::Uuid::new_v4()));
@@ -1106,7 +1188,11 @@ pub(super) fn write_file_atomic_with_file_owner(
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("artifact");
-    let temporary = target.with_file_name(format!(".{}.af-tmp-{}", filename, uuid::Uuid::new_v4()));
+    let pinned = PinnedPath::new(target)?;
+    let temporary =
+        pinned
+            .path
+            .with_file_name(format!(".{}.af-tmp-{}", filename, uuid::Uuid::new_v4()));
     let result = (|| -> Result<(), PackageExecutorError> {
         let mut file = open_new_private_file(&temporary, mode)?;
         file.write_all(content)?;
@@ -1118,7 +1204,7 @@ pub(super) fn write_file_atomic_with_file_owner(
         }
         file.sync_all()?;
         validate_filesystem_path(target, root_bound)?;
-        fs::rename(&temporary, target)?;
+        fs::rename(&temporary, &pinned.path)?;
         Ok(())
     })();
     if result.is_err() {
@@ -1172,7 +1258,8 @@ pub(super) fn set_path_mode(path: &Path, _mode: u32) {
     {
         use std::os::unix::fs::PermissionsExt;
         if _mode > 0 {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(_mode));
+            let _ = open_read_nofollow(path)
+                .and_then(|file| file.set_permissions(fs::Permissions::from_mode(_mode)));
         }
     }
 }

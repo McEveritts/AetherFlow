@@ -448,7 +448,7 @@ PYEOF
 )" || exit 1
 
 chown -h "${SERVICE_USER}:${SERVICE_USER}" "$APP_CONFIG_FILE"
-chmod 0640 "$APP_CONFIG_FILE"
+set_config_file_mode 0640 "$APP_CONFIG_FILE"
 chown -h "root:${SERVICE_USER}" "$APP_ENV_FILE"
 chmod 0640 "$APP_ENV_FILE"
 

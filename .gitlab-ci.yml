@@ -11,6 +11,13 @@ workflow:
       when: never
     - if: '$CI_COMMIT_BRANCH == "master" || $CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "nightly"'
 
+# The switch for GitLab's hosted machines. Without the CI/CD variable HOSTED_MACHINES=on, every job runs on
+# our own runner. See docs/testing.md.
+include:
+  - local: .gitlab/hosted-machines.yml
+    rules:
+      - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $HOSTED_MACHINES == "on"'
+
 default:
   tags:
     - self-hosted
@@ -38,6 +45,7 @@ variables:
 
 .rust_env: &rust_env
   before_script:
+    - if [ -n "${MACHINE_SETUP:-}" ]; then bash "${MACHINE_SETUP}"; fi # only on hosted machines
     - |
       if command -v sccache >/dev/null 2>&1; then
         export RUSTC_WRAPPER="$(command -v sccache)"
@@ -178,7 +186,7 @@ frontend-rs-build:
       set -euo pipefail
       # A change that leaves the frontend alone still needs the bundle for the browser jobs. Take the
       # one an earlier job built from the same files, if there is one.
-      export WASM_BUNDLE_DIR="${HOME}/.cache/gitlab-runner/aetherflow-wasm-bundles"
+      export WASM_BUNDLE_DIR="${WASM_BUNDLE_DIR:-${HOME}/.cache/gitlab-runner/aetherflow-wasm-bundles}"
       if ! python3 scripts/ci_wasm_bundle.py restore web/dist; then
         export WASM_TOOL_DIR="${HOME}/.cache/gitlab-runner/aetherflow-wasm-tools"
         mkdir -p "$(dirname "${WASM_TOOL_DIR}")"
