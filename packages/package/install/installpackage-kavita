@@ -128,11 +128,11 @@ PYEOF
 
 chown -hRP kavita:kavita /opt/Kavita /var/lib/kavita
 chmod 755 /opt/Kavita /var/lib/kavita
-chmod 700 /opt/Kavita/config
-chmod 600 /opt/Kavita/config/appsettings.json
+run_as_app_account kavita /var/lib/kavita chmod 700 /opt/Kavita/config
+set_config_file_mode 0600 /opt/Kavita/config/appsettings.json
 for kav_dll in /opt/Kavita/Kavita.dll /opt/Kavita/Kavita.Common.dll; do
     if [[ -f "$kav_dll" && ! -L "$kav_dll" ]]; then
-        chmod 644 "$kav_dll"
+        set_config_file_mode 0644 "$kav_dll"
     fi
 done
 

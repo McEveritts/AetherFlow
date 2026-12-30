@@ -34,6 +34,7 @@ log_info "Starting removal for ${PACKAGE_NAME}..."
 report_progress 25 "Stopping and removing readarr.service..."
 
 purge_systemd_unit "readarr"
+end_app_account_processes readarr /var/lib/readarr
 
 report_progress 65 "Removing Readarr binaries, state directories, and user account..."
 safe_rm_rf /opt/Readarr

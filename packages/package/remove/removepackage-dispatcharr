@@ -78,6 +78,7 @@ log_info "Removing ${APP_NAME}..."
 report_progress 15 "Stopping ${APP_NAME} services..."
 
 purge_systemd_unit "dispatcharr-celerybeat" "dispatcharr-celery" "dispatcharr"
+end_app_account_processes dispatcharr /var/lib/dispatcharr
 af_logged systemctl daemon-reload
 
 report_progress 55 "Removing ${APP_NAME} runtime files..."
