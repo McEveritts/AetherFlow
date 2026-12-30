@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -76,49 +77,64 @@ class MarketplaceHelperContractsTest(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
 
     def test_rclone_uploads_that_still_wait_are_never_forgotten(self):
-        helper = common_functions("rclone_waiting_uploads") + '\nrclone_waiting_uploads "$@"'
-        with tempfile.TemporaryDirectory() as temporary:
-            cache = Path(temporary)
-            about = {"sent.txt": '{"Dirty": false}', "waits.txt": '{"Dirty": true}', "damaged.txt": '{"Dir'}
-            for name, text in about.items():
-                for part, content in (("vfs", name), ("vfsMeta", text)):
-                    path = cache / part / "remote" / "folder" / name
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(content)
+        helpers = common_functions("rclone_config_python", "rclone_waiting_uploads", "rclone_cache_folders")
+        about = {"sent.txt": '{"Dirty": false}', "waits.txt": '{"Dirty": true}', "damaged.txt": '{"Dir'}
+        disk = {"type": "local"}
+        for sections, mine, other in (
+            ({"remote": {"type": "crypt", "remote": "disk:/srv"}, "disk": disk}, "remote", "disk/srv"),
+            ({"remote": {"type": "alias", "remote": "/srv/media"}}, "local/srv/media", "local/srv/own"),
+            ({"remote": {"type": "alias", "remote": "files:media"}, "disk": disk,
+              "files": {"type": "alias", "remote": 'disk,nounc=true,encoding="Slash,Dot":/srv/'}},
+             "disk{Ab_1-}/srv/media", "disk/srv/media2"),
+        ):
+            with self.subTest(mine), tempfile.TemporaryDirectory() as temporary:
+                cache = Path(temporary)
+                for folder in (mine, other):
+                    for name, text in about.items():
+                        for part, content in (("vfs", name), ("vfsMeta", text)):
+                            path = cache / part / folder / name
+                            path.parent.mkdir(parents=True, exist_ok=True)
+                            path.write_text(content)
 
-            def waiting(*arguments):
-                return subprocess.run(
-                    ["bash", "-c", helper, "waiting", cache, *arguments],
-                    capture_output=True, text=True, check=True, timeout=10,
-                ).stdout
+                def run(function, *arguments):
+                    return subprocess.run(
+                        ["bash", "-c", helpers + '\n"$@"', "run", function, cache, *arguments],
+                        input=json.dumps(sections), capture_output=True, text=True, check=True, timeout=30,
+                    ).stdout
 
-            def names(part):
-                return sorted(path.name for path in (cache / part / "remote" / "folder").iterdir())
+                def names(part, folder):
+                    return sorted(path.name for path in (cache / part / folder).iterdir())
 
-            self.assertEqual(waiting(), "2\n")
-            self.assertEqual(names("vfs"), sorted(about))
-            self.assertEqual(waiting("forget"), "2\n")
-            for part in ("vfs", "vfsMeta"):
-                self.assertEqual(names(part), ["damaged.txt", "waits.txt"])
+                self.assertEqual(run("rclone_cache_folders"), f"{mine}\0")
+                self.assertEqual(run("rclone_waiting_uploads", "", ""), "4\n")
+                self.assertEqual(run("rclone_waiting_uploads", "forget", "", mine), "2\n")
+                for part in ("vfs", "vfsMeta"):
+                    self.assertEqual(names(part, mine), ["damaged.txt", "waits.txt"])
+                    self.assertEqual(names(part, other), sorted(about))
 
     @unittest.skipUnless(os.geteuid() == 0, "compares root with another account")
     def test_rclone_finds_what_its_account_cannot_use(self):
-        helper = common_functions("rclone_local_obstacles") + '\nrclone_local_obstacles nobody "$1"'
+        helper = common_functions("rclone_config_python", "rclone_local_obstacles")
+        helper += '\nrclone_local_obstacles nobody "$1"'
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             root.chmod(0o711)
-            media, private, key = root / "media", root / "media/a/private", root / "key"
-            for folder in (media, media / "a", media / "lost+found", private):
+            media, private, key = root / "media", root / "media/a/it's\n$(echo)", root / "key[1]"
+            closed = root / "closed"
+            for folder in (media, media / "a", media / "lost+found", private, closed, closed / "films"):
                 folder.mkdir()
+            (root / "link").symlink_to("closed/films")
             (media / "a/film").write_text("film")
             key.write_text("key")
             os.chown(media, 65534, -1), os.chown(media / "a", 65534, -1)
             for path, mode in ((media, 0o755), (media / "a", 0o755), (media / "a/film", 0o644),
-                               (media / "lost+found", 0o700), (private, 0o700), (key, 0o600)):
+                               (media / "lost+found", 0o700), (private, 0o700), (key, 0o600),
+                               (closed, 0o700), (closed / "films", 0o755)):
                 path.chmod(mode)
             sections = {
-                "remote": {"type": "union", "upstreams": f"files:media {root}/media/a:ro cloud:x"},
-                "files": {"type": "alias", "remote": str(root)},
+                "remote": {"type": "union", "upstreams": f"files:media {root}/media/a:ro {root}/link:ro cloud:x"},
+                "files": {"type": "alias", "remote": f"disk,nounc=true:{root}"},
+                "disk": {"type": "local"},
                 "cloud": {"type": "sftp", "key_file": str(key)},
             }
 
@@ -126,11 +142,22 @@ class MarketplaceHelperContractsTest(unittest.TestCase):
                 return subprocess.run(["bash", "-c", helper, "find", seconds], input=json.dumps(sections),
                                       capture_output=True, text=True, timeout=30)
 
-            paths, command, _ = obstacles("20").stdout.splitlines()
-            self.assertEqual(paths.split(), [str(private), str(key)])
-            self.assertIn(f"setfacl -R -m u:nobody:rwX,d:u:nobody:rwX {private} && ", command)
+            def words(line):
+                return subprocess.run(["bash", "-c", f"printf '%s\\0' {line}"],
+                                      capture_output=True, text=True, check=True, timeout=10).stdout.split("\0")[:-1]
 
-            private.chmod(0o755), os.chown(private, 65534, -1), key.chmod(0o644)
+            paths, command, _ = obstacles("20").stdout.splitlines()
+            films = str(closed / "films")
+            self.assertEqual(words(paths), [str(closed), str(private), films, str(key)])
+            through, read_only, folder, *_, change_key = (words(part) for part in command.split(" && "))
+            self.assertEqual(through, ["setfacl", "-m", "u:nobody:x", str(closed)])
+            self.assertEqual(folder, ["setfacl", "-R", "-m", "u:nobody:rwX,d:u:nobody:rwX", str(private)])
+            self.assertEqual(read_only, ["setfacl", "-R", "-m", "u:nobody:rX,d:u:nobody:rX", str(private), films])
+            settings = subprocess.run(["sed", change_key[-2]], input=f"key_file = {key}\npubkey_file = {key}.pub\n",
+                                      capture_output=True, text=True, check=True, timeout=10).stdout
+            self.assertRegex(settings, rf"\Akey_file = /etc/rclone/copy-of-.*\npubkey_file = {re.escape(str(key))}\.pub\n\Z")
+
+            private.chmod(0o755), os.chown(private, 65534, -1), key.chmod(0o644), closed.chmod(0o755)
             self.assertEqual((obstacles("20").returncode, obstacles("20").stdout), (0, ""))
             self.assertEqual(obstacles("0").returncode, 1)
 

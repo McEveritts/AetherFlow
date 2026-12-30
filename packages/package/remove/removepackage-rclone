@@ -35,8 +35,14 @@ require_root
 log_info "Starting removal for ${PACKAGE_NAME}..."
 report_progress 20 "Stopping and unmounting rclone-vfs.service..."
 
+second_names=()
+if grep -qs '^User=rclone$' /etc/systemd/system/rclone-vfs.service && [[ -d /root/.cache/rclone ]]; then
+    second_names=(/root/.cache/rclone -user rclone "(" -type f -o -type d -empty ")")
+fi
 purge_systemd_unit "rclone-vfs" "rclone"
 end_app_account_processes rclone /var/lib/rclone
+# From the update that changed the mount's account. Those files are in /var/cache/rclone-vfs as well.
+[[ "${#second_names[@]}" == 0 ]] || find "${second_names[@]}" -delete
 if rclone_mounted; then
     af_logged fusermount -uz /mnt/remote || true
     if [[ "${DELETE_DATA:-false}" == true ]] && rclone_mounted; then
@@ -61,15 +67,14 @@ if [[ "${DELETE_DATA:-false}" == true ]]; then
     # Files that were saved to the mount but never uploaded exist nowhere else, so those stay.
     for cache in /var/cache/rclone-vfs /var/cache/rclone-vfs.undone.*; do
         [[ -d "$cache" && ! -L "$cache" ]] || continue
-        waiting="$(rclone_waiting_uploads "$cache" "" run_as_app_account rclone / || true)"
+        waiting="$(rclone_waiting_uploads "$cache" "" rclone || true)"
         if [[ "$waiting" == 0 ]]; then
             safe_rm_rf "$cache"
         else
             chown -hRP root:root "$cache"
-            print_warn "${waiting:-Some} files were never uploaded. They're in ${cache}/vfs/remote; delete that folder if you don't need them."
+            print_warn "${waiting:-Some} file(s) were never uploaded. They're in ${cache}/vfs; delete ${cache} if you don't need them."
         fi
     done
-    [[ ! -d /root/.cache/rclone ]] || find /root/.cache/rclone -type f -user rclone -delete
     if [[ -d /mnt/remote ]] && ! rclone_mounted; then chown root /mnt/remote; fi
     purge_system_user "rclone" --keep-home
 fi

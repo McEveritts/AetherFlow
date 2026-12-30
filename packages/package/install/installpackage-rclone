@@ -104,7 +104,8 @@ af_logged download_file "$RCLONE_URL" "$TMP_ZIP"
 af_logged af_extract_zip_archive "$TMP_ZIP" "$TMP_DIR"
 RCLONE_BINARY="$(find "$TMP_DIR" -type f -name rclone -print -quit)"
 VFS_WAS_ACTIVE=0
-if systemctl is-active --quiet rclone-vfs; then VFS_WAS_ACTIVE=1; fi
+# "activating": it failed and systemd is about to try again.
+if [[ "$(systemctl is-active rclone-vfs)" =~ ^(active|activating)$ ]]; then VFS_WAS_ACTIVE=1; fi
 # Whether other apps can see the files of the mount.
 rclone_mount_answers() {
     mountpoint -q /mnt/remote && timeout -k 5 30 ls -A /mnt/remote >/dev/null 2>&1
@@ -191,13 +192,16 @@ cleanup_and_rollback() {
                 rm -f /etc/systemd/system/rclone-vfs.service || restore_failed=true
             fi
             [[ "${RCLONE_FUSE_ADDED:-0}" == 0 ]] || rclone_fuse_setting remove || restore_failed=true
-            # Root's folder still has every upload that was waiting before this update. Only files the new
+            # Root's folders still have every upload that was waiting before this update. Only files the new
             # mount received itself are missing there.
             if [[ "${RCLONE_CACHE_CREATED:-0}" == 1 && "${RCLONE_MOUNT_TRIED:-0}" == 0 ]]; then
                 rm -rf -- "$RCLONE_MOUNT_CACHE" || restore_failed=true
             elif [[ "${RCLONE_CACHE_CREATED:-0}" == 1 ]]; then
-                (( $(rclone_waiting_uploads "$RCLONE_MOUNT_CACHE" "" run_as_app_account rclone /var/lib/rclone) <= $(rclone_waiting_uploads "$RCLONE_ROOT_CACHE") )) ||
-                    print_warn "Files that were saved to /mnt/remote during this update aren't uploaded yet. They're in ${RCLONE_MOUNT_CACHE}/vfs/remote."
+                local before=0
+                [[ "${#RCLONE_CARRIED[@]}" == 0 ]] ||
+                    before="$(rclone_waiting_uploads "$RCLONE_ROOT_CACHE" "" "" "${RCLONE_CARRIED[@]}")"
+                (( $(rclone_waiting_uploads "$RCLONE_MOUNT_CACHE" "" rclone) <= before )) ||
+                    print_warn "Files that were saved to /mnt/remote during this update aren't uploaded yet. They're in ${RCLONE_MOUNT_CACHE}/vfs."
             fi
             af_logged systemctl daemon-reload || restore_failed=true
             if [[ "$restore_failed" == false && "${VFS_WAS_ACTIVE:-0}" == 1 && -n "${AF_ARCHIVE_BACKUP:-}" && ! -e "$AF_ARCHIVE_BACKUP/.af-archive-pending" ]]; then
@@ -240,41 +244,56 @@ trap cleanup_and_rollback EXIT
 
 # The mount used to run as root. Its files that still wait for their upload move to the new mount. They also
 # stay where they are, as second names of the same files, so the old mount finds them if this update is undone.
+# Root's folder can hold files of other mounts too. Those are left alone.
+RCLONE_CARRIED=()
 carry_waiting_uploads() {
-    local part stage waiting undone unit="$AF_ARCHIVE_BACKUP/vfs-unit"
-    [[ -d "$RCLONE_ROOT_CACHE/vfs/remote" && -d "$RCLONE_ROOT_CACHE/vfsMeta/remote" ]] || return 0
-    if grep -qs '^User=rclone$' "$unit" || [[ ! -e "$unit" && -e "$RCLONE_MOUNT_CACHE" ]]; then
-        # The switch was made before, so those second names aren't needed any more. Root's other files stay.
-        find "$RCLONE_ROOT_CACHE/vfs/remote" "$RCLONE_ROOT_CACHE/vfsMeta/remote" \
-            \( -type f -user rclone -o -type d -empty \) -delete
+    local stage waiting others undone unit="$AF_ARCHIVE_BACKUP/vfs-unit"
+    local -a second_names=("$RCLONE_ROOT_CACHE" -user rclone "(" -type f -o -type d -empty ")") folders
+    if grep -qs '^User=rclone$' "$unit"; then
+        # The switch was made before, so those second names aren't needed any more.
+        [[ ! -d "$RCLONE_ROOT_CACHE" ]] || find "${second_names[@]}" -delete
         return
+    fi
+    if [[ ! -e "$unit" && -e "$RCLONE_MOUNT_CACHE" && -z "$(find "${second_names[@]}" -print -quit 2>/dev/null)" ]]; then
+        return  # The same, but Rclone was removed since then.
     fi
     if [[ -e "$RCLONE_MOUNT_CACHE" ]]; then
         # Left by an update that was undone. The old mount was used since then, so its files are newer.
-        waiting="$(rclone_waiting_uploads "$RCLONE_MOUNT_CACHE" "" run_as_app_account rclone /var/lib/rclone)"
+        waiting="$(rclone_waiting_uploads "$RCLONE_MOUNT_CACHE" "" rclone)"
         undone="$(mktemp -u "${RCLONE_MOUNT_CACHE}.undone.XXXXXX")"
         mv -T -- "$RCLONE_MOUNT_CACHE" "$undone"
         if [[ "$waiting" == 0 ]]; then
             rm -rf -- "$undone"
         else
-            print_warn "${waiting} files from an earlier update that was undone were never uploaded. They're in ${undone}/vfs/remote."
+            print_warn "${waiting} file(s) from an earlier update that was undone were never uploaded. They're in ${undone}/vfs."
         fi
     fi
-    waiting="$(rclone_waiting_uploads "$RCLONE_ROOT_CACHE" forget)"
-    [[ "$waiting" != 0 ]] || return 0
-    log_info "${waiting} files still wait for their upload. The new mount uploads them."
-    chown -hRP rclone:rclone "$RCLONE_ROOT_CACHE/vfs/remote" "$RCLONE_ROOT_CACHE/vfsMeta/remote"
-    stage="$(mktemp -d /var/cache/.rclone-vfs.XXXXXX)"
-    for part in vfs vfsMeta; do
-        mkdir -m 0700 "$stage/$part"
-        if ! cp -al -- "$RCLONE_ROOT_CACHE/$part/remote" "$stage/$part/" 2>/dev/null; then
-            rm -rf -- "${stage:?}/$part/remote"
-            cp -a -- "$RCLONE_ROOT_CACHE/$part/remote" "$stage/$part/"
-        fi
-    done
-    chown -h rclone:rclone "$stage" "$stage/vfs" "$stage/vfsMeta"
-    mv -T -- "$stage" "$RCLONE_MOUNT_CACHE"
     RCLONE_CACHE_CREATED=1
+    [[ -s /etc/rclone/rclone.conf && -d "$RCLONE_ROOT_CACHE/vfsMeta" ]] || return 0
+    mapfile -d '' folders < <(
+        { "$RCLONE_BIN" config dump --config=/etc/rclone/rclone.conf --ask-password=false 2>/dev/null || echo '{}'; } |
+            rclone_cache_folders "$RCLONE_ROOT_CACHE")
+    waiting=0
+    [[ "${#folders[@]}" == 0 ]] ||
+        waiting="$(rclone_waiting_uploads "$RCLONE_ROOT_CACHE" forget "" "${folders[@]}")"
+    others="$(($(rclone_waiting_uploads "$RCLONE_ROOT_CACHE" "" "") - waiting))"
+    [[ "$others" == 0 ]] ||
+        print_warn "${others} other file(s) in ${RCLONE_ROOT_CACHE}/vfs were never uploaded and stay there. They don't seem to belong to the mount at /mnt/remote. If no other Rclone mount uploads them, copy them to your remote yourself."
+    [[ "$waiting" != 0 ]] || return 0
+    log_info "${waiting} file(s) still wait for their upload. The new mount uploads them."
+    RCLONE_CARRIED=("${folders[@]}")
+    folders=("${folders[@]/#/vfs/}" "${folders[@]/#/vfsMeta/}")
+    stage="$(mktemp -d /var/cache/.rclone-vfs.XXXXXX)"
+    (
+        cd "$RCLONE_ROOT_CACHE"
+        chown -hRP rclone:rclone -- "${folders[@]}"
+        if ! cp -al --parents -- "${folders[@]}" "$stage/" 2>/dev/null; then
+            find "$stage" -mindepth 1 -delete
+            cp -a --parents -- "${folders[@]}" "$stage/"
+        fi
+    )
+    chown -hRP rclone:rclone "$stage"
+    mv -T -- "$stage" "$RCLONE_MOUNT_CACHE"
 }
 stop_systemd_unit rclone-vfs
 carry_waiting_uploads
@@ -551,6 +570,8 @@ Group=rclone
 CacheDirectory=rclone-vfs
 CacheDirectoryMode=0700
 Environment=RCLONE_CACHE_DIR=${RCLONE_MOUNT_CACHE}
+# A mount that crashed blocks the folder. One that works is left alone.
+ExecStartPre=+-/bin/sh -c '/bin/mountpoint -q /mnt/remote || /bin/fusermount -quz /mnt/remote'
 ExecStartPre=+-/bin/mkdir -p /mnt/remote
 ExecStartPre=+-/bin/chown --reference=${RCLONE_MOUNT_CACHE} /mnt/remote
 ExecStart=${RCLONE_BIN} mount remote: /mnt/remote --config=/etc/rclone/rclone.conf --vfs-cache-mode=full --allow-other --uid=0 --gid=0 --umask=022 --dir-cache-time=72h
@@ -582,7 +603,7 @@ if [[ -f /etc/rclone/rclone.conf ]] && grep -qiE '^[[:space:]]*\[remote\][[:spac
         mount_started="@$(date +%s)"
         mount_deadline=$((SECONDS + 60))
         mount_problem() {
-            print_error "Rclone's mount doesn't work as the account 'rclone', which it runs as from this version on. If the remote uses a key file or a local folder, give that account access to it, then update again. Details: journalctl -u rclone-vfs"
+            print_error "Rclone's mount doesn't work as the account 'rclone', which it runs as from this version on. If your remote is offline, update again later. If it uses a key file or a local folder, give that account access to it, then update again. Details: journalctl -u rclone-vfs"
             exit 1
         }
         mount_refused() {
