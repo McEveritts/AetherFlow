@@ -227,6 +227,20 @@ async fn run_apache_configtest_if_present() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether systemd says that Apache is stopped. Every other state, such as starting, and no answer count as running.
+async fn apache_is_stopped() -> bool {
+    let state = tokio::time::timeout(
+        Duration::from_secs(10),
+        Command::new("systemctl")
+            .args(["show", "--property=ActiveState", "--value", "apache2"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await;
+    let Ok(Ok(out)) = state else { return false };
+    out.status.success() && matches!(out.stdout.trim_ascii(), b"inactive" | b"failed")
+}
+
 async fn reload_apache_if_active() -> anyhow::Result<()> {
     let active_out = tokio::time::timeout(
         Duration::from_secs(10),
@@ -876,7 +890,8 @@ pub async fn sync_apache_vhost_local(
         req,
         apache_dir,
         || async {
-            if live {
+            // Taking a site away can't break a stopped Apache, whose configuration may be why it stopped.
+            if live && !(req.remove_only && apache_is_stopped().await) {
                 run_apache_configtest_if_present().await
             } else {
                 Ok(())

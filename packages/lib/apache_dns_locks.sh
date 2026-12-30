@@ -30,6 +30,19 @@ remove_apache_app_listener() {
     rm -f -- "$apache_root/conf-enabled/$config" "$apache_root/conf-available/$config"
 }
 
+# Makes Apache let go of a removed app's site, before the caller deletes data. A stopped Apache has no site loaded and
+# can't reload, so it is left alone. Every other state, such as starting, and no answer from systemd count as running:
+# there, a failed test or reload has to end the removal.
+detach_apache_app_site() {
+    local state
+    state="$(systemctl show --property=ActiveState --value apache2 2>/dev/null)" || state=""
+    if [[ "$state" == inactive || "$state" == failed ]]; then
+        log_info "Apache is stopped; skipped its configuration test and reload."
+        return 0
+    fi
+    af_logged apache2ctl configtest && af_logged systemctl reload apache2
+}
+
 apache_app_readiness_target() {
     local package_name="$1" port="$2" default_path="${3:-/}" apache_root="${AETHERFLOW_APACHE_ROOT:-/etc/apache2}" vhost_conf expected_root
     [[ "$package_name" =~ ^[a-z0-9][a-z0-9-]*$ ]] || return 1

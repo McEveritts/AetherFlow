@@ -38,8 +38,7 @@ rm -f /etc/apache2/sites-available/organizr.conf /etc/apache2/sites-enabled/orga
 remove_apache_app_listener "$PACKAGE_NAME"
 
 # Detach this application before any data or database removal.
-af_logged apache2ctl configtest
-af_logged systemctl reload apache2
+detach_apache_app_site
 
 report_progress 65 "Removing Organizr webroot and reloading Apache..."
 if [[ "${DELETE_DATA:-false}" == true ]]; then
