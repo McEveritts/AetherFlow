@@ -45,6 +45,8 @@ report_progress 65 "Removing Organizr webroot and reloading Apache..."
 if [[ "${DELETE_DATA:-false}" == true ]]; then
     safe_rm_rf /var/lib/organizr /var/www/organizr
     purge_app_archive_backups "${PACKAGE_NAME}" "/var/www/organizr"
+    # Kept data stays private, so these rules only go together with it.
+    rm -f /etc/apache2/conf-enabled/aetherflow-organizr-private.conf /etc/apache2/conf-available/aetherflow-organizr-private.conf
 elif [[ -d /var/www/organizr && ! -L /var/www/organizr ]]; then
     safe_rm_rf /var/www/organizr/.git
     # The folders that the installer keeps during an update, and the settings of version 1: its config folder and the

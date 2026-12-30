@@ -75,6 +75,8 @@ RUNTIME_PATHS=(
     "/etc/apache2/sites-enabled/organizr.conf"
     "/etc/apache2/conf-available/aetherflow-organizr-listen.conf"
     "/etc/apache2/conf-enabled/aetherflow-organizr-listen.conf"
+    "/etc/apache2/conf-available/aetherflow-organizr-private.conf"
+    "/etc/apache2/conf-enabled/aetherflow-organizr-private.conf"
 )
 rollback_web_runtime() {
     local status="$?" runtime_index runtime_path restore_failed=false
@@ -219,11 +221,15 @@ if [[ -s /etc/apache2/sites-available/organizr.conf ]]; then
 import re, sys
 path, vhost_host, port = sys.argv[1], sys.argv[2], sys.argv[3]
 existing = safe_read_text(path)
-updated = re.sub(
-    r"<VirtualHost\s+([^:>]+):[0-9]+>",
-    lambda m: f"<VirtualHost {vhost_host if m.group(1) in ('*', '0.0.0.0', '127.0.0.1') else m.group(1)}:{port}>",
-    existing,
-)
+# Only the app's own VirtualHost gets the current address and port. Others in this file, such as one for HTTPS, belong to
+# the owner.
+vhosts = list(re.finditer(r"^[ \t]*<VirtualHost\s+([^:>]+):([0-9]+)>.*?(?=^[ \t]*<VirtualHost\s|\Z)", existing, re.M | re.S))
+plain = [m for m in vhosts if m[2] != "443" and not re.search(r"^[ \t]*SSLEngine\s+on\b", m[0], re.M | re.I)]
+own = next(iter([m for m in vhosts if m[2] == port] + plain + vhosts), None)
+updated = existing
+if own:
+    host = vhost_host if own[1] in ("*", "0.0.0.0", "127.0.0.1") else own[1]
+    updated = f"{existing[:own.start(1)]}{host}:{port}{existing[own.end(2):]}"
 if "ProxyFCGISetEnvIf" not in updated and "<VirtualHost" in updated:
     fcgi_block = (
         "    <IfModule proxy_fcgi_module>\n"
@@ -258,6 +264,33 @@ sed -e "s/@AF_APP_PORT@/${APP_PORT}/g" -e "s/@AF_VHOST_HOST@/${ORG_VHOST_HOST}/g
 </VirtualHost>
 EOF
 fi
+
+# Organizr's settings, database, logs and backups stay private. The rules apply to every site that serves this folder. In
+# an <If>, they also come after those of a site file or an .htaccess file, so none of these replaces them by accident.
+write_config_file /etc/apache2/conf-available/aetherflow-organizr-private.conf 0644 <<'EOF'
+# Written by AetherFlow. Changes here are lost with the next update of Organizr.
+
+# In these folders, only what the page loads: pictures, styles, scripts, fonts, and sounds.
+<If "%{REQUEST_FILENAME} =~ m#^/var/www/organizr/(data|api/config|api/db|scripts|tmp)(/|$)# \
+    && ! %{REQUEST_FILENAME} =~ m#^/var/www/organizr/data/(cache|favicon|plugins|themes|userTabs)/.+\.(avif|bmp|css|eot|gif|html?|ico|jpe?g|js|map|mjs|mp[34]|ogg|otf|png|svg|ttf|wav|webm|webp|woff2?)$#i \
+    && ! %{REQUEST_FILENAME} =~ m#^/var/www/organizr/data/favicon/[^/]+\.(json|webmanifest|xml)$#">
+    Require all denied
+    <IfModule mod_access_compat.c>
+        Satisfy All
+    </IfModule>
+</If>
+
+# The database, logs, and backups can be in any folder. The documentation page needs its own .gz files.
+<If "-f %{REQUEST_FILENAME} \
+    && %{REQUEST_FILENAME} =~ m#^/var/www/organizr/(.*/)?([^/]*(\.php[^/]+|~|\.(bak|cfg|conf|env|ini|key|new|old|orig|pem|save|sw[op]|tmp|ya?ml))|[^/]*\.(7z|bz2|db3?|log|rar|sql|sqlite3?|tar|t?gz|xz|zip)([^a-z/][^/]*)?|organizr(login)?log[^/]*)$#i \
+    && ! %{REQUEST_FILENAME} =~ m#^/var/www/organizr/docs/home/[^/]+\.gz$#">
+    Require all denied
+    <IfModule mod_access_compat.c>
+        Satisfy All
+    </IfModule>
+</If>
+EOF
+ln -sfn -- ../conf-available/aetherflow-organizr-private.conf /etc/apache2/conf-enabled/aetherflow-organizr-private.conf
 
 apache_app_activate_vhost "${PACKAGE_NAME}" "$RUNTIME_BACKUP"
 

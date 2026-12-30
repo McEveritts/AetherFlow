@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import unittest
 
@@ -15,6 +16,31 @@ ADDED = (
     "api/config/config.php", "api/db/old.db", "api/pages/custom/page.php", "api/v2/routes/custom/route.php",
     "api/plugins/plexLibraries/plugin.php", "plugins/images/userTabs/tab.png", "plugins/images/faviconCustom/icon.ico",
 )
+
+# What the web server keeps private, also in a folder that the owner chose, and what the page loads.
+PRIVATE = (
+    "data/config/config.php", "data/config/config.php.new", "data/org.db", "data/logs/organizr-2026-12-30.log",
+    "data/plugins/mine/plugin.php", "data/plugins/mine/settings.json", "data/cache/cache.log",
+    "api/config/config.php", "api/db/old.db", "own/users.db", "own/users.db-wal", "own/organizr.log",
+    "own/organizrLoginLog.json", "saved/backup.zip",
+)
+LOADED = (
+    "index.php", "api/v2/index.php", "js/custom.min.js", "docs/home/swagger-ui.js.gz",
+    "plugins/images/organizr/logo.png", "data/userTabs/My Tab.PNG", "data/cache/poster.jpg",
+    "data/favicon/site.webmanifest", "data/themes/mine/dark.new.css", "data/plugins/mine/main.js",
+)
+RULES = tuple(f"etc/apache2/conf-{kind}/aetherflow-organizr-private.conf" for kind in ("available", "enabled"))
+SITE = """<VirtualHost *:443>
+    ServerName organizr.test
+    SSLEngine on
+    DocumentRoot /var/www/organizr
+</VirtualHost>
+# my note
+<VirtualHost {address}>
+    DocumentRoot /var/www/organizr
+    ProxyFCGISetEnvIf "true" !PATH_TRANSLATED
+</VirtualHost>
+"""
 
 
 class OrganizrHost(FakeHost):
@@ -40,8 +66,8 @@ a2dissite() { :; }
         self.app_folder = self.path("var/www/organizr")
         self.write("state/accounts/www-data", f"{self.root}/var/www\n")
         self.flag("running")
-        for folder in ("etc/apache2/sites-available", "etc/apache2/sites-enabled", "etc/apache2/conf-available"):
-            self.path(folder).mkdir(parents=True)
+        for folder in ("sites-available", "sites-enabled", "conf-available", "conf-enabled"):
+            self.path(f"etc/apache2/{folder}").mkdir(parents=True)
         self.upstream("v2", {"index.php": "new", "api/config/default.php": "new",
                              "api/classes/organizr.class.php": "\tpublic $version = '2.1.5000';\n"})
         self.upstream("1.90", {"index.php": "version 1", "user.php": "version 1"})
@@ -106,6 +132,35 @@ class OrganizrInstallerTests(unittest.TestCase):
         self.ok(self.run_host(host))
         again = host.files()
         self.assertEqual({path: again.get(path) for path in ADDED}, mine)
+
+    def test_private_files_stay_private_and_the_owners_site_file_stays_the_same(self):
+        host = OrganizrHost(self)
+        host.add("index.php", "old")
+        host.add("data/org.db", "mine")
+        site = "etc/apache2/sites-available/organizr.conf"
+        host.write(site, SITE.format(address="*:9000"))
+        host.flag("start-fails")
+        self.assertNotEqual(self.run_host(host, "update").returncode, 0)
+        self.assertEqual(host.path(site).read_text(), SITE.format(address="*:9000"))
+        self.assertEqual([host.path(path).is_file() for path in RULES], [False, False])
+
+        host.flag("start-fails", on=False)
+        for _ in range(2):
+            self.ok(self.run_host(host, "update"))
+            self.assertEqual(host.path(site).read_text(), SITE.format(address="127.0.0.1:8086"))
+        rules = [
+            [(bool(unless), re.compile(pattern, re.I if flag else 0))
+             for unless, pattern, flag in re.findall(r"(! )?%\{REQUEST_FILENAME\} =~ m#(.+?)#(i?)", condition)]
+            for condition in re.findall(r'^<If "(.+?)">$', host.path(RULES[1]).read_text(), re.M | re.S)
+        ]
+        refused = [path for path in PRIVATE + LOADED if any(all(
+            bool(pattern.search(f"{host.app_folder}/{path}")) != unless for unless, pattern in rule) for rule in rules)]
+        self.assertEqual(refused, list(PRIVATE))
+
+        self.ok(self.run_host(host, "remove"))
+        self.assertTrue(host.path(RULES[1]).is_file())
+        self.ok(self.run_host(host, "remove", DELETE_DATA="true"))
+        self.assertEqual([host.path(path).is_symlink() or host.path(path).exists() for path in RULES], [False, False])
 
     def test_update_keeps_a_linked_folder_unread_and_refuses_a_linked_api(self):
         host = OrganizrHost(self)
