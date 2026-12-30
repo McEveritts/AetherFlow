@@ -45,6 +45,16 @@ Piped and Invidious are experimental and have [additional installation requireme
   - Update the SCGI endpoint in `/var/www/rutorrent/conf` so CLI and web processes match; on probe failure, check `www-data` connectivity and inspect `/var/log/aetherflow/install-rutorrent.log` directly on the host.
 - Removing Marketplace rTorrent stops `rtorrent.service` and retains its configuration and session data unless explicit purge is requested. Any ruTorrent instance configured to use this service needs another working SCGI endpoint to remain usable.
 
+### Organizr
+
+- AetherFlow installs **Organizr 2** in `/var/www/organizr`. Updates, Repair, and an ordinary uninstall keep `data/` with the settings and the database, and the files that you added.
+- An existing Organizr 1 is never replaced, because version 2 can't use its data. To switch, move `/var/www/organizr` to another place, then install or repair Organizr.
+- **If Organizr shows its setup page instead of your dashboard**, an older AetherFlow version removed its settings file. Your accounts, tabs, and groups are in a separate database file that is usually still there. Do these steps before you fill in the setup page, and before you repair or reinstall Organizr again, because AetherFlow keeps only the two newest backups:
+  1. Update AetherFlow, then install Organizr if it isn't installed.
+  2. Look for a backup with the settings file: `sudo find /var/www/organizr.af-backup.* -path '*/config/config.php'`. If you find one, copy what is missing from that backup, and put its real name in place of `XXXXXX`: `sudo tar -C /var/www/organizr.af-backup.XXXXXX/app -c data | sudo -u www-data tar -C /var/www/organizr -x --skip-old-files`. Reload the page and sign in as before.
+  3. If no backup has it, find the database: `sudo find /var/www/organizr -name '*.db'`. On the setup page, enter its folder as the database location and its file name without `.db` as the database name, not the suggested folder. Organizr says that it can't create the database. Reload the page and sign in with your old account, not with the one you just typed. Accounts, tabs, and groups are back, but you need to enter other settings again, such as the connections for the homepage.
+  4. If you already filled in the setup page and have an empty Organizr now, first move the new settings file away: `sudo mv /var/www/organizr/data/config/config.php /var/www/organizr/data/config/config.php.new`. Then continue with step 2.
+
 ### Palate
 
 - **Palate** ([McEveritts/Palate](https://github.com/McEveritts/Palate)) builds the latest stable release tag with a private, checksum-verified Node.js 22 runtime and runs as `af-palate.service`. It listens on `127.0.0.1:28014` (or AetherFlow's allocated fallback port — inspect active ports in **Services** or via `PORT=` in `/etc/palate/palate.env`; `sudo af package info palate` shows static catalog metadata only) behind the AetherFlow Subdomain Gateway.
@@ -442,7 +452,7 @@ The remaining 84 Marketplace packages do not display an **Update channel** selec
 | `listenarr` | upstream ships pre-releases only; AetherFlow already tracks them |
 | `unpackerr` | unstable feed trails stable and has MD5 checksums only |
 | `syncthing` | AetherFlow stable still tracks the frozen v1 line; v2 nightly can't switch back (one-way DB migration) |
-| `organizr` | v2-develop unchanged since May 2026 and identical to v2-master |
+| `organizr` | stable already tracks every v2-master commit (version 2 has no release tags) |
 | `readarr` | retired upstream |
 | `librespeed` | built into AetherFlow |
 | `piped` | stable already builds every upstream commit (no releases exist) |
