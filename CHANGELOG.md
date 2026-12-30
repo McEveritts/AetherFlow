@@ -1,6 +1,6 @@
 ## Nightly Patch Notes — December 26, 2026 — v4.1.0
 
-**If you use Scrutiny, choose Repair for it in the Marketplace once after you upgrade.** Upgrading AetherFlow alone doesn't bring the Scrutiny fix below to an existing install. Your disk history and settings stay as they are.
+**If you use Scrutiny or Rclone's mount, choose Repair for that app in the Marketplace once after you upgrade.** Upgrading AetherFlow alone doesn't bring the two fixes below to an existing install. Your disk history, cloud storage and settings stay as they are.
 
 - **Scrutiny's hourly disk check is protected now:** Scrutiny checks your disks every hour with full rights on the server, but the app's own account, which has few rights, could change the program that does it. Those program files now belong to the system. An existing Scrutiny gets this with its next update or **Repair** from the Marketplace.
 - **Safer updates for Home Assistant, Uptime Kuma, FlareSolverr and four more apps:** while one of these apps was being updated or reinstalled, a program running under the app's account could use the installer's full rights on the server. Upgrading AetherFlow fixes this for Home Assistant, Uptime Kuma, FlareSolverr on ARM servers, Dispatcharr, Syncthing, Grafana and Jellyseerr. Your data and settings stay as they are. A step that all apps share when they are updated is safer too.
@@ -11,6 +11,7 @@
 - **Removing an app now ends everything it started:** some apps can start other programs, such as a script after a download. Those could keep running after you removed the app. Removing Sonarr, Radarr, qBittorrent, Deluge, SABnzbd, Syncthing, Home Assistant or one of 23 other apps now ends them as well. If you remove such an app together with its data, the removal no longer stops with an error because one of these programs is still running.
 - **Quassel can be installed on Debian 13:** the first install stopped with an error about a missing group. It now works.
 - **Repairing Nextcloud works again:** **Repair**, or an update to the version you already have, stopped with an error and put the previous files back. It now finishes. Nextcloud's own upgrade step still runs whenever Nextcloud or one of its apps needs it.
+- **Rclone's mount no longer has full rights on the server:** the mount at `/mnt/remote` ran as the system administrator. It now runs under Rclone's own account. Other apps see the same files with the same owner and permissions as before, and files that still wait for their upload are carried over. An existing Rclone gets this with its next update or **Repair**. If your remote points at a folder on this server or uses a key file, that account usually needs access first: the update then stops before it changes anything, and tells you the command to run. The mount also comes back by itself now if it crashes.
 
 ---
 

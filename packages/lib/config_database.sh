@@ -139,6 +139,219 @@ PYHELPER
     } | python3 -I -
 )
 
+# Runs the Python code on stdin for at most SECONDS with ARGUMENTS and the output of `rclone config dump`, which
+# is read from file descriptor 3.
+rclone_config_python() {
+    local seconds="$1"
+    shift
+    {
+        cat <<'PYHELPER'
+import json, os, re, sys
+sections = json.load(os.fdopen(3))
+
+def split_remote(remote):
+    """The name and the path in Rclone's "name,option=value:path". A folder on this server has no name."""
+    value = r"""(?:"[^"]*")+|(?:'[^']*')+|[^,:'"][^,:]*"""
+    parts = re.fullmatch(rf'(:?[^,:/]+)(?:,[^,:=]+(?:=(?:{value})?)?)*:(.*)', remote, re.S)
+    return parts.groups() if parts else ('', remote)
+
+def behind_alias(about, path):
+    """What PATH in an alias remote stands for."""
+    remote = about['remote']
+    return remote.rstrip('/') + '/' * (remote[-1:] != ':') + path if path else remote
+PYHELPER
+        cat
+    } | timeout -k 5 "$seconds" python3 -I - "$@"
+}
+
+# Rclone's mount keeps files that still wait for their upload in its cache folder. Prints how many there are in
+# CACHE, or only in its FOLDERs. With FORGET, copies that are already uploaded are deleted. ACCOUNT is the app's
+# account, which looks through CACHE unless that belongs to root. Fails if something can't be read.
+rclone_waiting_uploads() {
+    local cache="$1" forget="$2" account="$3"
+    shift 3
+    # Kept by an earlier removal: the app can't open that folder, and can't change it either.
+    [[ ! -O "$cache" ]] || account=""
+    ${account:+run_as_app_account "$account" /} python3 -I - "$cache" "$forget" "$@" <<'PYEOF'
+import contextlib, json, os, stat, sys
+cache, forget, *folders = sys.argv[1:]
+waiting = 0
+
+def unreadable(error):
+    if not isinstance(error, FileNotFoundError):
+        sys.exit(f"Can't look for files that wait for their upload: {error}")
+
+for top in folders or ['']:
+    for folder, _, names in os.walk(os.path.join(cache, 'vfsMeta', top), onerror=unreadable):
+        for name in names:
+            about = os.path.join(folder, name)
+            try:
+                if not stat.S_ISREG(os.lstat(about).st_mode):
+                    continue
+                with open(about) as source:
+                    uploaded = json.load(source)['Dirty'] is False
+            except FileNotFoundError:
+                continue  # Another mount that is running just removed it.
+            except (KeyError, TypeError, ValueError):
+                uploaded = False
+            waiting += not uploaded
+            if uploaded and forget:
+                copy = os.path.join(cache, 'vfs', os.path.relpath(about, f'{cache}/vfsMeta'))
+                for path in (copy, about):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(path)
+print(waiting)
+PYEOF
+}
+
+# Prints the folders in CACHE/vfs and CACHE/vfsMeta that belong to the mount of `remote:`, each with a zero byte
+# at its end. Rclone names them after the remote, or after what it stands for if it is an alias. It adds a code
+# in braces when options were given outside its settings file. Reads `rclone config dump`.
+rclone_cache_folders() {
+    rclone_config_python 30 "$1" 3<&0 <<'PYEOF'
+cache, name, path, seen = sys.argv[1], 'remote', '', set()
+while name not in seen and sections.get(name, {}).get('type') == 'alias':
+    seen.add(name)
+    name, path = split_remote(behind_alias(sections[name], path))
+name, *path = os.path.normpath(f"{name or 'local'}/{path}").split('/')
+for entry in sorted(os.listdir(f'{cache}/vfsMeta')):
+    folder = os.path.join(entry, *path)
+    if re.fullmatch(re.escape(name) + r'(\{[\w-]+\})?', entry) and all(
+            os.path.isdir(f'{cache}/{part}/{folder}') for part in ('vfs', 'vfsMeta')):
+        sys.stdout.buffer.write(os.fsencode(folder) + b'\0')
+PYEOF
+}
+
+# Rclone's mount used to run as root. Finds what the mount uses on this server and root can use, but ACCOUNT
+# can't, and prints three lines: the paths, the command that gives access and what that command does. Reads
+# `rclone config dump`. Fails when SECONDS weren't enough to look through everything and nothing was found yet.
+rclone_local_obstacles() {
+    rclone_config_python "$(($2 + 10))" "$1" "$2" 3<&0 <<'PYEOF'
+import collections, contextlib, pathlib, pwd, shlex, time
+account, deadline = pwd.getpwnam(sys.argv[1]), time.monotonic() + int(sys.argv[2])
+config = '/etc/rclone/rclone.conf'
+os.setgroups(os.getgrouplist(account.pw_name, account.pw_gid))
+passages, folders, keys, late = [], {True: [], False: []}, {}, False
+
+def blocked(path, *modes):
+    modes = [mode for mode in modes if os.access(path, mode, effective_ids=True)]
+    os.setegid(account.pw_gid)
+    os.seteuid(account.pw_uid)
+    allowed = all(os.access(path, mode, effective_ids=True) for mode in modes)
+    os.seteuid(0)
+    os.setegid(0)
+    return not allowed
+
+def find_keys(about):
+    for value in about.values():
+        # Rclone replaces ~ with the home of the account it runs as.
+        before, after = (home + value[1:] if value.startswith('~/') else value
+                         for home in (pwd.getpwuid(0).pw_dir, account.pw_dir))
+        if before.startswith('/') and os.path.isfile(before) and (
+                not os.path.isfile(after) or blocked(after, os.R_OK)):
+            keys[value] = before
+
+def local_folders(remote, seen=()):
+    name, path = split_remote(remote)
+    about = sections.get(name) or {'type': name[1:] or 'local'}
+    if name in seen:
+        return
+    seen = (*seen, name)
+    find_keys(about)
+    if about['type'] == 'local':
+        yield os.path.normpath('/' + path.lstrip('/')), True
+    elif about['type'] == 'alias':
+        yield from local_folders(behind_alias(about, path), seen)
+    else:
+        parts = {'combine': '[^=]*=(.*)()', 'union': '(.*?)(:ro|:nc|:writeback)?'}.get(about['type'], '(.*)()')
+        for upstream in shlex.split(about.get('upstreams', '')) or [about.get('remote', '')]:
+            upstream, option = re.fullmatch(parts, upstream, re.S).groups()
+            for folder, writes in local_folders(upstream, seen) if upstream else ():
+                yield folder, writes and option != ':ro'
+
+def way(path):
+    """Every folder on the way to PATH and PATH itself, all without links."""
+    for part in map(str, (*reversed(pathlib.PurePath(path).parents), path)):
+        if os.path.islink(part):
+            target = os.path.join(os.path.dirname(part), os.readlink(part), os.path.relpath(path, part))
+            yield from way(os.path.normpath(target))
+            return
+        yield part
+
+for top, writes in local_folders('remote:'):
+    *parents, top = way(top)
+    passages += [parent for parent in parents if blocked(parent, os.X_OK)]
+    found, waiting = [], collections.deque([top])
+    while waiting and len(found) <= 10 and not late:
+        folder = waiting.popleft()
+        if blocked(folder, os.R_OK, os.X_OK, *[os.W_OK] * writes):
+            found.append(folder)
+            continue
+        with contextlib.suppress(OSError), os.scandir(folder) as entries:
+            for entry in entries:
+                if late := time.monotonic() > deadline:
+                    break
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name != 'lost+found':  # root's own on every disk
+                        waiting.append(entry.path)
+                elif entry.is_file(follow_symlinks=False) and blocked(entry.path, os.R_OK):
+                    found.append(entry.path)
+    folders[writes] += found if len(found) <= 10 else [top]
+
+def quoted(*paths):
+    return ' '.join(shlex.quote(path) if path.isprintable() else
+                    "$'" + ''.join(chr(byte) if 32 <= byte <= 126 and byte not in b"'\\" else f'\\{byte:03o}'
+                                   for byte in os.fsencode(path)) + "'"
+                    for path in dict.fromkeys(paths))
+
+def for_sed(text):
+    return re.sub(r'[\\.*^$\[&]', r'\\\g<0>', text).replace('|', r'\x7c')
+
+commands, effects, name = [], [], account.pw_name
+if passages:
+    commands.append(f'setfacl -m u:{name}:x {quoted(*passages)}')
+for writes, access in (False, 'rX'), (True, 'rwX'):  # the last one counts for a folder in both
+    if folders[writes]:
+        commands.append(f'setfacl -R -m u:{name}:{access},d:u:{name}:{access} {quoted(*folders[writes])}')
+if commands:
+    effects.append("It only adds access, but SSH keys or databases in there may stop working.")
+if keys and (blocked(config, os.R_OK) or blocked(os.path.dirname(config), os.W_OK, os.X_OK)):
+    commands.append(f'chown -h {name} {os.path.dirname(config)} {config}')
+for value, key in keys.items():
+    # The account can change /etc/rclone, so it writes the files in there itself.
+    copy = '/etc/rclone/copy-of-' + key[1:].replace('/', '_')  # removal looks for this name
+    setting = rf's|[=:]\s*{for_sed(value)}\s*$|= {for_sed(copy)}|'
+    commands.append(f"""/sbin/runuser -u {name} -- sh -c 'umask 077; cat > "$0"' {quoted(copy)} < {quoted(key)}""")
+    commands.append(f'/sbin/runuser -u {name} -- sed -i {quoted(setting)} {config}')
+if keys:
+    effects.append(f"'{name}' gets its own copy of a key file. Yours stays as it is.")
+if commands:
+    print(quoted(*passages, *folders[True], *folders[False], *keys.values()), ' && '.join(commands), ' '.join(effects), sep='\n')
+elif late:
+    sys.exit(1)
+PYEOF
+}
+
+# True as well for a mount that crashed. Nothing can be mounted or read there until it is unmounted.
+rclone_mounted() {
+    grep -q ' /mnt/remote fuse' /proc/self/mounts
+}
+
+# A mount that doesn't run as root may only be used by other accounts when /etc/fuse.conf allows it.
+# "remove" takes back what "add" wrote; a setting that was there before stays.
+rclone_fuse_setting() {
+    local file=/etc/fuse.conf note="# AetherFlow: Rclone's mount runs as its own account and is used by other apps."
+    if [[ "$1" == remove ]]; then
+        [[ ! -f "$file" ]] || sed -i --follow-symlinks "/^${note}\$/{N;/\nuser_allow_other\$/d}" "$file"
+        return 0  # Without a number, it would be the installer's error while an update is undone.
+    fi
+    if ! grep -qsE '^[[:space:]]*user_allow_other[[:space:]]*$' "$file"; then
+        [[ ! -s "$file" || -z "$(tail -c 1 "$file")" ]] || echo >> "$file"
+        printf '%s\n' "$note" user_allow_other >> "$file"
+    fi
+    chmod a+r "$file"
+}
+
 read_navidrome_database_path() {
     validate_config_paths "$1" || return 1
     safe_config_python "$1" <<'PYEOF'

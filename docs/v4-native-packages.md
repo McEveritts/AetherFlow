@@ -2,7 +2,7 @@
 
 ## Overview
 
-The [package executor](../backend-rs/crates/af-runner/src/package_executor.rs) supports 9 [built-in Rust recipes](../backend-rs/crates/af-runner/src/package_executor/declarative_recipes.rs) for `fail2ban`, `quassel`, `threadfin`, `znc`, `xrdp`, `x2go`, `netdata`, `mergerfs`, and `rclone`. Set `AETHERFLOW_ENABLE_RUST_PACKAGES=1` in `/etc/aetherflow/aetherflow.env` (or an `aetherflow-runner.service` drop-in) and restart `aetherflow-runner.service` to opt in. Bash is the default for all 124 packages, and `AETHERFLOW_FORCE_BASH_PACKAGES=1` takes precedence over the opt-in.
+The [package executor](../backend-rs/crates/af-runner/src/package_executor.rs) supports 9 [built-in Rust recipes](../backend-rs/crates/af-runner/src/package_executor/declarative_recipes.rs) for `fail2ban`, `quassel`, `threadfin`, `znc`, `xrdp`, `x2go`, `netdata`, `mergerfs`, and `rclone`. Set `AETHERFLOW_ENABLE_RUST_PACKAGES=1` in `/etc/aetherflow/aetherflow.env` (or an `aetherflow-runner.service` drop-in) and restart `aetherflow-runner.service` to opt in. Bash is the default for all 124 packages, and `AETHERFLOW_FORCE_BASH_PACKAGES=1` takes precedence over the opt-in. Rclone always uses its Bash installer: only that one moves an existing mount from `root` to the `rclone` account.
 
 All declarative operations execute typed, validated `DeclarativeStep` variants (`af-runner` `PackageRunnerRequest`, `req`) via direct `execve` without shell pipelines (including shell-free fail-closed `DeclarativeStep::UnmountPaths { paths, only_if_delete_data }` for `mergerfs` and `rclone`), paired with:
 
@@ -25,7 +25,7 @@ All declarative operations execute typed, validated `DeclarativeStep` variants (
 | `x2go` | `x2goserver.service` | Host SSH | `root` | `privileged` (exempt) | `/install/.x2go.lock` | APT (`x2goserver`, `x2goserver-xsession`, `xfce4`, `dbus-x11`) + `dpkg-query` |
 | `netdata` | `netdata.service` | `19999` (`req.app_port`) | `netdata` | `privileged` (exempt) | `/install/.netdata.lock` | APT (`netdata`) + `MergeIniSettings` (`{{BIND_ADDRESS}}`, `{{APP_PORT}}`) + `dpkg-query` + HTTP `/api/v1/info` |
 | `mergerfs` | `mergerfs.service` | None | `root` | `privileged` (exempt) | `/install/.mergerfs.lock` | APT (`mergerfs`, `fuse3`) + `dpkg-query` + safe `UnmountPaths` on removal |
-| `rclone` | `rclone.service`, `rclone-vfs.service` | `5572` (`req.app_port`) | `rclone` / `root` | `rclone` sandboxed; `rclone-vfs` exempt | `/install/.rclone.lock` | APT (`fuse3`) + upstream binary (`InstallRcloneBinary`) + `/etc/rclone/rclone.env` |
+| `rclone` | `rclone.service`, `rclone-vfs.service` | `5572` (`req.app_port`) | `rclone` | `rclone` sandboxed; `rclone-vfs` exempt | `/install/.rclone.lock` | APT (`fuse3`) + upstream binary (`InstallRcloneBinary`) + `/etc/rclone/rclone.env` |
 
 ---
 
