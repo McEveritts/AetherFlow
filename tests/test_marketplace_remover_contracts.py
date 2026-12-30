@@ -150,6 +150,23 @@ write_lock() { mkdir -p "$TEST_ROOT/install"; touch "$TEST_ROOT/install/.$1.lock
                                         UNIT_STATE=f"LoadState=loaded\nActiveState={active}\nMainPID={main_pid}\nUnitFileState={file_state}")
                 self.assertNotEqual(result.returncode, 0)
 
+    def test_removal_goes_on_without_apache_only_when_it_is_really_stopped(self):
+        for command in ("apache2ctl", "a2dissite"):
+            self.file("fake-bin/" + command, FAKE_COMMAND).chmod(0o755)
+        repo_root = Path(__file__).resolve().parents[1]
+        script = "packages/package/remove/removepackage-organizr"
+        self.file(script, self.rebase((repo_root / script).read_text(encoding="utf-8")))
+        for state, show_status, removed in (("inactive", "0", True), ("failed", "0", True), ("active", "0", False),
+                                            ("activating", "0", False), ("reloading", "0", False), ("", "1", False)):
+            with self.subTest(state=state):
+                data = self.file("var/www/organizr/data/org.db")
+                result = self.run_shell(
+                    f'bash "$TEST_ROOT/{script}"',
+                    helpers=("validate_config_paths", "safe_config_python", "safe_rm_rf", "purge_app_archive_backups",
+                             "remove_apache_app_listener", "detach_apache_app_site"),
+                    DELETE_DATA="true", UNIT_STATE=state, SHOW_STATUS=show_status, SYSTEMCTL_RELOAD_STATUS="1")
+                self.assertEqual((result.returncode == 0, data.exists()), (removed, not removed), result.stdout + result.stderr)
+
     def seed_servarr(self, config, api_version="v3", **environment):
         self.file("var/lib/sonarr/config.xml", "<Config><ApiKey>synthetic-api-key</ApiKey></Config>")
         self.file("http-config.json", json.dumps(config))
