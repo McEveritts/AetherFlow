@@ -157,6 +157,8 @@ cleanup_and_rollback() {
     local status="$rc" restore_failed=false quiesce_failed=0
     trap - EXIT INT TERM
     set +e
+    # First of all: putting the old version back needs the room that this copy takes.
+    [[ -z "${RCLONE_CACHE_STAGE:-}" ]] || rm -rf -- "$RCLONE_CACHE_STAGE" || true
     if ! declare -F quiesce_rclone_services >/dev/null 2>&1; then
         quiesce_rclone_services() {
             quiesce_services_for_rollback rclone-vfs "${AF_ARCHIVE_UNIT:-rclone}"
@@ -222,7 +224,6 @@ cleanup_and_rollback() {
     fi
     [[ -z "${TMP_DIR:-}" ]] || rm -rf -- "$TMP_DIR" || true
     [[ -z "${TMP_ZIP:-}" ]] || rm -f -- "$TMP_ZIP" || true
-    [[ -z "${RCLONE_CACHE_STAGE:-}" ]] || rm -rf -- "$RCLONE_CACHE_STAGE" || true
     local scratch_has_recovery=0
     local check_rec="${RCLONE_BACKUP_ARCHIVE:-${AF_ARCHIVE_BACKUP:-}}"
     if [[ -n "${AF_JOB_SCRATCH_DIR:-}" && -d "${AF_JOB_SCRATCH_DIR}" && -n "$check_rec" ]]; then
