@@ -13,6 +13,7 @@ use af_models::api_network::{
     OutlineStatus, TailscaleNode, TailscaleState, TailscaleStatus, WireGuardStatus,
 };
 use af_web_core::{api::ApiClient, draft::FormDraft, models::HardwareReport};
+pub(crate) use af_web_shared::strip_tab_prefix;
 use af_web_ui::{GridColumn, GridCountLabel, Icon, IconName, QrCodeSvg, TabCount, TabsBar};
 use leptos::prelude::*;
 use serde_json::{json, Value};
@@ -48,16 +49,6 @@ fn active_tab_scroll_delta(
         item_right - (list_right - trailing_pad)
     } else {
         0.0
-    }
-}
-
-pub(crate) fn strip_tab_prefix(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
-    let prefix = trimmed.as_bytes().get(..4)?;
-    if prefix.eq_ignore_ascii_case(b"tab:") {
-        Some(trimmed[4..].trim())
-    } else {
-        None
     }
 }
 

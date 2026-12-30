@@ -514,6 +514,8 @@ if [[ -f /etc/systemd/system/listenarr.service ]] || systemctl is-active --quiet
     WAS_RUNNABLE=true
     stop_systemd_unit listenarr.service
 fi
+# Nothing may change the app's folders while an old configuration moves out of the program folder below.
+end_app_account_processes "$APP_USER" "$DATA_DIR"
 if [[ -d "$DATA_DIR" ]]; then
     cp -a "$DATA_DIR" "$BACKUP_DIR/data"
 fi
@@ -621,11 +623,10 @@ if os.path.lexists(new_config):
 # Create a real mount-point directory inside INSTALL_DIR and bind-mount CONFIG_DIR via systemd BindPaths=.
 os.mkdir(new_config, 0o750)
 os.chmod(new_config, 0o750)
-os.chmod(target_config, 0o750)
 PYEOF
 
 chown -hRP "${APP_USER}:${APP_USER}" "${INSTALL_DIR}" "${DATA_DIR}"
-chmod 0750 "${INSTALL_DIR}/config" "${CONFIG_DIR}"
+run_as_app_account "$APP_USER" "$DATA_DIR" chmod 0750 "${INSTALL_DIR}/config" "${CONFIG_DIR}"
 
 report_progress 90 "Configuring ${APP_NAME} systemd service..."
 {

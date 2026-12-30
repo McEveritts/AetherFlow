@@ -394,9 +394,10 @@ impl<R: CommandRunner> DeclarativePackageExecutor<R> {
                     if let Some(parent) = resolved.parent() {
                         create_dir_all_0755(parent)?;
                     }
-                    fs::create_dir_all(&resolved)?;
+                    let pinned = PinnedPath::new(&resolved)?;
+                    fs::create_dir_all(&pinned.path)?;
                     validate_filesystem_path(&resolved, self.env_cfg.fs_root.as_deref())?;
-                    set_path_mode(&resolved, *mode);
+                    set_path_mode(&pinned.path, *mode);
                     if let Some(ref o) = owner {
                         let grp = group.as_deref().unwrap_or(o.as_str());
                         if self.env_cfg.fs_root.is_none() {
@@ -408,7 +409,7 @@ impl<R: CommandRunner> DeclarativePackageExecutor<R> {
                                         "-R".to_string(),
                                         "-h".to_string(),
                                         format!("{}:{}", o, grp),
-                                        resolved.to_string_lossy().to_string(),
+                                        pinned.path.to_string_lossy().to_string(),
                                     ],
                                     &[],
                                     cancel,
@@ -509,22 +510,23 @@ impl<R: CommandRunner> DeclarativePackageExecutor<R> {
                     journal.stage_file_mutation(&key_resolved)?;
                 }
 
-                // Pre-create destination files with strict 0600 permissions before invoking `openssl`
-                // so private key material is never briefly exposed under a permissive process umask.
-                write_file_atomic_with_mode_bounded(
-                    &cert_resolved,
-                    b"",
-                    0o600,
-                    self.env_cfg.fs_root.as_deref(),
-                )?;
-                if key_resolved != cert_resolved {
-                    write_file_atomic_with_mode_bounded(
-                        &key_resolved,
-                        b"",
-                        0o600,
-                        self.env_cfg.fs_root.as_deref(),
-                    )?;
+                // Root makes the certificate in its own folder and only then puts it into the app's.
+                fs::create_dir_all(&self.env_cfg.temp_dir)?;
+                let staging = self
+                    .env_cfg
+                    .temp_dir
+                    .join(format!("af-tls-{}", uuid::Uuid::new_v4()));
+                validate_filesystem_path(&staging, self.env_cfg.fs_root.as_deref())?;
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    fs::DirBuilder::new().mode(0o700).create(&staging)?;
                 }
+                let cert_staged = staging.join("cert.pem");
+                let key_staged = if key_resolved == cert_resolved {
+                    cert_staged.clone()
+                } else {
+                    staging.join("key.pem")
+                };
 
                 let args = vec![
                     "req".to_string(),
@@ -535,16 +537,16 @@ impl<R: CommandRunner> DeclarativePackageExecutor<R> {
                     "-newkey".to_string(),
                     "rsa:4096".to_string(),
                     "-keyout".to_string(),
-                    key_resolved.to_string_lossy().to_string(),
+                    key_staged.to_string_lossy().to_string(),
                     "-out".to_string(),
-                    cert_resolved.to_string_lossy().to_string(),
+                    cert_staged.to_string_lossy().to_string(),
                     "-subj".to_string(),
                     subject.clone(),
                 ];
-                let out = self
-                    .runner
-                    .run_command("openssl", &args, &[], cancel)
-                    .await?;
+                let out = self.runner.run_command("openssl", &args, &[], cancel).await;
+                let made = [&cert_staged, &key_staged].map(fs::read);
+                let _ = fs::remove_dir_all(&staging);
+                let out = out?;
                 if !out.success() {
                     return Err(PackageExecutorError::StepFailed {
                         step: "generate_self_signed_tls_cert".to_string(),
@@ -556,35 +558,35 @@ impl<R: CommandRunner> DeclarativePackageExecutor<R> {
                     });
                 }
 
-                // In isolated test roots where `openssl` is mocked via `CommandRunner`, ensure
-                // the staged certificate file is materialized on disk with the requested mode.
-                if self.env_cfg.fs_root.is_some()
-                    && fs::metadata(&cert_resolved)
-                        .map(|m| m.len() == 0)
-                        .unwrap_or(true)
-                {
-                    let pem_payload = format!(
-                        "# AETHERFLOW-MOCK-TLS-KEY (isolated test sentinel - not a real key)\nsubject={}\ndays={}\n",
-                        subject, days
-                    );
+                // Both are checked before either is written.
+                let mut pems = Vec::new();
+                for pem in made {
+                    pems.push(match pem {
+                        Ok(pem) if !pem.is_empty() => pem,
+                        // In isolated test roots `openssl` is mocked via `CommandRunner`.
+                        _ if self.env_cfg.fs_root.is_some() => format!(
+                            "# AETHERFLOW-MOCK-TLS-KEY (isolated test sentinel - not a real key)\nsubject={}\ndays={}\n",
+                            subject, days
+                        )
+                        .into_bytes(),
+                        unusable => {
+                            return Err(PackageExecutorError::StepFailed {
+                                step: "generate_self_signed_tls_cert".to_string(),
+                                reason: match unusable {
+                                    Ok(_) => "openssl made an empty file".to_string(),
+                                    Err(err) => format!("cannot read what openssl made: {err}"),
+                                },
+                            });
+                        }
+                    });
+                }
+                for (target, pem) in [&cert_resolved, &key_resolved].into_iter().zip(pems) {
                     write_file_atomic_with_mode_bounded(
-                        &cert_resolved,
-                        pem_payload.as_bytes(),
+                        target,
+                        &pem,
                         *mode,
                         self.env_cfg.fs_root.as_deref(),
                     )?;
-                    if key_resolved != cert_resolved
-                        && fs::metadata(&key_resolved)
-                            .map(|m| m.len() == 0)
-                            .unwrap_or(true)
-                    {
-                        write_file_atomic_with_mode_bounded(
-                            &key_resolved,
-                            pem_payload.as_bytes(),
-                            *mode,
-                            self.env_cfg.fs_root.as_deref(),
-                        )?;
-                    }
                 }
 
                 self.apply_file_metadata(

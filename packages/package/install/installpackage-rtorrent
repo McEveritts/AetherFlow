@@ -63,11 +63,7 @@ if [[ -e /var/lib/rtorrent/.rtorrent.rc || -L /var/lib/rtorrent/.rtorrent.rc ]];
     [[ -f /var/lib/rtorrent/.rtorrent.rc ]] || { log_error "Existing rTorrent configuration is not a regular file"; exit 1; }
     log_info "Retaining existing rTorrent configuration."
 else
-    # Publish complete defaults without ever truncating an operator's config.
-    (
-        config_temp="$(mktemp /var/lib/rtorrent/.rtorrent.rc.af-XXXXXX)"
-        trap 'rm -f -- "${config_temp}"' EXIT
-    cat <<'EOF' > "${config_temp}"
+    write_config_file /var/lib/rtorrent/.rtorrent.rc 0600 <<'EOF'
 # AetherFlow rTorrent native configuration
 session.path.set = /var/lib/rtorrent/session/
 directory.default.set = /var/lib/rtorrent/downloads
@@ -90,9 +86,6 @@ throttle.max_peers.seed.set = -1
 throttle.max_uploads.set = 100
 pieces.hash.on_completion.set = no
 EOF
-
-        ln -- "${config_temp}" /var/lib/rtorrent/.rtorrent.rc
-    )
 fi
 
 chown -hRP rtorrent:www-data /var/lib/rtorrent /run/rtorrent

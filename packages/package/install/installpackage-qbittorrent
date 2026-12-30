@@ -51,11 +51,15 @@ fi
 
 report_progress 55 "Configuring qBittorrent WebUI on port ${APP_PORT}..."
 af_logged systemctl stop qbittorrent || true
-mkdir -p /var/lib/qbittorrent/.config/qBittorrent/config /var/lib/qbittorrent/Downloads
+mkdir -p /var/lib/qbittorrent
+chown -hRP qbittorrent:qbittorrent /var/lib/qbittorrent
+# This account can change everything in its home, so it makes and copies what is in there itself.
+as_qbittorrent() { run_as_app_account qbittorrent /var/lib/qbittorrent "$@"; }
+as_qbittorrent mkdir -p /var/lib/qbittorrent/.config/qBittorrent/config /var/lib/qbittorrent/Downloads
 
 QBT_PBKDF2="$(generate_qbittorrent_pbkdf2 "${MASTER_PASS}")"
 if [[ ! -s /var/lib/qbittorrent/.config/qBittorrent/qBittorrent.conf && -s /var/lib/qbittorrent/.config/qBittorrent/config/qBittorrent.conf ]]; then
-    cp -a /var/lib/qbittorrent/.config/qBittorrent/config/qBittorrent.conf /var/lib/qbittorrent/.config/qBittorrent/qBittorrent.conf
+    as_qbittorrent cp -a /var/lib/qbittorrent/.config/qBittorrent/config/qBittorrent.conf /var/lib/qbittorrent/.config/qBittorrent/qBittorrent.conf
 fi
 if [[ ! -s /var/lib/qbittorrent/.config/qBittorrent/qBittorrent.conf ]]; then
 write_config_file /var/lib/qbittorrent/.config/qBittorrent/qBittorrent.conf 0600 <<EOF

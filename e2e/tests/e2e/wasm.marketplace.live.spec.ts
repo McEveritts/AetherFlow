@@ -1,3 +1,4 @@
+import './support/live';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test as base, type BrowserContext, type Page } from '@playwright/test';

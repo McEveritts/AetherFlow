@@ -101,7 +101,7 @@ queue_app_version /var/lib/qui/.af-version "${QUI_VERSION#v}"
 
 if [[ ! -f /var/lib/qui/config.toml ]]; then
     SESSION_SECRET="$(openssl rand -hex 32)"
-    cat <<EOF > /var/lib/qui/config.toml
+    write_config_file /var/lib/qui/config.toml <<EOF
 host = "127.0.0.1"
 port = ${APP_PORT}
 logLevel = "INFO"
@@ -111,12 +111,14 @@ checkForUpdates = false
 EOF
 fi
 
+chown -h qui:qui /var/lib/qui /var/lib/qui/config.toml
+as_qui() { run_as_app_account qui /var/lib/qui "$@"; }
 if [[ ! -f /var/lib/qui/qui.db ]]; then
     [[ -n "${MASTER_USER:-}" && -n "${AF_CONFIG_PASS:-$MASTER_PASS}" ]] || { print_error "Qui account credentials are required"; exit 1; }
-    printf '%s\n' "${AF_CONFIG_PASS:-$MASTER_PASS}" | af_logged /usr/local/bin/qui create-user --config-dir=/var/lib/qui --username="${MASTER_USER}"
+    printf '%s\n' "${AF_CONFIG_PASS:-$MASTER_PASS}" | af_logged as_qui /usr/local/bin/qui create-user --config-dir=/var/lib/qui --username="${MASTER_USER}"
 elif [[ -n "${AF_CONFIG_PASS:-}" && "${AF_KEEP_EXISTING_SECRETS:-1}" != "1" ]]; then
-    printf '%s\n' "$AF_CONFIG_PASS" | af_logged /usr/local/bin/qui create-user --config-dir=/var/lib/qui --username="${MASTER_USER}" \
-        || printf '%s\n' "$AF_CONFIG_PASS" | af_logged /usr/local/bin/qui change-password --config-dir=/var/lib/qui --username="${MASTER_USER}"
+    printf '%s\n' "$AF_CONFIG_PASS" | af_logged as_qui /usr/local/bin/qui create-user --config-dir=/var/lib/qui --username="${MASTER_USER}" \
+        || printf '%s\n' "$AF_CONFIG_PASS" | af_logged as_qui /usr/local/bin/qui change-password --config-dir=/var/lib/qui --username="${MASTER_USER}"
 fi
 
 set_config_value "/var/lib/qui/config.toml" ini "port" "$APP_PORT" ""
@@ -145,8 +147,8 @@ PYEOF
 
 chown -hRP qui:qui /var/lib/qui
 chmod 755 /var/lib/qui
-chmod 640 /var/lib/qui/config.toml
-[[ -f /var/lib/qui/qui.db ]] && chmod 640 /var/lib/qui/qui.db
+set_config_file_mode 0640 /var/lib/qui/config.toml
+[[ ! -f /var/lib/qui/qui.db ]] || set_config_file_mode 0640 /var/lib/qui/qui.db
 
 report_progress 85 "Configuring and starting qui.service on port ${APP_PORT}..."
 cat <<'EOF' > /etc/systemd/system/qui.service
@@ -176,8 +178,6 @@ af_logged systemctl restart qui
 finish_app_archive_update "$PACKAGE_NAME" "$APP_PORT" "/"
 
 commit_app_versions
-chmod 644 /var/lib/qui/.af-version
-chmod 644 /var/lib/qui/.af-version
 write_lock "${PACKAGE_NAME}"
 report_progress 100 "Qui installed on port ${APP_PORT}."
 log_info "${PACKAGE_NAME} installed successfully"

@@ -34,6 +34,7 @@ log_info "Starting removal for ${PACKAGE_NAME}..."
 report_progress 25 "Stopping and removing nzbget.service..."
 
 purge_systemd_unit "nzbget"
+end_app_account_processes nzbget /var/lib/nzbget
 
 report_progress 65 "Removing NZBGet binaries, state directories, and user account..."
 safe_rm_rf /usr/local/share/nzbget /usr/local/bin/nzbget

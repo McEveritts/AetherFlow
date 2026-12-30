@@ -82,6 +82,7 @@ af_prepare_logfile_path "$LOGFILE"
 | `write_config_file` / `set_config_value` / `safe_config_python` / `validate_config_paths` | `config_database.sh` | Atomic writes (`write_config_file` defaults to `0640` unless an explicit octal mode is passed; `set_config_value` enforces `0600` for secret keys or `nzbget.conf`/`sabnzbd.ini`/`config.ini`), `safe_config_python` single-link regular-file edits (`ManagedConfig.validate`, `st_nlink == 1`), and `validate_config_paths` ancestor-symlink guards. |
 | `safe_rm_rf` / `purge_systemd_unit` / `purge_system_user` | `logging_archives.sh` / `systemd_credentials.sh` | Symlink-safe recursive removal refusing mountpoints (`logging_archives.sh`), unit cleanup, and `DELETE_DATA=true`-gated account removal (`systemd_credentials.sh`). |
 | `run_as_app_account <account> <home> <cmd...>` | `systemd_credentials.sh` | Runs a command as the app's own account, with a clean environment and nothing else from the installer. Use it for everything inside a folder that account can change; root following a link there could change files outside the app. |
+| `copy_folder_as_app_account <account> <home> <source> <destination> [tar options]` | `systemd_credentials.sh` | Copies what is in a folder into one the app's account can change: `root` reads, the account writes. A link as the source is not followed, but nobody except `root` may be able to replace a folder above it. |
 | `end_app_account_processes <account> [home]` | `systemd_credentials.sh` | For removers: ends everything that still runs as the app's account. With `home`, an account that lives somewhere else is left alone. |
 | `wait_for_service_ready` | `systemd_credentials.sh` | Bounded HTTP/socket/systemd readiness verification before writing locks or receipts. |
 | `ensure_node` / `node_build <cmd...>` | `redaction_receipts.sh` / `versions_apt.sh` | Ensures Node/native build prerequisites (`redaction_receipts.sh`) and runs npm/yarn builds in an isolated build environment (`versions_apt.sh`). |
@@ -114,6 +115,7 @@ Uninstalling an application (`removepackage-<app_id>`) must stop and remove the 
 ### 3. Systemd Unit & Sandbox Conventions
 
 - Name managed units `af-<app_id>.service` (or register the exact unit name in `config/packages.json` and `af-runner` allowlists).
+- A unit that runs as `root`, and an installer, may only start programs from folders that belong to `root`. Start everything in the app account's own folders as that account, with `User=` or `run_as_app_account`.
 - Bind web listeners to `127.0.0.1:<allocated_port>` behind the AetherFlow Apache2 Subdomain Gateway rather than exposing unencrypted ports on `0.0.0.0`.
 - Where supported, `AF_BIND_ADDRESS` explicitly overrides the loopback default; keep the allocated `AF_APP_PORT` unchanged. Retain existing application authentication and whitelist policies during updates.
 - Create credential/configuration files privately before writing secret bytes: use `write_config_file <path> 0600` under `umask 077`, and maintain credential-log directories at `0700`. Pass secrets through environment variables or standard input, never external command arguments.

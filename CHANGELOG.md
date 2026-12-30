@@ -1,3 +1,18 @@
+## Nightly Patch Notes — December 26, 2026 — v4.1.0
+
+**If you use Scrutiny, choose Repair for it in the Marketplace once after you upgrade.** Upgrading AetherFlow alone doesn't bring the Scrutiny fix below to an existing install. Your disk history and settings stay as they are.
+
+- **Scrutiny's hourly disk check is protected now:** Scrutiny checks your disks every hour with full rights on the server, but the app's own account, which has few rights, could change the program that does it. Those program files now belong to the system. An existing Scrutiny gets this with its next update or **Repair** from the Marketplace.
+- **Safer updates for Home Assistant, Uptime Kuma, FlareSolverr and four more apps:** while one of these apps was being updated or reinstalled, a program running under the app's account could use the installer's full rights on the server. Upgrading AetherFlow fixes this for Home Assistant, Uptime Kuma, FlareSolverr on ARM servers, Dispatcharr, Syncthing, Grafana and Jellyseerr. Your data and settings stay as they are. A step that all apps share when they are updated is safer too.
+- **The same for eleven more apps:** Bazarr, FileBot, NZBGet, Organizr, Palate, Paperless-ngx, Prometheus, pyLoad, qBittorrent, Requestrr and Seedcross had the same problem while they were being updated, reinstalled or, for Seedcross, removed. Upgrading AetherFlow fixes it, and your data and settings stay as they are.
+- **Uptime Kuma keeps every check during an update:** its data was copied while it was still running, so checks recorded in the last moments before the switch could be missing afterwards. It now stops before its data is copied.
+- **Safer settings files for 22 more apps:** when AetherFlow installed, updated or repaired one of these apps, it wrote settings or changed file permissions in the app's own folder in a way the app's account could misuse. Upgrading AetherFlow fixes this for Autobrr, Autoscan, copyparty, Emby, File Browser, Gitea, Gokapi, Kavita, Listenarr, Mylar3, Navidrome, Nextcloud, Ombi, Quassel, qui, Recyclarr, rTorrent, ruTorrent, Stash, Unmanic, UpSnap and ZNC, and in the optional built-in installers for Quassel, Threadfin and ZNC. Nothing changes in the settings themselves.
+- **Removing an app now ends everything it started:** some apps can start other programs, such as a script after a download. Those could keep running after you removed the app. Removing Sonarr, Radarr, qBittorrent, Deluge, SABnzbd, Syncthing, Home Assistant or one of 23 other apps now ends them as well. If you remove such an app together with its data, the removal no longer stops with an error because one of these programs is still running.
+- **Quassel can be installed on Debian 13:** the first install stopped with an error about a missing group. It now works.
+- **Repairing Nextcloud works again:** **Repair**, or an update to the version you already have, stopped with an error and put the previous files back. It now finishes. Nextcloud's own upgrade step still runs whenever Nextcloud or one of its apps needs it.
+
+---
+
 ## Nightly Patch Notes — December 24, 2026 — v4.1.0
 
 **Before you upgrade:** if TVs, phones or other apps connect straight to Jellyfin at `http://<server>:8096`, act before you next update or repair Jellyfin from the Marketplace. From then on, Jellyfin only accepts direct connections from the server itself, so those devices lose access unless you have already set a bind address in Jellyfin. Upgrading AetherFlow doesn't trigger this. You have two options: point the devices at Jellyfin's Apache address, `https://jellyfin.<your domain>` (turn on **External access** for Jellyfin in the Marketplace first, because it is off by default), or set **Bind to local network address** under Jellyfin's **Networking** settings to `127.0.0.1` plus the server's LAN address. See [the Jellyfin notes](./docs/marketplace.md#jellyfin-and-emby).
@@ -28,7 +43,6 @@
 - **One damaged entry no longer affects the rest:** if a file, share link or audit entry in McBrowser or File Share can't be read, the rest of the list still appears, with a note saying how many are missing. A damaged Marketplace entry no longer affects the other apps, and the page names the entry it could not read. Shared folders that contain a file with an unknown modification date open again.
 - **Saving settings no longer touches settings you didn't change:** saving your McBrowser preferences on a server that runs a newer release no longer resets that release's own settings either. The Users page now shows when accounts were created.
 - **Progress for running transcodes, and Streaming fixes:** MediaFlow now shows the progress of a running transcode. The details of a live stream no longer say that its server is unrecorded. The reconnect window in the tracking policy stops at 300 seconds, the most the server accepts, and a policy that failed to load can no longer be saved over with zeros.
-- **Repairing Nextcloud works again:** **Repair**, or an update to the version you already have, stopped with an error and put the previous files back. It now finishes. Nextcloud's own upgrade step still runs whenever Nextcloud or one of its apps needs it.
 
 ---
 

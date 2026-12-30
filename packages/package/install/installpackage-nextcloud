@@ -404,10 +404,10 @@ BUILD_DIR=""
 chown -hRP www-data:www-data /var/www/nextcloud /var/lib/nextcloud
 chmod 755 /var/www/nextcloud /var/lib/nextcloud
 if [[ -d /var/lib/nextcloud/data && ! -L /var/lib/nextcloud/data ]]; then
-    chmod 700 /var/lib/nextcloud/data
+    run_as_app_account www-data /var/lib/nextcloud chmod 700 /var/lib/nextcloud/data
 fi
 if [[ -f /var/www/nextcloud/version.php && ! -L /var/www/nextcloud/version.php ]]; then
-    chmod 644 /var/www/nextcloud/version.php
+    set_config_file_mode 0644 /var/www/nextcloud/version.php
 fi
 
 report_progress 75 "Running unattended Nextcloud initialization..."

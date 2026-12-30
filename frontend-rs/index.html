@@ -13,8 +13,8 @@
     <link rel="apple-touch-icon" href="/apple-icon.png" />
     <link data-trunk rel="css" href="styles/compiled.css" />
     <link data-trunk rel="copy-dir" href="public" data-target-path="." />
-    <link data-trunk rel="rust" href="crates/af-web-app/Cargo.toml" data-bin="af-web-app" data-wasm-opt="z" data-wasm-opt-params="--enable-bulk-memory-opt --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types --converge --strip-debug --strip-producers" />
-    <link data-trunk rel="rust" href="crates/af-web-worker/Cargo.toml" data-bin="af-web-worker" data-type="worker" data-bindgen-target="web" data-loader-shim data-wasm-opt="z" data-wasm-opt-params="--enable-bulk-memory-opt --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types --converge --strip-debug --strip-producers" />
+    <link data-trunk rel="rust" href="crates/af-web-app/Cargo.toml" data-bin="af-web-app" data-no-demangle data-wasm-opt="z" data-wasm-opt-params="--enable-bulk-memory-opt --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types --strip-debug --strip-producers" />
+    <link data-trunk rel="rust" href="crates/af-web-worker/Cargo.toml" data-bin="af-web-worker" data-type="worker" data-bindgen-target="web" data-loader-shim data-no-demangle data-wasm-opt="z" data-wasm-opt-params="--enable-bulk-memory-opt --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types --strip-debug --strip-producers" />
   </head>
   <body>
     <noscript>AetherFlow requires WebAssembly and JavaScript to connect to your control plane.</noscript>

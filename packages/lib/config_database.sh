@@ -980,7 +980,8 @@ replace_app_tree() {
     if [[ -f "$destination/.af-version" && ! -L "$destination/.af-version" ]]; then
         validate_config_paths "$destination/.af-version" || return 1
         [[ ! -L "$staged/.af-version" ]] || return 1
-        cp -pT --remove-destination -- "$destination/.af-version" "$staged/.af-version" || return 1
+        cp -pPT --remove-destination -- "$destination/.af-version" "$staged/.af-version" || return 1
+        [[ ! -L "$staged/.af-version" ]] || return 1
     fi
     if [[ -e "$destination" ]]; then
         backup="$(mktemp -d "${destination}.af-backup.XXXXXX")"
@@ -1109,7 +1110,7 @@ stage_app_archive() {
         if [[ -f "$entry/.af-version" && ! -L "$entry/.af-version" ]]; then
             validate_config_paths "$entry/.af-version" || return 1
             mkdir -p -m 0700 -- "$AF_TX_DIR/pre_versions$entry" || return 1
-            install -m 0600 -- "$entry/.af-version" "$AF_TX_DIR/pre_versions$entry/.af-version" || return 1
+            copy_app_version_file "$entry/.af-version" "$AF_TX_DIR/pre_versions$entry/.af-version" || return 1
         fi
     done
     mkdir "$AF_ARCHIVE_BACKUP/release"
@@ -1446,20 +1447,39 @@ finish_app_archive_update() {
     fi
 }
 
+# Copies an app's old data folder to its new place, unless there is data already: ACCOUNT HOME SOURCE
+# DESTINATION. The app's account can change the folder DESTINATION is in, so that account makes and fills
+# it. Root does that only when the account no longer exists.
 retain_app_data_directory() {
-    local source="$1" destination="$2"
-    [[ ! -L "$destination" ]] || return 1
-    if [[ -L "$source" ]]; then
-        [[ "$(readlink -f -- "$source")" == "$(readlink -f -- "$destination")" ]] || return 1
-        return 0
+    local account="$1" home="$2" source="$3" destination="$4"
+    local -a writer=()
+    if [[ -L "$destination" ]]; then
+        print_error "$destination is a link. Replace it with the folder itself and try again."
+        return 1
     fi
-    [[ -d "$source" ]] || { mkdir -p -- "$destination"; return 0; }
+    if [[ -L "$source" ]]; then
+        [[ "$(readlink -f -- "$source")" == "$(readlink -f -- "$destination")" ]] && return 0
+        print_error "The app's ${source##*/} folder is a link, but not to $destination. Replace it with the folder itself and try again."
+        return 1
+    fi
+    if id -u "$account" >/dev/null 2>&1; then
+        writer=(run_as_app_account "$account" "$home")
+    fi
+    if [[ ! -d "$source" ]]; then
+        "${writer[@]}" mkdir -p -- "$destination"
+        return
+    fi
     if [[ -d "$destination" ]] && [[ -n "$(find "$destination" -mindepth 1 -maxdepth 1 -print -quit)" ]]; then
         print_error "Both legacy and retained data exist; reconcile $source and $destination before retrying"
         return 1
     fi
-    mkdir -p -- "$destination"
-    cp -a -- "$source/." "$destination/"
+    "${writer[@]}" mkdir -p -- "$destination" || return 1
+    if (( ${#writer[@]} == 0 )); then
+        cp -a -- "$source/." "$destination/"
+        return
+    fi
+    "${writer[@]}" chmod -- "$(stat -c %a -- "$source")" "$destination" || return 1
+    copy_folder_as_app_account "$account" "$home" "$source" "$destination"
 }
 
 purge_app_archive_backups() {

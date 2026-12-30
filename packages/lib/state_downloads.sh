@@ -420,7 +420,7 @@ begin_state_transaction() {
         if [[ -f "$entry/.af-version" && ! -L "$entry/.af-version" ]]; then
             validate_config_paths "$entry/.af-version" || return 1
             mkdir -p -m 0700 -- "$AF_TX_DIR/pre_versions$entry" || return 1
-            install -m 0600 -- "$entry/.af-version" "$AF_TX_DIR/pre_versions$entry/.af-version" || return 1
+            copy_app_version_file "$entry/.af-version" "$AF_TX_DIR/pre_versions$entry/.af-version" || return 1
         fi
     done
     for unit in "${AF_STATE_UNITS[@]}"; do

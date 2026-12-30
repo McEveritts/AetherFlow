@@ -36,6 +36,7 @@ log_info "Starting removal for ${PACKAGE_NAME}..."
 report_progress 25 "Stopping and removing ${SERVICE_NAME}.service..."
 
 purge_systemd_unit "$SERVICE_NAME"
+end_app_account_processes upsnap /var/lib/upsnap
 
 report_progress 65 "Removing UpSnap runtime..."
 safe_rm_rf /opt/upsnap

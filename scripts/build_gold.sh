@@ -379,6 +379,10 @@ if [[ "${BUILD_FRONTEND}" == "1" ]]; then
   FRONTEND_DIST_DIR="${FRONTEND_DIST_DIR}" bash "${ROOT_DIR}/scripts/build_wasm_frontend.sh" --stage
 fi
 
+if [[ "${PACKAGE_RELEASE}" == "1" && -e "${FRONTEND_DIST_DIR}/fast-bundle.txt" ]]; then
+  echo "error: '${FRONTEND_DIST_DIR}' holds a quick local bundle; build a release one with scripts/build_wasm_frontend.sh --stage" >&2
+  exit 1
+fi
 if [[ "${PACKAGE_RELEASE}" == "1" ]] && ! frontend_assets_present "${FRONTEND_DIST_DIR}"; then
   echo "error: full release requires non-empty index.html and a .wasm file in '${FRONTEND_DIST_DIR}'" >&2
   exit 1

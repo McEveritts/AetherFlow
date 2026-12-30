@@ -86,7 +86,6 @@ with ManagedConfig(sys.argv[1]) as config:
         hostcheck.text = 'true'
     config.write_text(ET.tostring(document, encoding='unicode'), 0o600)
 PYEOF
-    chown syncthing:syncthing "$st_cfg"
 done
 fi
 

@@ -124,8 +124,8 @@ pub(crate) use rollback::{
     RollbackJournal,
 };
 use rollback::{
-    create_dir_all_0755, set_path_mode, write_file_atomic_with_file_owner,
-    write_file_atomic_with_mode_bounded,
+    create_dir_all_0755, open_app_file, open_read_nofollow, set_path_mode,
+    write_file_atomic_with_file_owner, write_file_atomic_with_mode_bounded, PinnedPath,
 };
 #[cfg(test)]
 use rollback::{open_new_private_file, write_file_atomic_with_mode, RollbackEntry};

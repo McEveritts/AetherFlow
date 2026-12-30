@@ -211,8 +211,11 @@ queue_app_version /opt/nzbget/.af-version "${NZBGET_VERSION#v}"
 NZBGET_EXISTING_CONFIG=false
 if [[ -s /var/lib/nzbget/nzbget.conf ]]; then
     NZBGET_EXISTING_CONFIG=true
+elif [[ -L /opt/nzbget/nzbget.conf ]]; then
+    print_error "/opt/nzbget/nzbget.conf is a link. Put the file itself at /var/lib/nzbget/nzbget.conf and try again."
+    exit 1
 elif [[ -s /opt/nzbget/nzbget.conf ]]; then
-    install -m 0600 -- /opt/nzbget/nzbget.conf /var/lib/nzbget/nzbget.conf
+    write_config_file /var/lib/nzbget/nzbget.conf 0600 < /opt/nzbget/nzbget.conf
     [[ ! -f "$AF_ARCHIVE_BACKUP/app/nzbget.conf" ]] || NZBGET_EXISTING_CONFIG=true
 fi
 if [[ "$NZBGET_EXISTING_CONFIG" != true ]]; then

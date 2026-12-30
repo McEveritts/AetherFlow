@@ -73,17 +73,19 @@ chmod 0755 /usr/local/bin/filebrowser
 
 report_progress 70 "Initializing File Browser database on port ${APP_PORT}..."
 mkdir -p /opt/filebrowser /srv
+chown -h filebrowser:filebrowser /opt/filebrowser
+as_filebrowser() { run_as_app_account filebrowser /opt/filebrowser "$@"; }
 queue_app_version /opt/filebrowser/.af-version "${FB_VERSION#v}"
 
 FB_NEW_DATABASE=0
 if [[ ! -s /opt/filebrowser/filebrowser.db ]]; then
-    af_logged /usr/local/bin/filebrowser config init --database /opt/filebrowser/filebrowser.db
+    af_logged as_filebrowser /usr/local/bin/filebrowser config init --database /opt/filebrowser/filebrowser.db
     FB_NEW_DATABASE=1
 fi
 if [[ "$FB_NEW_DATABASE" == 1 ]]; then
-    af_logged /usr/local/bin/filebrowser config set --address "${AF_BIND_ADDRESS:-127.0.0.1}" --port "${APP_PORT}" --root /srv --minimum-password-length 12 --database /opt/filebrowser/filebrowser.db
+    af_logged as_filebrowser /usr/local/bin/filebrowser config set --address "${AF_BIND_ADDRESS:-127.0.0.1}" --port "${APP_PORT}" --root /srv --minimum-password-length 12 --database /opt/filebrowser/filebrowser.db
 else
-    af_logged /usr/local/bin/filebrowser config set --address "${AF_BIND_ADDRESS:-127.0.0.1}" --port "${APP_PORT}" --database /opt/filebrowser/filebrowser.db
+    af_logged as_filebrowser /usr/local/bin/filebrowser config set --address "${AF_BIND_ADDRESS:-127.0.0.1}" --port "${APP_PORT}" --database /opt/filebrowser/filebrowser.db
 fi
 
 FB_USER="${MASTER_USER}"
@@ -96,7 +98,8 @@ AF_SEED_USER="$FB_USER" AF_SEED_HASH="$FB_PASSWORD_HASH" safe_config_python "$FB
 import json, sys
 safe_write_text(sys.argv[1], json.dumps([{'id': 0, 'username': os.environ['AF_SEED_USER'], 'password': os.environ['AF_SEED_HASH'], 'scope': '/srv', 'perm': {'admin': True}}]), 0o600)
 PYEOF
-af_logged /usr/local/bin/filebrowser users import "$FB_USERS_FILE" --database /opt/filebrowser/filebrowser.db
+chown -h filebrowser:filebrowser "$FB_USERS_FILE"
+af_logged as_filebrowser /usr/local/bin/filebrowser users import "$FB_USERS_FILE" --database /opt/filebrowser/filebrowser.db
 rm -f -- "$FB_USERS_FILE"
 fi
 

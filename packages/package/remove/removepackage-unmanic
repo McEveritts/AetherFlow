@@ -40,6 +40,7 @@ log_info "Removing ${APP_NAME}..."
 report_progress 20 "Stopping ${APP_NAME} service..."
 
 purge_systemd_unit "unmanic"
+end_app_account_processes unmanic /var/lib/unmanic
 af_logged systemctl daemon-reload
 
 report_progress 60 "Removing ${APP_NAME} virtualenv..."
