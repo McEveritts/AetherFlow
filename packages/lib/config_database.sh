@@ -10,7 +10,7 @@ safe_config_python() (
     done
     {
         cat <<'PYHELPER'
-import contextlib, os, pathlib, secrets, stat, sys
+import contextlib, os, pathlib, re, secrets, stat, sys
 sys.argv = ['-'] + [os.environ.pop(f'AF_CONFIG_ARGUMENT_{index}') for index in range(int(os.environ.pop('AF_CONFIG_ARGUMENT_COUNT')))]
 
 def config_directory(filename, create=True):
@@ -133,6 +133,17 @@ def safe_read_text(filename, max_bytes=None):
 def safe_write_text(filename, text, mode=None):
     with ManagedConfig(filename) as config:
         config.write_text(text, mode)
+
+def own_vhost(site, webroot, port):
+    """Splits an app's Apache site into the text before, in and after the app's own VirtualHost. Others in the file, such
+    as one for HTTPS, belong to the owner. The app's own has its port, or had it before the port was changed."""
+    def unlikely(vhost):
+        ports = re.findall(r':([0-9]+)(?!\S)', vhost[1])
+        https = '443' in ports or re.search(r'^[ \t]*SSL(Engine[ \t]+on\b|Certificate)', vhost[0], re.M | re.I)
+        return port not in ports, webroot not in vhost[0], bool(https), '80' in ports
+    vhosts = re.finditer(r'^[ \t]*<VirtualHost\s+([^>]+)>.*?^[ \t]*</VirtualHost>', site, re.M | re.S | re.I)
+    own = min(vhosts, key=unlikely, default=None)
+    return (site[:own.start()], own[0], site[own.end():]) if own else ('', site, '')
 
 PYHELPER
         cat

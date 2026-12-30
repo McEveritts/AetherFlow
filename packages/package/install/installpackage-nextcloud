@@ -483,9 +483,9 @@ if [[ -s /etc/apache2/sites-available/nextcloud.conf ]]; then
     safe_config_python /etc/apache2/sites-available/nextcloud.conf "${NC_VHOST_HOST}" "${APP_PORT}" <<'NC_VHOST_PYEOF'
 import re, sys
 path, vhost_host, port = sys.argv[1], sys.argv[2], sys.argv[3]
-existing = safe_read_text(path)
+before, existing, after = own_vhost(safe_read_text(path), "/var/www/nextcloud", port)
 updated = re.sub(
-    r"<VirtualHost\s+([^:>]+):[0-9]+>",
+    r"<VirtualHost\s+([^:>]+):(?!443>)[0-9]+>",
     lambda m: f"<VirtualHost {vhost_host if m.group(1) in ('*', '0.0.0.0', '127.0.0.1') else m.group(1)}:{port}>",
     existing,
 )
@@ -503,7 +503,7 @@ if "ProxyFCGISetEnvIf" not in updated and "<VirtualHost" in updated:
         count=1,
     )
 if updated != existing:
-    safe_write_text(path, updated, 0o644)
+    safe_write_text(path, before + updated + after, 0o644)
 NC_VHOST_PYEOF
 else
     write_config_file /etc/apache2/sites-available/nextcloud.conf 0644 <<EOF

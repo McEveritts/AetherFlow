@@ -115,6 +115,10 @@ if ':' in host and not host.startswith('['):
     host = '[' + host + ']'
 
 scheme = 'http'
+# Certbot writes the certificate into the section, but "SSLEngine on" into a file that it includes.
+text = '\n'.join(lines)
+if port == '443' and re.search(r'(?im)^SSLCertificateFile\s', text) and not re.search(r'(?im)^SSLEngine\s+off\b', text):
+    scheme = 'https'
 server_name = ''
 docroot = None
 aliases = []
@@ -185,6 +189,19 @@ apache_app_probe_body_is_healthy() {
     return 0
 }
 
+# Makes a request to an Apache site name that site: sets the caller's curl_host_args and, for HTTPS, the URL in variable
+# $1. There Apache goes by the name in the TLS handshake, which curl takes from the URL. It still connects to the address.
+apache_app_name_site() {
+    local -n site_url="$1"
+    local name="$2"
+    [[ -n "$name" ]] || return 0
+    curl_host_args=(-H "Host: ${name}")
+    if [[ "$site_url" =~ ^https://([^/]+:([0-9]+))(/.*)$ ]]; then
+        curl_host_args+=(--connect-to "::${BASH_REMATCH[1]}")
+        site_url="https://${name}:${BASH_REMATCH[2]}${BASH_REMATCH[3]}"
+    fi
+}
+
 wait_for_apache_app_ready() {
     local package_name="$1" port="$2" default_path="${3:-/}" attempts="${4:-${AF_READINESS_ATTEMPTS:-30}}"
     local attempt target_output="" ready_url="" server_name="" probe_file="" http_status="" auth_credentials="" rutorrent_token=""
@@ -206,9 +223,6 @@ wait_for_apache_app_ready() {
     if [[ "$ready_url" =~ $loopback_https_re ]]; then
         curl_tls_args=(-k)
     fi
-    if [[ -n "$server_name" ]]; then
-        curl_host_args=(-H "Host: ${server_name}")
-    fi
     if [[ "$package_name" == "rutorrent" && "$ready_url" =~ $loopback_url_re ]]; then
         if [[ -f /etc/aetherflow/rutorrent-proxy-token && ! -L /etc/aetherflow/rutorrent-proxy-token && -r /etc/aetherflow/rutorrent-proxy-token ]]; then
             rutorrent_token="$(tr -d '[:space:]' < /etc/aetherflow/rutorrent-proxy-token 2>/dev/null || true)"
@@ -225,6 +239,8 @@ wait_for_apache_app_ready() {
             fi
         fi
     fi
+
+    apache_app_name_site ready_url "$server_name"
 
     local probe_dir="${TMPDIR:-/tmp}"
     mkdir -p "$probe_dir" || return 1
@@ -581,6 +597,10 @@ seen_probes = set()
 for block in blocks:
     preserved = []
     scheme = 'http'
+    # Certbot writes the certificate into the section, but "SSLEngine on" into a file that it includes.
+    text = '\n'.join(block['lines'])
+    if parse_vhost_endpoint(block['header'])[1] == '443' and re.search(r'(?im)^SSLCertificateFile\s', text) and not re.search(r'(?im)^SSLEngine\s+off\b', text):
+        scheme = 'https'
     server_name = ''
     docroot = None
     aliases = []
@@ -764,9 +784,7 @@ apache_app_verify_quiesced() {
     if [[ "$probe_url" =~ $loopback_https_re ]]; then
         curl_tls_args=(-k)
     fi
-    if [[ -n "$server_name" ]]; then
-        curl_host_args=(-H "Host: ${server_name}")
-    fi
+    apache_app_name_site probe_url "$server_name"
 
     probe_dir="${TMPDIR:-/tmp}"
     mkdir -p "$probe_dir" || return 1

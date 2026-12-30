@@ -248,10 +248,10 @@ if [[ -s /etc/apache2/sites-available/rutorrent.conf ]]; then
     safe_config_python /etc/apache2/sites-available/rutorrent.conf "${RUT_VHOST_HOST}" "${APP_PORT}" "${AF_APACHE_LISTEN_ALL:-0}" "${RUT_TOKEN_CONF}" <<'RUT_VHOST_PYEOF'
 import re, sys
 path, vhost_host, port, listen_all, token_conf = sys.argv[1:6]
-existing = safe_read_text(path)
-had_loopback_vhost = bool(re.search(r"<VirtualHost\s+127\.0\.0\.1:[0-9]+>", existing))
+before, existing, after = own_vhost(safe_read_text(path), "/var/www/rutorrent", port)
+had_loopback_vhost = bool(re.search(r"<VirtualHost\s+127\.0\.0\.1:(?!443>)[0-9]+>", existing))
 updated = re.sub(
-    r"<VirtualHost\s+([^:>]+):[0-9]+>",
+    r"<VirtualHost\s+([^:>]+):(?!443>)[0-9]+>",
     lambda m: f"<VirtualHost {vhost_host if m.group(1) in ('*', '0.0.0.0', '127.0.0.1') else m.group(1)}:{port}>",
     existing,
 )
@@ -283,7 +283,7 @@ if (
         count=1,
     )
 if updated != existing:
-    safe_write_text(path, updated, 0o644)
+    safe_write_text(path, before + updated + after, 0o644)
 RUT_VHOST_PYEOF
 elif [[ "${AF_APACHE_LISTEN_ALL:-0}" == "1" ]]; then
     write_config_file /etc/apache2/sites-available/rutorrent.conf 0644 <<EOF
