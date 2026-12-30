@@ -79,9 +79,9 @@ class OrganizrInstallerTests(unittest.TestCase):
         host = OrganizrHost(self)
         for path in ADDED:
             host.add(path, f"mine: {path}")
-        host.add("data/config/config.php", f"<?php\nreturn [\n\t'dbLocation' => '{host.app_folder}/own/',\n"
+        host.add("data/config/config.php", f"<?php\nreturn [\n\t'dbLocation' => '{host.app_folder}//own/',\n"
                                            "\t'dbName' => 'users.db',\n"
-                                           f"\t'backupLocation' => '{host.app_folder}/saved',\n];")
+                                           f"\t'backupLocation' => '{host.app_folder}/./saved',\n];")
         for path in ("index.php", "api/config/default.php", "api/classes/organizr.class.php"):
             host.add(path, "old")
         host.add(".af-version", "2.1.4000\n")  # some older installers recorded a number

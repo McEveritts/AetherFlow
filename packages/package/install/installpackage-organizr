@@ -157,9 +157,12 @@ linked=()
 for kept in data api/config api/db api/functions/cert/custom.pem api/pages/custom api/plugins/plexLibraries \
     api/v2/routes/custom plugins/images/faviconCustom plugins/images/userTabs \
     "${setting[dbLocation]}${setting[dbName]}" "${setting[dbLocation]}backups" "${setting[backupLocation]}"; do
+    # Organizr saves a folder the way it was typed, such as /var/www/organizr//own/.
+    [[ "$kept" == /* ]] || kept="/var/www/organizr/$kept"
+    kept="$(realpath -ms -- "$kept")"
+    [[ "$kept" == /var/www/organizr/* ]] || continue
     kept="${kept#/var/www/organizr/}"
-    kept="${kept%/}"
-    [[ -n "$kept" && "/$kept" != //* && "/$kept" != /data/* && "/$kept/" != /.git/* && "/$kept/" != */../* ]] || continue
+    [[ "$kept" != data/* && "$kept/" != .git/* ]] || continue
     above="$kept"
     while [[ "$above" == */* ]]; do
         above="${above%/*}"
