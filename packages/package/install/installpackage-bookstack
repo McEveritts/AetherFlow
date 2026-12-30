@@ -3763,7 +3763,7 @@ if [[ -s /etc/apache2/sites-available/bookstack.conf ]]; then
     safe_config_python /etc/apache2/sites-available/bookstack.conf "${BS_VHOST_HOST}" "${APP_PORT}" "${BS_FPM_HANDLER_LINE}" /var/www/bookstack/public /var/lib/bookstack/public-uploads <<'BS_VHOST_PYEOF'
 import re, sys
 path, vhost_host, port, fpm_handler, public_dir, lib_public_uploads = sys.argv[1:7]
-existing = safe_read_text(path)
+before, existing, after = own_vhost(safe_read_text(path), "/var/www/bookstack", port)
 
 def _replace_vhost(match):
     host, current_port = match.group(1), match.group(2)
@@ -3911,7 +3911,7 @@ if "LocationMatch" not in updated and "</VirtualHost>" in updated:
     updated = updated.replace("</VirtualHost>", loc_block + "</VirtualHost>", 1)
 
 if updated != existing:
-    safe_write_text(path, updated, 0o644)
+    safe_write_text(path, before + updated + after, 0o644)
 BS_VHOST_PYEOF
 else
     if [[ -n "$BS_FPM_HANDLER_LINE" ]]; then

@@ -239,6 +239,87 @@ class ApacheAppReadinessTests(unittest.TestCase):
         res_sym = self.fx.run_helper("apache_app_readiness_target organizr 8086 /")
         self.assertNotEqual(res_sym.returncode, 0)
 
+    def test_https_checks_name_the_site_and_connect_to_this_machine(self):
+        (self.fx.root / "active-apache2").touch()
+        site_link = self.fx.root / "etc/apache2/sites-enabled/nextcloud.conf"
+        https = ["-k", "--connect-to ::127.0.0.1:443", " https://cloud.example.test:443/status.php"]
+        certbot = "SSLCertificateFile /etc/letsencrypt/live/cloud/fullchain.pem"  # "SSLEngine on" is in a file it includes
+        for port, tls, expected in (
+            (443, "SSLEngine on", https),
+            (443, certbot, https),
+            (443, f"{certbot}\n    SSLEngine off", [" http://127.0.0.1:443/status.php"]),
+            (8088, "", [" http://127.0.0.1:8088/status.php"]),
+        ):
+            self.fx.file("etc/apache2/sites-available/nextcloud.conf",
+                         f"<VirtualHost *:{port}>\n    ServerName cloud.example.test\n    {tls}\n</VirtualHost>\n")
+            site_link.unlink(missing_ok=True)
+            site_link.symlink_to("../sites-available/nextcloud.conf")
+            # The check after an update, then the one for the maintenance page, which answers with its own header.
+            res = self.fx.run_helper(
+                'curl() {\n'
+                '    printf "%s\\n" "$*" >> "$AF_TEST_ROOT/request"\n'
+                '    [[ "$*" =~ \\ -D\\ ([^ ]+) ]] || return 0\n'
+                '    printf "X-AetherFlow-Maintenance: nextcloud\\n" > "${BASH_REMATCH[1]}"\n'
+                '    printf 503\n'
+                '}\n'
+                ': > "$AF_TEST_ROOT/request"\n'
+                "wait_for_apache_app_ready nextcloud 8088 /status.php 1\n"
+                'apache_app_enter_maintenance nextcloud 8088 /status.php "$AF_TEST_ROOT/backup"\n'
+                'printf "%s\\n" "$AF_APACHE_QUIESCE_MODE"')
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("maintenance", res.stdout.splitlines())
+            requests = (self.fx.root / "request").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(requests), 2)
+            for request in requests:
+                for text in ("-H Host: cloud.example.test", *expected):
+                    self.assertIn(text, request)
+
+
+class ApacheOwnerSectionTests(unittest.TestCase):
+    def test_updates_change_only_the_apps_own_section(self):
+        def section(address, app, extra=""):
+            return (f"<VirtualHost {address}>\n    DocumentRoot /var/www/{app}\n{extra}    <Directory /var/www/{app}>\n"
+                    "        AuthType Basic\n        AuthUserFile /etc/apache2/AetherFlow/rutorrent.htpasswd\n"
+                    "        Require valid-user\n    </Directory>\n</VirtualHost>\n")
+
+        for app, port, prefix, added in (
+            ("nextcloud", 8088, "NC", ["ProxyFCGISetEnvIf"]),
+            ("organizr", 8086, "ORG", ["ProxyFCGISetEnvIf"]),
+            ("rutorrent", 8087, "RUT", ["Require local", "rutorrent-proxy-token.conf"]),
+            ("bookstack", 8093, "BS", ["ProxyFCGISetEnvIf", "/public/uploads>", "/public/uploads/*>", "<LocationMatch"]),
+        ):
+            fx = ApacheAppReadinessFixture()
+            self.addCleanup(fx.cleanup)
+            installer = (ROOT / "packages/package/install" / f"installpackage-{app}").read_text(encoding="utf-8")
+            edit = re.search(rf"^ +safe_config_python \S+/{app}\.conf .*?^{prefix}_VHOST_PYEOF$", installer, re.M | re.S)[0]
+
+            def update(site):
+                path = fx.file(f"etc/apache2/sites-available/{app}.conf", fx.rebase(site))
+                result = fx.run_helper(f"APP_PORT={port} {prefix}_VHOST_HOST=127.0.0.1 BS_FPM_HANDLER_LINE=\n"
+                                       f"RUT_TOKEN_CONF=/etc/aetherflow/rutorrent-proxy-token.conf\n{fx.rebase(edit)}")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return path.read_text(encoding="utf-8")
+
+            ours = section(f"127.0.0.1:{port}", app)
+            updated = update(ours)
+            for text in (f"<VirtualHost 127.0.0.1:{port}>", *added):
+                self.assertIn(text, updated)
+            https = section("*:443", app, "    SSLEngine on\n")
+            redirect = f"<VirtualHost *:80>\n    Redirect permanent / https://{app}.example.test/\n</VirtualHost>\n"
+            moved = section(f"127.0.0.1:{port}", app, "    SSLEngine on\n")  # what an earlier version did to such a section
+            for name, before, own, after in (
+                ("HTTPS first", f"# mine\n{https}\n", ours, ""),
+                ("HTTPS last", "", ours, f"\n{https}"),
+                ("redirect first, new port", redirect, ours.replace(f":{port}", ":9000"), https),
+                ("both on the app's port", moved, ours, ""),
+            ):
+                with self.subTest(app=app, case=name):
+                    self.assertEqual(update(before + own + after), fx.rebase(before) + updated + fx.rebase(after))
+            with self.subTest(app=app, case="only HTTPS"):  # keeps its address, and in ruTorrent also its sign-in
+                only = redirect + ours.replace(f":{port}>", ":443>")
+                changed = fx.rebase(redirect) + updated.replace(f":{port}>", ":443>")
+                self.assertEqual(update(only), fx.rebase(only) if app == "rutorrent" else changed)
+
 
 class ApachePerAppQuiescenceTests(unittest.TestCase):
     def setUp(self):
