@@ -11,6 +11,7 @@ from test_tailremote_installer import STUBS, FakeHost
 # In data/, in the folders that older versions used, and a database in a folder of its own.
 ADDED = (
     "data/config/config.php", "data/userTabs/tab.png", "data/plugins/mine/plugin.php", "own/users.db",
+    "own/backups/backup.zip", "saved/backup.zip", "notes.txt",
     "api/config/config.php", "api/db/old.db", "api/pages/custom/page.php", "api/v2/routes/custom/route.php",
     "api/plugins/plexLibraries/plugin.php", "plugins/images/userTabs/tab.png", "plugins/images/faviconCustom/icon.ico",
 )
@@ -79,7 +80,8 @@ class OrganizrInstallerTests(unittest.TestCase):
         for path in ADDED:
             host.add(path, f"mine: {path}")
         host.add("data/config/config.php", f"<?php\nreturn [\n\t'dbLocation' => '{host.app_folder}/own/',\n"
-                                           "\t'dbName' => 'users.db',\n];")
+                                           "\t'dbName' => 'users.db',\n"
+                                           f"\t'backupLocation' => '{host.app_folder}/saved',\n];")
         for path in ("index.php", "api/config/default.php", "api/classes/organizr.class.php"):
             host.add(path, "old")
         host.add(".af-version", "2.1.4000\n")  # some older installers recorded a number
@@ -130,6 +132,21 @@ class OrganizrInstallerTests(unittest.TestCase):
             path.unlink()
         self.assertEqual(host.files()["index.php"], "new")
         self.assertEqual(sorted(path.name for path in (private / "config").iterdir()), ["key"])
+
+    def test_update_keeps_the_downloads_git_folder_apart(self):
+        host = OrganizrHost(self)
+        ran = host.path("state/ran")
+        for folder, name, text in ((".git/", "config", f"[core]\n\tfsmonitor = touch {ran}\n"),
+                                   (".git/hooks/", "post-checkout", f"#!/bin/sh\ntouch {ran}\n")):
+            with self.subTest(name):
+                host.add("index.php", "old")
+                host.add(folder + name, text)
+                host.path(f"var/www/organizr/{folder}{name}").chmod(0o755)
+                host.add("data/config/config.php", f"\t'dbLocation' => '{host.app_folder}/{folder}',\n"
+                                                   f"\t'dbName' => '{name}',\n")
+                self.ok(self.run_host(host, "update"))
+                self.assertFalse(ran.exists())
+                self.assertEqual(host.files()["index.php"], "new")
 
     def test_version_1_and_2_never_replace_each_other(self):
         host = OrganizrHost(self)

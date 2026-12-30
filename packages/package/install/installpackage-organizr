@@ -131,33 +131,35 @@ for runtime_index in "${!RUNTIME_PATHS[@]}"; do
         */etc/apache2/sites-*|*/etc/apache2/conf-*) continue ;;
     esac
     if [[ -e "$runtime_path" || -L "$runtime_path" ]]; then
-        cp -a -- "$runtime_path" "$RUNTIME_BACKUP/$runtime_index"
+        safe_restore_path_from_backup "$runtime_path" "$RUNTIME_BACKUP/$runtime_index"
     fi
 done
 RUNTIME_SNAPSHOT_READY=true
-if [[ -d /var/www/organizr ]]; then
-    find /var/www/organizr -mindepth 1 -maxdepth 1 -type f \
+# The download's git folder stays apart from Organizr's files. The installed app doesn't need it.
+mv -T "$BUILD_DIR/.git" "$RUNTIME_BACKUP/git"
+# The web server's account can change its folder at any moment. So root only looks at its own copy from above, in
+# which links are still links.
+saved="$RUNTIME_BACKUP/0"
+if [[ -d "$saved" ]]; then
+    find "$saved" -mindepth 1 -maxdepth 1 -type f \
         ! -name '*.php' ! -name '*.js' ! -name '*.css' ! -name '*.html' ! -name '*.map' \
-        ! -name .af-version ! -name composer.json ! -name composer.lock \
+        ! -name .git ! -name .af-version ! -name composer.json ! -name composer.lock \
         ! -name package.json ! -name package-lock.json -exec cp -a -t "$BUILD_DIR" -- {} +
 fi
 # Everything that Organizr and its users add. Newer versions keep it in data/ and move it there from the older places.
 as_www_data() { run_as_app_account www-data /var/www "$@"; }
-database="$(as_www_data cat /var/www/organizr/data/config/config.php /var/www/organizr/api/config/config.php 2>/dev/null |
-    sed -nE "s/^\s*'db(Location|Name)' => '(.*)',?$/\1 \2/p" | sort -u -k1,1 | cut -d' ' -f2- | tr -d '\n')" || true
-[[ "$database" != /var/www/organizr/data/* ]] || database=""
-# The web server's account can change this folder at any moment. So root first copies the top folders, links as
-# links, to a place only root can change, and then looks at that copy.
-saved="$RUNTIME_BACKUP/kept"
-mkdir -m 0700 "$saved"
+declare -A setting=([dbLocation]="" [dbName]="" [backupLocation]="")
+while read -r name value; do
+    setting[$name]="${setting[$name]:-$value}"
+done < <(as_www_data cat /var/www/organizr/data/config/config.php /var/www/organizr/api/config/config.php 2>/dev/null |
+    sed -nE "s/^\s*'(dbLocation|dbName|backupLocation)' => '(.*)',?$/\1 \2/p")
 linked=()
 for kept in data api/config api/db api/functions/cert/custom.pem api/pages/custom api/plugins/plexLibraries \
-    api/v2/routes/custom plugins/images/faviconCustom plugins/images/userTabs "${database#/var/www/organizr/}"; do
-    [[ -n "$kept" && "/$kept" != //* && "/$kept/" != */../* ]] || continue
-    top="${kept%%/*}"
-    if [[ ! -e "$saved/$top" && ! -L "$saved/$top" && ( -e "/var/www/organizr/$top" || -L "/var/www/organizr/$top" ) ]]; then
-        safe_restore_path_from_backup "/var/www/organizr/$top" "$saved/$top"
-    fi
+    api/v2/routes/custom plugins/images/faviconCustom plugins/images/userTabs \
+    "${setting[dbLocation]}${setting[dbName]}" "${setting[dbLocation]}backups" "${setting[backupLocation]}"; do
+    kept="${kept#/var/www/organizr/}"
+    kept="${kept%/}"
+    [[ -n "$kept" && "/$kept" != //* && "/$kept" != /data/* && "/$kept/" != /.git/* && "/$kept/" != */../* ]] || continue
     above="$kept"
     while [[ "$above" == */* ]]; do
         above="${above%/*}"
@@ -177,7 +179,7 @@ for kept in data api/config api/db api/functions/cert/custom.pem api/pages/custo
     safe_restore_path_from_backup "$saved/$kept" "$BUILD_DIR/$kept"
 done
 # The new version's own files win, such as api/config/default.php.
-af_logged git -C "$BUILD_DIR" checkout -- . "${linked[@]}"
+af_logged git -C "$BUILD_DIR" --git-dir="$RUNTIME_BACKUP/git" --work-tree=. checkout -- . "${linked[@]}"
 # Both sides are version 2. An older record can be a number or a branch name, which can't be compared with a commit.
 rm -f -- /var/www/organizr/.af-version
 replace_app_tree "$BUILD_DIR" /var/www/organizr
