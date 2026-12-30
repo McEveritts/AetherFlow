@@ -120,7 +120,7 @@ Piped and Invidious are experimental and have [additional installation requireme
 
 - `rclone-vfs.service` mounts the remote named `remote` at `/mnt/remote` and runs as the account `rclone`. Files in the mount still show as `root:root` with modes `755` and `644`, so other apps use it as before.
 - Installs made before this change mounted it as `root`. The first update or **Repair** switches the account and carries over files that still wait for their upload.
-- If the remote uses a folder or key file on this server that `rclone` can't use, that update stops before it changes anything. The message names each path and gives the command to run as root:
+- If the remote uses a folder or key file on this server that `rclone` can't use, that update stops before it changes anything, even if the mount isn't running at the time. A running mount keeps working as before. The message names each path and gives the command to run as root:
   - For a folder, `setfacl` adds access for `rclone` only. Owners stay as they are. The command covers the named folders and everything in them. If one of them also holds files that must stay private for another program, such as SSH keys or a PostgreSQL database, point the remote at a narrower folder instead, because those programs may refuse files with an extra entry.
   - For a key file, `rclone` gets its own copy in `/etc/rclone`. Your key stays as it is. Removing Rclone and its data deletes the copy.
 - New files in a local folder belong to `rclone` on the disk. Before, they belonged to `root`.
