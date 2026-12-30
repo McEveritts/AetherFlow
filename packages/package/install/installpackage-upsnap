@@ -200,7 +200,9 @@ fi
 mkdir -p -m 0750 "$APP_DATA_DIR" "$APP_PB_DATA_DIR" "${APP_DATA_DIR}/.config" "$APP_CONFIG_DIR"
 chown -h "$SERVICE_USER:$SERVICE_USER" "$APP_DATA_DIR" "$APP_PB_DATA_DIR" "${APP_DATA_DIR}/.config"
 chown -h "root:$SERVICE_USER" "$APP_CONFIG_DIR"
-chmod 0750 "$APP_DATA_DIR" "$APP_PB_DATA_DIR" "${APP_DATA_DIR}/.config" "$APP_CONFIG_DIR"
+chmod 0750 "$APP_DATA_DIR" "$APP_CONFIG_DIR"
+as_upsnap() { run_as_app_account "$SERVICE_USER" "$APP_DATA_DIR" "$@"; }
+as_upsnap chmod 0750 "$APP_PB_DATA_DIR" "${APP_DATA_DIR}/.config"
 
 report_progress 60 "Staging UpSnap ${UPSNAP_VERSION} binary and snapshotting pb_data..."
 stage_app_archive "$TMP_STAGE" "$APP_INSTALL_DIR" "upsnap" "$APP_DATA_DIR" "$SERVICE_NAME" "." "$APP_CONFIG_DIR"
@@ -236,7 +238,7 @@ fi
 # Seed the initial PocketBase superuser directly in SQLite using a bcrypt hash generated
 # over stdin so no password ever appears on process command lines (/proc/<pid>/cmdline).
 UPSNAP_PASS_SOURCE="master"
-UPSNAP_NEED_SEED="$(python3 -I - "$APP_PB_DB" <<'PYEOF'
+UPSNAP_NEED_SEED="$(as_upsnap python3 -I - "$APP_PB_DB" <<'PYEOF'
 import os, sqlite3, sys
 
 db_path = sys.argv[1]
@@ -278,19 +280,15 @@ elif [[ "$UPSNAP_NEED_SEED" == "seed" ]]; then
         print_error "Failed to generate bcrypt password hash for UpSnap superuser."
         exit 1
     fi
-    AF_UPSNAP_EMAIL="$UPSNAP_ADMIN_EMAIL" \
-    AF_UPSNAP_BCRYPT="$UPSNAP_BCRYPT" \
-    python3 -I - "$APP_PB_DB" <<'PYEOF'
+    UPSNAP_SEED_SCRIPT="$(cat <<'PYEOF'
 import datetime
-import os
 import secrets
 import sqlite3
 import string
 import sys
 
 db_path = sys.argv[1]
-email = os.environ["AF_UPSNAP_EMAIL"]
-password_hash = os.environ["AF_UPSNAP_BCRYPT"]
+email, password_hash = sys.stdin.read().splitlines()
 now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] + "Z"
 record_id = "".join(secrets.choice(string.ascii_lowercase + string.digits) for _ in range(15))
 token_key = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(50))
@@ -324,11 +322,14 @@ try:
 finally:
     conn.close()
 PYEOF
+)"
+    printf '%s\n' "$UPSNAP_ADMIN_EMAIL" "$UPSNAP_BCRYPT" | as_upsnap python3 -I -c "$UPSNAP_SEED_SCRIPT" "$APP_PB_DB"
     unset UPSNAP_BCRYPT
 fi
 
 chown -hRP "${SERVICE_USER}:${SERVICE_USER}" "$APP_DATA_DIR"
-chmod 0750 "$APP_DATA_DIR" "$APP_PB_DATA_DIR" "${APP_DATA_DIR}/.config"
+chmod 0750 "$APP_DATA_DIR"
+as_upsnap chmod 0750 "$APP_PB_DATA_DIR" "${APP_DATA_DIR}/.config"
 
 report_progress 75 "Configuring UpSnap on port ${APP_PORT}..."
 BIND_HOST="$(AF_US_BIND="${AF_BIND_ADDRESS:-}" \

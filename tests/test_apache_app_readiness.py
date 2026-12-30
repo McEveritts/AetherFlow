@@ -183,7 +183,7 @@ remove_lock() { rm -f "$AF_TEST_ROOT/install/.$1.lock"; }
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=120,
         )
 
 

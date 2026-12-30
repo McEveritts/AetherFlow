@@ -1,3 +1,4 @@
+import './support/live';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';

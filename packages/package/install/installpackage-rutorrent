@@ -173,16 +173,17 @@ mkdir -p /var/www/rutorrent/share/torrents \
          /var/www/rutorrent/share/settings
 
 chown -hRP root:www-data /var/www/rutorrent
-find -P /var/www/rutorrent -type d -exec chmod 0755 -- {} +
-find -P /var/www/rutorrent -type f -exec chmod 0644 -- {} +
-chown -hRP www-data:www-data /var/www/rutorrent/share
-find -P /var/www/rutorrent/share -type d -exec chmod 0775 -- {} +
-find -P /var/www/rutorrent/share -type f -exec chmod 0664 -- {} +
-if [[ -d /var/www/rutorrent/conf/users ]]; then
-    chown -hRP www-data:www-data /var/www/rutorrent/conf/users
-    find -P /var/www/rutorrent/conf/users -type d -exec chmod 0775 -- {} +
-    find -P /var/www/rutorrent/conf/users -type f -exec chmod 0664 -- {} +
-fi
+# The web server's own folders get their modes from the web server's account, everything else from root.
+RUT_SHARED=(/var/www/rutorrent/share /var/www/rutorrent/conf/users)
+RUT_NOT_SHARED=("(" -path "${RUT_SHARED[0]}" -o -path "${RUT_SHARED[1]}" ")" -prune -o)
+find -P /var/www/rutorrent "${RUT_NOT_SHARED[@]}" -type d -exec chmod 0755 -- {} +
+find -P /var/www/rutorrent "${RUT_NOT_SHARED[@]}" -type f -exec chmod 0644 -- {} +
+for shared_dir in "${RUT_SHARED[@]}"; do
+    [[ -d "$shared_dir" ]] || continue
+    chown -hRP www-data:www-data "$shared_dir"
+    run_as_app_account www-data /var/www find -P "$shared_dir" -type d -exec chmod 0775 -- {} +
+    run_as_app_account www-data /var/www find -P "$shared_dir" -type f -exec chmod 0664 -- {} +
+done
 chown -h www-data:www-data /srv/rutorrent
 
 report_progress 85 "Configuring Apache VirtualHost on port ${APP_PORT}..."

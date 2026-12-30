@@ -34,6 +34,7 @@ log_info "Starting removal for ${PACKAGE_NAME}..."
 report_progress 25 "Stopping and removing lidarr.service..."
 
 purge_systemd_unit "lidarr"
+end_app_account_processes lidarr /var/lib/lidarr
 
 report_progress 65 "Removing Lidarr binaries, state directories, and user account..."
 safe_rm_rf /opt/Lidarr

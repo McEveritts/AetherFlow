@@ -34,6 +34,7 @@ log_info "Starting removal for ${PACKAGE_NAME}..."
 report_progress 25 "Stopping and removing home-assistant@homeassistant.service..."
 
 purge_systemd_unit "home-assistant@homeassistant"
+end_app_account_processes homeassistant /home/homeassistant
 
 report_progress 65 "Removing Home Assistant virtualenv, config, and user account..."
 if [[ "${DELETE_DATA:-false}" == true ]]; then

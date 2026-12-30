@@ -34,6 +34,7 @@ log_info "Starting removal for ${PACKAGE_NAME}..."
 report_progress 25 "Stopping and removing qui.service..."
 
 purge_systemd_unit "qui"
+end_app_account_processes qui /var/lib/qui
 
 report_progress 65 "Removing Qui binary, state directories, and user account..."
 rm -f /usr/local/bin/qui

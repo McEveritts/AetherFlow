@@ -231,12 +231,13 @@ if [[ ! -e /usr/bin/prometheus && ! -L /usr/bin/prometheus ]]; then
     ln -s /usr/local/bin/prometheus /usr/bin/prometheus
 fi
 install_binary_atomic "${PROM_EXTRACTED}/promtool" /usr/local/bin/promtool
-if [[ -d "${PROM_EXTRACTED}/consoles" ]]; then
-    cp -r "${PROM_EXTRACTED}/consoles" /etc/prometheus/
-fi
-if [[ -d "${PROM_EXTRACTED}/console_libraries" ]]; then
-    cp -r "${PROM_EXTRACTED}/console_libraries" /etc/prometheus/
-fi
+chown -hRP prometheus:prometheus /etc/prometheus
+for consoles in consoles console_libraries; do
+    if [[ -d "${PROM_EXTRACTED}/${consoles}" ]]; then
+        run_as_app_account prometheus /etc/prometheus mkdir -p "/etc/prometheus/${consoles}"
+        copy_folder_as_app_account prometheus /etc/prometheus "${PROM_EXTRACTED}/${consoles}" "/etc/prometheus/${consoles}"
+    fi
+done
 rm -rf "$PROM_EXTRACTED"
 chmod 0755 /usr/local/bin/prometheus /usr/local/bin/promtool
 
@@ -249,7 +250,7 @@ rm -rf "$TMP_DIR/node_exporter-${NE_VERSION}.${PROM_ARCH}"
 chmod 0755 /usr/local/bin/node_exporter
 
 if [[ ! -f /etc/prometheus/prometheus.yml ]]; then
-sed -e "s|@AF_APP_PORT@|${APP_PORT}|g" -e "s|@AF_NODE_EXPORTER_PORT@|${NODE_EXPORTER_PORT}|g" <<'EOF' > /etc/prometheus/prometheus.yml
+sed -e "s|@AF_APP_PORT@|${APP_PORT}|g" -e "s|@AF_NODE_EXPORTER_PORT@|${NODE_EXPORTER_PORT}|g" <<'EOF' | write_config_file /etc/prometheus/prometheus.yml 0600
 global:
   scrape_interval: 15s
   evaluation_interval: 15s

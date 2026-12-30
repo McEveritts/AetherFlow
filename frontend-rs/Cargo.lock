@@ -18,6 +18,9 @@ version = "4.1.0"
 dependencies = [
  "af-models",
  "af-web-core",
+ "af-web-shared",
+ "af-web-tab-cluster",
+ "af-web-tab-streaming",
  "af-web-ui",
  "futures",
  "gloo-events",
@@ -54,6 +57,62 @@ dependencies = [
  "serde_json",
  "sha2",
  "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "af-web-shared"
+version = "4.1.0"
+dependencies = [
+ "af-models",
+ "af-web-core",
+ "af-web-ui",
+ "futures",
+ "gloo-events",
+ "gloo-timers",
+ "js-sys",
+ "leptos",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "af-web-tab-cluster"
+version = "4.1.0"
+dependencies = [
+ "af-models",
+ "af-web-core",
+ "af-web-shared",
+ "af-web-ui",
+ "gloo-timers",
+ "js-sys",
+ "leptos",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "af-web-tab-streaming"
+version = "4.1.0"
+dependencies = [
+ "af-models",
+ "af-web-core",
+ "af-web-shared",
+ "af-web-ui",
+ "gloo-events",
+ "gloo-timers",
+ "js-sys",
+ "leptos",
+ "serde",
+ "serde_json",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

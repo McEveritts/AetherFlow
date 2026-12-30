@@ -388,11 +388,17 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "AetherFlow/package-lock.json",
             "AetherFlow/.nvmrc",
             "AetherFlow/.gitleaks.toml",
+            "AetherFlow/.npmrc",
+            "AetherFlow/AGENTS.md",
+            "AetherFlow/CLAUDE.md",
+            "AetherFlow/scripts/agent_guard.py",
         )
         for member in excluded_exact:
             self.assertNotIn(member, names, f"Dev/CI file leaked into bootstrap archive: {member}")
 
         excluded_prefixes = (
+            "AetherFlow/.agents",
+            "AetherFlow/.claude",
             "AetherFlow/.github",
             "AetherFlow/apps",
             "AetherFlow/docs",

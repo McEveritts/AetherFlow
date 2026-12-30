@@ -229,10 +229,6 @@ fi
 queue_app_version "/opt/uptime-kuma/.af-version" "${UK_VERSION}"
 
 UK_DATA_REL="data"
-if [[ -d "/opt/uptime-kuma/$UK_DATA_REL" ]]; then
-    # Copies without following links: the app's account can change this folder.
-    safe_restore_path_from_backup "/opt/uptime-kuma/$UK_DATA_REL" "$BUILD_DIR/$UK_DATA_REL"
-fi
 mkdir -p "$BUILD_DIR/$UK_DATA_REL"
 if [[ -f /opt/uptime-kuma/.env ]]; then
     cp -a /opt/uptime-kuma/.env "$BUILD_DIR/.env"
@@ -247,6 +243,10 @@ if ! command_exists stop_systemd_unit; then
 fi
 stage_app_archive "$BUILD_DIR" /opt/uptime-kuma "server/server.js|new-code" "/opt/uptime-kuma/$UK_DATA_REL" uptime-kuma "."
 BUILD_DIR=""
+if [[ -d "$AF_ARCHIVE_BACKUP/data-0" ]]; then
+    # This copy was made after Uptime Kuma stopped, so no check recorded during the update is missing.
+    safe_restore_path_from_backup "$AF_ARCHIVE_BACKUP/data-0" "/opt/uptime-kuma/$UK_DATA_REL"
+fi
 cd /opt/uptime-kuma
 
 chown -hRP uptimekuma:uptimekuma /opt/uptime-kuma

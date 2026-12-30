@@ -57,8 +57,9 @@ queue_app_version /var/lib/znc/.af-version "$ZNC_VER"
 
 report_progress 50 "Generating initial ZNC configuration and SSL certificate..."
 if [[ ! -f /var/lib/znc/znc.pem ]]; then
-    af_logged openssl req -x509 -nodes -newkey rsa:2048 -keyout /var/lib/znc/znc.pem -out /var/lib/znc/znc.pem -days 3650 -subj "/CN=znc" || true
-    chmod 600 /var/lib/znc/znc.pem
+    chown -h znc:znc /var/lib/znc
+    af_logged run_as_app_account znc /var/lib/znc openssl req -x509 -nodes -newkey rsa:2048 -keyout /var/lib/znc/znc.pem -out /var/lib/znc/znc.pem -days 3650 -subj "/CN=znc" || true
+    set_config_file_mode 0600 /var/lib/znc/znc.pem
 fi
 
 validate_config_paths /var/lib/znc/configs/znc.conf
