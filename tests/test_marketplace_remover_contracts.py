@@ -167,6 +167,31 @@ write_lock() { mkdir -p "$TEST_ROOT/install"; touch "$TEST_ROOT/install/.$1.lock
                     DELETE_DATA="true", UNIT_STATE=state, SHOW_STATUS=show_status, SYSTEMCTL_RELOAD_STATUS="1")
                 self.assertEqual((result.returncode == 0, data.exists()), (removed, not removed), result.stdout + result.stderr)
 
+    def test_rutorrent_keeps_the_file_that_apache_includes_until_it_is_removed(self):
+        self.file("fake-bin/a2dissite", FAKE_COMMAND).chmod(0o755)
+        self.file("fake-bin/apache2ctl", '#!/bin/bash\ncat "$TEST_ROOT/etc/aetherflow/rutorrent-proxy-token.conf" && [[ ! -e "$TEST_ROOT/broken" ]]\n').chmod(0o755)
+        script = "packages/package/remove/removepackage-rutorrent"
+        self.file(script, self.rebase((Path(__file__).resolve().parents[1] / script).read_text(encoding="utf-8")))
+        token = self.root / "etc/aetherflow/rutorrent-proxy-token.conf"
+        for name, before, broken, during in (("installed", "Require expr token", False, "Require expr token"),
+                                             ("an earlier removal deleted the file", None, False, "Require all denied"),
+                                             ("Apache's configuration is broken", "Require expr token", True, "Require expr token")):
+            with self.subTest(name):
+                if before:
+                    self.file("etc/aetherflow/rutorrent-proxy-token.conf", before)
+                data = self.file("var/www/rutorrent/share/mine.txt")
+                if broken:
+                    self.file("broken")
+                (self.root / "var/log/aetherflow/remove-rutorrent.log").unlink(missing_ok=True)
+                result = self.run_shell(
+                    f'bash "$TEST_ROOT/{script}"',
+                    helpers=("validate_config_paths", "safe_config_python", "write_config_file", "safe_rm_rf",
+                             "purge_app_archive_backups", "remove_apache_app_listener", "detach_apache_app_site"),
+                    DELETE_DATA="true", UNIT_STATE="active")
+                log = (self.root / "var/log/aetherflow/remove-rutorrent.log").read_text()
+                self.assertIn(during, log)
+                self.assertEqual((result.returncode != 0, data.exists(), token.exists()), (broken,) * 3, result.stdout + result.stderr)
+
     def seed_servarr(self, config, api_version="v3", **environment):
         self.file("var/lib/sonarr/config.xml", "<Config><ApiKey>synthetic-api-key</ApiKey></Config>")
         self.file("http-config.json", json.dumps(config))
