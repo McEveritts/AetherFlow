@@ -833,9 +833,11 @@ pub(crate) fn render_managed_apache_vhost(
     {
         blocks.push("    LimitRequestBody 0".to_string());
     }
-    // A large clone or push can go quiet for minutes while Git packs objects.
+    // A large clone or push can go quiet for minutes while Git packs objects. Keep every
+    // Apache timeout at or below 2147 seconds: libapr 1.7.5 and 1.7.6 (Debian 13) overflow
+    // above that and wait forever, so a hung request holds its worker (ASF Bugzilla 69542).
     if req.app_name == "gitlab" && !blocks.iter().any(|block| block.contains("ProxyTimeout")) {
-        blocks.push("    ProxyTimeout 3600".to_string());
+        blocks.push("    ProxyTimeout 1800".to_string());
     }
     // Tuwunel, Houndarr and Stirling-PDF (Jetty forwarded customizer) trust the left-most
     // X-Forwarded-For from loopback/private peers (client IP / login rate limiting),
