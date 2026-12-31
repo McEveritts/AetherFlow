@@ -50,7 +50,7 @@ curl -s http://127.0.0.1:8080/health/ready | jq
 
 **Symptom**: The web UI loads, but telemetry widgets pause or display offline indicators.
 
-**Cause**: `aetherflow-api.service` is stopped, Apache2 WebSocket proxy modules (`proxy_wstunnel`) are disabled, `BIND_ADDR` does not match the Apache reverse proxy target, the `Host` header is rejected by `ALLOWED_HOSTS`, or the browser WebSocket `Origin` is omitted from `ALLOWED_CORS_ORIGIN`.
+**Cause**: `aetherflow-api.service` is stopped, Apache2 WebSocket proxy modules (`proxy_wstunnel`) are disabled, `BIND_ADDR` does not match the Apache reverse proxy target, the `Host` header is rejected by `ALLOWED_HOSTS`, the browser WebSocket `Origin` is omitted from `ALLOWED_CORS_ORIGIN`, or the server is behind Cloudflare and Apache does not know the visitor's real address.
 
 **Resolution**:
 
@@ -62,6 +62,11 @@ curl -s http://127.0.0.1:8080/health/ready | jq
 2. Check `/etc/aetherflow/aetherflow.env` and verify `ALLOWED_HOSTS` includes the domain or non-loopback LAN/public IP you are visiting (`host_validation_middleware` rejects unlisted hostnames and non-loopback IP literals with `400 INVALID_HOST`), and add custom frontend origins to `ALLOWED_CORS_ORIGIN` if proxying behind a non-default origin, then restart:
    ```bash
    sudo systemctl restart aetherflow-api
+   ```
+3. If the server is behind Cloudflare and `/api/v1/auth/ws` answers `403 WS_IP_MISMATCH`, Apache passes on changing Cloudflare addresses instead of the visitor's. New installs set this up. On a server installed before that, copy [`setup/templates/cloudflare-remoteip.conf.template`](../setup/templates/cloudflare-remoteip.conf.template) to `/etc/apache2/conf-available/cloudflare-remoteip.conf`, then run:
+   ```bash
+   sudo a2enmod remoteip && sudo a2enconf cloudflare-remoteip
+   sudo apache2ctl configtest && sudo systemctl reload apache2
    ```
 
 ### 2. Service Control or Package Installation Fails with Runner IPC Error

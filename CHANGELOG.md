@@ -17,6 +17,7 @@
 - **Quassel can be installed on Debian 13:** the first install stopped with an error about a missing group. It now works.
 - **Repairing Nextcloud works again:** **Repair**, or an update to the version you already have, stopped with an error and put the previous files back. It now finishes. Nextcloud's own upgrade step still runs whenever Nextcloud or one of its apps needs it.
 - **Rclone's mount no longer has full rights on the server:** the mount at `/mnt/remote` ran as the system administrator. It now runs under Rclone's own account. Other apps see the same files with the same owner and permissions as before, and files that still wait for their upload are carried over. An existing Rclone gets this with its next update or **Repair**. If your remote points at a folder on this server or uses a key file, that account usually needs access first: the update then stops before it changes anything, and tells you the command to run. The mount also comes back by itself now if it crashes.
+- **New servers work behind Cloudflare and link up right away:** on a new server behind Cloudflare, the dashboard kept showing "Connection lost". On a new server linked to another one, the other one could show the link as down, because the firewall that setup turns on blocked its checks. Setup now takes care of both. Upgrading doesn't change servers you already have. If yours has one of these problems, see [Troubleshooting](./docs/troubleshooting.md) for the first and [Peer Clustering](./docs/peer-clustering.md#common-recovery-runbooks) for the second.
 
 ---
 
