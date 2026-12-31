@@ -6,6 +6,7 @@
 # Allows configured SSH listener port(s) (defaulting to 22/tcp), HTTP (80/tcp),
 # HTTPS (443/tcp), optional FTP (21/tcp + passive 10090:10100/tcp when
 # AETHERFLOW_ENABLE_FTPD=yes), and optionally direct API (8080/tcp).
+# Also allows the Peer Clustering API (9443/tcp) on the afpeer0 tunnel only.
 # Preserves legitimate operator-managed rules and persists via UFW or
 # netfilter-persistent (/etc/iptables/rules.v4 and rules.v6).
 #
@@ -109,6 +110,14 @@ _fw_allowed_ports() {
 	echo "${ports}"
 }
 
+# Paired servers check each other through the afpeer0 tunnel. If only one side
+# accepts the peer port, the other one reports the link as down.
+_fw_peer_port() {
+	local port="${AF_PEER_LISTEN_PORT:-9443}"
+	_fw_is_valid_port "${port}" || port="9443"
+	echo "${port}"
+}
+
 _fw_ufw_is_active() {
 	command -v ufw >/dev/null 2>&1 || return 1
 	local status_out=""
@@ -208,6 +217,7 @@ _setup_firewall_ufw() {
 	for port_spec in ${allowed_ports}; do
 		ufw allow "${port_spec}" >>"${outto}" 2>&1 || return 1
 	done
+	ufw allow in on afpeer0 to any port "$(_fw_peer_port)" proto tcp >>"${outto}" 2>&1 || return 1
 
 	# Block SSDP (port 1900 UDP) — migrated from old _ssdpblock()
 	ufw deny 1900/udp >>"${outto}" 2>&1 || return 1
@@ -299,6 +309,7 @@ _fw_apply_iptables_family() {
 		proto="${port_spec##*/}"
 		_fw_iptables_ensure_rule "${tool}" -p "${proto}" --dport "${port}" -j ACCEPT || return 1
 	done
+	_fw_iptables_ensure_rule "${tool}" -i afpeer0 -p tcp --dport "$(_fw_peer_port)" -j ACCEPT || return 1
 
 	# Block SSDP (port 1900 UDP) — migrated from old _ssdpblock()
 	_fw_iptables_ensure_rule "${tool}" -p udp --dport 1900 -j DROP || return 1
@@ -465,6 +476,25 @@ function _apachesudo() {
 	cd || exit 1
 }
 
+# Lets Apache see the real visitor address when the server is behind Cloudflare.
+# Changes nothing for direct visitors, so it is always set up.
+function _apache_cloudflare_remoteip() {
+	local apache_etc="$1"
+	local outto="${OUTTO:-/dev/null}"
+	local conf="${apache_etc}/conf-available/cloudflare-remoteip.conf"
+
+	# RemoteIPHeader holds one header name, so keep a setup the owner already has.
+	if grep -rqsE --exclude="${conf##*/}" '^[[:space:]]*RemoteIPHeader[[:space:]]' "${apache_etc}"; then
+		echo "[INFO] Keeping the existing mod_remoteip configuration." >>"${outto}" 2>&1
+		return 0
+	fi
+	if [[ ! -e "${conf}" ]]; then
+		install -D -m 0644 "${local_setup}templates/cloudflare-remoteip.conf.template" "${conf}" || return 1
+	fi
+	a2enmod remoteip >>"${outto}" 2>&1 || true
+	a2enconf cloudflare-remoteip >>"${outto}" 2>&1 || echo "[WARN] Could not enable cloudflare-remoteip for Apache."
+}
+
 # function to configure apache
 function _apacheconf() {
 	local apache_etc="${AF_APACHE_ETC_DIR:-/etc/apache2}"
@@ -555,6 +585,7 @@ function _apacheconf() {
 	# ensure FCGI & event MPM + HTTP/2 modules are activated for high-concurrency proxy multiplexing
 	a2enmod actions >>"${outto}" 2>&1 || true
 	a2enmod headers >>"${outto}" 2>&1 || true
+	_apache_cloudflare_remoteip "${apache_etc}" || return 1
 	a2enmod http2 >>"${outto}" 2>&1 || true
 	a2enmod reqtimeout >>"${outto}" 2>&1 || true
 	if [[ -f "${apache_etc}/mods-available/fastcgi.load" ]]; then

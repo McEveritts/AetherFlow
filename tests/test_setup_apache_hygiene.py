@@ -1,5 +1,6 @@
-"""Regression tests for setup Apache MD5 Digest gating and snakeoil certificate subject hygiene."""
+"""Regression tests for setup Apache MD5 Digest gating, visitor addresses and snakeoil certificate subject hygiene."""
 
+import ipaddress
 import os
 from pathlib import Path
 import shutil
@@ -122,6 +123,44 @@ class SetupApacheHygieneTests(unittest.TestCase):
         self.assertNotIn("a2enmod auth_digest", cmds)
         self.assertIn("a2enmod ssl", cmds)
 
+    def _setup_apache(self) -> str:
+        res = self._run_setup_snippet("_apacheconf")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return self.cmd_log.read_text(encoding="utf-8")
+
+    def test_setup_reads_the_visitor_address_only_from_cloudflare(self):
+        cmds = self._setup_apache()
+        self.assertIn("a2enmod remoteip\n", cmds)
+        self.assertIn("a2enconf cloudflare-remoteip\n", cmds)
+
+        conf = self.apache_etc / "conf-available/cloudflare-remoteip.conf"
+        self.assertEqual(conf.stat().st_mode & 0o777, 0o644)
+        directives = [
+            line.split() for line in conf.read_text(encoding="utf-8").splitlines() if line.strip().startswith("RemoteIP")
+        ]
+        self.assertEqual(directives[0], ["RemoteIPHeader", "CF-Connecting-IP"])
+        self.assertGreater(len(directives), 1, "without trusted ranges, mod_remoteip believes every sender")
+        for name, *ranges in directives[1:]:
+            self.assertEqual(name, "RemoteIPTrustedProxy")
+            self.assertEqual(len(ranges), 1)
+            network = ipaddress.ip_network(ranges[0])
+            self.assertTrue(network.is_global, f"{network} is not a public Cloudflare range")
+
+    def test_setup_keeps_an_existing_visitor_address_setup(self):
+        own = self.apache_etc / "conf-available/own-proxy.conf"
+        own.parent.mkdir()
+        own.write_text("  RemoteIPHeader X-Forwarded-For\n", encoding="utf-8")
+        cmds = self._setup_apache()
+        self.assertNotIn("remoteip", cmds)
+        self.assertFalse((self.apache_etc / "conf-available/cloudflare-remoteip.conf").exists())
+
+    def test_setup_keeps_an_edited_cloudflare_file(self):
+        conf = self.apache_etc / "conf-available/cloudflare-remoteip.conf"
+        conf.parent.mkdir()
+        conf.write_text("RemoteIPHeader CF-Connecting-IP\n# edited\n", encoding="utf-8")
+        cmds = self._setup_apache()
+        self.assertIn("a2enconf cloudflare-remoteip\n", cmds)
+        self.assertIn("# edited", conf.read_text(encoding="utf-8"))
 
     def test_snakeoil_cert_uses_neutral_local_subject_and_sanitizes_fqdn(self):
         sec_src = SECURITY_SH.read_text(encoding="utf-8")
