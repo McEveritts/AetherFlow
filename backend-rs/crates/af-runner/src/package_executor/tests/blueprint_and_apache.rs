@@ -203,7 +203,7 @@ fn managed_apache_vhost_lets_gitlab_serve_git_and_its_api() {
         "AllowEncodedSlashes NoDecode",
         // Pushes and LFS uploads have no size limit and can pause for minutes.
         "LimitRequestBody 0",
-        "ProxyTimeout 3600",
+        "ProxyTimeout 1800",
         // GitLab reads the client address from the header Apache appends.
         "RequestHeader unset X-Forwarded-For",
     ] {
@@ -212,6 +212,101 @@ fn managed_apache_vhost_lets_gitlab_serve_git_and_its_api() {
     // Git over HTTPS signs in with GitLab's own tokens, so nothing may sit in front of it.
     assert!(!rendered.contains("AuthType"));
     assert!(!requires_external_app_auth("gitlab"));
+
+    // A vhost from before the timeout was lowered gets the new value when it is written again.
+    let before = rendered.replace("ProxyTimeout 1800", "ProxyTimeout 3600");
+    assert_ne!(before, rendered);
+    let rerendered = render_managed_apache_vhost(
+        &req,
+        "gitlab.example.test",
+        false,
+        &LibreSpeedUpstreamTlsConfig::default(),
+        None,
+        &[&before],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(rerendered, rendered);
+}
+
+/// Every timeout in an Apache config: `Timeout N`, `ProxyTimeout N` and `timeout=N`, in seconds.
+fn apache_timeouts(config: &str) -> Vec<u64> {
+    let mut timeouts = Vec::new();
+    for line in config.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        if let [directive, value, ..] = words[..] {
+            if directive.to_ascii_lowercase().ends_with("timeout") {
+                timeouts.push(value);
+            }
+        }
+        timeouts.extend(words.iter().filter_map(|word| {
+            let (key, value) = word.split_once('=')?;
+            key.to_ascii_lowercase()
+                .ends_with("timeout")
+                .then_some(value)
+        }));
+    }
+    timeouts
+        .into_iter()
+        .map(|value| {
+            value
+                .parse()
+                .unwrap_or_else(|_| panic!("write timeouts in plain seconds: {value}"))
+        })
+        .collect()
+}
+
+#[test]
+fn managed_apache_vhosts_keep_timeouts_below_the_libapr_overflow() {
+    // libapr 1.7.5 and 1.7.6 count socket timeouts in 32-bit microseconds. Above this a
+    // timeout turns negative and Apache waits forever.
+    const LIBAPR_MAX_TIMEOUT_SECONDS: u64 = i32::MAX as u64 / 1_000_000;
+    assert_eq!(
+        apache_timeouts("ProxyTimeout 3600\nProxyPass / http://127.0.0.1:1/ timeout=2148 retry=0"),
+        [3600, 2148]
+    );
+
+    let root = create_isolated_test_dir("managed-vhost-timeouts");
+    let domain = "app.example.test";
+    let tls_dir = root.join("etc/letsencrypt/live").join(domain);
+    create_apache_test_certificate(&tls_dir, "DNS:app.example.test");
+    let mut checked = 0;
+    for package in crate::load_runner_package_definitions_in_root(Some(&root)).unwrap() {
+        let app = package.name;
+        let mut req = af_models::RunnerApacheVhostRequest {
+            app_name: app.clone(),
+            listen_port: 19090,
+            public_domain: Some(domain.into()),
+            external_access_enabled: true,
+            ..Default::default()
+        };
+        for (host, internal, tls) in [
+            ("app.aether.local", true, false),
+            (domain, false, false),
+            (domain, false, true),
+        ] {
+            req.tls_enabled = tls;
+            let rendered = render_managed_apache_vhost(
+                &req,
+                host,
+                internal,
+                &LibreSpeedUpstreamTlsConfig::default(),
+                Some(&root),
+                &[],
+                &[],
+            )
+            .unwrap_or_else(|error| panic!("{app} on {host}: {error:#}"));
+            for timeout in apache_timeouts(&rendered) {
+                assert!(
+                    timeout <= LIBAPR_MAX_TIMEOUT_SECONDS,
+                    "{app} on {host}: {timeout} s\n{rendered}"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 0, "GitLab's vhost sets a timeout");
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
