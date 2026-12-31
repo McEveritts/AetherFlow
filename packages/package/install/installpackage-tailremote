@@ -126,10 +126,10 @@ try:
 except ValueError:
     status = None
 if not isinstance(status, dict):
-    sys.exit("Tailscale is not running. Start tailscaled and sign this node in (Network > Tailscale Mesh).")
+    sys.exit("Tailscale is not running. Start tailscaled and sign this node in (Network > Tailscale).")
 state = status.get("BackendState") or "unknown"
 if state != "Running":
-    sys.exit("Tailscale is not connected (state: %s). Sign this node in from Network > Tailscale Mesh." % state)
+    sys.exit("Tailscale is not connected (state: %s). Sign this node in from Network > Tailscale." % state)
 me = status.get("Self") if isinstance(status.get("Self"), dict) else {}
 dns = str(me.get("DNSName") or "").rstrip(".").lower()
 if not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+", dns):

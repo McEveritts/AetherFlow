@@ -483,3 +483,37 @@ fn test_ancestor_symlink_escape_and_unexpected_lstat_errors_propagated() {
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&outside);
 }
+
+#[test]
+fn script_exit_error_carries_the_scripts_own_reason() {
+    let marker = |lines: &[&str]| {
+        let mut reason = None;
+        for line in lines {
+            record_script_error(line, &mut reason);
+        }
+        format_script_exit_error(1, reason.as_deref())
+    };
+
+    assert_eq!(
+        marker(&["[INFO] Preparing"]),
+        "__RUNNER_EXIT_ERROR__:exit status 1\n"
+    );
+    // The closing line of the script's ERR trap does not hide the reason printed before it.
+    assert_eq!(
+        marker(&[
+            "[ERROR] Tailscale is not connected (state: NeedsLogin).",
+            "[ERROR] TailRemote installation failed; see /var/log/tailremote.log.",
+        ]),
+        "__RUNNER_EXIT_ERROR__:exit status 1: Tailscale is not connected (state: NeedsLogin).\n"
+    );
+    // Without another reason it is still better than a bare exit code, and a later error replaces it.
+    assert_eq!(
+        marker(&["[ERROR] Removal failed; see /var/log/app.log."]),
+        "__RUNNER_EXIT_ERROR__:exit status 1: Removal failed; see /var/log/app.log.\n"
+    );
+    // The script's exit code stays the first one in the text, where readers look for it.
+    assert_eq!(
+        marker(&["[ERROR] first", "[ERROR] curl failed with exit code 22"]),
+        "__RUNNER_EXIT_ERROR__:exit status 1: curl failed with exit code 22\n"
+    );
+}
