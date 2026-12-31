@@ -674,6 +674,28 @@ pub(crate) fn format_exit_failure_diagnostics(
     }
 }
 
+/// Remembers why a package script is failing: the text of its latest `[ERROR]` line. The closing
+/// "installation failed; see <log>" line that some scripts print does not replace a reason given
+/// before it.
+pub(crate) fn record_script_error(line: &str, reason: &mut Option<String>) {
+    let Some(text) = line.trim().strip_prefix("[ERROR]").map(str::trim) else {
+        return;
+    };
+    if text.is_empty() || (reason.is_some() && text.contains("failed; see /")) {
+        return;
+    }
+    *reason = Some(crate::package_lifecycle::sanitize_lifecycle_field(text));
+}
+
+/// The exit marker for a script that failed without a structured diagnostic. The status comes first
+/// because readers take the first exit code in the text, and a reason can quote another one.
+pub(crate) fn format_script_exit_error(code: i32, reason: Option<&str>) -> String {
+    match reason {
+        Some(reason) => format!("__RUNNER_EXIT_ERROR__:exit status {code}: {reason}\n"),
+        None => format!("__RUNNER_EXIT_ERROR__:exit status {code}\n"),
+    }
+}
+
 /// Streams a package lifecycle operation (`install`, `remove`, or `update`) as newline-delimited
 /// progress/log lines, dispatching to [`DeclarativePackageExecutor`] for migrated recipes and
 /// automatically falling back to the legacy Bash script for unported recipes.
@@ -1123,6 +1145,7 @@ pub fn execute_package_request_stream(
                 } = supervisor;
                 let mut diag_failure: Option<serde_json::Value> = None;
                 let mut saw_incomplete_rollback_line: Option<String> = None;
+                let mut script_error: Option<String> = None;
                 let mut recorded_readiness_probes: HashMap<String, Vec<RecordedReadinessProbe>> =
                     HashMap::new();
                 loop {
@@ -1229,6 +1252,7 @@ pub fn execute_package_request_stream(
                                 crate::package_lifecycle::sanitize_lifecycle_field(line.trim()),
                             );
                         }
+                        record_script_error(&line, &mut script_error);
                         yield Ok(format!("{}\n", line));
                     }
                 }
@@ -1292,7 +1316,7 @@ pub fn execute_package_request_stream(
                         ) {
                             yield Ok(formatted);
                         } else {
-                            yield Ok(format!("__RUNNER_EXIT_ERROR__:exit status {}\n", status));
+                            yield Ok(format_script_exit_error(code, script_error.as_deref()));
                         }
                     }
                     Err(error) => {

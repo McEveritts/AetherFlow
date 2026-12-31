@@ -135,7 +135,7 @@ pub use stream_dispatch::*;
 #[allow(unused_imports)]
 pub(crate) use stream_dispatch::{
     apply_legacy_package_environment, configure_legacy_rclone_api_port_env,
-    format_exit_failure_diagnostics,
+    format_exit_failure_diagnostics, format_script_exit_error, record_script_error,
 };
 
 pub use validation::*;

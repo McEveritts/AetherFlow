@@ -139,5 +139,5 @@ fi
 queue_app_version /var/lib/tailscale/.af-version "${TS_VERSION}"
 commit_app_versions
 write_lock "${PACKAGE_NAME}"
-report_progress 100 "Tailscale Mesh VPN installed. Open Network > Tailscale Mesh to authenticate this node if not already enrolled."
+report_progress 100 "Tailscale Mesh VPN installed. Open Network > Tailscale to authenticate this node if not already enrolled."
 log_info "${PACKAGE_NAME} installed successfully"
