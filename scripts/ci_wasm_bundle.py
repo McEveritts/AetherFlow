@@ -5,8 +5,8 @@
    ci_wasm_bundle.py save web/dist
 
 The browser jobs need a bundle even when a change leaves the frontend alone. The key covers every tracked
-file that FRONTEND_CHECK_PATHS in .gitlab-ci.yml counts as a frontend input, .gitlab-ci.yml itself
-included, and the environment variables below. With uncommitted changes to such a file, nothing is reused
+file that FRONTEND_CHECK_PATHS in .gitea/workflows/ci.yml counts as a frontend input, that workflow
+itself included, and the environment variables below. With uncommitted changes to such a file, nothing is reused
 or saved.
 """
 
@@ -19,6 +19,7 @@ import sys
 import time
 from pathlib import Path
 
+WORKFLOW = ".gitea/workflows/ci.yml"
 KEEP = 20
 NOT_FOUND = 3
 ENVIRONMENT = ("CARGO_PROFILE_", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTUP_TOOLCHAIN", "AF_BROTLI_QUALITY")
@@ -31,9 +32,8 @@ def git(*arguments: str) -> list[str]:
 
 def bundle_key() -> str | None:
     """The key for this checkout, or None if a frontend input has uncommitted changes."""
-    pattern = re.search(r"^  FRONTEND_CHECK_PATHS: '(.+)'$", Path(".gitlab-ci.yml").read_text(), re.M)[1]
-    # GitLab matches with Ruby, where \z is the end of the string. Python calls that \Z.
-    is_input = re.compile(pattern.replace(r"\z", r"\Z")).search
+    pattern = re.search(r"^  FRONTEND_CHECK_PATHS: '(.+)'$", Path(WORKFLOW).read_text(), re.M)[1]
+    is_input = re.compile(pattern).search
     if any(is_input(entry[3:]) for entry in git("status", "--porcelain", "--no-renames", "--untracked-files=all")):
         return None
     parts = [entry for entry in git("ls-files", "--stage") if is_input(entry.split("\t", 1)[1])]

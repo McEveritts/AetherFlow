@@ -1,6 +1,6 @@
-"""Merge requests skip GitLab jobs by path. Fail when a job reads a file that would not start it.
+"""Pull requests skip CI jobs by path. Fail when a job reads a file that would not start it.
 
-`.gitlab-ci.yml` gives each skippable job a pattern of changed paths. This works out what a job reads:
+`.gitea/workflows/ci.yml` gives each skippable job a pattern of changed paths. This works out what a job reads:
 the scripts it calls and the files they name, the folders it builds, and every path in their sources
 that leads out of the folder, such as `include_str!("../../../../config/packages.json")`.
 """
@@ -9,12 +9,17 @@ import functools
 import os
 import re
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ".gitea/workflows/ci.yml"
+sys.path.insert(0, str(ROOT / "scripts/ci"))
+import changed_jobs  # noqa: E402
+
 # Prose no job reads, unless a source or a script names the file.
 PROSE = re.compile(r"(.*/)?(README|CHANGELOG|SECURITY)\.md\Z")
 SOURCES = (".rs", ".ts", ".tsx", ".mjs", "Cargo.toml")
@@ -75,19 +80,21 @@ class Repo:
 
 class Pipeline:
     def __init__(self):
-        self.config = yaml.safe_load(read(".gitlab-ci.yml"))
-        self.jobs = {name: job for name, job in self.config.items() if name[0] != "." and "script" in job}
-        self.skippable = [name for name in self.jobs if self.pattern(name)]
+        self.config = yaml.safe_load(read(WORKFLOW))
+        self.jobs = self.config["jobs"]
+        for job in self.jobs.values():
+            job["script"] = [
+                f"cd {step.get('working-directory', '.')}\n{step['run']}" for step in job["steps"] if "run" in step
+            ]
+        self.skippable = [name for name in self.jobs if self.variable(name)]
 
-    def pattern(self, name):
-        """The pattern of changed paths that starts this job in a merge request, or None if it always runs."""
-        for rule in self.jobs[name].get("rules", []):
-            if "changes" in rule and "variables" not in rule:
-                return self.config["variables"][rule["changes"]["regexp"].removeprefix("$")]
+    def variable(self, name):
+        """The variable with the pattern of changed paths that starts this job, or None if it always runs."""
+        chosen = re.fullmatch(r"needs\.changes\.outputs\.(\w+_PATHS) == 'true'", self.jobs[name].get("if", ""))
+        return chosen and chosen[1]
 
     def starts(self, name, path):
-        # GitLab matches with Ruby, where \z is the end of the string. Python calls that \Z.
-        return bool(re.search(self.pattern(name).replace(r"\z", r"\Z"), path))
+        return bool(re.search(self.config["env"][self.variable(name)], path))
 
     def missing(self, name, repo):
         """Tracked paths this job reads that would not start it."""
@@ -149,7 +156,7 @@ class CiJobPathTests(unittest.TestCase):
         # scripts/ci_wasm_bundle.py takes its key from the pattern of the frontend checks. The build itself
         # starts by the wider pattern of the browser jobs, so the tests above do not cover this.
         pipeline = Pipeline()
-        pipeline.jobs["frontend-rs-build"]["rules"] = pipeline.jobs["frontend-rs-lint"]["rules"]
+        pipeline.jobs["frontend-rs-build"]["if"] = pipeline.jobs["frontend-rs-lint"]["if"]
         self.assertEqual(pipeline.missing("frontend-rs-build", Repo()), set())
         copy = read("scripts/build_wasm_frontend.sh") + 'cp "${ROOT_DIR}/packages/system/af-tune" .\n'
         repo = Repo({"scripts/build_wasm_frontend.sh": copy})
@@ -158,38 +165,38 @@ class CiJobPathTests(unittest.TestCase):
 
     def test_unknown_ci_toolchain_and_lockfile_changes_run_every_job(self):
         for path in (
-            "new-folder/file.txt", "new-root-file", ".gitlab-ci.yml", ".github/workflows/ci.yml", "rust-toolchain.toml",
+            "new-folder/file.txt", "new-root-file", WORKFLOW, ".github/workflows/ci.yml", "rust-toolchain.toml",
             ".nvmrc", "package-lock.json", "scripts/new-helper.sh", "backend-rs/Cargo.lock", "frontend-rs/Cargo.lock",
             "plugins/sdk-template-rust/backend/Cargo.lock",
         ):
             for name in self.pipeline.skippable:
                 self.assertTrue(self.pipeline.starts(name, path), f"{path} does not start {name}")
 
-    def test_only_merge_requests_skip_by_path(self):
-        for name in self.pipeline.skippable:
-            self.assertEqual(self.pipeline.jobs[name]["rules"][-2], {"if": '$CI_PIPELINE_SOURCE != "merge_request_event"'})
+    def test_only_pull_requests_skip_by_path(self):
+        patterns = {name: value for name, value in self.pipeline.config["env"].items() if name.endswith("_PATHS")}
+        self.assertEqual({self.pipeline.variable(name) for name in self.pipeline.skippable}, set(patterns))
+        self.assertEqual(set(self.pipeline.jobs["changes"]["outputs"]), set(patterns))
+
+        def selected(event, branch, *changed):
+            return changed_jobs.selected(event, branch, patterns, list(changed))
+
+        self.assertEqual(selected("pull_request", "1/head", "docs/testing.md"), set())
+        self.assertEqual(selected("pull_request", "1/head", "docs/testing.md", "apps/website/x.ts"), {"WEBSITE_PATHS"})
+        self.assertEqual(selected("pull_request", "1/head"), set(patterns))
+        self.assertEqual(selected("push", "nightly", "backend-rs/x.rs"), {"WEBSITE_PATHS"})
+        for event, branch in (("push", "master"), ("push", "main"), ("workflow_dispatch", "nightly")):
+            self.assertEqual(selected(event, branch), set(patterns), f"{event} {branch}")
 
     def test_a_job_runs_whenever_its_result_is_needed(self):
-        # GitLab refuses to create a pipeline in which a needed job is missing.
+        # A job is skipped when one that it needs is skipped.
         for name, job in self.pipeline.jobs.items():
-            for need in job.get("needs", []):
-                self.assertEqual(self.pipeline.jobs[need["job"]]["rules"], job["rules"], f"{name} needs {need['job']}")
-        # Its tests read the whole repository, and a pipeline without jobs would block its merge request.
+            needs = job.get("needs", [])
+            for need in {needs} if isinstance(needs, str) else set(needs):
+                if need != "changes":
+                    self.assertEqual(self.pipeline.jobs[need]["if"], job["if"], f"{name} needs {need}")
+            self.assertEqual("changes" in needs, name in self.pipeline.skippable, name)
+        # Its tests read the whole repository.
         self.assertNotIn("node-installers", self.pipeline.skippable)
-
-    def test_hosted_machines_change_only_where_a_job_runs(self):
-        config = self.pipeline.config
-        self.assertEqual(config["include"], [{
-            "local": ".gitlab/hosted-machines.yml",
-            "rules": [{"if": '$CI_PIPELINE_SOURCE == "merge_request_event" && $HOSTED_MACHINES == "on"'}],
-        }])
-        self.assertNotIn("HOSTED_MACHINES", config["variables"])
-        for name, job in yaml.safe_load(read(".gitlab/hosted-machines.yml")).items():
-            if name[0] != ".":
-                self.assertIn(name, self.pipeline.jobs)
-                # A key in .gitlab-ci.yml wins over the same key in an included file.
-                self.assertFalse({"tags", "image", "timeout", "cache"} & set(self.pipeline.jobs[name]), name)
-            self.assertLessEqual(set(job), {"extends", "image", "tags", "timeout", "variables", "cache"}, name)
 
 
 if __name__ == "__main__":

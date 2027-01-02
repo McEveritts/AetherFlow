@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Create the next nightly version tag on GitLab.
+"""Create the next nightly version tag in Gitea.
 
-The `nightly-tag` job in .gitlab-ci.yml runs this for every push to `nightly`. The push mirror copies
-the tag to GitHub, where .github/workflows/release.yml waits for it and then builds and publishes it.
+.gitea/workflows/nightly-tag.yml runs this for every push to `nightly`. The mirror copies the tag
+to GitHub, where .github/workflows/release.yml waits for it and then builds and publishes it.
 """
 import os
 import re
@@ -13,7 +13,7 @@ from pathlib import Path
 BASE_RE = re.compile(r"^v([4-9]|[1-9][0-9]+)\.[0-9]+\.[0-9]+$")
 NIGHTLY_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.([0-9]+)\.[0-9]+$")
 # Reads the job token from the environment, so it never shows up in a command line or the job log.
-CREDENTIAL_HELPER = '!f() { echo username=gitlab-ci-token; echo "password=$CI_JOB_TOKEN"; }; f'
+CREDENTIAL_HELPER = '!f() { echo username=gitea-actions; echo "password=$GITEA_TOKEN"; }; f'
 
 
 def git(*args):
@@ -37,8 +37,8 @@ def next_tag(base, tags):
 
 
 def main():
-    remote = os.environ.get("NIGHTLY_TAG_REMOTE") or os.environ["CI_PROJECT_URL"] + ".git"
-    sha = os.environ["CI_COMMIT_SHA"]
+    remote = os.environ.get("NIGHTLY_TAG_REMOTE") or "{GITHUB_SERVER_URL}/{GITHUB_REPOSITORY}.git".format_map(os.environ)
+    sha = os.environ["GITHUB_SHA"]
     base = Path(".version").read_text(encoding="utf-8").strip()
     if not BASE_RE.match(base):
         sys.exit(f"Invalid base release version in .version: {base!r}")

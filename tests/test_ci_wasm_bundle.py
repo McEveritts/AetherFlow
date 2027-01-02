@@ -27,7 +27,7 @@ class WasmBundleReuseTests(unittest.TestCase):
         os.chdir(repo)
         self.git("init", "-q")
         self.write(".gitignore", "/web/dist/\n")
-        self.write(".gitlab-ci.yml", (ROOT / ".gitlab-ci.yml").read_text(encoding="utf-8"))
+        self.write(bundle.WORKFLOW, (ROOT / bundle.WORKFLOW).read_text(encoding="utf-8"))
         self.inputs = ("frontend-rs/app.rs", "backend-rs/crates/af-models/lib.rs", "scripts/build.sh", "new-file")
         for name in (*self.inputs, "backend-rs/crates/af-api/main.rs", "docs/guide.md"):
             self.write(name, "one")
