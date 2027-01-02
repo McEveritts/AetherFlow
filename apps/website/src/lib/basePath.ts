@@ -1,4 +1,4 @@
-export const SITE_ORIGIN = 'https://mceveritts.github.io';
+export const SITE_ORIGIN = process.env.NEXT_PUBLIC_SITE_ORIGIN ?? 'https://mceveritts.github.io';
 
 const rawBasePath = process.env.NEXT_PUBLIC_BASE_PATH ?? '';
 
