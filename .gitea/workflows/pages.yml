@@ -1,0 +1,51 @@
+name: Pages
+
+# Publishes the project site on Gitea Pages: https://gitea-pages.mcbuild.site/mcflow-group/AetherFlow/
+# Gitea Pages serves the gh-pages branch, which holds only the newest build. GitHub Pages has its own
+# workflow in .github/workflows/deploy-pages.yml.
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "apps/website/**"
+      - "docs/assets/**"
+      - "config/packages.json"
+      - "package.json"
+      - "package-lock.json"
+      - ".gitea/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: npm ci --ignore-scripts --prefer-offline
+      - run: npm --prefix apps/website run build
+        env:
+          NEXT_PUBLIC_BASE_PATH: /mcflow-group/AetherFlow
+          NEXT_PUBLIC_SITE_ORIGIN: https://gitea-pages.mcbuild.site
+      - name: Push the site to gh-pages
+        working-directory: apps/website/out
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          test -s index.html
+          git init -q -b gh-pages
+          git add -A -f
+          git -c user.name=gitea-actions -c user.email=gitea-actions@noreply.localhost \
+            commit -qm "Site from $GITHUB_SHA"
+          git -c credential.helper= \
+            -c credential.helper='!f() { echo username=gitea-actions; echo "password=$GITEA_TOKEN"; }; f' \
+            push -q --force "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" gh-pages

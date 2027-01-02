@@ -57,14 +57,14 @@ Build scripts of other projects can use the same budget. The folder is `$BUILD_S
 
 ## 1. Rust Control Plane & Plugin SDK Tests (`backend-rs`, `plugins/`)
 
-The 12-crate workspace (`af-models`, `af-files`, `af-db`, `af-hardware`, `af-runner`, `af-release`, `af-host`, `af-cli`, `af-services`, `af-api`, `af-librespeed`, `af-transcode`) contains unit, security, and HTTP/IPC contract tests. CI (`.gitlab-ci.yml` and the workflows in `.github/workflows/`) runs parallel `cargo nextest` across workspace crates (with process-per-test isolation); local `cargo test` runs use `--test-threads=1` to avoid process-global SQLite/env collisions.
+The 12-crate workspace (`af-models`, `af-files`, `af-db`, `af-hardware`, `af-runner`, `af-release`, `af-host`, `af-cli`, `af-services`, `af-api`, `af-librespeed`, `af-transcode`) contains unit, security, and HTTP/IPC contract tests. CI (`.gitea/workflows/ci.yml` and the workflows in `.github/workflows/`) runs parallel `cargo nextest` across workspace crates (with process-per-test isolation); local `cargo test` runs use `--test-threads=1` to avoid process-global SQLite/env collisions.
 
 FlowAI CLI drivers are tested against fake executables, including the Landlock sandbox (those cases print `SKIPPED` on kernels without Landlock). No automated test uses a real signed-in Claude or Codex CLI, so check a driver change by hand against one.
 
 ```bash
 cd backend-rs
 
-# Lint the entire workspace (`.gitlab-ci.yml` and `release.yml` run `--workspace --all-targets`)
+# Lint the entire workspace (`.gitea/workflows/ci.yml` and `release.yml` run `--workspace --all-targets`)
 cargo clippy --workspace --all-targets --locked -- -D warnings
 
 # Security workflow (`.github/workflows/security.yml`) also runs a targeted `--no-deps` pass (5 restore/release core crates: `af-models`, `af-host`, `af-release`, `af-cli`, `af-librespeed`; omitting the other 7 crates)
@@ -164,7 +164,7 @@ The jobs `frontend-rs-lint` and `frontend-rs-tests` use the switch too. Releases
 
 Use the switch only for `frontend-rs/`, because `RUSTFLAGS` replaces the linker settings in `backend-rs/.cargo/config.toml`. Cargo keeps the compiled packages of both forms side by side: changing the form compiles no package again, but takes more disk space.
 
-`.gitlab-ci.yml` also runs `cargo audit` and `cargo deny check` for `frontend-rs/`, `backend-rs/` and `plugins/sdk-template-rust/backend/`, as the GitHub workflows do.
+`.gitea/workflows/ci.yml` also runs `cargo audit` and `cargo deny check` for `frontend-rs/`, `backend-rs/` and `plugins/sdk-template-rust/backend/`, as the GitHub workflows do.
 
 Native Rust tests exercise shared algorithms and state policies; they do not verify browser DOM rendering, and no Rust test reads the stylesheet (see [Design System: Enforcement](./design-system.md#enforcement)). Run Playwright against the built WASM assets staged in `web/dist/`.
 
@@ -202,7 +202,7 @@ To list the suites that exist, run `git ls-files 'tests/test_*.py'`. A pattern t
 
 ## 4. Production Release Bundle (`scripts/build_gold.sh`)
 
-`scripts/build_gold.sh` builds the WASM frontend, runs locked Rust tests for `backend-rs` and `frontend-rs`, and writes unpacked target directories (`dist/gold/<version>/linux-<arch>/` containing `aetherflow-api`, `bin/af`, `bin/speedtest-backend`, `bin/af-transcode`, external `web/dist/`, `config/`, `deploy/`, `packages/`, `plugins/telemetry-inspector/`, `.version`) plus release tarballs and `SHA256SUMS` under `dist/gold/<version>/` (overridable via `OUTPUT_DIR`). Note that `.gitlab-ci.yml` and `.github/workflows/ci.yml` build only `--bin aetherflow-api --bin af --bin speedtest-backend` (omitting `--bin af-transcode`).
+`scripts/build_gold.sh` builds the WASM frontend, runs locked Rust tests for `backend-rs` and `frontend-rs`, and writes unpacked target directories (`dist/gold/<version>/linux-<arch>/` containing `aetherflow-api`, `bin/af`, `bin/speedtest-backend`, `bin/af-transcode`, external `web/dist/`, `config/`, `deploy/`, `packages/`, `plugins/telemetry-inspector/`, `.version`) plus release tarballs and `SHA256SUMS` under `dist/gold/<version>/` (overridable via `OUTPUT_DIR`). Note that `.gitea/workflows/ci.yml` and `.github/workflows/ci.yml` build only `--bin aetherflow-api --bin af --bin speedtest-backend` (omitting `--bin af-transcode`).
 
 ```bash
 bash scripts/build_gold.sh
@@ -282,7 +282,7 @@ git ls-files 'e2e/tests/e2e/*.live.spec.ts'   # only the live specs
 
 ## 6. What CI Runs
 
-GitLab CI (`.gitlab-ci.yml`) checks merge requests, pushes to `master`, `main` and `nightly`, and pipelines started by hand:
+Gitea Actions (`.gitea/workflows/ci.yml`) checks pull requests, pushes to `master`, `main` and `nightly`, and runs started by hand. Every job runs on our own runner:
 
 | Job | What it runs |
 | :--- | :--- |
@@ -297,11 +297,11 @@ GitLab CI (`.gitlab-ci.yml`) checks merge requests, pushes to `master`, `main` a
 | `embedded-e2e` | E2E typecheck, the live API checks, and the live specs, in Chromium, Firefox, and WebKit. |
 | `embedded-contracts` | The fixture-backed specs, in Chromium only. |
 
-A push to `nightly`, which includes a merge, runs only `release-routing`, `release-lifecycle-smoke`, and `website`. The other jobs already ran on the merge request if its changes could affect them, and `release.yml` runs their checks again on the merged result. The workflows in `.github/workflows/` run the same browser jobs, and add the security and release pipelines.
+A push to `nightly`, which includes a merge, runs only `release-routing`, `release-lifecycle-smoke`, and `website`. The other jobs already ran on the pull request if its changes could affect them, and `release.yml` runs their checks again on the merged result. The workflows in `.github/workflows/` run the same browser jobs, and add the security and release pipelines.
 
-### Which Jobs a Merge Request Runs
+### Which Jobs a Pull Request Runs
 
-A merge request runs only the jobs its changed files can affect. Pushes to `master` and `main` and pipelines started by hand run every job.
+A pull request runs only the jobs its changed files can affect. Pushes to `master` and `main` and runs started by hand run every job. The `changes` job makes the choice with `scripts/ci/changed_jobs.py`.
 
 | Jobs | Changes that do not start them |
 | :--- | :--- |
@@ -313,21 +313,13 @@ A merge request runs only the jobs its changed files can affect. Pushes to `mast
 
 A `README.md`, `CHANGELOG.md`, or `SECURITY.md` starts only the jobs that always run, wherever it is.
 
-The patterns are the `*_PATHS` variables at the top of `.gitlab-ci.yml`. They list the paths a job is known not to read, so a new top-level file or folder runs every job. So does a change to CI, `scripts/`, the toolchain, or a lockfile.
+The patterns are the `*_PATHS` variables at the top of `.gitea/workflows/ci.yml`. They list the paths a job is known not to read, so a new top-level file or folder runs every job. So does a change to CI, `scripts/`, the toolchain, or a lockfile.
 
 `tests/test_ci_job_paths.py` works out what each job reads and fails when a pattern leaves such a file out. This happens, for example, when a crate starts to embed a file from `docs/`. Take the path out of the ignored ones in the pattern that the test names.
 
 The test follows scripts, `include_str!`, and paths that start with `../`. It cannot follow a path that a test puts together while it runs. Write such a path as one string, so that the test sees it.
 
 When the frontend is unchanged, `frontend-rs-build` takes the bundle from an earlier job that built exactly the same files (`scripts/ci_wasm_bundle.py`) instead of building it again.
-
-### GitLab's Hosted Machines
-
-All GitLab jobs run on our own runner. For merge requests, the project CI/CD variable `HOSTED_MACHINES` with the value `on` moves `frontend-rs-lint`, `frontend-rs-tests`, and `frontend-rs-build` to machines that GitLab hosts. Leave "Protect variable" off when you create it. Our merge request branches are not protected, so GitLab would hide a protected variable from their pipelines and nothing would change. To go back to our own runner, delete the variable. Pipelines that already exist keep their machines.
-
-`.gitlab/hosted-machines.yml` holds everything that differs there: the machine sizes, the container image, and the settings an empty machine needs. The scripts and rules stay in `.gitlab-ci.yml`, so a job runs the same checks on both kinds of machine.
-
-Hosted machines use up the group's monthly compute minutes, about 45 for a change to the frontend. When the minutes are gone, these three jobs fail at once with "No more compute minutes available". Delete the variable and start a new pipeline. Our own runner needs no minutes.
 
 ---
 

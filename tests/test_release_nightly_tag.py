@@ -1,4 +1,4 @@
-"""GitLab names every nightly (scripts/ci/nightly_tag.py) and the GitHub release build waits for that tag."""
+"""Gitea names every nightly (scripts/ci/nightly_tag.py) and the GitHub release build waits for that tag."""
 import os
 from pathlib import Path
 import subprocess
@@ -48,7 +48,7 @@ class NightlyTagTests(unittest.TestCase):
     def create_tag(self, sha):
         return subprocess.run(
             [sys.executable, TAGGER], cwd=self.work, capture_output=True, text=True,
-            env={**os.environ, "NIGHTLY_TAG_REMOTE": str(self.remote), "CI_COMMIT_SHA": sha, "CI_JOB_TOKEN": "x"},
+            env={**os.environ, "NIGHTLY_TAG_REMOTE": str(self.remote), "GITHUB_SHA": sha, "GITEA_TOKEN": "x"},
         )
 
     def resolve(self, sha, wait="0"):
@@ -93,7 +93,7 @@ class NightlyTagTests(unittest.TestCase):
         other = self.git("commit-tree", "-m", "other", f"{self.sha}^{{tree}}")
         self.push(f"{other}:refs/tags/v4.1.0-nightly.7.1")
         build = self.resolve(self.sha, wait="30")
-        self.assertIn("Waiting for GitLab's nightly tag", build.stdout.readline())
+        self.assertIn("Waiting for Gitea's nightly tag", build.stdout.readline())
         self.create_tag(self.sha)
         output, _ = build.communicate(timeout=30)
         self.assertEqual(build.returncode, 0, output)

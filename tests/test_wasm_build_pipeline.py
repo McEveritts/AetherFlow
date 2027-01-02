@@ -246,7 +246,7 @@ class WasmSizeLimitTests(unittest.TestCase):
         enforced = "python3 scripts/check_wasm_size.py web/dist"
         reported = "python3 scripts/check_wasm_size.py --report-only web/dist"
         self.assertIn(enforced, (ROOT / ".github/workflows/release.yml").read_text())
-        for pipeline in (".github/workflows/ci.yml", ".gitlab-ci.yml"):
+        for pipeline in (".github/workflows/ci.yml", ".gitea/workflows/ci.yml"):
             source = (ROOT / pipeline).read_text()
             self.assertIn(reported, source, pipeline)
             self.assertNotIn(enforced, source, pipeline)

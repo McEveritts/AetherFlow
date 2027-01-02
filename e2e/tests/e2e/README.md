@@ -22,7 +22,7 @@ There are no screenshot, accessibility, or design-rule specs. They were deleted 
 
 ## Browser Matrix
 
-`e2e/playwright.config.ts` defines three projects (`chromium`, `firefox`, `webkit`). `.gitlab-ci.yml` and `.github/workflows/ci.yml` both run these two jobs:
+`e2e/playwright.config.ts` defines three projects (`chromium`, `firefox`, `webkit`). `.gitea/workflows/ci.yml` and `.github/workflows/ci.yml` both run these two jobs:
 
 - **`embedded-e2e`** runs `[.]live[.]spec[.]ts$` across `chromium`, `firefox`, and `webkit` against the live isolated Rust API and external WASM bundle.
 - **`embedded-contracts`** runs non-live contract specs on `chromium` (`1/1`, `--workers=2`).

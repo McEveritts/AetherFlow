@@ -7,7 +7,7 @@ on:
       - Nightly
     tags:
       - 'v*'
-      # GitLab creates every tag and mirrors it here. The push to nightly already builds its nightly
+      # Gitea creates every tag and mirrors it here. The push to nightly already builds its nightly
       # tag (see "Resolve Release Identity"), so the tag itself must not start a second build.
       - '!v*-nightly.*'
   workflow_dispatch:
@@ -70,8 +70,8 @@ jobs:
               echo "Invalid base release version: ${REPO_VERSION}" >&2
               exit 1
             fi
-            # The nightly-tag job in .gitlab-ci.yml names every nightly. The mirror brings its tag here
-            # shortly after the branch, or later when the GitLab runner is busy.
+            # .gitea/workflows/nightly-tag.yml names every nightly. The mirror brings its tag here shortly
+            # after the branch, or later when the Gitea runner is busy.
             RELEASE_TAG=""
             deadline=$((SECONDS + ${NIGHTLY_TAG_WAIT_SECONDS:-10800}))
             while true; do
@@ -79,10 +79,10 @@ jobs:
               RELEASE_TAG="$(awk -v sha="${GITHUB_SHA}" '$1 == sha { sub("refs/tags/", "", $2); sub(/\^\{\}$/, "", $2); print $2 }' <<<"${refs}" | sort -V | tail -n 1)"
               if [[ -n "${RELEASE_TAG}" ]]; then break; fi
               if (( SECONDS >= deadline )); then
-                echo "::error::GitLab has no ${REPO_VERSION} nightly tag for ${GITHUB_SHA}. Check the nightly-tag job in the GitLab pipeline for this commit, then re-run this workflow." >&2
+                echo "::error::Gitea has no ${REPO_VERSION} nightly tag for ${GITHUB_SHA}. Check the nightly-tag job in Gitea for this commit, then re-run this workflow." >&2
                 exit 1
               fi
-              echo "Waiting for GitLab's nightly tag for ${GITHUB_SHA}."
+              echo "Waiting for Gitea's nightly tag for ${GITHUB_SHA}."
               sleep "${NIGHTLY_TAG_POLL_SECONDS:-15}"
             done
             if [[ ! "${RELEASE_TAG}" =~ -nightly\.[1-9][0-9]*\.[1-9][0-9]*$ ]]; then

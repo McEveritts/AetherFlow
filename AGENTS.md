@@ -17,7 +17,7 @@ For everyone who changes AetherFlow, people and coding agents. The full test gui
 | Marketplace apps | `config/packages.json`, `packages/package/install/`, `packages/package/remove/` |
 | Browser tests and their mocked API | `e2e/tests/e2e/` and `support/mockAetherFlow.ts` in it |
 | Design rules (no test checks them) | [docs/design-system.md](docs/design-system.md) |
-| What CI runs | `.gitlab-ci.yml` |
+| What CI runs | `.gitea/workflows/ci.yml` |
 
 `git grep -n 'fn name'` finds a function in about a second.
 
