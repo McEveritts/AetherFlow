@@ -1,6 +1,6 @@
 name: Pages
 
-# Publishes the project site on Gitea Pages: https://gitea-pages.mcbuild.site/mcflow-group/AetherFlow/
+# Publishes the project site on Gitea Pages: https://pages.mcbuild.site/mcflow-group/AetherFlow/
 # Gitea Pages serves the gh-pages branch, which holds only the newest build. GitHub Pages has its own
 # workflow in .github/workflows/deploy-pages.yml.
 
@@ -35,7 +35,7 @@ jobs:
       - run: npm --prefix apps/website run build
         env:
           NEXT_PUBLIC_BASE_PATH: /mcflow-group/AetherFlow
-          NEXT_PUBLIC_SITE_ORIGIN: https://gitea-pages.mcbuild.site
+          NEXT_PUBLIC_SITE_ORIGIN: https://pages.mcbuild.site
       - name: Push the site to gh-pages
         working-directory: apps/website/out
         env:
