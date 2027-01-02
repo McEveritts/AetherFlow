@@ -557,6 +557,25 @@ pub(super) async fn update_settings(
         );
     }
 
+    let env_prev_base_domain = env_fallback_base_domain();
+    // GET /auth/settings fills an empty stored base_domain from the environment,
+    // so echoing that fallback back when no sync is pending is not a domain edit.
+    let echoed_env_fallback = db_prev_base_domain.is_empty()
+        && pending_sync.is_none()
+        && req
+            .base_domain
+            .as_deref()
+            .is_some_and(|domain| !domain.is_empty() && domain == env_prev_base_domain);
+    if echoed_env_fallback {
+        req.base_domain = None;
+    }
+    if req.base_domain.is_none()
+        && text(&effective.base_domain).is_empty()
+        && !env_prev_base_domain.is_empty()
+    {
+        effective.base_domain = Some(env_prev_base_domain);
+    }
+
     // Only a save that names the base domain can change or synchronize it.
     let domain_changed = req
         .base_domain
@@ -1850,5 +1869,69 @@ mod settings_contract_tests {
         assert_eq!(status, 200, "{body}");
         assert_eq!(body["data"]["aiProvider"], "");
         assert_eq!(stored_settings()["aiProvider"], "");
+    }
+
+    #[tokio::test]
+    async fn echoing_env_fallback_or_partial_save_under_pending_sync_avoids_base_domain_sync() {
+        if crate::plugins::tests::run_plugin_test_in_subprocess() {
+            return;
+        }
+        seed().await;
+        {
+            let conn = af_db::get_conn().unwrap();
+            conn.execute("UPDATE settings SET base_domain = '' WHERE id = 1", [])
+                .unwrap();
+            af_db::clear_pending_base_domain_sync(&conn).unwrap();
+        }
+        af_db::invalidate_ingress_cache();
+        std::env::set_var("AETHERFLOW_BASE_DOMAIN", "env.example.test");
+        std::env::set_var("PRIVILEGED_RUNNER_ENABLED", "1");
+
+        // GET fills an empty stored base_domain from the environment; a full-body
+        // client echoing that fallback on a timezone save must stay on the fast path
+        // and leave settings.base_domain empty.
+        let loaded = get("admin").await;
+        assert_eq!(loaded["baseDomain"], "env.example.test");
+        let (status, body) = put_only(json!({
+            "revision": loaded["revision"],
+            "timezone": "America/New_York",
+            "baseDomain": "env.example.test",
+        }))
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["data"]["timezone"], "America/New_York");
+        assert_eq!(body["data"]["baseDomain"], "env.example.test");
+        assert_eq!(stored_settings()["timezone"], "America/New_York");
+        assert_eq!(stored_settings()["baseDomain"], "");
+
+        // Even while a base-domain sync is pending, a partial save that omits
+        // baseDomain must still commit unrelated settings without running sync.
+        {
+            let conn = af_db::get_conn().unwrap();
+            af_db::set_pending_base_domain_sync(
+                &conn,
+                "",
+                "env.example.test",
+                &["env.example.test".into()],
+            )
+            .unwrap();
+        }
+        let revision = get("admin").await["revision"].clone();
+        let (status, body) = put_only(json!({
+            "revision": revision,
+            "timezone": "America/Chicago",
+        }))
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["data"]["timezone"], "America/Chicago");
+        assert_eq!(body["data"]["baseDomain"], "env.example.test");
+        assert_eq!(stored_settings()["timezone"], "America/Chicago");
+
+        {
+            let conn = af_db::get_conn().unwrap();
+            af_db::clear_pending_base_domain_sync(&conn).unwrap();
+        }
+        std::env::remove_var("AETHERFLOW_BASE_DOMAIN");
+        std::env::remove_var("PRIVILEGED_RUNNER_ENABLED");
     }
 }

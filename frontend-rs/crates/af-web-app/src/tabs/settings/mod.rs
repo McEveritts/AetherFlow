@@ -257,10 +257,42 @@ fn settings_value(server: Value) -> Value {
     value
 }
 
-/// Applies this device's changed fields to a fresh server read and writes the
-/// result. The payload carries that read's `revision`, so if another save lands
-/// in between, the server refuses the write; then this reads again, reapplies
-/// the same fields and tries once more.
+fn apply_changed_fields(mut payload: Value, fields: &[String], submitted: &Value) -> Value {
+    for field in fields {
+        let Some(value) = submitted.pointer(field) else {
+            continue;
+        };
+        match payload.pointer_mut(field) {
+            Some(target) => *target = value.clone(),
+            // The server did not send this setting; the edit still counts.
+            None => payload[field.trim_start_matches('/')] = value.clone(),
+        }
+    }
+    payload
+}
+
+fn partial_settings_payload(
+    server: &SettingsResponse,
+    fields: &[String],
+    submitted: &Value,
+) -> Value {
+    let mut payload = serde_json::Map::new();
+    if let Some(revision) = server.settings.revision {
+        payload.insert("revision".to_owned(), json!(revision));
+    }
+    apply_changed_fields(Value::Object(payload), fields, submitted)
+}
+
+/// Applies this device's changed fields over a fresh server read and writes the
+/// result. Only the edited fields (plus the read's `revision`) are sent so
+/// untouched settings like `baseDomain` cannot trigger unrelated server-side
+/// side effects or fail on unrelated stored state. If an older (`<= v4.1.0`)
+/// server rejects the partial body with HTTP 422, this falls back once to
+/// sending the full read snapshot with the edited fields applied.
+///
+/// The payload carries that read's `revision`, so if another save lands in
+/// between, the server refuses the write; then this reads again, reapplies the
+/// same fields and tries once more.
 ///
 /// A setting the server did not send is left out of the write, never replaced
 /// by a default, and a read that does not decode stops the save.
@@ -274,23 +306,25 @@ where
     Reading: Future<Output = Result<SettingsResponse, ApiError>>,
     Writing: Future<Output = Result<SettingsSaveResponse, ApiError>>,
 {
-    let mut retried = false;
+    let mut retried_conflict = false;
+    let mut send_full = false;
     loop {
-        // Servers up to v4.1.0 require every setting, so everything this device did
-        // not change is sent back as it was read.
-        let mut payload = settings_snapshot(&read().await?.into_update());
-        for field in fields {
-            let Some(value) = submitted.pointer(field) else {
-                continue;
-            };
-            match payload.pointer_mut(field) {
-                Some(target) => *target = value.clone(),
-                // The server did not send this setting; the edit still counts.
-                None => payload[field.trim_start_matches('/')] = value.clone(),
-            }
+        let server = read().await?;
+        let partial = partial_settings_payload(&server, fields, submitted);
+        let full =
+            apply_changed_fields(settings_snapshot(&server.into_update()), fields, submitted);
+        let payload = if send_full { full.clone() } else { partial };
+        let mut result = write(payload.clone()).await;
+        if !send_full && payload != full && result.as_ref().is_err_and(|error| error.status == 422)
+        {
+            // Servers up to v4.1.0 require every setting, so fall back to what was read.
+            send_full = true;
+            result = write(full).await;
         }
-        match write(payload).await {
-            Err(error) if !retried && is_save_conflict(&error) => retried = true,
+        match result {
+            Err(error) if !retried_conflict && is_save_conflict(&error) => {
+                retried_conflict = true;
+            }
             result => return result.map(|_| ()),
         }
     }
@@ -878,7 +912,7 @@ mod tests {
     }
 
     #[test]
-    fn a_save_never_invents_a_value_for_a_setting_it_could_not_read() {
+    fn a_save_sends_only_changed_fields_and_revision_without_echoing_untouched_settings() {
         // An older server without a revision, a time zone or a base domain.
         let form = settings_value(json!({"language": "en"}));
         assert_eq!(form["timezone"], "UTC");
@@ -886,26 +920,53 @@ mod tests {
             saved_body(&["/language"], form, json!({"language": "de"})),
             json!({"language": "en"})
         );
-        // An edit is sent even when the server never reported the setting.
+        // Only the edited field and the read's revision are sent; untouched
+        // fields like baseDomain are omitted so they cannot trigger side effects.
         assert_eq!(
             saved_body(
                 &["/timezone"],
-                json!({"language": "en", "timezone": "Europe/Paris"}),
-                json!({"language": "de", "revision": 4}),
+                json!({"language": "en", "timezone": "America/New_York", "baseDomain": "home.example.test"}),
+                json!({"language": "de", "baseDomain": "home.example.test", "revision": 4}),
             ),
-            json!({"language": "de", "timezone": "Europe/Paris", "revision": 4})
+            json!({"timezone": "America/New_York", "revision": 4})
         );
     }
 
     #[test]
-    fn a_save_returns_unedited_settings_as_they_were_read() {
+    fn a_legacy_422_falls_back_to_returning_unedited_settings_as_they_were_read() {
+        let save_with_legacy_fallback = |fields: &[&str], submitted: Value, read: Value| {
+            let fields: Vec<String> = fields.iter().map(|field| field.to_string()).collect();
+            let mut writes = Vec::new();
+            futures::executor::block_on(save_changed_fields(
+                &fields,
+                &submitted,
+                || std::future::ready(Ok(server_read(read.clone()))),
+                |payload| {
+                    writes.push(payload);
+                    if writes.len() == 1 {
+                        std::future::ready(Err(ApiError {
+                            status: 422,
+                            code: None,
+                            message: "missing field `aiModel`".into(),
+                        }))
+                    } else {
+                        std::future::ready(Ok(SettingsSaveResponse::default()))
+                    }
+                },
+            ))
+            .unwrap();
+            writes
+        };
+
         let read = json!({
             "language": "de", "localModel": "", "baseDomain": "home.example.test",
             "geminiApiKey": "****1234", "openaiApiKey": "", "ollamaEndpoint": "http://ollama:11434",
             "configuredAiProviders": ["ollama"], "futureOption": {"enabled": true}, "revision": 9,
         });
+        let writes = save_with_legacy_fallback(&["/language"], json!({"language": "fr"}), read);
+        assert_eq!(writes[0], json!({"language": "fr", "revision": 9}));
         assert_eq!(
-            saved_body(&["/language"], json!({"language": "fr"}), read),
+            writes[1],
             json!({
                 "language": "fr", "localModel": "", "baseDomain": "home.example.test",
                 "geminiApiKey": "****", "openaiApiKey": "",
@@ -913,18 +974,22 @@ mod tests {
                 "revision": 9,
             })
         );
-        // Blanks that only mean "withheld" are not written back.
+        // Blanks that only mean "withheld" are not written back even on fallback.
+        let writes = save_with_legacy_fallback(
+            &["/language"],
+            json!({"language": "fr"}),
+            json!({
+                "language": "de", "timezone": "UTC", "geminiApiKey": "", "openaiApiKey": "",
+                "anthropicApiKey": "", "lmStudioEndpoint": "", "ollamaEndpoint": "",
+                "anthropicEndpoint": "", "permittedAiProviders": ["ollama"],
+            }),
+        );
         assert_eq!(
-            saved_body(
-                &["/language"],
+            writes,
+            vec![
                 json!({"language": "fr"}),
-                json!({
-                    "language": "de", "geminiApiKey": "", "openaiApiKey": "",
-                    "anthropicApiKey": "", "lmStudioEndpoint": "", "ollamaEndpoint": "",
-                    "anthropicEndpoint": "", "permittedAiProviders": ["ollama"],
-                }),
-            ),
-            json!({"language": "fr"})
+                json!({"language": "fr", "timezone": "UTC"}),
+            ]
         );
     }
 
@@ -1003,7 +1068,7 @@ mod tests {
             }
             for (index, payload) in writes.iter().enumerate() {
                 assert_eq!(payload["language"], "fr");
-                assert_eq!(payload["timezone"], format!("zone-{}", index + 1));
+                assert!(payload.get("timezone").is_none());
                 assert_eq!(payload["revision"], index + 1);
             }
         }

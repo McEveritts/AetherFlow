@@ -27,17 +27,17 @@ test('members see only their subtabs and hidden deep links fall back to Appearan
 test('a save that loses a race is reapplied over the newer settings', async ({ page }) => {
   await installAetherFlowMocks(page);
   let server = { revision: 7, timezone: 'UTC', language: 'en', baseDomain: '', setupCompleted: true };
-  const writes: Array<typeof server> = [];
+  const writes: Array<Partial<typeof server>> = [];
   await page.route('**/api/v1/auth/settings', route => route.fulfill({ json: server }));
   await page.route('**/api/v1/admin/settings', route => {
-    const payload = route.request().postDataJSON() as typeof server;
+    const payload = route.request().postDataJSON() as Partial<typeof server>;
     writes.push(payload);
     if (writes.length <= 1) {
       // Another administrator saved a different field first.
       server = { ...server, revision: server.revision + 1, baseDomain: `other-${writes.length}.example.com` };
       return route.fulfill({ status: 409, json: { code: 'SETTINGS_CHANGED', message: 'Settings changed' } });
     }
-    server = { ...payload, revision: server.revision + 1 };
+    server = { ...server, ...payload, revision: server.revision + 1 };
     return route.fulfill({ json: { message: 'Settings saved successfully', revision: server.revision } });
   });
   await page.goto('/?tab=settings');
@@ -49,9 +49,9 @@ test('a save that loses a race is reapplied over the newer settings', async ({ p
   await save.click();
 
   await expect(page.getByText(/^Settings saved$/)).toBeVisible();
-  expect(writes.map(write => [write.revision, write.timezone, write.baseDomain])).toEqual([
-    [7, 'Europe/Berlin', ''],
-    [8, 'Europe/Berlin', 'other-1.example.com'],
+  expect(writes).toEqual([
+    { revision: 7, timezone: 'Europe/Berlin' },
+    { revision: 8, timezone: 'Europe/Berlin' },
   ]);
   await expect(timezone).toHaveValue('Europe/Berlin');
   await expect(domain).toHaveValue('other-1.example.com');
